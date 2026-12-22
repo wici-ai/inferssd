@@ -9,6 +9,7 @@
 #include <cmath>
 #include <deque>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -230,6 +231,17 @@ inline double overhead_row_prior(const cost_lines & prior, const lane_geometry &
     if (prior.gpu_token_us >= 0.0) { return prior.gpu_token_us; }
     const double us_per_mb = locked_us_per_mb > 0.0 ? locked_us_per_mb : 1e3 / prior.link_gbps;
     return (double(lane.token_bytes) + double(lane.output_bytes)) / 1e6 * us_per_mb;
+}
+// What a row adds to the GPU work's overhead as far as layers of one row count can tell (ssd_prefill_overhead_fit): its
+// transfer on a lane behind a link. A lane that reads in place moves none, and its overhead is the rows' own work, their
+// gathering and their outputs' addition: all of it goes by the row until a second count tells the fixed part. Taken as
+// fixed, the 14 ms of a 4,333-token prompt's layers priced an M3 Ultra's lane, 0.6 ms for 88 tokens, out of every short
+// prompt after it.
+inline double overhead_row_share(const cost_lines & prior, const lane_geometry & lane, double locked_us_per_mb) {
+    if (prior.gpu_token_us < 0.0 && lane.in_place && !lane.token_bytes && !lane.output_bytes) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return overhead_row_prior(prior, lane, locked_us_per_mb);
 }
 // The drive's prefill sample: the newest layer with reads. A layer reads hundreds of experts, which fix the drive's
 // rate to about 2%, and a drive changes speed at once (a throttled volume, a hot drive), so an older layer can only
@@ -754,5 +766,575 @@ inline uint64_t elastic_full_fit_safety_bytes(
     }
     return safety;
 }
+
+// Measured-cost placement policy between GPU-mapped decode slots (resolve_rows + main-graph
+// GGML_OP_MUL_MAT_ID) and the overlapping CPU-sink (+ GPU host-lane) executor.
+//
+// Mapped decode waits for all missing reads of a layer (`placed.drive`) before the GPU computes
+// all experts serially (`resolve_overhead_us + mapped_out_us`). The CPU-sink path overlaps ready
+// experts and early up/gate halves with in-flight reads (`placed.time + sink_tail_us`, from
+// `ssd_place_layer`). Because both share `placed.drive`, mapped decode wins on a layer when its
+// exposed post-read cost is smaller than the CPU-sink's exposed post-read compute.
+//
+// `mapped_out_us` is estimated from paired inter-layer wall gaps up to four tokens apart
+// (`gap_mapped - gap_sink` on the same layer index), cancelling out intervening attention, dense
+// layers, and shared experts. Before calibration, two unified-memory read priors estimate GPU
+// weight-read cost. Actual bandwidth can fall outside this range.
+// - `estimated_mapped_exposed_us()` uses the fast prior (1.5 us/MB ~= 667 GB/s) so layers
+//   whose CPU work is largely hidden by I/O can stay on CPU without speculative page wiring.
+//   This rate exceeds the peak bandwidth of M3 Max (400 GB/s) and M5 Max (614 GB/s) but
+//   falls below that of M3 Ultra (819 GB/s).
+// - `decide()` uses the conservative prior (5.0 us/MB ~= 200 GB/s, as in the Metal path in
+//   `graph-lane.cpp`) to select warm-probe candidates. A sampled, I/O-overlapped layer that
+//   currently prefers mapped decode qualifies if `ema_sink_exposed_us <= prior_mapped_upper_us`.
+//   In uncalibrated single-row decode with a current mapped gap, the candidates share one
+//   CPU-sink probe token if their combined hidden CPU time covers the graph rebuild cost.
+//
+// Hysteresis, switch amortization, and deferral derive directly from measured runtime data:
+// - Per-layer deadband: measured EMA mean absolute deviation (`ema_sink_dev_us`) of `sink_exposed`,
+//   floored at half one measured per-layer dispatch quantum (`0.5 * dispatch_us()`).
+// - Graph switch/rebuild amortization (`switch_cost_us()`): one decode pass of measured per-layer
+//   dispatch overhead (`n_layers * dispatch_us()`), scaling with model depth and host speed.
+// - Unmapped -> mapped wiring amortization (`wiring_cost_us()`): measured two-thread Metal page
+//   wiring rate (`4000 us/GB`, from 0.16 s per 40 GB wired in `map_slots`).
+// - Initial wiring deferral (`should_defer_initial()`): defers Token 1 wiring whenever resident
+//   pages already exist (`committed_bytes > 0`) and enabled cache slots hold fewer than all
+//   deferred experts (`enabled_slots < total_deferred_experts`, so capacity misses can occur).
+//   Models that fit in cache (`enabled_slots >= total_deferred_experts`) or have no committed
+//   pages wire immediately on Token 1 without any startup dispatch constant.
+struct mapped_decode_policy {
+    // Measured two-thread Metal host-memory page-wiring rate (0.16 s / 40 GB = 4000 us/GB).
+    static constexpr double wire_us_per_gb = 4000.0;
+    // Unified-memory GPU read time per decimal MB, before gap calibration.
+    static constexpr double prior_gpu_lower_us_per_mb = 1.5;
+    static constexpr double prior_gpu_upper_us_per_mb = 5.0;
+
+    struct layer_state {
+        bool prefer_mapped = true;
+        double ema_sink_exposed_us = 0.0;
+        double ema_sink_dev_us = 0.0;
+        double ema_sink_no_io_us = 0.0;
+        double ema_drive_us = 0.0;
+        double ema_unique_ratio = 1.0;
+        double ema_nslots = 0.0;
+        uint64_t samples = 0;
+    };
+    struct mode_state {
+        std::vector<layer_state> layers;
+        double accrued_switch_us = 0.0;
+        bool evaluated = false;
+    };
+    struct gap_obs {
+        double us = 0.0;
+        uint64_t token = 0;
+        bool valid = false;
+        bool clean = false;
+    };
+
+    std::vector<size_t> layer_format;
+    std::vector<double> format_bytes;
+    std::vector<double> format_mapped_out_us;
+    std::array<mode_state, 2> modes; // 0: single-token (ntokens == 1), 1: multi-row (ntokens > 1)
+    std::vector<gap_obs> sink_gap;
+    std::vector<gap_obs> mapped_gap;
+
+    uint64_t last_calibrated_token = 0;
+    bool calibrated = false;
+    bool calibrated_clean = false;
+    bool probe_active = false;
+    bool initial_deferred = false;
+    bool initial_evaluated = false;
+    std::vector<uint8_t> probe_layers;
+    double global_mapped_out_us = 0.0;
+
+    double sink_tail_io_us = 0.0;
+    uint64_t sink_tail_io_count = 0;
+    double resolve_overhead_us = 0.0;
+    uint64_t resolve_overhead_count = 0;
+    double last_fixed_us = 0.0;
+
+    void init(size_t n_layers, const std::vector<double> & fmt_bytes, const std::vector<size_t> & lyr_fmt) {
+        layer_format = lyr_fmt;
+        format_bytes = fmt_bytes;
+        if (format_bytes.empty()) { format_bytes.assign(1, 1.0); }
+        if (layer_format.size() != n_layers) { layer_format.assign(n_layers, 0); }
+        for (size_t & f : layer_format) {
+            if (f >= format_bytes.size()) { f = 0; }
+        }
+        format_mapped_out_us.assign(format_bytes.size(), 0.0);
+        for (auto & m : modes) {
+            m = {};
+            m.layers.assign(n_layers, layer_state{});
+        }
+        // Single-row mode starts eligible/mapped until deferred or demoted; multi-row mode remains
+        // unevaluated until priced in decide() so an observation alone never reactivates mappings.
+        modes[0].evaluated = true;
+        modes[1].evaluated = false;
+        for (auto & l : modes[1].layers) { l.prefer_mapped = false; }
+        sink_gap.assign(n_layers, gap_obs{});
+        mapped_gap.assign(n_layers, gap_obs{});
+        probe_layers.assign(n_layers, 0);
+        last_calibrated_token = 0;
+        calibrated = false;
+        calibrated_clean = false;
+        probe_active = false;
+        initial_deferred = false;
+        initial_evaluated = false;
+        global_mapped_out_us = 0.0;
+        sink_tail_io_us = 0.0;
+        sink_tail_io_count = 0;
+        resolve_overhead_us = 0.0;
+        resolve_overhead_count = 0;
+        last_fixed_us = 0.0;
+    }
+
+    size_t n_layers() const noexcept { return layer_format.size(); }
+
+    double dispatch_us() const noexcept {
+        return std::max(resolve_overhead_count > 0 ? resolve_overhead_us : 0.0, last_fixed_us);
+    }
+
+    // One full-model pass of measured per-layer dispatch overhead: scales graph rebuild/probe cost
+    // with model depth and host dispatch latency.
+    double switch_cost_us() const noexcept {
+        return double(std::max<size_t>(1, layer_format.size())) * dispatch_us();
+    }
+
+    static double wiring_cost_us(uint64_t committed_bytes) noexcept {
+        return (double(committed_bytes) / 1e9) * wire_us_per_gb;
+    }
+
+    // Defer Token 1 wiring whenever resident pages already exist (`committed_bytes > 0`), enabled
+    // cache slots cannot hold every deferred expert (`enabled_slots < total_deferred_experts`),
+    // and no decode layer has been observed yet: Token 1 runs on CPU-sink anyway and capacity misses
+    // may make mapped decode slower.
+    bool should_defer_initial(uint64_t committed_bytes, uint64_t enabled_slots,
+            uint64_t total_deferred_experts) const noexcept {
+        if (layer_format.empty() || committed_bytes == 0 ||
+                total_deferred_experts == 0 || enabled_slots >= total_deferred_experts) {
+            return false;
+        }
+        for (const auto & m : modes) {
+            for (const auto & l : m.layers) {
+                if (l.samples > 0) { return false; }
+            }
+        }
+        return true;
+    }
+
+    void defer_initial() noexcept {
+        initial_deferred = true;
+        initial_evaluated = false;
+        modes[0].evaluated = false;
+    }
+
+    bool prefer_mapped(size_t layer_index, int ntokens) const noexcept {
+        const size_t mode = ntokens > 1 ? 1 : 0;
+        if (layer_index >= layer_format.size()) { return true; }
+        if (modes[mode].evaluated) { return modes[mode].layers[layer_index].prefer_mapped; }
+        const size_t other = mode ^ 1u;
+        return modes[other].evaluated ? modes[other].layers[layer_index].prefer_mapped : true;
+    }
+
+    bool any_mapped() const noexcept {
+        for (const auto & m : modes) {
+            if (!m.evaluated) { continue; }
+            for (const auto & l : m.layers) {
+                if (l.prefer_mapped) { return true; }
+            }
+        }
+        return false;
+    }
+
+    // Whether layer `i` should keep its device slot buffer mapped right now.
+    // Only evaluated modes activate device mappings: an observation in an unevaluated mode cannot
+    // trigger settle() or page wiring before decide() prices it.
+    bool layer_mapped_active(size_t layer_index) const noexcept {
+        if (layer_index >= layer_format.size()) { return true; }
+        if (probe_active) { return true; }
+        if (modes[0].evaluated && modes[0].layers[layer_index].prefer_mapped) { return true; }
+        return modes[1].evaluated && modes[1].layers[layer_index].prefer_mapped;
+    }
+
+    // Whether the device should keep any slot buffers mapped right now.
+    bool any_mapped_active() const noexcept {
+        for (size_t i = 0; i < layer_format.size(); ++i) {
+            if (layer_mapped_active(i)) { return true; }
+        }
+        return false;
+    }
+
+    size_t mapped_count(int ntokens) const noexcept {
+        size_t count = 0;
+        for (size_t i = 0; i < layer_format.size(); ++i) {
+            if (prefer_mapped(i, ntokens)) { ++count; }
+        }
+        return count;
+    }
+
+    double layer_deadband_us(const layer_state & ls) const noexcept {
+        return std::max(0.5 * dispatch_us(), ls.ema_sink_dev_us);
+    }
+
+    // I/O overlap is material only when in-flight reads hide more than one full per-layer dispatch
+    // quantum (and one measured MAD) of CPU compute; tiny fixtures with sub-dispatch compute stay mapped.
+    bool is_io_overlapped(const layer_state & ls) const noexcept {
+        return ls.ema_drive_us > 0.0 &&
+            ls.ema_sink_exposed_us + std::max(dispatch_us(), ls.ema_sink_dev_us) < ls.ema_sink_no_io_us;
+    }
+
+    double active_mb(size_t layer_index, const layer_state & ls) const noexcept {
+        const size_t f = layer_format[layer_index];
+        const double expert_mb = (f < format_bytes.size() && format_bytes[f] > 0.0)
+            ? (format_bytes[f] / 1e6) : 0.0;
+        return expert_mb * std::max(1.0, ls.ema_nslots) * ls.ema_unique_ratio;
+    }
+
+    double resolve_est_us() const noexcept {
+        return resolve_overhead_count > 0 ? resolve_overhead_us : last_fixed_us;
+    }
+
+    // Both estimates include the cost of resolving the layer's active experts.
+    double prior_mapped_exposed_us(size_t layer_index, const layer_state & ls) const noexcept {
+        return resolve_est_us() + prior_gpu_lower_us_per_mb * active_mb(layer_index, ls);
+    }
+
+    double prior_mapped_upper_us(size_t layer_index, const layer_state & ls) const noexcept {
+        return resolve_est_us() + prior_gpu_upper_us_per_mb * active_mb(layer_index, ls);
+    }
+
+    double estimated_mapped_exposed_us(size_t layer_index, const layer_state & ls) const noexcept {
+        if (calibrated) {
+            const double mapped_out = format_mapped_out_us[layer_format[layer_index]] * ls.ema_unique_ratio;
+            return resolve_overhead_us + mapped_out;
+        }
+        return prior_mapped_exposed_us(layer_index, ls);
+    }
+
+    static double median_of(std::vector<double> values) {
+        if (values.empty()) { return 0.0; }
+        std::sort(values.begin(), values.end());
+        const size_t mid = values.size() / 2;
+        return (values.size() & 1u) != 0u
+            ? values[mid]
+            : values[mid - 1] + 0.5 * (values[mid] - values[mid - 1]);
+    }
+
+    static void update_overhead(double & ema, uint64_t & count, double sample) {
+        if (!std::isfinite(sample) || sample < 0.0) { return; }
+        if (count == 0 || (count <= 2 && ema > 0.0 && sample < ema * 0.25)) {
+            ema = sample;
+            ++count;
+            return;
+        }
+        const double cap = std::max(4.0 * ema, ema + 200.0);
+        ema = 0.9 * ema + 0.1 * std::min(sample, cap);
+        ++count;
+    }
+
+    // Unbiased signed residual EMA: symmetric clamping avoids the upward drift of clamping negative
+    // residuals to zero on noisy I/O-overlapping layers.
+    static void update_signed_residual(double & ema, uint64_t & count, double sample) {
+        if (!std::isfinite(sample)) { return; }
+        const double bounded = std::clamp(sample, -500.0, 500.0);
+        if (count == 0) {
+            ema = bounded;
+            ++count;
+            return;
+        }
+        const double clamped = std::clamp(bounded, ema - 200.0, ema + 200.0);
+        ema = 0.9 * ema + 0.1 * clamped;
+        ++count;
+    }
+
+    void observe_gap(size_t layer_index, bool mapped, int ntokens, uint64_t token, double gap_us, bool clean) {
+        if (ntokens != 1 || layer_index >= sink_gap.size() || !std::isfinite(gap_us) || !(gap_us > 0.0)) { return; }
+        gap_obs & slot = mapped ? mapped_gap[layer_index] : sink_gap[layer_index];
+        slot = { gap_us, token, true, clean };
+    }
+
+    bool calibrate_mapped_out(uint64_t current_token) {
+        struct pair_sample { size_t layer; double delta; bool clean; };
+        std::vector<pair_sample> all_pairs;
+        std::vector<pair_sample> clean_pairs;
+        for (size_t i = 0; i < sink_gap.size(); ++i) {
+            const auto & sg = sink_gap[i];
+            const auto & mg = mapped_gap[i];
+            if (!sg.valid || !mg.valid) { continue; }
+            const uint64_t newest = std::max(sg.token, mg.token);
+            const uint64_t diff = sg.token >= mg.token ? (sg.token - mg.token) : (mg.token - sg.token);
+            if (newest <= last_calibrated_token || diff > 4) { continue; }
+            const pair_sample ps{ i, mg.us - sg.us, sg.clean && mg.clean };
+            all_pairs.push_back(ps);
+            if (ps.clean) { clean_pairs.push_back(ps); }
+        }
+        if (all_pairs.empty()) { return false; }
+        // Never overwrite an already-clean calibration with wiring-dirty pairs.
+        if (calibrated_clean && clean_pairs.empty()) { return false; }
+        const bool use_clean = !clean_pairs.empty() &&
+            (calibrated_clean || clean_pairs.size() >= std::min<size_t>(4, (all_pairs.size() + 1) / 2));
+        const auto & chosen = use_clean ? clean_pairs : all_pairs;
+        if (chosen.empty()) { return false; }
+
+        std::vector<double> deltas;
+        std::vector<double> ref_byte_samples;
+        std::vector<std::vector<double>> fmt_deltas(format_bytes.size());
+        deltas.reserve(chosen.size());
+        ref_byte_samples.reserve(chosen.size());
+        for (const auto & p : chosen) {
+            deltas.push_back(p.delta);
+            const size_t f = layer_format[p.layer];
+            if (format_bytes[f] > 0.0) { ref_byte_samples.push_back(format_bytes[f]); }
+            fmt_deltas[f].push_back(p.delta);
+        }
+        const double med_all = std::max(0.0, median_of(deltas));
+        const double ref_bytes = median_of(ref_byte_samples);
+        const bool reseed = !calibrated || (use_clean && !calibrated_clean);
+        global_mapped_out_us = reseed ? med_all : 0.8 * global_mapped_out_us + 0.2 * med_all;
+        for (size_t f = 0; f < format_bytes.size(); ++f) {
+            if (fmt_deltas[f].size() >= 3) {
+                const double med_f = std::max(0.0, median_of(fmt_deltas[f]));
+                format_mapped_out_us[f] = reseed ? med_f : 0.8 * format_mapped_out_us[f] + 0.2 * med_f;
+            } else {
+                const double scale = (ref_bytes > 0.0 && format_bytes[f] > 0.0) ? format_bytes[f] / ref_bytes : 1.0;
+                format_mapped_out_us[f] = global_mapped_out_us * scale;
+            }
+        }
+        calibrated = true;
+        if (use_clean) { calibrated_clean = true; }
+        last_calibrated_token = current_token;
+        return true;
+    }
+
+    void observe_layer(size_t layer_index, int ntokens, int nslots, size_t unique_experts, bool mapped,
+            double placed_time_us, double placed_drive_us, double cpu_only_no_io_us, double fallback_fixed_us,
+            double total_us, double io_or_wait_us, bool has_io, bool has_pending) {
+        const size_t mode = ntokens > 1 ? 1 : 0;
+        if (layer_index >= modes[mode].layers.size()) { return; }
+        if (!std::isfinite(placed_time_us) || !std::isfinite(placed_drive_us) || !std::isfinite(cpu_only_no_io_us)) {
+            return;
+        }
+        const double model_exposed = std::max(0.0, placed_time_us - placed_drive_us);
+        if (!mapped) {
+            if (has_io && !has_pending && std::isfinite(total_us) && std::isfinite(io_or_wait_us) && io_or_wait_us > 0.0) {
+                const double actual_exposed = std::max(0.0, total_us - io_or_wait_us);
+                update_signed_residual(sink_tail_io_us, sink_tail_io_count, actual_exposed - model_exposed);
+            }
+        } else if (std::isfinite(total_us) && std::isfinite(io_or_wait_us)) {
+            update_overhead(resolve_overhead_us, resolve_overhead_count, std::max(0.0, total_us - io_or_wait_us));
+        }
+
+        const double tail_hit = std::max(0.0, std::isfinite(fallback_fixed_us) ? fallback_fixed_us : 0.0);
+        if (tail_hit > 0.0) { last_fixed_us = tail_hit; }
+        const double sink_exposed = placed_drive_us > 0.0
+            ? std::max(0.0, model_exposed + (sink_tail_io_count ? sink_tail_io_us : tail_hit))
+            : (model_exposed + tail_hit);
+        const double sink_no_io = std::max(0.0, cpu_only_no_io_us) + tail_hit;
+        const double unique_ratio = ntokens > 1
+            ? std::max(1.0, double(unique_experts) / double(std::max(1, nslots)))
+            : 1.0;
+        const double nslots_d = double(std::max(1, nslots));
+
+        auto & ls = modes[mode].layers[layer_index];
+        if (ls.samples == 0) {
+            ls.ema_sink_exposed_us = sink_exposed;
+            ls.ema_sink_dev_us = 0.0;
+            ls.ema_sink_no_io_us = sink_no_io;
+            ls.ema_drive_us = std::max(0.0, placed_drive_us);
+            ls.ema_unique_ratio = unique_ratio;
+            ls.ema_nslots = nslots_d;
+        } else {
+            constexpr double alpha = 0.25;
+            const double abs_dev = std::fabs(sink_exposed - ls.ema_sink_exposed_us);
+            ls.ema_sink_exposed_us = (1.0 - alpha) * ls.ema_sink_exposed_us + alpha * sink_exposed;
+            ls.ema_sink_dev_us = ls.samples == 1
+                ? abs_dev
+                : (1.0 - alpha) * ls.ema_sink_dev_us + alpha * abs_dev;
+            ls.ema_sink_no_io_us = (1.0 - alpha) * ls.ema_sink_no_io_us + alpha * sink_no_io;
+            ls.ema_drive_us = (1.0 - alpha) * ls.ema_drive_us + alpha * std::max(0.0, placed_drive_us);
+            ls.ema_unique_ratio = (1.0 - alpha) * ls.ema_unique_ratio + alpha * unique_ratio;
+            ls.ema_nslots = (1.0 - alpha) * ls.ema_nslots + alpha * nslots_d;
+        }
+        ++ls.samples;
+    }
+
+    // Shared immediate placement evaluation used after deferred Token 1 or a warm calibration probe.
+    bool apply_immediate_placement(mode_state & m, double rebuild_us) {
+        std::vector<uint8_t> want(m.layers.size(), 1);
+        size_t want_mapped_count = 0;
+        double total_saves_us = 0.0;
+        double mapped_subset_saves_us = 0.0;
+        for (size_t i = 0; i < m.layers.size(); ++i) {
+            const auto & ls = m.layers[i];
+            bool w = true;
+            if (ls.samples > 0) {
+                const double mapped_exposed = estimated_mapped_exposed_us(i, ls);
+                const double saves_us = ls.ema_sink_exposed_us - mapped_exposed;
+                const double deadband_us = layer_deadband_us(ls);
+                total_saves_us += saves_us;
+                if (saves_us < -deadband_us && is_io_overlapped(ls)) {
+                    w = false;
+                } else if (saves_us > 0.0) {
+                    mapped_subset_saves_us += saves_us;
+                }
+            }
+            want[i] = w ? 1 : 0;
+            want_mapped_count += w ? 1 : 0;
+        }
+        if (want_mapped_count > 0 && want_mapped_count < m.layers.size() &&
+                total_saves_us < 0.0 && mapped_subset_saves_us < rebuild_us) {
+            std::fill(want.begin(), want.end(), 0);
+        }
+        bool changed = false;
+        for (size_t i = 0; i < m.layers.size(); ++i) {
+            const bool w = want[i] != 0;
+            if (m.layers[i].prefer_mapped != w) {
+                m.layers[i].prefer_mapped = w;
+                changed = true;
+            }
+        }
+        m.accrued_switch_us = 0.0;
+        return changed;
+    }
+
+    // Evaluates the per-layer mapped vs CPU-sink placement for `ntokens` using the latest measured costs.
+    // Returns true if one or more layers flipped mode.
+    bool decide(int ntokens, uint64_t current_token, uint64_t committed_bytes = 0) {
+        calibrate_mapped_out(current_token);
+        const size_t mode = ntokens > 1 ? 1 : 0;
+        auto & m = modes[mode];
+        if (m.layers.empty()) { return false; }
+        const double rebuild_us = switch_cost_us();
+
+        // After a deferred initial CPU-sink token on a partially cached model, evaluate every layer against
+        // the fast-GPU unified-memory read prior before committing to settle() and multi-GB page wiring.
+        if (initial_deferred && !initial_evaluated) {
+            initial_deferred = false;
+            initial_evaluated = true;
+            m.evaluated = true;
+            return apply_immediate_placement(m, rebuild_us);
+        }
+
+        // Handle warm 1-token CPU-sink probe (single-row only) to calibrate exact mapped_out_us when
+        // mapped decode is active on an I/O-overlapped workload.
+        if (mode == 0 && probe_active) {
+            probe_active = false;
+            if (!calibrated) {
+                // Warm probe finished without producing a paired interior gap (e.g., 1-layer model): restore mapped.
+                bool changed = false;
+                for (size_t i = 0; i < m.layers.size(); ++i) {
+                    if (probe_layers[i] && !m.layers[i].prefer_mapped) {
+                        m.layers[i].prefer_mapped = true;
+                        changed = true;
+                    }
+                    probe_layers[i] = 0;
+                }
+                return changed;
+            }
+            std::fill(probe_layers.begin(), probe_layers.end(), 0);
+            return apply_immediate_placement(m, rebuild_us);
+        }
+
+        // Uncalibrated single-row decode needs a mapped gap from this token to pair with
+        // the next token's CPU-sink gaps. Probe only if the candidates justify a rebuild.
+        if (mode == 0 && !calibrated && m.evaluated) {
+            bool has_warm_mapped_gap = false;
+            for (const auto & mg : mapped_gap) {
+                if (mg.valid && mg.token == current_token) { has_warm_mapped_gap = true; break; }
+            }
+            if (has_warm_mapped_gap) {
+                double hidden_sum = 0.0;
+                std::vector<uint8_t> cand(m.layers.size(), 0);
+                for (size_t i = 0; i < m.layers.size(); ++i) {
+                    const auto & ls = m.layers[i];
+                    if (ls.samples == 0 || !ls.prefer_mapped || !is_io_overlapped(ls)) { continue; }
+                    if (ls.ema_sink_exposed_us <= prior_mapped_upper_us(i, ls)) {
+                        cand[i] = 1;
+                        hidden_sum += ls.ema_sink_no_io_us - ls.ema_sink_exposed_us;
+                    }
+                }
+                if (hidden_sum >= rebuild_us) {
+                    probe_active = true;
+                    probe_layers = cand;
+                    for (size_t i = 0; i < m.layers.size(); ++i) {
+                        if (cand[i]) { m.layers[i].prefer_mapped = false; }
+                    }
+                    return true;
+                }
+            }
+        }
+
+        const bool was_any_mapped = any_mapped_active();
+        if (!m.evaluated) {
+            // Seed a newly seen mode from whether device mappings already exist (so it never activates
+            // multi-GB wiring without pricing itself and amortizing wiring_cost_us first).
+            const size_t other = mode ^ 1u;
+            for (size_t i = 0; i < m.layers.size(); ++i) {
+                m.layers[i].prefer_mapped = was_any_mapped && modes[other].evaluated && modes[other].layers[i].prefer_mapped;
+            }
+            m.evaluated = true;
+        }
+
+        std::vector<uint8_t> want(m.layers.size(), 1);
+        double token_gain = 0.0;
+        double total_saves_us = 0.0;
+        double mapped_subset_saves_us = 0.0;
+        size_t want_mapped_count = 0;
+        bool any_diff = false;
+        for (size_t i = 0; i < m.layers.size(); ++i) {
+            const auto & ls = m.layers[i];
+            want[i] = ls.prefer_mapped ? 1 : 0;
+            if (ls.samples == 0) { want_mapped_count += want[i]; continue; }
+            const double mapped_exposed = estimated_mapped_exposed_us(i, ls);
+            const double saves_us = ls.ema_sink_exposed_us - mapped_exposed;
+            const double deadband_us = layer_deadband_us(ls);
+            total_saves_us += saves_us;
+            bool next = ls.prefer_mapped;
+            if (ls.prefer_mapped) {
+                if (saves_us < -deadband_us && is_io_overlapped(ls)) {
+                    next = false;
+                }
+            } else {
+                if (saves_us > deadband_us) {
+                    next = true;
+                }
+            }
+            if (next && saves_us > 0.0) { mapped_subset_saves_us += saves_us; }
+            want[i] = next ? 1 : 0;
+            want_mapped_count += next ? 1 : 0;
+        }
+        if (want_mapped_count > 0 && want_mapped_count < m.layers.size() &&
+                total_saves_us < 0.0 && mapped_subset_saves_us < rebuild_us) {
+            std::fill(want.begin(), want.end(), 0);
+            want_mapped_count = 0;
+        }
+        for (size_t i = 0; i < m.layers.size(); ++i) {
+            const auto & ls = m.layers[i];
+            const bool next = want[i] != 0;
+            if (next != ls.prefer_mapped) {
+                const double mapped_exposed = estimated_mapped_exposed_us(i, ls);
+                const double saves_us = ls.ema_sink_exposed_us - mapped_exposed;
+                const double deadband_us = layer_deadband_us(ls);
+                token_gain += std::max(0.0, std::abs(saves_us) - deadband_us);
+                any_diff = true;
+            }
+        }
+        if (any_diff && token_gain > 0.0) {
+            m.accrued_switch_us += token_gain;
+        } else {
+            m.accrued_switch_us *= 0.5;
+            return false;
+        }
+        const double wire_us = (!was_any_mapped && want_mapped_count > 0 && committed_bytes > 0)
+            ? wiring_cost_us(committed_bytes) : 0.0;
+        const double threshold_us = std::max(rebuild_us, wire_us);
+        if (m.accrued_switch_us < threshold_us) { return false; }
+        for (size_t i = 0; i < m.layers.size(); ++i) {
+            m.layers[i].prefer_mapped = want[i] != 0;
+        }
+        m.accrued_switch_us = 0.0;
+        return true;
+    }
+};
 
 }} // namespace ssd::place

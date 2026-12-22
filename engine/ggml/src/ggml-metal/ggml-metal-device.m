@@ -2015,6 +2015,14 @@ size_t ggml_metal_buffer_get_committed(ggml_metal_buffer_t buf) {
     return buf->growable ? buf->committed : buf->all_size;
 }
 
+size_t ggml_metal_buffer_get_commit_granularity(ggml_metal_buffer_t buf) {
+    if (!buf->growable) {
+        return 1;
+    }
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? (size_t) page : (size_t) 1;
+}
+
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 

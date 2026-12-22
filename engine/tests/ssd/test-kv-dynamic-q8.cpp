@@ -22,6 +22,7 @@
 #include "llama-model.h"
 #include "llama-model-saver.h"
 #include "llama-ssd.h"
+#include "ssd/expert-homes.h"
 #include "llama-vocab.h"
 #include "llama.h"
 
@@ -30,6 +31,10 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
+#include "ggml-cpu/ssd/api.h"
+#include "ggml-cuda/ssd/reserve-budget.h"
+#include "ggml-ssd/gpu/provider.h"
+#include "ggml-vulkan/vulkan-admission.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -40,10 +45,12 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -229,6 +236,7 @@ struct fake_gpu_growable {
     static ggml_backend_buffer_type_t s_cpu_growable;
     static bool (*s_cpu_set_committed)(ggml_backend_buffer_t, size_t);
     static size_t (*s_cpu_get_committed)(ggml_backend_buffer_t);
+    static size_t (*s_cpu_get_commit_granularity)(ggml_backend_buffer_t);
     static void (*s_cpu_get_memory)(ggml_backend_dev_t, size_t *, size_t *);
     static bool   s_fail_commit;
     static int    s_commit_calls;
@@ -240,6 +248,8 @@ struct fake_gpu_growable {
     static ggml_backend_buffer_type_t get_buft(ggml_backend_dev_t) { return s_buft; }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
     static const char * dev_name(ggml_backend_dev_t) { return "FakeDynQ8GPU"; }
+    static const char * buft_name(ggml_backend_buffer_type_t) { return "FakeDynQ8GPU"; }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t) { return "FakeDynQ8GPU_Growable"; }
     static void dev_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
         if (s_use_mock_mem) {
             *free  = s_mock_free;
@@ -262,6 +272,21 @@ struct fake_gpu_growable {
     static size_t get_committed(ggml_backend_buffer_t buf) {
         return s_cpu_get_committed(buf);
     }
+    static size_t get_commit_granularity(ggml_backend_buffer_t buf) {
+        return s_cpu_get_commit_granularity ? s_cpu_get_commit_granularity(buf) : size_t(1);
+    }
+    static size_t get_alloc_granularity(ggml_backend_buffer_type_t) {
+        return size_t(1);
+    }
+    static bool get_admission_headroom(ggml_backend_dev_t dev, size_t * out_free, size_t * out_overage) {
+        if (!dev || !out_free || !out_overage) {
+            return false;
+        }
+        size_t total = 0;
+        dev_get_memory(dev, out_free, &total);
+        *out_overage = 0;
+        return true;
+    }
     static void * get_proc_address(ggml_backend_reg_t, const char * name) {
         if (std::strcmp(name, "ggml_backend_dev_buffer_type_growable") == 0) {
             return reinterpret_cast<void *>(&get_growable);
@@ -271,6 +296,15 @@ struct fake_gpu_growable {
         }
         if (std::strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
             return reinterpret_cast<void *>(&get_committed);
+        }
+        if (std::strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&get_commit_granularity);
+        }
+        if (std::strcmp(name, GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&get_alloc_granularity);
+        }
+        if (std::strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&get_admission_headroom);
         }
         return nullptr;
     }
@@ -283,12 +317,16 @@ struct fake_gpu_growable {
             ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_set_committed"));
         s_cpu_get_committed = reinterpret_cast<size_t (*)(ggml_backend_buffer_t)>(
             ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_get_committed"));
+        s_cpu_get_commit_granularity = reinterpret_cast<size_t (*)(ggml_backend_buffer_t)>(
+            ggml_backend_reg_get_proc_address(cpu_reg, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME));
 
         buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.get_name = buft_name;
         buft.iface.is_host = is_host_false;
         buft.device = &device;
 
         growable_buft = *s_cpu_growable;
+        growable_buft.iface.get_name = growable_buft_name;
         growable_buft.iface.is_host = is_host_false;
         growable_buft.device = &device;
 
@@ -317,6 +355,7 @@ ggml_backend_buffer_type * fake_gpu_growable::s_growable_buft = nullptr;
 ggml_backend_buffer_type_t fake_gpu_growable::s_cpu_growable = nullptr;
 bool (*fake_gpu_growable::s_cpu_set_committed)(ggml_backend_buffer_t, size_t) = nullptr;
 size_t (*fake_gpu_growable::s_cpu_get_committed)(ggml_backend_buffer_t) = nullptr;
+size_t (*fake_gpu_growable::s_cpu_get_commit_granularity)(ggml_backend_buffer_t) = nullptr;
 void (*fake_gpu_growable::s_cpu_get_memory)(ggml_backend_dev_t, size_t *, size_t *) = nullptr;
 bool   fake_gpu_growable::s_fail_commit  = false;
 int    fake_gpu_growable::s_commit_calls = 0;
@@ -327,10 +366,401 @@ size_t fake_gpu_growable::s_mock_total   = 0;
 // Fake unified GPU device for end-to-end llama_context::fit_context dynamic Q8_0 tests.
 struct fake_fit_gpu {
     std::string name;
+    std::string growable_name;
     enum ggml_backend_dev_type type = GGML_BACKEND_DEVICE_TYPE_IGPU;
     size_t free_vram  = size_t(26) << 20;
     size_t total_vram = size_t(256) << 20;
-    int64_t max_mul_mat_tokens = 0;
+    int64_t max_mul_mat_tokens  = 0;
+    int64_t max_set_rows_tokens = 0;
+    bool track_allocations        = false;
+    bool fail_alloc_over_free     = false;
+    bool buft_report_last_failure = true;
+    bool buft_fail_unknown_deficit = false;
+    bool buft_fail_non_memory      = false;
+    size_t admission_reserve_bytes   = 0;
+    size_t commit_granularity_bytes  = 0;
+    size_t alloc_granularity_bytes   = 0;
+    size_t buft_alignment_bytes      = 0;
+    int64_t quantized_row_padding    = 0;
+    bool   enable_growable_buft        = true;
+    bool   strict_heap_admission       = false;
+    bool   strict_kv_admission         = false;
+    bool   enforce_reserve_on_commit   = false;
+    bool   charge_shared_kv_staging    = false;
+    bool   shares_host_memory_override = false;
+    size_t strict_heap_min_alloc       = 0;
+    size_t fail_alloc_min_size         = 0;
+    size_t shared_staging_held         = 0;
+    int    pending_shared_q8_sets      = 0;
+    int    strict_alloc_refusals       = 0;
+    bool   report_commit_granularity   = true;
+    bool   report_admission_headroom = true;
+    bool   has_last_buft_alloc_fail  = false;
+    ggml_backend_alloc_failure_info last_buft_alloc_fail = {};
+    bool   enable_ssd_vram_provider   = false;
+    bool   enable_slot_mapping        = false;
+    size_t slot_map_charge_bytes      = 0;
+    int    slot_maps_created          = 0;
+    int    slot_maps_freed            = 0;
+    int    ssd_device_ordinal         = -1;
+    size_t pass_vram_required_bytes   = 0;
+    size_t pass_vram_held_bytes       = 0;
+    size_t pass_fixed_scratch_bytes   = 0;
+    bool   pass_fixed_scratch_held    = false;
+    int    pass_reserve_calls         = 0;
+    bool   pass_fail_unknown_deficit  = false;
+    bool   pass_fail_non_resource     = false;
+    bool   pass_fail_pinned_host      = false;
+    // Optional Vulkan heap-budget overage & gather-enabled prefill pass modeling (uses exact production helpers).
+    bool     pass_vk_heap_mode        = false;
+    uint64_t pass_vk_heap_budget      = 0;
+    uint64_t pass_vk_heap_usage       = 0;
+    bool     pass_vk_gather_mode      = false;
+    size_t   pass_vk_work_need        = 0;
+    size_t   pass_vk_out_need         = 0;
+    size_t   pass_vk_x_need           = 0;
+    size_t   pass_vk_idx_need         = 0;
+    size_t   pass_vk_in_need          = 0;
+    size_t   pass_vk_w_need           = 0;
+    size_t   pass_vk_norm_need        = 0;
+    ssd_reserve_failure last_pass_fail = {};
+
+    bool    enable_scratch_reserve      = false;
+    bool    scratch_report_last_failure = true;
+    size_t  scratch_required_bytes      = 0;
+    int64_t scratch_min_tokens          = 512;
+    bool    scratch_fail_unknown_size   = false;
+    bool    scratch_fail_non_memory     = false;
+    int     scratch_reserve_calls       = 0;
+    bool    has_last_scratch_fail       = false;
+    ggml_backend_alloc_failure_info last_scratch_fail = {};
+
+    static fake_fit_gpu * s_ssd_devices[4];
+
+    static const ssd::gpu::provider_v1 * get_ssd_provider_v1() {
+        static const ssd_vram_tier_api tier_api = {
+            3, sizeof(ssd_vram_tier_api),
+            [](uint64_t, char *, size_t) -> void * { return nullptr; },
+            [](void *) {},
+            [](void *, const ssd_expert_layout *, char *, size_t) { return 0; },
+            [](void *, uint64_t, uint64_t, int, char *, size_t) { return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int, char *, size_t) { return 0; },
+            [](void *, float *, size_t, char *, size_t) { return 0; },
+            [](void *, char *, size_t) { return 0; },
+        };
+        static const ssd_vram_residency_api residency_api = {
+            3, sizeof(ssd_vram_residency_api),
+            [](void *, int32_t, const int32_t *, int count, uint8_t * out) {
+                if (out && count > 0) { std::memset(out, 0, size_t(count)); }
+            },
+        };
+        static const ssd_vram_format_api format_api = {
+            5, sizeof(ssd_vram_format_api),
+            [](void *, const ssd_vram_request *, int count, int * slots, char *, size_t) {
+                for (int i = 0; i < count; ++i) { slots[i] = -1; }
+                return 0;
+            },
+            [](void *, const void *, size_t, const ssd_vram_activation *, char *, size_t) { return 0; },
+            [](void *, const ssd_vram_request *, int count, int, int * slots, char *, size_t) {
+                for (int i = 0; i < count; ++i) { slots[i] = -1; }
+                return 0;
+            },
+            [](void *, const void *, size_t, const int32_t *, const int32_t *, const float *, int,
+               const ssd_vram_activation *, char *, size_t) { return 0; },
+        };
+        static const ssd_vram_prefill_api prefill_api = {
+            12, sizeof(ssd_vram_prefill_api),
+            [](void *, const ssd_vram_request *, int count, int * slots, char *, size_t) {
+                for (int i = 0; i < count; ++i) { slots[i] = -1; }
+                return 0;
+            },
+            [](void *) { return 0; },
+            [](void *, const void *, size_t, const int32_t *, const float *, int, int,
+               const ssd_vram_prefill_transient *, int, const ssd_vram_prefill_launch *, char *, size_t) { return 0; },
+            [](void *, float *, size_t, ssd_vram_prefill_stats * st, char *, size_t) {
+                if (st) { *st = {}; }
+                return 0;
+            },
+            [](void *, char *, size_t) { return 0; },
+            [](void *) { return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * admitted, char *, size_t) {
+                if (admitted) { *admitted = 0; }
+                return 0;
+            },
+            [](void *, ssd_vram_prefill_lane * lane) {
+                if (lane) { *lane = {}; }
+            },
+            [](void *, const int32_t *, int, char *, size_t) { return 0; },
+            [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
+            [](void *, int32_t, char *, size_t) { return 0; },
+        };
+        static const ssd_vram_deferred_api deferred_api = {
+            3, sizeof(ssd_vram_deferred_api),
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * queued, char *, size_t) {
+                if (queued) { *queued = 0; }
+                return 0;
+            },
+            [](void *, int32_t, ssd_vram_request *, int32_t *, int, int * count, char *, size_t) {
+                if (count) { *count = 0; }
+                return 0;
+            },
+            [](void *, char *, size_t) { return 0; },
+        };
+        static const ssd_vram_elastic_api elastic_api = {
+            9, sizeof(ssd_vram_elastic_api),
+            [](void *, int, char *, size_t) { return 0; },
+            [](void *, int, char *, size_t) { return 0; },
+            [](void *, char *, size_t) { return 0; },
+            [](void *, int * slots, char *, size_t) {
+                if (slots) { *slots = 0; }
+                return 0;
+            },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * copied, char *, size_t) {
+                if (copied) { *copied = 0; }
+                return 0;
+            },
+            [](void * ctx, int tokens, char * err, size_t err_sz) {
+                auto * self = static_cast<fake_fit_gpu *>(ctx);
+                if (!self) { return 0; }
+                std::lock_guard<std::mutex> lk(self->alloc_mtx);
+                self->last_pass_fail = {};
+                if (tokens == 0) {
+                    if (self->pass_vram_held_bytes > 0) {
+                        self->adjust_free_locked(self->pass_vram_held_bytes, 0);
+                        self->pass_vram_held_bytes = 0;
+                    }
+                    if (self->pass_fixed_scratch_held && self->pass_fixed_scratch_bytes > 0) {
+                        self->adjust_free_locked(self->pass_fixed_scratch_bytes, 0);
+                        self->pass_fixed_scratch_held = false;
+                    }
+                    return 0;
+                }
+                const size_t want = tokens > 512 ? self->pass_vram_required_bytes : 0;
+                if (tokens > 0) {
+                    ++self->pass_reserve_calls;
+                }
+                if (want > 0 && self->pass_fail_non_resource) {
+                    self->last_pass_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
+                    if (err && err_sz > 0) {
+                        std::snprintf(err, err_sz, "simulated non-resource pass error on %s", self->name.c_str());
+                    }
+                    return 1;
+                }
+                if (want > 0 && self->pass_vk_heap_mode) {
+                    const size_t def = ssd::gpu::vk_heap_budget_deficit(
+                        self->pass_vk_heap_budget, self->pass_vk_heap_usage, want);
+                    if (def > 0) {
+                        const ggml_backend_alloc_failure_info alloc_fail = { true, false, true, def };
+                        self->last_pass_fail = ssd::gpu::vk_prefill_pass_failure(alloc_fail, true, true, 0);
+                        if (err && err_sz > 0) {
+                            std::snprintf(err, err_sz, "Vulkan heap budget deficit on %s", self->name.c_str());
+                        }
+                        return 1;
+                    }
+                    self->adjust_free_locked(0, want);
+                    self->pass_vram_held_bytes = want;
+                    return 0;
+                }
+                if (tokens > 512 && self->pass_vk_gather_mode) {
+                    if (self->pass_vram_held_bytes > 0) {
+                        self->adjust_free_locked(self->pass_vram_held_bytes, 0);
+                        self->pass_vram_held_bytes = 0;
+                    }
+                    ggml_backend_alloc_failure_info local_fail = {};
+                    bool have_local_fail = false;
+                    auto fake_alloc = [&](size_t bytes) -> size_t {
+                        have_local_fail = false;
+                        local_fail = {};
+                        if (bytes == 0) {
+                            return 0;
+                        }
+                        if (bytes > self->free_vram) {
+                            have_local_fail = true;
+                            local_fail = { true, false, true, bytes - self->free_vram };
+                            return 0;
+                        }
+                        self->adjust_free_locked(0, bytes);
+                        return bytes;
+                    };
+                    auto fake_free = [&](size_t bytes) {
+                        if (bytes > 0) {
+                            self->adjust_free_locked(bytes, 0);
+                        }
+                    };
+                    auto fake_last_fail = [&](ggml_backend_alloc_failure_info * out) -> bool {
+                        if (!have_local_fail || !out) {
+                            return false;
+                        }
+                        *out = local_fail;
+                        return true;
+                    };
+                    const size_t work_need = self->pass_vk_work_need > 0 ? self->pass_vk_work_need : size_t(4096);
+                    const ssd::gpu::vk_prefill_mandatory_spec spec = {
+                        /*gpu_gather_ok=*/true, tokens, /*x_rows=*/tokens,
+                        work_need, self->pass_vk_out_need, self->pass_vk_x_need,
+                        self->pass_vk_idx_need, self->pass_vk_in_need, /*buft_max_size=*/0,
+                    };
+                    ssd::gpu::vk_prefill_mandatory_allocs<size_t> mandatory = {};
+                    bool failed_input = false;
+                    if (!ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                            spec, fake_alloc, fake_free, fake_last_fail,
+                            mandatory, self->last_pass_fail, &failed_input)) {
+                        if (err && err_sz > 0) {
+                            std::snprintf(err, err_sz, "%s on %s",
+                                failed_input ? "Vulkan prefill input allocation failed"
+                                             : "Vulkan prefill working allocation failed",
+                                self->name.c_str());
+                        }
+                        return 1;
+                    }
+                    size_t held = mandatory.work + mandatory.out + mandatory.x + mandatory.idx + mandatory.in;
+                    // Best-effort metadata buffers allocated strictly AFTER the mandatory input path.
+                    if (mandatory.idx == 0 && self->pass_vk_idx_need > 0) {
+                        held += fake_alloc(self->pass_vk_idx_need);
+                    }
+                    if (self->pass_vk_w_need > 0) {
+                        held += fake_alloc(self->pass_vk_w_need);
+                    }
+                    if (self->pass_vk_norm_need > 0) {
+                        held += fake_alloc(self->pass_vk_norm_need);
+                    }
+                    self->pass_vram_held_bytes = held;
+                    return 0;
+                }
+                // Model group-compute-adapter.cu: acquire fixed scratch first and keep it retained
+                // even when a subsequent pass buffer or pinned host allocation fails.
+                if (want > 0 && self->pass_fixed_scratch_bytes > 0 && !self->pass_fixed_scratch_held) {
+                    const size_t fixed_target = self->pass_fixed_scratch_bytes > SIZE_MAX - self->admission_reserve_bytes
+                        ? SIZE_MAX
+                        : self->pass_fixed_scratch_bytes + self->admission_reserve_bytes;
+                    if (fixed_target > self->free_vram) {
+                        const bool is_host = self->type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                        const size_t def = (fixed_target - self->free_vram) + want;
+                        self->last_pass_fail = self->pass_fail_unknown_deficit
+                            ? ssd_reserve_failure{ SSD_RESERVE_FAIL_RESOURCE, false, 0, is_host }
+                            : ssd_reserve_failure{ SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(def), is_host };
+                        if (err && err_sz > 0) {
+                            std::snprintf(err, err_sz, "insufficient free VRAM for fixed scratch on %s", self->name.c_str());
+                        }
+                        return 1;
+                    }
+                    self->adjust_free_locked(0, self->pass_fixed_scratch_bytes);
+                    self->pass_fixed_scratch_held = true;
+                }
+                if (want > self->pass_vram_held_bytes) {
+                    // Free previous pass buffers before allocating the grown pass (keeping fixed scratch retained).
+                    if (self->pass_vram_held_bytes > 0) {
+                        self->adjust_free_locked(self->pass_vram_held_bytes, 0);
+                        self->pass_vram_held_bytes = 0;
+                    }
+                    const size_t target = want > SIZE_MAX - self->admission_reserve_bytes
+                        ? SIZE_MAX
+                        : want + self->admission_reserve_bytes;
+                    if (target > self->free_vram) {
+                        const bool is_host = self->type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                        if (self->pass_fail_unknown_deficit) {
+                            self->last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, is_host };
+                        } else {
+                            self->last_pass_fail = {
+                                SSD_RESERVE_FAIL_RESOURCE, true, uint64_t(target - self->free_vram), is_host
+                            };
+                        }
+                        if (err && err_sz > 0) {
+                            std::snprintf(err, err_sz, "insufficient free VRAM for pass on %s", self->name.c_str());
+                        }
+                        return 1;
+                    }
+                    if (self->pass_fail_pinned_host) {
+                        // Simulate cudaMallocHost OOM after device pass buffers succeeded: pass buffers
+                        // are released while fixed scratch stays retained, and host_pool=true is reported.
+                        self->last_pass_fail = { SSD_RESERVE_FAIL_RESOURCE, false, 0, true };
+                        if (err && err_sz > 0) {
+                            std::snprintf(err, err_sz, "cudaMallocHost grouped input: out of memory");
+                        }
+                        return 1;
+                    }
+                    self->adjust_free_locked(0, want);
+                    self->pass_vram_held_bytes = want;
+                } else if (want < self->pass_vram_held_bytes) {
+                    self->adjust_free_locked(self->pass_vram_held_bytes - want, 0);
+                    self->pass_vram_held_bytes = want;
+                }
+                return 0;
+            },
+            [](void * ctx, ssd_reserve_failure * out) {
+                if (!out) { return; }
+                *out = {};
+                if (auto * self = static_cast<fake_fit_gpu *>(ctx)) {
+                    std::lock_guard<std::mutex> lk(self->alloc_mtx);
+                    *out = self->last_pass_fail;
+                }
+            },
+        };
+        static const ssd::gpu::settings_api settings_api = {
+            2, sizeof(ssd::gpu::settings_api), sizeof(ssd::runtime_services),
+            [](const ssd::settings::snapshot *, const ssd::runtime_services * svc, char * err, size_t err_sz) noexcept -> void * {
+                const int ord = svc ? svc->gpu_device : -1;
+                if (ord >= 0 && ord < 4 && s_ssd_devices[ord]) {
+                    return s_ssd_devices[ord];
+                }
+                if (err && err_sz > 0) { std::snprintf(err, err_sz, "unknown fake GPU ordinal %d", ord); }
+                return nullptr;
+            },
+        };
+        static const ssd::gpu::transport_v2 transport_api = {
+            3, sizeof(ssd::gpu::transport_v2), sizeof(ssd::runtime_services),
+            [](const ssd::runtime_services *, int ord, char *, size_t) noexcept -> void * {
+                return (ord >= 0 && ord < 4 && s_ssd_devices[ord]) ? static_cast<void *>(s_ssd_devices[ord]) : nullptr;
+            },
+            [](void *) noexcept {},
+            [](void *) noexcept {},
+            [](void *, const ssd::gpu::stream_item *, size_t, uint64_t, uint64_t, void *) noexcept { return true; },
+            [](void *, size_t, void *, bool * ahead) noexcept {
+                if (ahead) { *ahead = false; }
+                return true;
+            },
+            [](void *, size_t, void *) noexcept { return true; },
+            [](void *, const ssd::gpu::stream_file *, size_t) noexcept { return true; },
+        };
+        static const ssd::gpu::provider_v1 provider = {
+            2, sizeof(ssd::gpu::provider_v1),
+            &tier_api, &residency_api, &format_api, &prefill_api, &elastic_api, &deferred_api,
+            nullptr, nullptr, &settings_api, nullptr, &transport_api,
+            [](int) { return false; },
+            [](ggml_backend_t backend) -> int {
+                auto * self = backend && backend->device ? from_dev(backend->device) : nullptr;
+                return self ? self->ssd_device_ordinal : -1;
+            },
+            [](ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept { return true; },
+            [](ggml_backend_t) -> void * { return nullptr; },
+        };
+        return &provider;
+    }
+    static const ssd::gpu::provider_v1 * get_ssd_slot_provider_v1() {
+        static const ssd::gpu::provider_v1 provider = [] {
+            ssd::gpu::provider_v1 p = *get_ssd_provider_v1();
+            p.residency = nullptr;
+            p.device_is_unified = [](int) { return true; };
+            return p;
+        }();
+        return &provider;
+    }
+    static const ssd::gpu::provider_v1 * get_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
+        auto * self = dev ? from_dev(dev) : nullptr;
+        if (!self || !self->enable_ssd_vram_provider) { return nullptr; }
+        return self->enable_slot_mapping ? get_ssd_slot_provider_v1() : get_ssd_provider_v1();
+    }
+
+    std::mutex alloc_mtx;
+    std::unordered_map<ggml_backend_buffer_t, size_t> regular_allocs;
+    std::unordered_map<ggml_backend_buffer_t, size_t> host_ptr_charges;
+    std::unordered_map<ggml_backend_buffer_t, uint8_t *> aligned_raw_allocs;
+    std::unordered_map<ggml_backend_buffer_t, size_t> growable_committed;
+    std::unordered_map<ggml_backend_buffer_t, void (*)(ggml_backend_buffer_t)> orig_free_fn;
+    std::unordered_map<ggml_backend_buffer_t, void (*)(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t)> orig_get_tensor_fn;
+    std::unordered_map<ggml_backend_buffer_t, void (*)(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t)> orig_set_tensor_fn;
+    ggml_backend_buffer_t (*orig_buft_alloc)(ggml_backend_buffer_type_t, size_t)     = nullptr;
+    ggml_backend_buffer_t (*orig_growable_alloc)(ggml_backend_buffer_type_t, size_t) = nullptr;
 
     ggml_backend_buffer_type buft          = {};
     ggml_backend_buffer_type growable_buft = {};
@@ -342,18 +772,338 @@ struct fake_fit_gpu {
 
     static bool (*s_cpu_set_committed)(ggml_backend_buffer_t, size_t);
     static size_t (*s_cpu_get_committed)(ggml_backend_buffer_t);
+    static size_t (*s_cpu_get_commit_granularity)(ggml_backend_buffer_t);
 
     static fake_fit_gpu * from_dev(ggml_backend_dev_t dev) { return static_cast<fake_fit_gpu *>(dev->context); }
     static fake_fit_gpu * from_reg(ggml_backend_reg_t reg) { return static_cast<fake_fit_gpu *>(reg->context); }
 
+    size_t round_commit_locked(size_t bytes) const {
+        if (bytes == 0 || commit_granularity_bytes <= 1) {
+            return bytes;
+        }
+        const size_t rem = bytes % commit_granularity_bytes;
+        return rem == 0 ? bytes : bytes + (commit_granularity_bytes - rem);
+    }
+
+    size_t round_alloc_locked(size_t bytes) const {
+        if (bytes == 0 || alloc_granularity_bytes <= 1) {
+            return bytes;
+        }
+        const size_t rem = bytes % alloc_granularity_bytes;
+        return rem == 0 ? bytes : bytes + (alloc_granularity_bytes - rem);
+    }
+
+    void adjust_free_locked(size_t freed, size_t taken) {
+        if (pass_vk_heap_mode || strict_heap_admission) {
+            pass_vk_heap_usage = pass_vk_heap_usage > freed ? pass_vk_heap_usage - freed : 0;
+            pass_vk_heap_usage += taken;
+            free_vram = pass_vk_heap_usage < pass_vk_heap_budget
+                ? static_cast<size_t>(std::min<uint64_t>(pass_vk_heap_budget - pass_vk_heap_usage, total_vram))
+                : 0;
+            return;
+        }
+        size_t cur = free_vram;
+        if (freed > 0) {
+            cur = cur > total_vram - std::min(freed, total_vram) ? total_vram : cur + freed;
+        }
+        cur = cur > taken ? cur - taken : 0;
+        free_vram = std::min(cur, total_vram);
+    }
+
+    static void regular_free_buffer(ggml_backend_buffer_t buf) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        void (*orig_free)(ggml_backend_buffer_t) = nullptr;
+        uint8_t * aligned_raw = nullptr;
+        if (self) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (auto it = self->regular_allocs.find(buf); it != self->regular_allocs.end()) {
+                if (self->track_allocations) {
+                    self->adjust_free_locked(it->second, 0);
+                }
+                self->regular_allocs.erase(it);
+            }
+            if (auto it = self->aligned_raw_allocs.find(buf); it != self->aligned_raw_allocs.end()) {
+                aligned_raw = it->second;
+                self->aligned_raw_allocs.erase(it);
+            }
+            if (auto it = self->orig_free_fn.find(buf); it != self->orig_free_fn.end()) {
+                orig_free = it->second;
+                self->orig_free_fn.erase(it);
+            }
+        }
+        if (orig_free) {
+            orig_free(buf);
+        }
+        if (aligned_raw) {
+            delete[] aligned_raw;
+        }
+    }
+
+    static bool fake_buft_get_last_alloc_failure(
+            ggml_backend_buffer_type_t btype,
+            struct ggml_backend_alloc_failure_info * out) {
+        auto * self = btype && btype->device ? from_dev(btype->device) : nullptr;
+        if (!self || !out || btype != &self->buft) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        if (!self->has_last_buft_alloc_fail) {
+            return false;
+        }
+        *out = self->last_buft_alloc_fail;
+        return true;
+    }
+
+    static ggml_backend_buffer_t regular_alloc_buffer(ggml_backend_buffer_type_t btype, size_t size) {
+        auto * self = btype && btype->device ? from_dev(btype->device) : nullptr;
+        if (!self || !self->orig_buft_alloc) {
+            return nullptr;
+        }
+        size_t charged = size;
+        {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            self->has_last_buft_alloc_fail = false;
+            self->last_buft_alloc_fail     = {};
+            charged = self->round_alloc_locked(size);
+            if (self->strict_heap_admission && size >= self->strict_heap_min_alloc) {
+                const size_t def = ssd::gpu::vk_heap_budget_deficit(
+                    self->pass_vk_heap_budget, self->pass_vk_heap_usage, charged);
+                if (def > 0) {
+                    ++self->strict_alloc_refusals;
+                    self->has_last_buft_alloc_fail = true;
+                    self->last_buft_alloc_fail     = { true, false, true, def };
+                    return nullptr;
+                }
+            }
+            const size_t target = charged > SIZE_MAX - self->admission_reserve_bytes
+                ? SIZE_MAX
+                : charged + self->admission_reserve_bytes;
+            if ((self->fail_alloc_over_free || self->enforce_reserve_on_commit) &&
+                    size >= self->fail_alloc_min_size && target > self->free_vram) {
+                ++self->strict_alloc_refusals;
+                self->has_last_buft_alloc_fail = true;
+                if (self->buft_fail_non_memory) {
+                    self->last_buft_alloc_fail = { false, false, false, 0 };
+                } else if (self->buft_fail_unknown_deficit) {
+                    self->last_buft_alloc_fail = { true, false, false, 0 };
+                } else {
+                    self->last_buft_alloc_fail = { true, false, true, target - self->free_vram };
+                }
+                return nullptr;
+            }
+        }
+        ggml_backend_buffer_t buf = nullptr;
+        uint8_t * aligned_raw = nullptr;
+        if (self->buft_alignment_bytes > 0) {
+            const size_t align = self->buft_alignment_bytes;
+            aligned_raw = new (std::nothrow) uint8_t[size + align];
+            if (aligned_raw) {
+                const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(aligned_raw);
+                const uintptr_t aligned_addr = (raw_addr + align - 1) & ~(uintptr_t(align) - 1);
+                buf = ggml_backend_cpu_buffer_from_ptr(reinterpret_cast<void *>(aligned_addr), size);
+                if (buf) {
+                    buf->buft = btype;
+                } else {
+                    delete[] aligned_raw;
+                    aligned_raw = nullptr;
+                }
+            }
+        } else {
+            buf = self->orig_buft_alloc(btype, size);
+        }
+        if (buf && (self->track_allocations || aligned_raw != nullptr)) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            self->orig_free_fn[buf] = buf->iface.free_buffer;
+            if (aligned_raw != nullptr) {
+                self->aligned_raw_allocs[buf] = aligned_raw;
+            }
+            if (self->track_allocations) {
+                self->regular_allocs[buf] = charged;
+                self->adjust_free_locked(0, charged);
+            }
+            buf->iface.free_buffer = regular_free_buffer;
+        }
+        return buf;
+    }
+
+    static size_t regular_buft_get_alignment(ggml_backend_buffer_type_t btype) {
+        auto * self = btype && btype->device ? from_dev(btype->device) : nullptr;
+        if (self && self->buft_alignment_bytes > 0) {
+            return self->buft_alignment_bytes;
+        }
+        return ggml_backend_cpu_buffer_type()->iface.get_alignment(ggml_backend_cpu_buffer_type());
+    }
+
+    static size_t regular_buft_get_alloc_size(ggml_backend_buffer_type_t btype, const ggml_tensor * tensor) {
+        size_t size = ggml_nbytes(tensor);
+        auto * self = btype && btype->device ? from_dev(btype->device) : nullptr;
+        if (self && self->quantized_row_padding > 0 && ggml_is_quantized(tensor->type)) {
+            const int64_t ne0 = tensor->ne[0];
+            if (ne0 % self->quantized_row_padding != 0) {
+                size += ggml_row_size(tensor->type, self->quantized_row_padding - ne0 % self->quantized_row_padding);
+            }
+        }
+        return size;
+    }
+
+    static void growable_get_tensor(ggml_backend_buffer_t buf, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        void (*orig_get)(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t) = nullptr;
+        if (self) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (auto it = self->orig_get_tensor_fn.find(buf); it != self->orig_get_tensor_fn.end()) {
+                orig_get = it->second;
+            }
+        }
+        if (orig_get) {
+            orig_get(buf, tensor, data, offset, size);
+        }
+        if (self && tensor && tensor->type == GGML_TYPE_F16 && offset == 0 && size > 0) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (self->charge_shared_kv_staging) {
+                const size_t f16_row = ggml_row_size(GGML_TYPE_F16, tensor->ne[0]);
+                const size_t n_rows  = f16_row > 0 ? size / f16_row : 0;
+                const size_t q8_stage = ggml_row_size(GGML_TYPE_Q8_0, tensor->ne[0]) * n_rows;
+                self->adjust_free_locked(0, q8_stage);
+                self->shared_staging_held += q8_stage;
+                ++self->pending_shared_q8_sets;
+            }
+        }
+    }
+
+    static void growable_set_tensor(ggml_backend_buffer_t buf, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        void (*orig_set)(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) = nullptr;
+        if (self) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (auto it = self->orig_set_tensor_fn.find(buf); it != self->orig_set_tensor_fn.end()) {
+                orig_set = it->second;
+            }
+        }
+        if (orig_set) {
+            orig_set(buf, tensor, data, offset, size);
+        }
+        if (self && tensor && tensor->type == GGML_TYPE_Q8_0 && offset == 0 && size > 0) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (self->charge_shared_kv_staging && self->pending_shared_q8_sets > 0) {
+                --self->pending_shared_q8_sets;
+                if (self->pending_shared_q8_sets == 0 && self->shared_staging_held > 0) {
+                    self->adjust_free_locked(self->shared_staging_held, 0);
+                    self->shared_staging_held = 0;
+                }
+            }
+        }
+    }
+
+    static void growable_free_buffer(ggml_backend_buffer_t buf) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        void (*orig_free)(ggml_backend_buffer_t) = nullptr;
+        if (self) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (auto it = self->growable_committed.find(buf); it != self->growable_committed.end()) {
+                if (self->track_allocations) {
+                    self->adjust_free_locked(it->second, 0);
+                }
+                self->growable_committed.erase(it);
+            }
+            if (auto it = self->orig_free_fn.find(buf); it != self->orig_free_fn.end()) {
+                orig_free = it->second;
+                self->orig_free_fn.erase(it);
+            }
+            self->orig_get_tensor_fn.erase(buf);
+            self->orig_set_tensor_fn.erase(buf);
+        }
+        if (orig_free) {
+            orig_free(buf);
+        }
+    }
+
+    static ggml_backend_buffer_t growable_alloc_buffer(ggml_backend_buffer_type_t btype, size_t size) {
+        auto * self = btype && btype->device ? from_dev(btype->device) : nullptr;
+        if (!self || !self->orig_growable_alloc) {
+            return nullptr;
+        }
+        ggml_backend_buffer_t buf = self->orig_growable_alloc(btype, size);
+        if (buf && self->track_allocations) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            self->orig_free_fn[buf]       = buf->iface.free_buffer;
+            self->growable_committed[buf] = 0;
+            buf->iface.free_buffer        = growable_free_buffer;
+            if (self->charge_shared_kv_staging) {
+                self->orig_get_tensor_fn[buf] = buf->iface.get_tensor;
+                self->orig_set_tensor_fn[buf] = buf->iface.set_tensor;
+                buf->iface.get_tensor         = growable_get_tensor;
+                buf->iface.set_tensor         = growable_set_tensor;
+            }
+        }
+        return buf;
+    }
+
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t btype) {
+        auto * self = btype && btype->device ? from_dev(btype->device) : nullptr;
+        return self ? self->name.c_str() : "FakeGPU";
+    }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t btype) {
+        auto * self = btype && btype->device ? from_dev(btype->device) : nullptr;
+        return self ? self->growable_name.c_str() : "FakeGPU_Growable";
+    }
     static const char * dev_name(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static const char * dev_desc(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t dev) { return from_dev(dev)->type; }
     static void dev_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
         auto * self = from_dev(dev);
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
         *free  = self->free_vram;
         *total = self->total_vram;
+    }
+    static void host_ptr_free_buffer(ggml_backend_buffer_t buf) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        if (!self) { return; }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        if (auto it = self->host_ptr_charges.find(buf); it != self->host_ptr_charges.end()) {
+            self->adjust_free_locked(it->second, 0);
+            self->host_ptr_charges.erase(it);
+        }
+        ++self->slot_maps_freed;
+    }
+    static ggml_backend_buffer_t dev_buffer_from_host_ptr(
+            ggml_backend_dev_t dev, void * ptr, size_t size, size_t /*max_tensor_size*/) {
+        auto * self = dev ? from_dev(dev) : nullptr;
+        if (!self || !self->enable_slot_mapping || !ptr || size == 0) {
+            return nullptr;
+        }
+        static const ggml_backend_buffer_i iface = {
+            /* .free_buffer   = */ host_ptr_free_buffer,
+            /* .get_base      = */ [](ggml_backend_buffer_t b) { return b->context; },
+            /* .init_tensor   = */ nullptr,
+            /* .memset_tensor = */ [](ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t offs, size_t sz) {
+                std::memset(static_cast<char *>(t->data) + offs, v, sz);
+            },
+            /* .set_tensor    = */ [](ggml_backend_buffer_t, ggml_tensor * t, const void * d, size_t offs, size_t sz) {
+                std::memcpy(static_cast<char *>(t->data) + offs, d, sz);
+            },
+            /* .get_tensor    = */ [](ggml_backend_buffer_t, const ggml_tensor * t, void * d, size_t offs, size_t sz) {
+                std::memcpy(d, static_cast<const char *>(t->data) + offs, sz);
+            },
+            /* .set_tensor_2d = */ nullptr,
+            /* .get_tensor_2d = */ nullptr,
+            /* .cpy_tensor    = */ [](ggml_backend_buffer_t, const ggml_tensor * s, ggml_tensor * d) {
+                std::memcpy(d->data, s->data, ggml_nbytes(s));
+                return true;
+            },
+            /* .clear         = */ [](ggml_backend_buffer_t b, uint8_t v) { std::memset(b->context, v, b->size); },
+            /* .reset         = */ nullptr,
+            /* .set_usage     = */ nullptr,
+        };
+        ggml_backend_buffer_t buf = ggml_backend_buffer_init(&self->buft, iface, ptr, size);
+        if (!buf) { return nullptr; }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        const size_t charge = self->slot_map_charge_bytes > 0 ? self->slot_map_charge_bytes : size;
+        self->adjust_free_locked(0, charge);
+        self->host_ptr_charges[buf] = charge;
+        ++self->slot_maps_created;
+        return buf;
     }
     static void dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
         *props = {};
@@ -361,10 +1111,75 @@ struct fake_fit_gpu {
         props->description = dev_desc(dev);
         props->type        = dev_type(dev);
         dev_memory(dev, &props->memory_free, &props->memory_total);
+        auto * self = dev ? from_dev(dev) : nullptr;
+        props->caps.buffer_from_host_ptr = self && self->enable_slot_mapping;
+    }
+    static bool fake_graph_reserve(ggml_backend_t backend, ggml_cgraph * const * graphs, int n_graphs) {
+        auto * self = backend && backend->device ? from_dev(backend->device) : nullptr;
+        if (!self) { return true; }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        self->has_last_scratch_fail = false;
+        self->last_scratch_fail     = {};
+        if (self->scratch_required_bytes == 0) {
+            return true;
+        }
+        bool over_min = false;
+        for (int g = 0; g < n_graphs && !over_min; ++g) {
+            if (!graphs[g]) { continue; }
+            const int n_nodes = ggml_graph_n_nodes(graphs[g]);
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(graphs[g], i);
+                if (node && node->op == GGML_OP_RMS_NORM && node->ne[1] > self->scratch_min_tokens) {
+                    over_min = true;
+                    break;
+                }
+            }
+        }
+        if (!over_min) {
+            return true;
+        }
+        ++self->scratch_reserve_calls;
+        if (self->scratch_fail_non_memory) {
+            self->has_last_scratch_fail = true;
+            self->last_scratch_fail     = { false, false, false, 0 };
+            return false;
+        }
+        const size_t target = self->scratch_required_bytes > SIZE_MAX - self->admission_reserve_bytes
+            ? SIZE_MAX
+            : self->scratch_required_bytes + self->admission_reserve_bytes;
+        if (target > self->free_vram) {
+            self->has_last_scratch_fail = true;
+            if (self->scratch_fail_unknown_size) {
+                self->last_scratch_fail = { true, false, false, 0 };
+            } else {
+                self->last_scratch_fail = { true, false, true, target - self->free_vram };
+            }
+            return false;
+        }
+        return true;
+    }
+    static bool fake_get_last_reserve_failure(
+            ggml_backend_t backend,
+            struct ggml_backend_alloc_failure_info * out) {
+        auto * self = backend && backend->device ? from_dev(backend->device) : nullptr;
+        if (!self || !out) { return false; }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        if (!self->has_last_scratch_fail) {
+            return false;
+        }
+        *out = self->last_scratch_fail;
+        return true;
     }
     static ggml_backend_t dev_init_backend(ggml_backend_dev_t dev, const char *) {
         ggml_backend_t b = ggml_backend_cpu_init();
-        if (b) { b->device = dev; }
+        if (b) {
+            ggml_backend_cpu_set_n_threads(b, 1);
+            b->device = dev;
+            auto * self = from_dev(dev);
+            if (self && self->enable_scratch_reserve) {
+                b->iface.graph_reserve = fake_graph_reserve;
+            }
+        }
         return b;
     }
     static ggml_backend_buffer_type_t dev_get_buft(ggml_backend_dev_t dev) { return &from_dev(dev)->buft; }
@@ -378,6 +1193,10 @@ struct fake_fit_gpu {
                 op->src[1] && op->src[1]->ne[1] > self->max_mul_mat_tokens) {
             return false;
         }
+        if (self->max_set_rows_tokens > 0 && op->op == GGML_OP_SET_ROWS &&
+                op->src[1] && op->src[1]->ne[0] > self->max_set_rows_tokens) {
+            return false;
+        }
         return self->cpu_dev->iface.supports_op(self->cpu_dev, op);
     }
     static bool dev_offload_op(ggml_backend_dev_t, const ggml_tensor *) { return true; }
@@ -387,15 +1206,170 @@ struct fake_fit_gpu {
     }
     static const char * reg_name(ggml_backend_reg_t reg) { return from_reg(reg)->name.c_str(); }
     static ggml_backend_buffer_type_t get_growable_buft(ggml_backend_dev_t dev) {
-        return &from_dev(dev)->growable_buft;
+        auto * self = from_dev(dev);
+        return self->enable_growable_buft ? &self->growable_buft : nullptr;
     }
+    size_t cpu_get_committed_locked(ggml_backend_buffer_t buf) {
+        if (!s_cpu_get_committed) {
+            return 0;
+        }
+        auto it = orig_free_fn.find(buf);
+        if (it != orig_free_fn.end() && buf->iface.free_buffer == growable_free_buffer) {
+            buf->iface.free_buffer = it->second;
+            const size_t res = s_cpu_get_committed(buf);
+            buf->iface.free_buffer = growable_free_buffer;
+            return res;
+        }
+        return s_cpu_get_committed(buf);
+    }
+
+    bool cpu_set_committed_locked(ggml_backend_buffer_t buf, size_t bytes) {
+        if (!s_cpu_set_committed) {
+            return false;
+        }
+        auto it = orig_free_fn.find(buf);
+        if (it != orig_free_fn.end() && buf->iface.free_buffer == growable_free_buffer) {
+            buf->iface.free_buffer = it->second;
+            const bool res = s_cpu_set_committed(buf, bytes);
+            buf->iface.free_buffer = growable_free_buffer;
+            return res;
+        }
+        return s_cpu_set_committed(buf, bytes);
+    }
+
+    size_t cpu_get_commit_granularity_locked(ggml_backend_buffer_t buf) {
+        if (!s_cpu_get_commit_granularity) {
+            return 1;
+        }
+        auto it = orig_free_fn.find(buf);
+        if (it != orig_free_fn.end() && buf->iface.free_buffer == growable_free_buffer) {
+            buf->iface.free_buffer = it->second;
+            const size_t res = s_cpu_get_commit_granularity(buf);
+            buf->iface.free_buffer = growable_free_buffer;
+            return res;
+        }
+        return s_cpu_get_commit_granularity(buf);
+    }
+
     static bool set_committed(ggml_backend_buffer_t buf, size_t bytes) {
-        return s_cpu_set_committed ? s_cpu_set_committed(buf, bytes) : false;
+        if (!s_cpu_set_committed) {
+            return false;
+        }
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        if (self && (self->track_allocations || self->commit_granularity_bytes > 0)) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            const auto it = self->growable_committed.find(buf);
+            const size_t prev = it != self->growable_committed.end()
+                ? it->second
+                : self->cpu_get_committed_locked(buf);
+            const size_t next_rounded = self->commit_granularity_bytes > 0
+                ? self->round_commit_locked(bytes)
+                : 0;
+            const size_t want_delta = self->commit_granularity_bytes > 0
+                ? (next_rounded > prev ? next_rounded - prev : 0)
+                : (bytes > prev ? bytes - prev : 0);
+            if ((self->strict_heap_admission || self->strict_kv_admission) && want_delta > 0 &&
+                    ssd::gpu::vk_heap_budget_deficit(
+                        self->pass_vk_heap_budget, self->pass_vk_heap_usage, want_delta) > 0) {
+                return false;
+            }
+            if (self->enforce_reserve_on_commit && want_delta > 0 &&
+                    ssd::gpu::reserve_admission_deficit(
+                        want_delta, self->free_vram, self->admission_reserve_bytes) > 0) {
+                return false;
+            }
+            if (self->fail_alloc_over_free && want_delta > self->free_vram) {
+                return false;
+            }
+            if (!self->cpu_set_committed_locked(buf, bytes)) {
+                return false;
+            }
+            const size_t next = self->commit_granularity_bytes > 0
+                ? next_rounded
+                : self->cpu_get_committed_locked(buf);
+            self->growable_committed[buf] = next;
+            if (self->track_allocations) {
+                if (next >= prev) {
+                    self->adjust_free_locked(0, next - prev);
+                } else {
+                    self->adjust_free_locked(prev - next, 0);
+                }
+            }
+            return true;
+        }
+        return s_cpu_set_committed(buf, bytes);
     }
     static size_t get_committed(ggml_backend_buffer_t buf) {
-        return s_cpu_get_committed ? s_cpu_get_committed(buf) : 0;
+        if (!s_cpu_get_committed) {
+            return 0;
+        }
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        if (self && (self->track_allocations || self->commit_granularity_bytes > 0)) {
+            std::lock_guard<std::mutex> lk(self->alloc_mtx);
+            if (auto it = self->growable_committed.find(buf); it != self->growable_committed.end()) {
+                return it->second;
+            }
+            return self->cpu_get_committed_locked(buf);
+        }
+        return s_cpu_get_committed(buf);
     }
-    static void * reg_get_proc_address(ggml_backend_reg_t, const char * proc) {
+    static size_t get_commit_granularity(ggml_backend_buffer_t buf) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        if (!self) {
+            return 1;
+        }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        if (buf->buft == &self->growable_buft) {
+            if (self->commit_granularity_bytes > 0) {
+                return self->commit_granularity_bytes;
+            }
+            return self->cpu_get_commit_granularity_locked(buf);
+        }
+        return self->alloc_granularity_bytes > 0 ? self->alloc_granularity_bytes : size_t(1);
+    }
+    static size_t get_alloc_granularity(ggml_backend_buffer_type_t btype) {
+        auto * self = btype && btype->device ? from_dev(btype->device) : nullptr;
+        if (!self) {
+            return 1;
+        }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        if (btype == &self->growable_buft) {
+            return self->commit_granularity_bytes > 0 ? self->commit_granularity_bytes : size_t(1);
+        }
+        return self->alloc_granularity_bytes > 0 ? self->alloc_granularity_bytes : size_t(1);
+    }
+    static bool get_admission_headroom(ggml_backend_dev_t dev, size_t * out_free, size_t * out_overage) {
+        auto * self = dev ? from_dev(dev) : nullptr;
+        if (!self || !out_free || !out_overage) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        if (!self->report_admission_headroom) {
+            return false;
+        }
+        if (self->pass_vk_heap_mode || self->strict_heap_admission) {
+            if (self->pass_vk_heap_usage <= self->pass_vk_heap_budget) {
+                *out_free    = static_cast<size_t>(std::min<uint64_t>(
+                    self->pass_vk_heap_budget - self->pass_vk_heap_usage, SIZE_MAX));
+                *out_overage = 0;
+            } else {
+                *out_free    = 0;
+                *out_overage = static_cast<size_t>(std::min<uint64_t>(
+                    self->pass_vk_heap_usage - self->pass_vk_heap_budget, SIZE_MAX));
+            }
+            return true;
+        }
+        const bool is_unified = (self->type == GGML_BACKEND_DEVICE_TYPE_IGPU || self->shares_host_memory_override);
+        ssd::gpu::reserve_budget dummy_budget;
+        ssd::gpu::cuda_admission_headroom(
+            is_unified, dummy_budget, self->free_vram, self->admission_reserve_bytes, 0, out_free, out_overage);
+        return true;
+    }
+    static bool dev_shares_host_memory(ggml_backend_dev_t dev) {
+        auto * self = dev ? from_dev(dev) : nullptr;
+        return self && (self->type == GGML_BACKEND_DEVICE_TYPE_IGPU || self->shares_host_memory_override);
+    }
+    static void * reg_get_proc_address(ggml_backend_reg_t reg, const char * proc) {
         if (std::strcmp(proc, "ggml_backend_dev_buffer_type_growable") == 0) {
             return reinterpret_cast<void *>(&get_growable_buft);
         }
@@ -405,11 +1379,60 @@ struct fake_fit_gpu {
         if (std::strcmp(proc, "ggml_backend_buffer_get_committed") == 0) {
             return reinterpret_cast<void *>(&get_committed);
         }
+        auto * self = reg ? from_reg(reg) : nullptr;
+        if (self && self->shares_host_memory_override &&
+                std::strcmp(proc, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
+            return reinterpret_cast<void *>(&dev_shares_host_memory);
+        }
+        if (self && self->report_commit_granularity &&
+                std::strcmp(proc, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&get_commit_granularity);
+        }
+        if (self && self->report_commit_granularity &&
+                std::strcmp(proc, GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&get_alloc_granularity);
+        }
+        if (self && std::strcmp(proc, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&get_admission_headroom);
+        }
+        if (self && self->enable_scratch_reserve && self->scratch_report_last_failure &&
+                std::strcmp(proc, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&fake_get_last_reserve_failure);
+        }
+        if (self && self->buft_report_last_failure &&
+                std::strcmp(proc, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&fake_buft_get_last_alloc_failure);
+        }
+        if (self && self->cpu_reg && std::strcmp(proc, "ggml_backend_set_n_threads") == 0) {
+            return ggml_backend_reg_get_proc_address(self->cpu_reg, proc);
+        }
+        if (self && self->enable_ssd_vram_provider) {
+            if (std::strcmp(proc, "ggml_backend_ssd_dev_provider_v1") == 0) {
+                return reinterpret_cast<void *>(&get_ssd_dev_provider_v1);
+            }
+            if (std::strcmp(proc, "ggml_backend_ssd_provider_v1") == 0) {
+                return reinterpret_cast<void *>(&get_ssd_provider_v1);
+            }
+        }
         return nullptr;
     }
 
+    void enable_ssd_provider(int ordinal) {
+        enable_ssd_vram_provider = true;
+        ssd_device_ordinal       = ordinal;
+        if (ordinal >= 0 && ordinal < 4) {
+            s_ssd_devices[ordinal] = this;
+        }
+    }
+
+    ~fake_fit_gpu() {
+        if (ssd_device_ordinal >= 0 && ssd_device_ordinal < 4 && s_ssd_devices[ssd_device_ordinal] == this) {
+            s_ssd_devices[ssd_device_ordinal] = nullptr;
+        }
+    }
+
     fake_fit_gpu(std::string dev_name_in, enum ggml_backend_dev_type dev_type_in, size_t free_bytes, size_t total_bytes)
-        : name(std::move(dev_name_in)), type(dev_type_in), free_vram(free_bytes), total_vram(total_bytes) {
+        : name(std::move(dev_name_in)), growable_name(name + "_Growable"), type(dev_type_in), free_vram(free_bytes), total_vram(total_bytes) {
         cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
         ggml_backend_buffer_type_t cpu_growable = llama_kv_growable_buft(cpu_dev);
@@ -418,15 +1441,25 @@ struct fake_fit_gpu {
                 ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_set_committed"));
             s_cpu_get_committed = reinterpret_cast<size_t (*)(ggml_backend_buffer_t)>(
                 ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_get_committed"));
+            s_cpu_get_commit_granularity = reinterpret_cast<size_t (*)(ggml_backend_buffer_t)>(
+                ggml_backend_reg_get_proc_address(cpu_reg, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME));
         }
 
         buft = *ggml_backend_cpu_buffer_type();
-        buft.iface.is_host = is_host_false;
-        buft.device = &device;
+        orig_buft_alloc           = buft.iface.alloc_buffer;
+        buft.iface.get_name       = buft_name;
+        buft.iface.alloc_buffer   = regular_alloc_buffer;
+        buft.iface.get_alignment  = regular_buft_get_alignment;
+        buft.iface.get_alloc_size = regular_buft_get_alloc_size;
+        buft.iface.is_host        = is_host_false;
+        buft.device               = &device;
 
         growable_buft = *cpu_growable;
-        growable_buft.iface.is_host = is_host_false;
-        growable_buft.device = &device;
+        orig_growable_alloc              = growable_buft.iface.alloc_buffer;
+        growable_buft.iface.get_name     = growable_buft_name;
+        growable_buft.iface.alloc_buffer = growable_alloc_buffer;
+        growable_buft.iface.is_host      = is_host_false;
+        growable_buft.device             = &device;
 
         reg = *cpu_reg;
         reg.iface.get_name         = reg_name;
@@ -448,11 +1481,14 @@ struct fake_fit_gpu {
         device.iface.supports_buft   = dev_supports_buft;
         device.iface.supports_op     = dev_supports_op;
         device.iface.offload_op      = dev_offload_op;
+        device.iface.buffer_from_host_ptr = dev_buffer_from_host_ptr;
     }
 };
 
 bool (*fake_fit_gpu::s_cpu_set_committed)(ggml_backend_buffer_t, size_t) = nullptr;
 size_t (*fake_fit_gpu::s_cpu_get_committed)(ggml_backend_buffer_t) = nullptr;
+size_t (*fake_fit_gpu::s_cpu_get_commit_granularity)(ggml_backend_buffer_t) = nullptr;
+fake_fit_gpu * fake_fit_gpu::s_ssd_devices[4] = {};
 
 void zero_init_tensor(ggml_tensor * t, void *) {
     const size_t nbytes = ggml_nbytes(t);
@@ -1384,9 +2420,14 @@ bool test_quota_coordination_and_proactive_q8(ggml_backend_t cpu, fake_gpu_growa
     const size_t q8_row  = 2 * ggml_row_size(GGML_TYPE_Q8_0, row); // 272 B/cell/layer
     using T = llama_kv_cache::kv_tier;
 
-    // 7a. Formula invariants for llama_kv_soft_q8_limit.
+    // 7a. Formula invariants for llama_kv_soft_q8_limit and llama_shared_gpu_runtime_headroom.
     {
+        constexpr size_t MiB = size_t(1) << 20;
         constexpr size_t GiB = size_t(1) << 30;
+        ok = require(llama_shared_gpu_runtime_headroom(0) == 0 &&
+                     llama_shared_gpu_runtime_headroom(256 * MiB) == 16 * MiB &&
+                     llama_shared_gpu_runtime_headroom(18 * GiB) == 512 * MiB,
+                     "7a: shared GPU runtime_headroom matches min(512 MiB, total / 16)") && ok;
         ok = require(llama_kv_soft_q8_limit(16 * GiB, 0, 0) == SIZE_MAX,
                      "7a: dense non-streaming (demand=0, held=0) returns SIZE_MAX") && ok;
         ok = require(llama_kv_soft_q8_limit(SIZE_MAX, 40 * GiB, 10 * GiB) == SIZE_MAX,
@@ -1400,7 +2441,21 @@ bool test_quota_coordination_and_proactive_q8(ggml_backend_t cpu, fake_gpu_growa
         ok = require(llama_kv_soft_q8_limit(16 * GiB, 20 * GiB, 18 * GiB) == 0,
                      "7a: held > hard clamps safely to 0 without underflow") && ok;
 
-        // Monotonically non-increasing in demand (at fixed held=0) and in held (at fixed demand=10 GiB).
+        // Prefill headroom invariants: deducts runtime_headroom + prefill compute first before splitting.
+        const size_t rt_18g = size_t(llama_shared_gpu_runtime_headroom(18 * GiB)); // 512 MiB
+        ok = require(llama_kv_soft_q8_limit(16 * GiB, 9 * GiB, 9 * GiB, rt_18g + 768 * MiB) ==
+                     16 * GiB - (rt_18g + 768 * MiB) - 9 * GiB,
+                     "7a: full-fit homed experts preserve both held bytes and prefill headroom") && ok;
+        ok = require(llama_kv_soft_q8_limit(16 * GiB, 40 * GiB, 0, 1 * GiB) ==
+                     (15 * GiB) - ((15 * GiB) / 4) * 3,
+                     "7a: partial-fit reserves prefill headroom before 75% elastic protection") && ok;
+        ok = require(llama_kv_soft_q8_limit(16 * GiB, 0, 0, rt_18g) == 16 * GiB - rt_18g,
+                     "7a: non-zero prefill headroom without elastic weights still caps F16 KV below hard") && ok;
+        ok = require(llama_kv_soft_q8_limit(512 * MiB, 1 * GiB, 1 * GiB, 1 * GiB) == 0,
+                     "7a: prefill headroom > hard clamps safely to 0 without underflow") && ok;
+
+        // Monotonically non-increasing in demand (at fixed held=0), held (at fixed demand=10 GiB),
+        // and prefill_headroom (at fixed demand=10 GiB, held=8 GiB).
         size_t prev = 16 * GiB;
         for (size_t d = 1; d <= 32; ++d) {
             const size_t cur = llama_kv_soft_q8_limit(16 * GiB, d * GiB, 0);
@@ -1411,6 +2466,12 @@ bool test_quota_coordination_and_proactive_q8(ggml_backend_t cpu, fake_gpu_growa
         for (size_t h = 0; h <= 20; ++h) {
             const size_t cur = llama_kv_soft_q8_limit(16 * GiB, 10 * GiB, h * GiB);
             ok = require(cur <= prev, "7a: soft limit monotonically non-increasing in held") && ok;
+            prev = cur;
+        }
+        prev = 16 * GiB;
+        for (size_t p = 0; p <= 20; ++p) {
+            const size_t cur = llama_kv_soft_q8_limit(16 * GiB, 10 * GiB, 8 * GiB, p * GiB);
+            ok = require(cur <= prev, "7a: soft limit monotonically non-increasing in prefill_headroom") && ok;
             prev = cur;
         }
     }
@@ -1813,109 +2874,118 @@ bool test_prefill_pass_kv(const std::filesystem::path & model_path, const llama_
 }
 
 bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+bool test_partial_residency_short_prompt_shortfall(const std::filesystem::path & directory);
+bool test_workspace_and_scratch_shortfall_gating(const std::filesystem::path & moe_path, const std::filesystem::path & directory, const llama_ssd_options * opts);
+bool test_vulkan_admission_and_vmm_rounding(
+        const std::filesystem::path & moe_path,
+        const std::filesystem::path & directory,
+        const llama_ssd_options * opts);
+bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+
+bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, uint32_t n_layer = 4) {
+    constexpr uint32_t n_embd   = 256;
+    constexpr uint32_t n_ff     = 256;
+    constexpr uint32_t n_head   = 4;
+    constexpr uint32_t n_kv     = 2;
+    constexpr uint32_t head_dim = n_embd / n_head; // 64 (multiple of 64 for dynamic Q8_0)
+    constexpr uint32_t n_used   = 1;
+    constexpr uint32_t n_vocab  = 64;
+    constexpr uint32_t n_train  = 32768;
+    const int32_t rope_sections[4] = { 11, 11, 10, 0 };
+
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
+    gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "no_vocab");
+    gguf_set_val_u32(gguf.get(), "qwen35moe.vocab_size", n_vocab);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.context_length", n_train);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.embedding_length", n_embd);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.block_count", n_layer);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_shared_feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count", n_head);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.key_length", head_dim);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.attention.value_length", head_dim);
+    gguf_set_val_f32(gguf.get(), "qwen35moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.rope.dimension_count", head_dim);
+    gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_count", n_expert);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.expert_used_count", n_used);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.full_attention_interval", 2);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.conv_kernel", 4);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.inner_size", n_embd);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.state_size", head_dim);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.time_step_rank", n_head);
+    gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.group_count", n_kv);
+
+    const size_t ctx_bytes = (size_t(32) << 20) + size_t(n_expert) * (size_t(1) << 20);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> w(ggml_init({ ctx_bytes, nullptr, false }), ggml_free);
+    if (!require(w != nullptr, "8: alloc tiny moe ggml context")) {
+        return false;
+    }
+    const auto add1 = [&](const std::string & name, int64_t ne0) {
+        auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    };
+    const auto add2 = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    };
+    const auto add3_q4k = [&](const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2) {
+        auto * t = ggml_new_tensor_3d(w.get(), GGML_TYPE_Q4_K, ne0, ne1, ne2);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    };
+    add2("token_embd.weight", n_embd, n_vocab);
+    add1("output_norm.weight", n_embd);
+    add2("output.weight", n_embd, n_vocab);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add1(p + "attn_norm.weight", n_embd);
+        add1(p + "post_attention_norm.weight", n_embd);
+        if (il % 2 == 0) {
+            const int64_t conv_dim = 2 * n_kv * head_dim + n_embd;
+            add2(p + "attn_qkv.weight", n_embd, conv_dim);
+            add2(p + "attn_gate.weight", n_embd, n_embd);
+            add2(p + "ssm_conv1d.weight", 4, conv_dim);
+            add1(p + "ssm_dt.bias", n_head);
+            add1(p + "ssm_a", n_head);
+            add2(p + "ssm_beta.weight", n_embd, n_head);
+            add2(p + "ssm_alpha.weight", n_embd, n_head);
+            add1(p + "ssm_norm.weight", head_dim);
+            add2(p + "ssm_out.weight", n_embd, n_embd);
+        } else {
+            add2(p + "attn_q.weight", n_embd, head_dim * n_head * 2);
+            add2(p + "attn_k.weight", n_embd, n_kv * head_dim);
+            add2(p + "attn_v.weight", n_embd, n_kv * head_dim);
+            add2(p + "attn_output.weight", head_dim * n_head, n_embd);
+            add1(p + "attn_q_norm.weight", head_dim);
+            add1(p + "attn_k_norm.weight", head_dim);
+        }
+        add2(p + "ffn_gate_inp.weight", n_embd, n_expert);
+        add3_q4k(p + "ffn_gate_exps.weight", n_embd, n_ff, n_expert);
+        add3_q4k(p + "ffn_up_exps.weight", n_embd, n_ff, n_expert);
+        add3_q4k(p + "ffn_down_exps.weight", n_ff, n_embd, n_expert);
+        add1(p + "ffn_gate_inp_shexp.weight", n_embd);
+        add2(p + "ffn_gate_shexp.weight", n_embd, n_ff);
+        add2(p + "ffn_up_shexp.weight", n_embd, n_ff);
+        add2(p + "ffn_down_shexp.weight", n_ff, n_embd);
+    }
+    return require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "8: write tiny moe gguf");
+}
 
 bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     const auto moe_path = directory / "tiny-moe-refit.gguf";
-    {
-        constexpr uint32_t n_embd   = 256;
-        constexpr uint32_t n_ff     = 256;
-        constexpr uint32_t n_head   = 4;
-        constexpr uint32_t n_kv     = 2;
-        constexpr uint32_t head_dim = n_embd / n_head; // 64 (multiple of 64 for dynamic Q8_0)
-        constexpr uint32_t n_layer  = 4;
-        constexpr uint32_t n_expert = 2;
-        constexpr uint32_t n_used   = 1;
-        constexpr uint32_t n_vocab  = 64;
-        constexpr uint32_t n_train  = 32768;
-        const int32_t rope_sections[4] = { 11, 11, 10, 0 };
-
-        gguf_context_ptr gguf(gguf_init_empty());
-        gguf_set_val_str(gguf.get(), "general.architecture", "qwen35moe");
-        gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "no_vocab");
-        gguf_set_val_u32(gguf.get(), "qwen35moe.vocab_size", n_vocab);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.context_length", n_train);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.embedding_length", n_embd);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.block_count", n_layer);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.feed_forward_length", n_ff);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.expert_feed_forward_length", n_ff);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.expert_shared_feed_forward_length", n_ff);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count", n_head);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.attention.head_count_kv", n_kv);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.attention.key_length", head_dim);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.attention.value_length", head_dim);
-        gguf_set_val_f32(gguf.get(), "qwen35moe.attention.layer_norm_rms_epsilon", 1e-5f);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.rope.dimension_count", head_dim);
-        gguf_set_arr_data(gguf.get(), "qwen35moe.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.expert_count", n_expert);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.expert_used_count", n_used);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.full_attention_interval", 2);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.conv_kernel", 4);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.inner_size", n_embd);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.state_size", head_dim);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.time_step_rank", n_head);
-        gguf_set_val_u32(gguf.get(), "qwen35moe.ssm.group_count", n_kv);
-
-        const size_t ctx_bytes = size_t(32) << 20;
-        std::unique_ptr<ggml_context, decltype(&ggml_free)> w(ggml_init({ ctx_bytes, nullptr, false }), ggml_free);
-        if (!require(w != nullptr, "8: alloc tiny moe ggml context")) {
-            return false;
-        }
-        const auto add1 = [&](const std::string & name, int64_t ne0) {
-            auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
-            ggml_set_name(t, name.c_str());
-            std::memset(t->data, 0, ggml_nbytes(t));
-            gguf_add_tensor(gguf.get(), t);
-        };
-        const auto add2 = [&](const std::string & name, int64_t ne0, int64_t ne1) {
-            auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
-            ggml_set_name(t, name.c_str());
-            std::memset(t->data, 0, ggml_nbytes(t));
-            gguf_add_tensor(gguf.get(), t);
-        };
-        const auto add3_q4k = [&](const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2) {
-            auto * t = ggml_new_tensor_3d(w.get(), GGML_TYPE_Q4_K, ne0, ne1, ne2);
-            ggml_set_name(t, name.c_str());
-            std::memset(t->data, 0, ggml_nbytes(t));
-            gguf_add_tensor(gguf.get(), t);
-        };
-        add2("token_embd.weight", n_embd, n_vocab);
-        add1("output_norm.weight", n_embd);
-        add2("output.weight", n_embd, n_vocab);
-        for (uint32_t il = 0; il < n_layer; ++il) {
-            const std::string p = "blk." + std::to_string(il) + ".";
-            add1(p + "attn_norm.weight", n_embd);
-            add1(p + "post_attention_norm.weight", n_embd);
-            if (il % 2 == 0) {
-                const int64_t conv_dim = 2 * n_kv * head_dim + n_embd;
-                add2(p + "attn_qkv.weight", n_embd, conv_dim);
-                add2(p + "attn_gate.weight", n_embd, n_embd);
-                add2(p + "ssm_conv1d.weight", 4, conv_dim);
-                add1(p + "ssm_dt.bias", n_head);
-                add1(p + "ssm_a", n_head);
-                add2(p + "ssm_beta.weight", n_embd, n_head);
-                add2(p + "ssm_alpha.weight", n_embd, n_head);
-                add1(p + "ssm_norm.weight", head_dim);
-                add2(p + "ssm_out.weight", n_embd, n_embd);
-            } else {
-                add2(p + "attn_q.weight", n_embd, head_dim * n_head * 2);
-                add2(p + "attn_k.weight", n_embd, n_kv * head_dim);
-                add2(p + "attn_v.weight", n_embd, n_kv * head_dim);
-                add2(p + "attn_output.weight", head_dim * n_head, n_embd);
-                add1(p + "attn_q_norm.weight", head_dim);
-                add1(p + "attn_k_norm.weight", head_dim);
-            }
-            add2(p + "ffn_gate_inp.weight", n_embd, n_expert);
-            add3_q4k(p + "ffn_gate_exps.weight", n_embd, n_ff, n_expert);
-            add3_q4k(p + "ffn_up_exps.weight", n_embd, n_ff, n_expert);
-            add3_q4k(p + "ffn_down_exps.weight", n_ff, n_embd, n_expert);
-            add1(p + "ffn_gate_inp_shexp.weight", n_embd);
-            add2(p + "ffn_gate_shexp.weight", n_embd, n_ff);
-            add2(p + "ffn_up_shexp.weight", n_embd, n_ff);
-            add2(p + "ffn_down_shexp.weight", n_ff, n_embd);
-        }
-        if (!require(gguf_write_to_file(gguf.get(), moe_path.string().c_str(), false), "8: write tiny moe gguf")) {
-            return false;
-        }
+    if (!write_tiny_moe_gguf(moe_path, /*n_expert=*/2)) {
+        return false;
     }
 
     std::string escaped;
@@ -1932,8 +3002,39 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
         llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
         llama_ssd_options_free);
     if (!require(bool(opts), "SSD options with expert source created")) { return false; }
-    const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
-    return test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get()) && pass_kv;
+    bool ok = true;
+    {
+#if defined(__APPLE__)
+        // The fake GPUs set the admission boundaries. Keep the host ledger on the same 8 GiB
+        // fixture envelope as Linux CI so unrelated machine pressure cannot shrink the context
+        // before the test sets device pressure. The native ledger still charges this process.
+        llama_ssd_context fixture(*opts);
+        ssd::host::client_config host_config;
+        host_config.machine_room_bytes = 8ull << 30;
+        if (!require(bool(fixture.host->configure(host_config)), "configure the shared host fixture")) { return false; }
+#endif
+        const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
+        const bool guard_ok = test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get());
+        const bool q8_before_refit_ok = test_prefill_q8_before_ubatch_refit(moe_path, opts.get());
+        const bool partial_shortfall_ok = test_partial_residency_short_prompt_shortfall(directory);
+        const bool ws_scratch_ok = test_workspace_and_scratch_shortfall_gating(moe_path, directory, opts.get());
+        const bool vk_vmm_ok = test_vulkan_admission_and_vmm_rounding(moe_path, directory, opts.get());
+        const bool headroom_ok = test_soft_q8_limit_preserves_prefill_headroom(moe_path, opts.get());
+        ok = pass_kv && guard_ok && q8_before_refit_ok && partial_shortfall_ok && ws_scratch_ok && vk_vmm_ok && headroom_ok;
+    }
+    // Test 12 uses a unified SSD GPU provider (device_is_unified == true), so run it after the
+    // discrete host fixture above releases the shared process_arbiter domain.
+    {
+#if defined(__APPLE__)
+        llama_ssd_context unified_fixture(*opts);
+        ssd::host::client_config host_config;
+        host_config.unified = true;
+        host_config.machine_room_bytes = 8ull << 30;
+        if (!require(bool(unified_fixture.host->configure(host_config)), "configure the unified shared host fixture")) { return false; }
+#endif
+        ok = test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get()) && ok;
+    }
+    return ok;
 }
 
 // Test 9: Regression for report c45b7fc3 (Root Cause B):
@@ -2046,6 +3147,2828 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_pa
     ok = require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == prefix + append - 1 &&
                 llama_perf_context(ctx.get()).n_p_eval == baseline + append,
                 "split retries must publish and count the 32 appended rows once") && ok;
+    return ok;
+}
+
+struct take_room_status_guard {
+    static inline decltype(ggml_backend_reg_i::get_proc_address)            s_orig_get_proc             = nullptr;
+    static inline ssd::cpu::get_api_v2                                      s_orig_get_api              = nullptr;
+    static inline ssd::cpu::api_v2                                          s_wrapped_api               = {};
+    static inline decltype(ssd::cpu::api_v2::take_room)                     s_orig_take_room            = nullptr;
+    static inline decltype(ssd::cpu::api_v2::prefill_reserve)               s_orig_prefill_reserve      = nullptr;
+    static inline decltype(ssd::cpu::api_v2::prefill_last_reserve_failure)  s_orig_prefill_last_failure = nullptr;
+    static inline bool        s_active      = false;
+    static inline ssd::status s_status      = ssd::status::ok;
+    static inline uint64_t    s_deficit     = 0;
+    static inline int         s_countdown   = 0;
+    static inline int         s_intercepted = 0;
+
+    static inline bool                 s_ws_active       = false;
+    static inline int                  s_ws_min_tokens   = 512;
+    static inline ssd_reserve_failure  s_ws_fail         = {};
+    static inline llama_context *      s_ws_credit_ctx   = nullptr;
+    static inline ggml_backend_dev_t   s_ws_credit_dev   = nullptr;
+    static inline size_t               s_ws_reclaim_base = 0;
+    static inline int                  s_ws_intercepted  = 0;
+    static inline ssd_reserve_failure  s_ws_last_fail    = {};
+
+    static ssd::result<ssd::host::allocation_ticket> make_measured_resource_refusal(uint64_t deficit_bytes) {
+        constexpr uint64_t MiB = 1ull << 20;
+#if defined(__linux__)
+        const uint64_t limit = 600 * MiB;
+        const uint64_t used  = 598 * MiB;
+        auto owner = std::make_shared<ssd::host::process_arbiter>([limit, used](const std::string & path, std::string & out) -> bool {
+            if (path == "/proc/self/cgroup") { out = "0::/test\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(limit) + "\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.current") { out = std::to_string(used) + "\n"; return true; }
+            if (path == "/sys/fs/cgroup/test/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
+            if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
+            if (path == "/proc/meminfo") { out = "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"; return true; }
+            if (path == "/proc/sys/vm/watermark_boost_factor") { out = "0\n"; return true; }
+            if (path == "/proc/zoneinfo") { out = "Node 0, zone Normal\n  pages high 100\n"; return true; }
+            return false;
+        });
+        auto made = owner->make_client();
+        if (made) {
+            ssd::host::client_config cfg = {};
+            if (made.value->configure(cfg)) {
+                return made.value->take((limit - used) + deficit_bytes, 0, ssd::host::requester::outside);
+            }
+        }
+#else
+        auto probe_owner = std::make_shared<ssd::host::process_arbiter>();
+        if (auto probe_made = probe_owner->make_client()) {
+            ssd::host::client_config pcfg = {};
+            pcfg.budget_bytes = 64ull << 30;
+            if (probe_made.value->configure(pcfg)) {
+                if (auto m = probe_made.value->measure(0); m && m.value.cgroup != ssd::host::room_unreadable) {
+                    const uint64_t avail_plus_res = m.value.cgroup_surplus + pcfg.reserve_bytes;
+                    const uint64_t used = pcfg.budget_bytes > avail_plus_res
+                        ? pcfg.budget_bytes - avail_plus_res
+                        : 0;
+                    auto owner = std::make_shared<ssd::host::process_arbiter>();
+                    if (auto made = owner->make_client()) {
+                        ssd::host::client_config cfg = {};
+                        cfg.budget_bytes = used + 16 * MiB;
+                        if (made.value->configure(cfg)) {
+                            return made.value->take(16 * MiB + deficit_bytes, 0, ssd::host::requester::outside);
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        return { ssd::host::allocation_ticket{}, ssd::status::resource,
+                 "host budget refused: simulated host resource shortage" };
+    }
+
+    static ssd::result<ssd::host::allocation_ticket> wrapped_take_room(
+            ssd_cpu_sink * sink, const ssd::settings::snapshot * input,
+            const ssd::runtime_services * services,
+            uint64_t host_bytes, uint64_t device_bytes, uint64_t pages) noexcept {
+        if (s_active && s_countdown != 0) {
+            if (s_countdown > 0) {
+                --s_countdown;
+            }
+            ++s_intercepted;
+            try {
+                if (s_status == ssd::status::resource && s_deficit > 0) {
+                    return make_measured_resource_refusal(s_deficit);
+                }
+                return { ssd::host::allocation_ticket{}, s_status,
+                         s_status == ssd::status::io
+                             ? "host budget refused: unreadable bounded cgroup usage"
+                             : "host budget refused: simulated host resource shortage" };
+            } catch (...) {
+                return { ssd::host::allocation_ticket{}, s_status, {} };
+            }
+        }
+        return s_orig_take_room(sink, input, services, host_bytes, device_bytes, pages);
+    }
+
+    static bool wrapped_prefill_reserve(
+            struct ssd_cpu_prefill * prefill, int ntokens, int nslots, bool swiglu, bool post_exp_norm,
+            uint64_t * held_bytes, char * error, size_t error_size) {
+        s_ws_last_fail = {};
+        if (s_ws_active && ntokens > s_ws_min_tokens) {
+            ssd_reserve_failure f = s_ws_fail;
+            if (f.cause == SSD_RESERVE_FAIL_RESOURCE && f.has_deficit && s_ws_credit_ctx && s_ws_credit_ctx->get_memory()) {
+                const size_t now_reclaim = s_ws_credit_ctx->get_memory()->reclaimable_device_f16_bytes(s_ws_credit_dev);
+                const size_t freed = s_ws_reclaim_base > now_reclaim ? s_ws_reclaim_base - now_reclaim : 0;
+                if (uint64_t(freed) >= f.deficit_bytes) {
+                    return s_orig_prefill_reserve(prefill, ntokens, nslots, swiglu, post_exp_norm, held_bytes, error, error_size);
+                }
+                f.deficit_bytes -= uint64_t(freed);
+            }
+            ++s_ws_intercepted;
+            s_ws_last_fail = f;
+            if (held_bytes) { *held_bytes = 0; }
+            if (error && error_size > 0) {
+                std::snprintf(error, error_size, "simulated workspace refusal (tokens=%d)", ntokens);
+            }
+            return false;
+        }
+        return s_orig_prefill_reserve(prefill, ntokens, nslots, swiglu, post_exp_norm, held_bytes, error, error_size);
+    }
+
+    static void wrapped_prefill_last_failure(struct ssd_cpu_prefill * prefill, struct ssd_reserve_failure * out) {
+        if (!out) { return; }
+        if (s_ws_last_fail.cause != SSD_RESERVE_FAIL_NONE) {
+            *out = s_ws_last_fail;
+            return;
+        }
+        s_orig_prefill_last_failure(prefill, out);
+    }
+
+    static const ssd::cpu::api_v2 * wrapped_get_api() {
+        const ssd::cpu::api_v2 * orig = s_orig_get_api();
+        if (!orig) { return nullptr; }
+        s_wrapped_api                              = *orig;
+        s_orig_take_room                           = orig->take_room;
+        s_orig_prefill_reserve                     = orig->prefill_reserve;
+        s_orig_prefill_last_failure                = orig->prefill_last_reserve_failure;
+        s_wrapped_api.take_room                    = wrapped_take_room;
+        s_wrapped_api.prefill_reserve              = wrapped_prefill_reserve;
+        s_wrapped_api.prefill_last_reserve_failure = wrapped_prefill_last_failure;
+        return &s_wrapped_api;
+    }
+
+    static void * wrapped_get_proc(ggml_backend_reg_t reg, const char * name) {
+        if (std::strcmp(name, "ggml_backend_cpu_ssd_api_v2") == 0) {
+            return reinterpret_cast<void *>(&wrapped_get_api);
+        }
+        return s_orig_get_proc(reg, name);
+    }
+
+    ggml_backend_reg_t reg;
+    explicit take_room_status_guard(ggml_backend_reg_t r) : reg(r) {
+        s_orig_get_proc = reg->iface.get_proc_address;
+        s_orig_get_api  = reinterpret_cast<ssd::cpu::get_api_v2>(
+            s_orig_get_proc(reg, "ggml_backend_cpu_ssd_api_v2"));
+        s_active          = false;
+        s_deficit         = 0;
+        s_countdown       = 0;
+        s_intercepted     = 0;
+        s_ws_active       = false;
+        s_ws_min_tokens   = 512;
+        s_ws_fail         = {};
+        s_ws_credit_ctx   = nullptr;
+        s_ws_credit_dev   = nullptr;
+        s_ws_reclaim_base = 0;
+        s_ws_intercepted  = 0;
+        s_ws_last_fail    = {};
+        reg->iface.get_proc_address = wrapped_get_proc;
+    }
+    ~take_room_status_guard() {
+        s_active        = false;
+        s_countdown     = 0;
+        s_ws_active     = false;
+        s_ws_credit_ctx = nullptr;
+        s_ws_credit_dev = nullptr;
+        s_ws_last_fail  = {};
+        reg->iface.get_proc_address = s_orig_get_proc;
+    }
+};
+
+// Test 10: Under refit_before_evict (prompt ubatch > LLAMA_PREFILL_REFIT_HOMES_FLOOR with homed experts),
+//   in-place F16 -> Q8_0 KV compression must reclaim device VRAM BEFORE refusing/shrinking ubatch via
+//   prefill_refit() — on both the unified-memory shared_bytes refusal path in reserve_compute_graph()
+//   and the sched_reserve() / reserve_with_recovery() path — with zero homed expert evictions and zero
+//   off-device KV spills.
+bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path, const llama_ssd_options * opts) {
+    bool ok = true;
+
+    auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {
+        auto * mem = ctx->get_memory();
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) { return kv; }
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) { return hyb->get_mem_attn(); }
+        return nullptr;
+    };
+
+    // 10a. Unified-memory iGPU shared_bytes refusal in reserve_compute_graph() during llama_decode()
+    //      with ubatch = 1024 (> LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512) and homed experts.
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        fake_fit_gpu igpu("FakePrefillQ8UnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+        igpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10a: loaded tiny moe model on fake unified GPU")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10a: created SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0,
+                     "10a: dynamic Q8 KV armed and routed experts homed on unified GPU") && ok;
+        if (!kv || homes_before == 0) { return false; }
+
+        // Open prefill phase with 16384 cells (~16 MiB F16 across 2 attention layers) so compressing
+        // in-place to Q8_0 reclaims ~7.5 MiB while staying 100% F16 before tightening free VRAM.
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384),
+                     "10a: opened prefill phase for 16384 cells") && ok;
+        ok = require(kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10a: KV grew to >=16384 cells still 100% uncompressed F16") && ok;
+
+        // Tighten live free VRAM to runtime_headroom (16 MiB) + 2 MiB: too tight for the
+        // 1024-token prompt graph (~7-8 MiB) before Q8 compression, yet ample (~9.5 MiB avail)
+        // once the 2 F16 KV layers compress in-place to Q8_0 (+7.5 MiB net).
+        const size_t rt_headroom = size_t(llama_shared_gpu_runtime_headroom(igpu.total_vram));
+        {
+            std::lock_guard<std::mutex> lk(igpu.alloc_mtx);
+            igpu.free_vram = rt_headroom + 2 * MiB;
+        }
+
+        std::vector<llama_token> tokens(1024, 1);
+        llama_batch batch = llama_batch_get_one(tokens.data(), int32_t(tokens.size()));
+        const int rc = llama_decode(ctx.get(), batch);
+        llama_synchronize(ctx.get());
+        const size_t homes_after = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == 1024,
+                     "10a: ubatch=1024 prompt succeeded without refit shrink after in-place KV Q8 compression") && ok;
+        ok = require(kv->get_n_layers_quantized() > 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "10a: F16 KV compressed in-place to RESIDENT Q8_0 with zero off-device spill") && ok;
+        ok = require(homes_after == homes_before,
+                     "10a: zero homed expert layers evicted") && ok;
+    }
+
+    // 10b. Discrete GPU allocation failure under refit_before_evict via reserve_graph_ubatch() ->
+    //      sched_reserve() -> reserve_with_recovery() / reserve_compute_graph().
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        fake_fit_gpu dgpu("FakePrefillQ8DiscreteGPU", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
+        dgpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &dgpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10b: loaded tiny moe model on fake discrete GPU")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10b: created SSD MoE context on fake discrete GPU")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0,
+                     "10b: dynamic Q8 KV armed and routed experts homed on discrete GPU") && ok;
+        if (!kv || homes_before == 0) { return false; }
+
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384),
+                     "10b: opened prefill phase for 16384 cells") && ok;
+        ok = require(kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10b: KV grew to >=16384 cells still 100% uncompressed F16") && ok;
+
+        // Enforce allocation cap at 2 MiB free VRAM: fails initial 1024-token compute buffer
+        // allocation (~7 MiB) until in-place F16 -> Q8_0 KV compression reclaims +7.5 MiB net.
+        {
+            std::lock_guard<std::mutex> lk(dgpu.alloc_mtx);
+            dgpu.free_vram            = 2 * MiB;
+            dgpu.fail_alloc_over_free = true;
+        }
+        const bool reserved = ctx->reserve_graph_ubatch(1024, 16384);
+        {
+            std::lock_guard<std::mutex> lk(dgpu.alloc_mtx);
+            dgpu.fail_alloc_over_free = false;
+            if (!reserved) {
+                dgpu.free_vram = 64 * MiB;
+            }
+        }
+        if (!reserved) {
+            (void) ctx->reserve_graph_ubatch(16, 16384);
+        }
+        const size_t homes_after = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(reserved && llama_n_ubatch(ctx.get()) == 1024,
+                     "10b: reserve_graph_ubatch(1024) succeeded under refit_before_evict via KV Q8 compression") && ok;
+        ok = require(kv->get_n_layers_quantized() > 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "10b: discrete F16 KV compressed in-place to RESIDENT Q8_0 with zero off-device spill") && ok;
+        ok = require(homes_after == homes_before,
+                     "10b: zero homed expert layers evicted on discrete GPU") && ok;
+    }
+
+    // 10c. Placement refusal (ggml_backend_sched_prepare_graph fails on an unplaceable GPU state
+    //      write op at large ubatch) under refit_before_evict must refit directly WITHOUT
+    //      compressing any F16 KV layer to Q8_0 (q8 == 0) or evicting homed experts.
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        fake_fit_gpu igpu("FakePlacementRefusalGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+        igpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10c: loaded tiny moe model")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10c: created SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0,
+                     "10c: dynamic Q8 KV armed and routed experts homed") && ok;
+        if (!kv || homes_before == 0) { return false; }
+
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384),
+                     "10c: opened prefill phase for 16384 cells") && ok;
+        ok = require(kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10c: KV starts 100% uncompressed F16") && ok;
+
+        // Refuse SET_ROWS into GPU KV cache above 512 tokens -> ggml_backend_sched_prepare_graph()
+        // rejects the 1024-token graph on placement before allocator probing.
+        igpu.max_set_rows_tokens = 512;
+        const bool refused_1024 = !ctx->reserve_graph_ubatch(1024, 16384);
+        const size_t homes_after_refusal = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(refused_1024,
+                     "10c: unplaceable ubatch=1024 prompt graph is refused") && ok;
+        ok = require(kv->get_n_layers_quantized() == 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "10c: placement refusal preserved 100% uncompressed F16 KV (q8 == 0)") && ok;
+        ok = require(homes_after_refusal == homes_before,
+                     "10c: placement refusal evicted zero homed expert layers") && ok;
+        // Smaller ubatch <= 512 stays placeable and succeeds cleanly with 0 Q8 compression.
+        ok = require(ctx->reserve_graph_ubatch(512, 16384) && kv->get_n_layers_quantized() == 0,
+                     "10c: refitted ubatch=512 succeeds cleanly with F16 KV intact") && ok;
+    }
+
+    // 10d. Targeted memory refusal across two discrete GPUs: attention layer 1 lives on dgpu0 and
+    //      attention layer 3 lives on dgpu1. Constraining ONLY dgpu0 must compress ONLY layer 1
+    //      (dgpu0) while preserving layer 3 (dgpu1) as uncompressed F16 — both when dgpu0 succeeds
+    //      after compression and when dgpu0 subsequently fails with 0 F16 layers remaining.
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        fake_fit_gpu dgpu0("FakeTargetedGPU0", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
+        fake_fit_gpu dgpu1("FakeTargetedGPU1", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
+        dgpu0.track_allocations = true;
+        dgpu1.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+        mp.devices       = devs;
+        mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10d: loaded 2-GPU tiny moe model")) { return false; }
+
+        // Verify attention layers are actually split across dgpu0 (layer 1) and dgpu1 (layer 3).
+        ok = require(model->dev_layer(1) == &dgpu0.device && model->dev_layer(3) == &dgpu1.device,
+                     "10d: attention layers split across dgpu0 (layer 1) and dgpu1 (layer 3)") && ok;
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10d: created 2-GPU SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0,
+                     "10d: dynamic Q8 KV armed and routed experts homed across 2 GPUs") && ok;
+        if (!kv || homes_before == 0) { return false; }
+
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384),
+                     "10d: opened prefill phase for 16384 cells") && ok;
+        ok = require(kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10d: both GPUs start 100% uncompressed F16") && ok;
+
+        // Constrain ONLY dgpu0 (holding layer 1); leave dgpu1 (holding layer 3 — higher index!) ample.
+        // At 4.5 MiB free (+~0.56 MiB from dropping the prior 16-token buffer = ~5.06 MiB), dgpu0's
+        // 1024-token compute buffer (~6.6 MiB) fails; compressing layer 1 on dgpu0 reclaims +3.75 MiB
+        // net (~8.8 MiB free) and satisfies the ~7.3 MiB post-Q8 buffer without touching dgpu1.
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            dgpu0.free_vram            = (4 * MiB) + (512ull << 10);
+            dgpu0.fail_alloc_over_free = true;
+        }
+        const bool reserved_1 = ctx->reserve_graph_ubatch(1024, 16384);
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            dgpu0.fail_alloc_over_free = false;
+        }
+        const size_t homes_after_1 = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(reserved_1 && llama_n_ubatch(ctx.get()) == 1024,
+                     "10d: reserve_graph_ubatch(1024) succeeded by compressing constrained dgpu0") && ok;
+        ok = require(kv->is_layer_quantized(1) && !kv->is_layer_quantized(3) &&
+                     kv->get_n_layers_quantized() == 1,
+                     "10d: ONLY constrained dgpu0 (layer 1) compressed; unconstrained dgpu1 (layer 3) stayed F16") && ok;
+        ok = require(homes_after_1 == homes_before,
+                     "10d: zero homed expert layers evicted") && ok;
+
+        // Now dgpu0 has 0 compressible F16 layers left. Shrink the retained 1024-token compute
+        // buffer first so drop_scheduler() cannot hand back 7+ MiB, then constrain dgpu0 again so
+        // reserve_graph_ubatch(1024) MUST fail: neither reserve_compute_graph() nor
+        // reserve_with_recovery() may fall back to compressing unrelated dgpu1!
+        ok = require(ctx->reserve_graph_ubatch(16, 16384),
+                     "10d: shrank retained compute buffer before exhausted-dgpu0 probe") && ok;
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            dgpu0.free_vram            = 64ull << 10;
+            dgpu0.fail_alloc_over_free = true;
+        }
+        const bool reserved_2 = ctx->reserve_graph_ubatch(1024, 16384);
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            dgpu0.fail_alloc_over_free = false;
+            dgpu0.free_vram            = 64 * MiB;
+        }
+        ok = require(!reserved_2,
+                     "10d: exhausted dgpu0 cleanly refuses reserve_graph_ubatch(1024)") && ok;
+        ok = require(!kv->is_layer_quantized(3) && kv->get_n_layers_quantized() == 1,
+                     "10d: failed reserve on dgpu0 never compressed unrelated dgpu1 (layer 3 stayed F16)") && ok;
+        if (!reserved_2) {
+            (void) ctx->reserve_graph_ubatch(16, 16384);
+        }
+    }
+
+    // 10d (part 2): Second GPU fails AFTER first GPU allocates successfully and leaves post-alloc
+    //      free VRAM below its own original request (~3.4 MiB left after taking ~6.6 MiB from 10 MiB).
+    //      Exact buffer-failure propagation must compress ONLY dgpu1 (layer 3) and leave dgpu0
+    //      (layer 1) 100% F16 — never re-comparing dgpu0's post-alloc free against its original request.
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        fake_fit_gpu dgpu0("FakePostAllocGPU0", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
+        fake_fit_gpu dgpu1("FakePostAllocGPU1", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
+        dgpu0.track_allocations = true;
+        dgpu1.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+        mp.devices       = devs;
+        mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10d-gpu1: loaded 2-GPU tiny moe model")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10d-gpu1: created 2-GPU SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0,
+                     "10d-gpu1: dynamic Q8 KV armed and routed experts homed") && ok;
+        if (!kv || homes_before == 0) { return false; }
+
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384),
+                     "10d-gpu1: opened prefill phase for 16384 cells") && ok;
+        ok = require(kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10d-gpu1: both GPUs start 100% uncompressed F16") && ok;
+
+        // First: insufficient savings on dgpu1 with F16 still present (64 KiB free + ~0.5 MiB old
+        // -> ~5.0 MiB shortfall > 3.75 MiB reclaimable on dgpu1). Neither GPU may quantize!
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.free_vram            = 10 * MiB;
+            dgpu0.fail_alloc_over_free = true;
+            dgpu1.free_vram            = 64ull << 10;
+            dgpu1.fail_alloc_over_free = true;
+        }
+        const bool reserved_0 = ctx->reserve_graph_ubatch(1024, 16384);
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.fail_alloc_over_free = false;
+            dgpu1.fail_alloc_over_free = false;
+        }
+        ok = require(!reserved_0 && kv->get_n_layers_quantized() == 0 && ehomes->held_bytes() == homes_before,
+                     "10d-gpu1: insufficient savings on dgpu1 skipped futile conversion (0/2 layers quantized)") && ok;
+        ok = require(ctx->reserve_graph_ubatch(16, 16384) && kv->get_n_layers_quantized() == 0,
+                     "10d-gpu1: reset to small ubatch with 100% F16 intact before recoverable probe") && ok;
+
+        // dgpu0 has 10 MiB free -> allocates ~6.6 MiB cleanly, leaving ~3.4 MiB (< 6.6 MiB!).
+        // dgpu1 has 3.5 MiB free (+0.5 MiB old = 4.0 MiB < 5.5 MiB) -> fails until layer 3 compresses
+        // (+3.75 MiB net -> ~7.75 MiB > ~6.25 MiB post-Q8).
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.free_vram            = 10 * MiB;
+            dgpu0.fail_alloc_over_free = true;
+            dgpu1.free_vram            = (3 * MiB) + (512ull << 10);
+            dgpu1.fail_alloc_over_free = true;
+        }
+        const bool reserved_1 = ctx->reserve_graph_ubatch(1024, 16384);
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.fail_alloc_over_free = false;
+            dgpu1.fail_alloc_over_free = false;
+        }
+        const size_t homes_after_1 = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(reserved_1 && llama_n_ubatch(ctx.get()) == 1024,
+                     "10d-gpu1: reserve_graph_ubatch(1024) succeeded after compressing failing dgpu1") && ok;
+        ok = require(!kv->is_layer_quantized(1) && kv->is_layer_quantized(3) &&
+                     kv->get_n_layers_quantized() == 1,
+                     "10d-gpu1: dgpu0 (succeeded, post-alloc free < request) stayed F16; ONLY dgpu1 compressed") && ok;
+        ok = require(homes_after_1 == homes_before,
+                     "10d-gpu1: zero homed expert layers evicted") && ok;
+
+        // Exhausted dgpu1 refusal after dgpu0 succeeds (again leaving post-alloc free < request):
+        // dgpu0 must STILL stay 100% F16.
+        ok = require(ctx->reserve_graph_ubatch(16, 16384),
+                     "10d-gpu1: shrank retained compute buffer before exhausted-dgpu1 probe") && ok;
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.free_vram            = 10 * MiB;
+            dgpu0.fail_alloc_over_free = true;
+            dgpu1.free_vram            = 64ull << 10;
+            dgpu1.fail_alloc_over_free = true;
+        }
+        const bool reserved_2 = ctx->reserve_graph_ubatch(1024, 16384);
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.fail_alloc_over_free = false;
+            dgpu1.fail_alloc_over_free = false;
+            dgpu0.free_vram            = 64 * MiB;
+            dgpu1.free_vram            = 64 * MiB;
+        }
+        ok = require(!reserved_2,
+                     "10d-gpu1: exhausted dgpu1 cleanly refuses reserve_graph_ubatch(1024)") && ok;
+        ok = require(!kv->is_layer_quantized(1) && kv->get_n_layers_quantized() == 1,
+                     "10d-gpu1: failed reserve on dgpu1 never compressed dgpu0 (layer 1 stayed F16)") && ok;
+        if (!reserved_2) {
+            (void) ctx->reserve_graph_ubatch(16, 16384);
+        }
+    }
+
+    // 10d-unknown & 10d-two-reserve: Graph buffer allocation failures on dgpu1 across refit:
+    //   - Unmeasured / non-OOM buffer failures (missing proc lookup, has_deficit=false, and
+    //     is_memory_pressure=false) must leave F16 intact across refit (1024 -> 512) even when
+    //     reclaimable KV would have been sufficient if measured.
+    //   - Two-reserve buffer admission (effective device reserve > single context's reserve, so
+    //     raw free >> request) must use the owner's admission deficit: refit with 0 conversions
+    //     when deficit > reclaimable, and recover 1024 when deficit <= reclaimable.
+    {
+        auto run_buft_subcase = [&](const char * tag,
+                                    uint32_t kv_cells,
+                                    bool report_proc,
+                                    bool unknown_deficit,
+                                    bool non_memory,
+                                    size_t admission_reserve,
+                                    size_t init_free_vram,
+                                    uint32_t expected_ubatch,
+                                    uint32_t expected_q8_layers) -> bool {
+            constexpr size_t MiB = size_t(1) << 20;
+            fake_fit_gpu dgpu0(std::string("FakeBuftGPU0_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU, 512 * MiB, 1024 * MiB);
+            fake_fit_gpu dgpu1(std::string("FakeBuftGPU1_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU,  64 * MiB, 1024 * MiB);
+            dgpu0.track_allocations        = true;
+            dgpu1.track_allocations        = true;
+            dgpu1.buft_report_last_failure = report_proc;
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+            const float split[2] = { 0.5f, 0.5f };
+            mp.devices       = devs;
+            mp.tensor_split  = split;
+            mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded 2-GPU tiny moe model").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts;
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created 2-GPU SSD MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            const auto * ehomes = model->expert_homes();
+            const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0 &&
+                         model->dev_layer(1) == &dgpu0.device && model->dev_layer(3) == &dgpu1.device &&
+                         llama_ssd_prefill_phase(ctx.get(), true, kv_cells, kv_cells) &&
+                         kv->get_size() >= kv_cells && kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared F16 KV across dgpu0 (1) and dgpu1 (3)").c_str())) {
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu1.free_vram                 = init_free_vram;
+                dgpu1.admission_reserve_bytes   = admission_reserve;
+                dgpu1.buft_fail_unknown_deficit = unknown_deficit;
+                dgpu1.buft_fail_non_memory      = non_memory;
+                dgpu1.fail_alloc_over_free      = true;
+            }
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_synchronize(ctx.get());
+            {
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu1.fail_alloc_over_free      = false;
+                dgpu1.admission_reserve_bytes   = 0;
+                dgpu1.buft_fail_unknown_deficit = false;
+                dgpu1.buft_fail_non_memory      = false;
+            }
+
+            bool sub_ok = true;
+            const uint32_t got_ubatch = llama_n_ubatch(ctx.get());
+            const bool ubatch_ok = expected_ubatch == 1024
+                ? (got_ubatch == 1024)
+                : (got_ubatch >= 512 && got_ubatch < 1024);
+            sub_ok = require(rc == 0 && ubatch_ok &&
+                             llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 1023,
+                             (std::string(tag) + ": decoded all 1024 tokens at expected ubatch").c_str()) && sub_ok;
+            sub_ok = require(!kv->is_layer_quantized(1) &&
+                             kv->get_n_layers_quantized() == expected_q8_layers &&
+                             (expected_q8_layers == 0 || kv->is_layer_quantized(3)) &&
+                             ehomes->held_bytes() == homes_before,
+                             (std::string(tag) + ": matched expected per-GPU KV quantization with zero expert evictions").c_str()) && sub_ok;
+            return sub_ok;
+        };
+
+        constexpr size_t MiB = size_t(1) << 20;
+        // 10d-unknown-a: backend omits buft_get_last_alloc_failure proc -> unmeasured -> 0 conversions through refit.
+        ok = run_buft_subcase("10d-unknown-a", 16384, /*proc=*/false, false, false, 0,
+                              (3 * MiB) + (512ull << 10), 512, 0) && ok;
+        // 10d-unknown-b: backend reports OOM with has_deficit=false (e.g. Vulkan without memory-budget) -> 0 conversions.
+        ok = run_buft_subcase("10d-unknown-b", 16384, /*proc=*/true, /*unknown=*/true, false, 0,
+                              (3 * MiB) + (512ull << 10), 512, 0) && ok;
+        // 10d-unknown-c: backend reports non-OOM vk::SystemError (is_memory_pressure=false) -> 0 conversions.
+        ok = run_buft_subcase("10d-unknown-c", 16384, /*proc=*/true, false, /*non_mem=*/true, 0,
+                              (3 * MiB) + (512ull << 10), 512, 0) && ok;
+        // 10d-two-reserve: 24 MiB device reserve, 26.0 MiB free (>> 6.04 MiB buffer so raw-free would
+        //                  compute 0), actual deficit ~4.04 MiB > 1.875 MiB reclaimable at 8192 cells ->
+        //                  1024 refuses with 0/2 quantized while smaller 256-token fallback (~1.51 MiB <= 2.0 MiB)
+        //                  fits cleanly with 0/2 quantized.
+        {
+            fake_fit_gpu dgpu0("FakeBuftGPU0_10d-two-reserve", GGML_BACKEND_DEVICE_TYPE_GPU, 512 * MiB, 1024 * MiB);
+            fake_fit_gpu dgpu1("FakeBuftGPU1_10d-two-reserve", GGML_BACKEND_DEVICE_TYPE_GPU,  64 * MiB, 1024 * MiB);
+            dgpu0.track_allocations = true;
+            dgpu1.track_allocations = true;
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+            const float split[2] = { 0.5f, 0.5f };
+            mp.devices       = devs;
+            mp.tensor_split  = split;
+            mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), "10d-two-reserve: loaded 2-GPU tiny moe model")) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts;
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), "10d-two-reserve: created 2-GPU SSD MoE context")) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            const auto * ehomes = model->expert_homes();
+            const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0 &&
+                         llama_ssd_prefill_phase(ctx.get(), true, 8192, 8192) &&
+                         kv->get_size() >= 8192 && kv->get_n_layers_quantized() == 0,
+                         "10d-two-reserve: prepared 8192-cell F16 KV")) {
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu1.free_vram               = 26 * MiB;
+                dgpu1.admission_reserve_bytes = 24 * MiB;
+                dgpu1.fail_alloc_over_free    = true;
+            }
+            const bool res_1024 = ctx->reserve_graph_ubatch(1024, 8192);
+            const bool res_256  = ctx->reserve_graph_ubatch(256, 8192);
+            {
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu1.fail_alloc_over_free    = false;
+                dgpu1.admission_reserve_bytes = 0;
+            }
+            ok = require(!res_1024 && res_256 && llama_n_ubatch(ctx.get()) == 256,
+                         "10d-two-reserve: 1024 refused on admission reserve deficit while 256 fallback fit") && ok;
+            ok = require(kv->get_n_layers_quantized() == 0 && ehomes->held_bytes() == homes_before,
+                         "10d-two-reserve: 0/2 KV layers quantized and zero experts evicted") && ok;
+        }
+        // 10d-two-reserve-ok: same 24 MiB reserve & 27.3 MiB free with 3.75 MiB reclaimable (16384 cells) -> recovers 1024.
+        ok = run_buft_subcase("10d-two-reserve-ok", 16384, /*proc=*/true, false, false, 24 * MiB,
+                              (27 * MiB) + (300ull << 10), 1024, 1) && ok;
+    }
+
+    // 10e. Second-executor refusal on the reserve_pass() path across two discrete GPUs with
+    //      SSD residency providers: executor 0 (dgpu0, layer 1) succeeds while executor 1
+    //      (dgpu1, layer 3) refuses reserve_pass(1024). Only executor 1's device (dgpu1) may
+    //      compress F16 -> Q8_0; executor 0's dgpu0 must stay 100% F16 on both recovery and
+    //      subsequent exhausted refusal.
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        // dgpu0 (512 MiB free > driver margin) homes layers 0-2 -> refit_before_evict = true;
+        // dgpu1 (64 MiB free < driver margin) routes layer 3 via cpu_sink -> want_pass = true.
+        fake_fit_gpu dgpu0("FakePassExecGPU0", GGML_BACKEND_DEVICE_TYPE_GPU, 512 * MiB, 1024 * MiB);
+        fake_fit_gpu dgpu1("FakePassExecGPU1", GGML_BACKEND_DEVICE_TYPE_GPU,  64 * MiB, 1024 * MiB);
+        dgpu0.track_allocations = true;
+        dgpu1.track_allocations = true;
+        dgpu0.enable_ssd_provider(0);
+        dgpu1.enable_ssd_provider(1);
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+        const float split[2] = { 0.5f, 0.5f };
+        mp.devices       = devs;
+        mp.tensor_split  = split;
+        mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10e: loaded 2-GPU tiny moe model with SSD providers")) { return false; }
+        ok = require(model->dev_layer(1) == &dgpu0.device && model->dev_layer(3) == &dgpu1.device,
+                     "10e: attention layers split across dgpu0 (layer 1) and dgpu1 (layer 3)") && ok;
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10e: created 2-GPU SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        ok = require(kv != nullptr && kv->get_can_dynamic_q8() && ehomes != nullptr && ehomes->held_bytes() > 0,
+                     "10e: dynamic Q8 KV armed and partial-fit routed experts homed on dgpu0") && ok;
+        if (!kv || !ehomes || ehomes->held_bytes() == 0) { return false; }
+
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384),
+                     "10e: opened prefill phase for 16384 cells") && ok;
+        ok = require(kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10e: both GPUs start 100% uncompressed F16") && ok;
+        const size_t homes_before = ehomes->held_bytes();
+
+        // 10e-1: Insufficient savings on executor 1 with F16 still present (12 MiB requested with
+        //        4.5 MiB free -> 7.5 MiB deficit > 3.75 MiB reclaimable on dgpu1). Refitting
+        //        1024 -> 512 must complete cleanly with ZERO KV conversions on either GPU.
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.pass_reserve_calls        = 0;
+            dgpu1.pass_reserve_calls        = 0;
+            dgpu0.pass_vram_required_bytes  = 2 * MiB;
+            dgpu1.free_vram                 = (4 * MiB) + (512ull << 10);
+            dgpu1.pass_vram_required_bytes  = 12 * MiB;
+            dgpu1.pass_fail_unknown_deficit = false;
+            dgpu1.pass_fail_non_resource    = false;
+        }
+        {
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            const int rc_refit = llama_decode(ctx.get(), batch);
+            llama_synchronize(ctx.get());
+            ok = require(rc_refit == 0 && llama_n_ubatch(ctx.get()) == 512 &&
+                         llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 1023,
+                         "10e-1: unrecoverable pass shortfall (12 MiB vs 4.5 MiB free) refitted cleanly to 512") && ok;
+            ok = require(kv->get_n_layers_quantized() == 0 &&
+                         !kv->is_layer_quantized(1) && !kv->is_layer_quantized(3) &&
+                         ehomes->held_bytes() == homes_before,
+                         "10e-1: insufficient pass savings converted ZERO KV layers through refit (0/2 quantized)") && ok;
+            {
+                std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu0.pass_vram_required_bytes = 0;
+                dgpu1.pass_vram_required_bytes = 0;
+                dgpu1.free_vram                = 64 * MiB;
+            }
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384) &&
+                         ctx->reserve_graph_ubatch(16, 16384) &&
+                         kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                         "10e-1: reset KV to 16384 F16 cells and tiny compute buffer for follow-up pass checks") && ok;
+        }
+
+        // 10e-2: Unknown deficit (has_deficit=false) and non-resource pass error (SSD_RESERVE_FAIL_OTHER)
+        //        must both refuse without speculative KV conversion.
+        {
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu1.free_vram                 = (4 * MiB) + (512ull << 10);
+            dgpu1.pass_vram_required_bytes  = (6 * MiB) + (512ull << 10);
+            dgpu1.pass_fail_unknown_deficit = true;
+            dgpu1.pass_fail_non_resource    = false;
+        }
+        ok = require(!ctx->reserve_graph_ubatch(1024, 16384) && kv->get_n_layers_quantized() == 0,
+                     "10e-2: unknown pass deficit (has_deficit=false) refused with zero KV conversions") && ok;
+        {
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu1.pass_fail_unknown_deficit = false;
+            dgpu1.pass_fail_non_resource    = true;
+        }
+        ok = require(!ctx->reserve_graph_ubatch(1024, 16384) && kv->get_n_layers_quantized() == 0,
+                     "10e-2: non-resource pass failure refused with zero KV conversions") && ok;
+
+        // 10e-3: Recoverable control — executor 0 (dgpu0) easily passes reserve_pass(1024);
+        //        executor 1 (dgpu1) needs 6.5 MiB with 4.5 MiB free (deficit 2.0 MiB <= 3.75 MiB)
+        //        until layer 3 compresses (+3.75 MiB -> 8.25 MiB >= 6.5 MiB).
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.pass_reserve_calls        = 0;
+            dgpu1.pass_reserve_calls        = 0;
+            dgpu0.pass_vram_required_bytes  = 2 * MiB;
+            dgpu1.free_vram                 = (4 * MiB) + (512ull << 10);
+            dgpu1.pass_vram_required_bytes  = (6 * MiB) + (512ull << 10);
+            dgpu1.pass_fail_unknown_deficit = false;
+            dgpu1.pass_fail_non_resource    = false;
+        }
+        const bool reserved_1 = ctx->reserve_graph_ubatch(1024, 16384);
+        ok = require(dgpu0.pass_reserve_calls > 0 && dgpu1.pass_reserve_calls > 0,
+                     "10e: both executors ran reserve_pass") && ok;
+        ok = require(reserved_1 && llama_n_ubatch(ctx.get()) == 1024,
+                     "10e: reserve_graph_ubatch(1024) succeeded after compressing failing executor 1 (dgpu1)") && ok;
+        ok = require(!kv->is_layer_quantized(1) && kv->is_layer_quantized(3) &&
+                     kv->get_n_layers_quantized() == 1,
+                     "10e: ONLY failing executor 1 (dgpu1, layer 3) compressed; executor 0 (dgpu0, layer 1) stayed F16") && ok;
+        ok = require(ehomes->held_bytes() == homes_before,
+                     "10e: zero homed expert layers evicted") && ok;
+
+        // Now dgpu1 has 0 F16 layers left and executor 1 refuses again: executor 0 (dgpu0) must
+        // NEVER be compressed!
+        ok = require(ctx->reserve_graph_ubatch(16, 16384),
+                     "10e: shrank retained compute buffer before unrecoverable executor-1 refusal") && ok;
+        {
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu1.pass_vram_required_bytes = 128 * MiB;
+        }
+        const bool reserved_2 = ctx->reserve_graph_ubatch(1024, 16384);
+        {
+            std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+            std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+            dgpu0.pass_vram_required_bytes = 0;
+            dgpu1.pass_vram_required_bytes = 0;
+            dgpu1.free_vram                = 64 * MiB;
+        }
+        ok = require(!reserved_2,
+                     "10e: exhausted executor 1 cleanly refuses reserve_graph_ubatch(1024)") && ok;
+        ok = require(!kv->is_layer_quantized(1) && kv->get_n_layers_quantized() == 1,
+                     "10e: unrecoverable executor-1 refusal preserved executor-0 F16 KV (layer 1 stayed F16)") && ok;
+        if (!reserved_2) {
+            (void) ctx->reserve_graph_ubatch(16, 16384);
+        }
+    }
+
+    // 10e-4 & 10e-5: Pass owner attribution (pinned host failure vs device) and single-counted
+    //                retained fixed scratch across refit on discrete GPUs.
+    {
+        auto run_pass_owner_subcase = [&](const char * tag,
+                                          size_t init_free_vram,
+                                          size_t fixed_scratch_bytes,
+                                          size_t pass_req_bytes,
+                                          bool fail_pinned_host,
+                                          uint32_t expected_ubatch,
+                                          uint32_t expected_q8_layers) -> bool {
+            constexpr size_t MiB = size_t(1) << 20;
+            fake_fit_gpu dgpu0(std::string("FakePassOwnerGPU0_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU, 512 * MiB, 1024 * MiB);
+            fake_fit_gpu dgpu1(std::string("FakePassOwnerGPU1_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU,  64 * MiB, 1024 * MiB);
+            dgpu0.track_allocations = true;
+            dgpu1.track_allocations = true;
+            dgpu0.enable_ssd_provider(0);
+            dgpu1.enable_ssd_provider(1);
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+            const float split[2] = { 0.5f, 0.5f };
+            mp.devices       = devs;
+            mp.tensor_split  = split;
+            mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded 2-GPU tiny moe model").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts;
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created 2-GPU SSD MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            const auto * ehomes = model->expert_homes();
+            const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0 &&
+                         model->dev_layer(1) == &dgpu0.device && model->dev_layer(3) == &dgpu1.device &&
+                         llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384) &&
+                         kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared 16384-cell F16 KV across dgpu0 and dgpu1").c_str())) {
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu0.pass_vram_required_bytes = 2 * MiB;
+                dgpu1.free_vram                = init_free_vram;
+                dgpu1.pass_fixed_scratch_bytes = fixed_scratch_bytes;
+                dgpu1.pass_fixed_scratch_held  = false;
+                dgpu1.pass_vram_required_bytes = pass_req_bytes;
+                dgpu1.pass_fail_pinned_host    = fail_pinned_host;
+                dgpu1.pass_reserve_calls       = 0;
+            }
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_synchronize(ctx.get());
+            {
+                std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu0.pass_vram_required_bytes = 0;
+                dgpu1.pass_vram_required_bytes = 0;
+                dgpu1.pass_fixed_scratch_bytes = 0;
+                dgpu1.pass_fail_pinned_host    = false;
+            }
+
+            bool sub_ok = true;
+            sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                             llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 1023 &&
+                             dgpu1.pass_reserve_calls > 0,
+                             (std::string(tag) + ": decoded all 1024 tokens at expected ubatch").c_str()) && sub_ok;
+            sub_ok = require(!kv->is_layer_quantized(1) &&
+                             kv->get_n_layers_quantized() == expected_q8_layers &&
+                             (expected_q8_layers == 0 || kv->is_layer_quantized(3)) &&
+                             ehomes->held_bytes() == homes_before,
+                             (std::string(tag) + ": matched expected per-GPU KV quantization with zero expert evictions").c_str()) && sub_ok;
+            return sub_ok;
+        };
+
+        constexpr size_t MiB = size_t(1) << 20;
+        // 10e-4: Pinned-host failure (cudaMallocHost OOM after fixed scratch + device pass buffers fit)
+        //        on discrete dgpu1 reports host_pool=true -> 0 discrete GPU KV conversions through refit.
+        ok = run_pass_owner_subcase("10e-4", 64 * MiB, 4 * MiB, 6 * MiB, /*pinned_host=*/true, 512, 0) && ok;
+        // 10e-5a: Reacquiring 4 MiB fixed scratch from 8.5 MiB leaves 4.5 MiB free; 10 MiB pass buffer has
+        //         single-counted deficit 5.5 MiB > 3.75 MiB reclaimable -> 0 conversions through refit.
+        ok = run_pass_owner_subcase("10e-5a", (8 * MiB) + (512ull << 10), 4 * MiB, 10 * MiB, false, 512, 0) && ok;
+        // 10e-5b: Reacquiring 4 MiB fixed scratch from 10.5 MiB leaves 6.5 MiB free; 8.5 MiB pass buffer has
+        //         single-counted deficit 2.0 MiB <= 3.75 MiB reclaimable (double-counting fixed scratch would
+        //         report 6.0 MiB > 3.75 MiB and refuse) -> compresses ONLY dgpu1 and preserves 1024.
+        ok = run_pass_owner_subcase("10e-5b", (10 * MiB) + (512ull << 10), 4 * MiB,
+                                    (8 * MiB) + (512ull << 10), false, 1024, 1) && ok;
+    }
+
+    // 10f. Host buffer allocation failure inside ggml_gallocr_commit_buffers() WITH discrete GPU
+    //      growth (and GPU post-alloc free < original request): exact buffer-failure propagation
+    //      identifies the host buffer type and refuses WITHOUT compressing discrete GPU F16 KV.
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        fake_fit_gpu dgpu("FakeHostFailGPU", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
+        dgpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &dgpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10f: loaded tiny moe model on fake discrete GPU")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10f: created SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0,
+                     "10f: dynamic Q8 KV armed and routed experts homed") && ok;
+        if (!kv || homes_before == 0) { return false; }
+
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384),
+                     "10f: opened prefill phase for 16384 cells") && ok;
+        ok = require(kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10f: KV starts 100% uncompressed F16") && ok;
+
+        // Let discrete GPU grow and succeed from 10 MiB free (leaving ~3 MiB < ~7 MiB request!),
+        // while failing the CPU host compute buffer allocation (> 64 KiB).
+        static ggml_backend_buffer_t (*s_orig_cpu_alloc)(ggml_backend_buffer_type_t, size_t) = nullptr;
+        static size_t s_cpu_fail_above   = 0;
+        static int    s_cpu_alloc_failed = 0;
+        ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+        struct cpu_alloc_guard {
+            ggml_backend_buffer_type_t buft;
+            ggml_backend_buffer_t (*orig)(ggml_backend_buffer_type_t, size_t);
+            explicit cpu_alloc_guard(ggml_backend_buffer_type_t b, size_t cap) : buft(b), orig(b->iface.alloc_buffer) {
+                s_orig_cpu_alloc   = orig;
+                s_cpu_fail_above   = cap;
+                s_cpu_alloc_failed = 0;
+                buft->iface.alloc_buffer = [](ggml_backend_buffer_type_t bt, size_t sz) -> ggml_backend_buffer_t {
+                    if (s_cpu_fail_above > 0 && sz > s_cpu_fail_above) {
+                        ++s_cpu_alloc_failed;
+                        return nullptr;
+                    }
+                    return s_orig_cpu_alloc(bt, sz);
+                };
+            }
+            ~cpu_alloc_guard() {
+                buft->iface.alloc_buffer = orig;
+                s_cpu_fail_above = 0;
+            }
+        };
+
+        {
+            std::lock_guard<std::mutex> lk(dgpu.alloc_mtx);
+            dgpu.free_vram            = 10 * MiB;
+            dgpu.fail_alloc_over_free = true;
+        }
+        bool reserved_host_fail = true;
+        {
+            cpu_alloc_guard guard(cpu_buft, 64ull << 10);
+            reserved_host_fail = ctx->reserve_graph_ubatch(1024, 16384);
+        }
+        {
+            std::lock_guard<std::mutex> lk(dgpu.alloc_mtx);
+            dgpu.fail_alloc_over_free = false;
+            dgpu.free_vram            = 64 * MiB;
+        }
+        ok = require(s_cpu_alloc_failed > 0,
+                     "10f: CPU host compute buffer allocation actually failed after GPU grew") && ok;
+        ok = require(!reserved_host_fail,
+                     "10f: host buffer failure cleanly refuses reserve_graph_ubatch(1024)") && ok;
+        ok = require(kv->get_n_layers_quantized() == 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "10f: host failure with discrete GPU growth compressed ZERO GPU KV layers (q8 == 0)") && ok;
+        ok = require(ehomes->held_bytes() == homes_before,
+                     "10f: host failure evicted zero homed expert layers") && ok;
+        ok = require(ctx->reserve_graph_ubatch(1024, 16384) && kv->get_n_layers_quantized() == 0,
+                     "10f: once host allocation succeeds, ubatch=1024 succeeds with F16 KV intact") && ok;
+    }
+
+    // 10g. Unreadable host limit (take_room returns ssd::status::io, e.g. missing bounded cgroup
+    //      memory.current) on a shared-memory GPU must preserve live F16 KV without quantizing,
+    //      spilling, evicting homed experts, or retrying — both with refit_before_evict=true
+    //      (ubatch=1024) and refit_before_evict=false (ubatch=512). Confirmed resource pressure
+    //      (ssd::status::resource) still compresses shared-GPU F16 KV and retries cleanly.
+    {
+        constexpr size_t MiB = size_t(1) << 20;
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+        take_room_status_guard api_guard(cpu_reg);
+
+        fake_fit_gpu igpu("FakeUnreadableHostGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+        igpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10g: loaded tiny moe model on fake unified GPU")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10g: created SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0,
+                     "10g: dynamic Q8 KV armed and routed experts homed") && ok;
+        if (!kv || homes_before == 0) { return false; }
+
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384),
+                     "10g: opened prefill phase for 16384 cells") && ok;
+        ok = require(kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10g: KV starts 100% uncompressed F16") && ok;
+
+        // 10g-1: status::io under refit_before_evict=true (ubatch=1024).
+        take_room_status_guard::s_status      = ssd::status::io;
+        take_room_status_guard::s_countdown   = -1;
+        take_room_status_guard::s_intercepted = 0;
+        take_room_status_guard::s_active      = true;
+        const bool reserved_io_1024 = ctx->reserve_graph_ubatch(1024, 16384);
+        take_room_status_guard::s_active = false;
+        ok = require(!reserved_io_1024 && take_room_status_guard::s_intercepted == 1,
+                     "10g: unreadable host limit (status::io) failed once without retry at ubatch=1024") && ok;
+        ok = require(kv->get_n_layers_quantized() == 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing() && ehomes->held_bytes() == homes_before,
+                     "10g: status::io at ubatch=1024 left F16 KV and homed experts 100% intact") && ok;
+
+        // 10g-2: status::io under refit_before_evict=false (ubatch=512).
+        take_room_status_guard::s_status      = ssd::status::io;
+        take_room_status_guard::s_countdown   = -1;
+        take_room_status_guard::s_intercepted = 0;
+        take_room_status_guard::s_active      = true;
+        const bool reserved_io_512 = ctx->reserve_graph_ubatch(512, 16384);
+        take_room_status_guard::s_active = false;
+        ok = require(!reserved_io_512 && take_room_status_guard::s_intercepted == 1,
+                     "10g: unreadable host limit (status::io) failed once without retry at ubatch=512") && ok;
+        ok = require(kv->get_n_layers_quantized() == 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing() && ehomes->held_bytes() == homes_before,
+                     "10g: status::io at ubatch=512 did not quantize/spill KV or evict homed experts") && ok;
+
+        // 10g-3: Confirmed status::resource with insufficient savings (96 MiB > 7.5 MiB reclaimable)
+        //        or unknown deficit (0) must NOT convert F16 KV.
+        take_room_status_guard::s_status      = ssd::status::resource;
+        take_room_status_guard::s_deficit     = 96 * MiB;
+        take_room_status_guard::s_countdown   = -1;
+        take_room_status_guard::s_intercepted = 0;
+        take_room_status_guard::s_active      = true;
+        const bool reserved_unrec = ctx->reserve_graph_ubatch(1024, 16384);
+        take_room_status_guard::s_active = false;
+        ok = require(!reserved_unrec && take_room_status_guard::s_intercepted == 1 &&
+                     kv->get_n_layers_quantized() == 0 && ehomes->held_bytes() == homes_before,
+                     "10g-3: unrecoverable host resource shortage (96 MiB > 7.5 MiB) preserved 100% F16 KV") && ok;
+
+        // 10g-4: Confirmed status::resource with recoverable measured shortage (2 MiB <= 7.5 MiB)
+        //        DOES compress 1 shared-GPU F16 KV layer and retry cleanly.
+        take_room_status_guard::s_status      = ssd::status::resource;
+        take_room_status_guard::s_deficit     = 2 * MiB;
+        take_room_status_guard::s_countdown   = 1;
+        take_room_status_guard::s_intercepted = 0;
+        take_room_status_guard::s_active      = true;
+        const bool reserved_res = ctx->reserve_graph_ubatch(1024, 16384);
+        take_room_status_guard::s_active = false;
+        ok = require(reserved_res && take_room_status_guard::s_intercepted == 1 &&
+                     kv->get_n_layers_quantized() == 1 && ehomes->held_bytes() == homes_before,
+                     "10g-4: recoverable host resource shortage (2 MiB <= 7.5 MiB) compressed 1 shared KV layer and succeeded") && ok;
+        if (!reserved_res) {
+            (void) ctx->reserve_graph_ubatch(16, 16384);
+        }
+    }
+
+    return ok;
+}
+
+// Test 10h: Partially resident MoE trunk with context-sized configured maximum (32768) and a
+//   short 557-token prompt on a shared-memory GPU:
+//   - 10h-1: Soft KV quota prices the actual 557-token pass (not 32768), keeping grow_cells(16384)
+//     (16 MiB F16) in lossless F16. When live free VRAM falls below reserved runtime headroom so
+//     the full shortfall (graph_growth + keep - free = ~9.45 MiB) exceeds all reclaimable KV
+//     (7.5 MiB) — even though `graph_growth - avail` (~3.45 MiB) alone looks smaller than 7.5 MiB —
+//     futile KV conversion is skipped across both reservation and refit probes, 0 layers quantize,
+//     and the batch still reaches the 512-token fallback cleanly.
+//   - 10h-2: When the full shortfall (~1.95 MiB) IS within reclaimable KV (7.5 MiB), targeted
+//     compression runs in-place and preserves the full 557-token batch with zero expert evictions.
+bool test_partial_residency_short_prompt_shortfall(const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // 192 experts -> ~20.25 MiB/layer (~81 MiB across 4 layers). On an 84 MiB free / 128 MiB total
+    // shared-memory GPU (rt_headroom = safety = 8 MiB), hold_expert_layers() natively holds 2 of 4
+    // trunk routed layers (~40.5 MiB), leaving 2 unheld trunk layers (partial residency) with no
+    // explicit vram.budget override.
+    const auto partial_path = directory / "tiny-moe-partial.gguf";
+    if (!write_tiny_moe_gguf(partial_path, /*n_expert=*/192)) {
+        return false;
+    }
+
+    std::string escaped;
+    for (char c : partial_path.string()) {
+        if (c == '\\' || c == '"') { escaped.push_back('\\'); }
+        escaped.push_back(c);
+    }
+    const std::string expert_src = "[\"" + escaped + "\"]";
+    const llama_ssd_override ovs[] = {
+        { "expert.source", expert_src.c_str() },
+    };
+    char err[256] = {};
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
+        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_free);
+    if (!require(bool(opts), "10h: created partial-residency SSD options")) { return false; }
+
+    auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {
+        auto * mem = ctx->get_memory();
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) { return kv; }
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) { return hyb->get_mem_attn(); }
+        return nullptr;
+    };
+
+    // 10h-1: Short 557-token prompt with context-sized max (32768) and unrecoverable full shortfall.
+    {
+        fake_fit_gpu igpu("FakePartialUnrecoverableGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 84 * MiB, 128 * MiB);
+        igpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(partial_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10h-1: loaded partial-fit tiny moe model")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 32768;
+        cp.n_ubatch        = 32768;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts.get();
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10h-1: created context-sized partial-residency SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        ok = require(llama_n_ctx(ctx.get()) == 32768 && ehomes != nullptr &&
+                     ehomes->total_layers_before(4) == 4 &&
+                     ehomes->held_layers_before(4) == 2 && ehomes->held_bytes() > 38 * MiB,
+                     "10h-1: partial residency holds 2/4 trunk routed layers with n_ctx=32768") && ok;
+        if (!require(kv != nullptr && kv->get_can_dynamic_q8(), "10h-1: dynamic Q8 KV armed")) { return false; }
+
+        constexpr int n_prompt = 557;
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, n_prompt, n_prompt) &&
+                     llama_n_ubatch(ctx.get()) == uint32_t(n_prompt) &&
+                     kv->get_n_layers_quantized() == 0,
+                     "10h-1: short 557-token pass admitted in F16 despite 32768 configured max") && ok;
+        // Growing from 8192 -> 16384 cells (16 MiB F16) must stay 100% F16 because soft_q8_limit
+        // prices the actual 557-token pass (~1.7 MiB -> soft ~16.6 MiB) rather than the 32768-token
+        // configured maximum (~96 MiB -> soft = 0).
+        ok = require(kv->grow_cells(16384) && kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "10h-1: growing to 16 MiB F16 KV stays lossless F16 under actual-pass soft quota") && ok;
+        const size_t reclaimable = ctx->get_memory()->reclaimable_device_f16_bytes(&igpu.device);
+        const size_t expected_reclaimable = 2 * (512 - 272) * size_t(kv->get_size()) - (16ull << 10); // 7.5 MiB - 16 KiB rot
+        ok = require(reclaimable == expected_reclaimable,
+                     "10h-1: reclaimable_device_f16_bytes reports exact net savings (7.5 MiB - 16 KiB rot)") && ok;
+
+        // Place free VRAM at 2.0 MiB (< rt_headroom = 8 MiB):
+        //   - 557-token graph growth (~3.45 MiB) + 8 MiB keep - 2.0 MiB free = ~9.45 MiB > 7.5 MiB reclaimable!
+        //     (Ignoring keep - free would look like 3.45 MiB <= 7.5 MiB and falsely quantize!)
+        //   - 512-token fallback (~3.17 MiB) has ~9.17 MiB shortfall > 7.5 MiB reclaimable; evicting 1 homed
+        //     expert layer (+20.25 MiB -> 22.25 MiB free, 14.25 MiB avail >= 3.17 MiB) fits 512 cleanly in F16.
+        {
+            std::lock_guard<std::mutex> lk(igpu.alloc_mtx);
+            igpu.free_vram = 2 * MiB;
+        }
+
+        std::vector<llama_token> tokens(n_prompt, 1);
+        llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
+        const int rc = llama_decode(ctx.get(), batch);
+        llama_synchronize(ctx.get());
+        const uint32_t fallback = llama_n_ubatch(ctx.get());
+        ok = require(rc == 0 && fallback == 512 &&
+                     llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == n_prompt - 1,
+                     "10h-1: unrecoverable 557-token pass refitted to 512 fallback and evaluated all 557 tokens") && ok;
+        ok = require(kv->get_n_layers_quantized() == 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "10h-1: futile conversion skipped across reservation and refit probes (0/2 layers quantized)") && ok;
+    }
+
+    // 10h-2: Recoverable shortfall (<= 7.5 MiB reclaimable) preserves the full 557-token batch
+    //        with zero homed expert evictions.
+    {
+        fake_fit_gpu igpu("FakePartialRecoverableGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 84 * MiB, 128 * MiB);
+        igpu.track_allocations = true;
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(partial_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "10h-2: loaded partial-fit tiny moe model")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 32768;
+        cp.n_ubatch        = 32768;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts.get();
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "10h-2: created partial-residency SSD MoE context")) { return false; }
+
+        auto * kv = get_kv(ctx.get());
+        const auto * ehomes = model->expert_homes();
+        const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+        ok = require(ehomes != nullptr && ehomes->held_layers_before(4) == 2 && homes_before > 38 * MiB,
+                     "10h-2: partial residency holds 2/4 trunk routed layers") && ok;
+        if (!require(kv != nullptr && kv->get_can_dynamic_q8(), "10h-2: dynamic Q8 KV armed")) { return false; }
+
+        constexpr int n_prompt = 557;
+        ok = require(llama_ssd_prefill_begin_batch(ctx.get(), n_prompt, n_prompt, n_prompt) == uint32_t(n_prompt) &&
+                     kv->grow_cells(16384) && kv->get_n_layers_quantized() == 0,
+                     "10h-2: 16 MiB F16 KV starts 100% uncompressed for 557-token pass") && ok;
+
+        // Free VRAM = 9.5 MiB -> avail = 1.5 MiB, growth ~3.45 MiB -> full shortfall ~1.95 MiB <= 7.5 MiB reclaimable!
+        {
+            std::lock_guard<std::mutex> lk(igpu.alloc_mtx);
+            igpu.free_vram = (9 * MiB) + (512ull << 10);
+        }
+
+        std::vector<llama_token> tokens(n_prompt, 1);
+        llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
+        const int rc = llama_decode(ctx.get(), batch);
+        llama_synchronize(ctx.get());
+        ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == uint32_t(n_prompt),
+                     "10h-2: recoverable shortfall preserved the full 557-token batch without refit") && ok;
+        ok = require(kv->get_n_layers_quantized() > 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "10h-2: recoverable shortfall compressed F16 KV in-place to RESIDENT Q8_0") && ok;
+        ok = require(ehomes->held_bytes() == homes_before,
+                     "10h-2: zero homed expert layers evicted on recoverable batch") && ok;
+    }
+
+    return ok;
+}
+
+// Test 10i & 10j: Propagated cause and full deficit gating on CPU workspace (reserve_workspace)
+//   and backend scratch (ggml_backend_i::graph_reserve) paths:
+//   - 10i: CPU workspace refusal on a partial-residency unified GPU where host->measure(0) reports
+//          zero shortage once the refused workspace is gone. Insufficient savings (96 MiB > 7.5 MiB),
+//          unknown deficit (has_deficit=false), and non-resource errors (status::io) must retain
+//          100% F16 across refit (1024 -> 512), while a recoverable deficit (3 MiB <= 7.5 MiB)
+//          compresses in-place and preserves the full 1024-token batch with zero expert evictions.
+//   - 10j: Backend scratch refusal across two discrete GPUs: unknown scratch deficit (both missing
+//          get_last_reserve_failure proc and has_deficit=false), known scratch deficit with
+//          insufficient savings (12 MiB vs 4.5 MiB free -> 7.5 MiB > 3.75 MiB), non-memory failure
+//          (is_memory_pressure=false), and two-reserve admission (24 MiB reserve > context's own
+//          reserve) must retain 100% F16 across refit (1024 -> 512), while recoverable deficits
+//          compress ONLY the failing GPU and preserve 1024.
+bool test_workspace_and_scratch_shortfall_gating(
+        const std::filesystem::path & moe_path,
+        const std::filesystem::path & directory,
+        const llama_ssd_options * opts) {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {
+        auto * mem = ctx->get_memory();
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) { return kv; }
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) { return hyb->get_mem_attn(); }
+        return nullptr;
+    };
+
+    // 10i: CPU workspace shortfall gating on partial-residency unified GPU.
+    {
+        const auto partial_path = directory / "tiny-moe-partial.gguf";
+        if (!std::filesystem::exists(partial_path)) {
+            write_tiny_moe_gguf(partial_path, /*n_expert=*/192);
+        }
+        std::string escaped;
+        for (char c : partial_path.string()) {
+            if (c == '\\' || c == '"') { escaped.push_back('\\'); }
+            escaped.push_back(c);
+        }
+        const std::string expert_src = "[\"" + escaped + "\"]";
+        const llama_ssd_override ovs[] = {
+            { "expert.source", expert_src.c_str() },
+        };
+        char err[256] = {};
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> partial_opts(
+            llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+            llama_ssd_options_free);
+        if (!require(bool(partial_opts), "10i: created partial-residency SSD options")) { return false; }
+
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+        take_room_status_guard api_guard(cpu_reg);
+
+        // Helper: create a clean partial-residency context (2/4 trunk layers homed, 2 on cpu_sink)
+        // with 16 MiB (7.5 MiB reclaimable) uncompressed F16 KV.
+        auto run_ws_subcase = [&](const char * tag,
+                                  const ssd_reserve_failure & ws_fail,
+                                  bool credit_freed_kv,
+                                  uint32_t expected_ubatch,
+                                  uint32_t expected_q8_layers) -> bool {
+            fake_fit_gpu igpu(std::string("FakeWorkspaceGPU_") + tag,
+                              GGML_BACKEND_DEVICE_TYPE_IGPU, 84 * MiB, 128 * MiB);
+            igpu.track_allocations = true;
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+            mp.devices       = devs;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(partial_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded partial-fit tiny moe model").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = partial_opts.get();
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created partial-residency SSD MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            const auto * ehomes = model->expert_homes();
+            const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() &&
+                         ehomes != nullptr && ehomes->held_layers_before(4) == 2 && homes_before > 38 * MiB,
+                         (std::string(tag) + ": dynamic Q8 KV armed with 2/4 trunk layers homed").c_str())) {
+                return false;
+            }
+            if (!require(llama_ssd_prefill_phase(ctx.get(), true, 1024, 1024) &&
+                         kv->grow_cells(16384) && kv->get_size() >= 16384 &&
+                         kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared 16 MiB (7.5 MiB reclaimable) F16 KV").c_str())) {
+                return false;
+            }
+
+            take_room_status_guard::s_ws_min_tokens   = 512;
+            take_room_status_guard::s_ws_fail         = ws_fail;
+            take_room_status_guard::s_ws_credit_ctx   = credit_freed_kv ? ctx.get() : nullptr;
+            take_room_status_guard::s_ws_credit_dev   = credit_freed_kv ? &igpu.device : nullptr;
+            take_room_status_guard::s_ws_reclaim_base = credit_freed_kv
+                ? ctx->get_memory()->reclaimable_device_f16_bytes(&igpu.device)
+                : 0;
+            take_room_status_guard::s_ws_intercepted  = 0;
+            take_room_status_guard::s_ws_active       = true;
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_synchronize(ctx.get());
+            take_room_status_guard::s_ws_active     = false;
+            take_room_status_guard::s_ws_credit_ctx = nullptr;
+            take_room_status_guard::s_ws_credit_dev = nullptr;
+
+            bool sub_ok = true;
+            sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                             llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 1023 &&
+                             take_room_status_guard::s_ws_intercepted > 0,
+                             (std::string(tag) + ": decoded all 1024 tokens at expected ubatch after workspace refusal").c_str()) && sub_ok;
+            sub_ok = require(kv->get_n_layers_quantized() == expected_q8_layers &&
+                             kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                             !kv->has_ssd_backing() && ehomes->held_bytes() == homes_before,
+                             (std::string(tag) + ": matched expected KV quantization count with zero expert evictions").c_str()) && sub_ok;
+            return sub_ok;
+        };
+
+        // 10i-1: Insufficient savings (96 MiB deficit > 7.5 MiB reclaimable while host->measure(0) == 0).
+        ok = run_ws_subcase("10i-1", { SSD_RESERVE_FAIL_RESOURCE, true, 96 * MiB, true }, false, 512, 0) && ok;
+        // 10i-2a: Unknown workspace deficit (has_deficit=false, e.g. std::bad_alloc / missing measurement).
+        ok = run_ws_subcase("10i-2a", { SSD_RESERVE_FAIL_RESOURCE, false, 0, true }, false, 512, 0) && ok;
+        // 10i-2b: Non-resource workspace failure (SSD_RESERVE_FAIL_OTHER, e.g. unreadable cgroup usage).
+        ok = run_ws_subcase("10i-2b", { SSD_RESERVE_FAIL_OTHER, false, 0, true }, false, 512, 0) && ok;
+        // 10i-3: Recoverable workspace deficit (3 MiB <= 7.5 MiB reclaimable) preserves full 1024 batch.
+        ok = run_ws_subcase("10i-3", { SSD_RESERVE_FAIL_RESOURCE, true, 3 * MiB, true }, true, 1024, 1) && ok;
+    }
+
+    // 10j: Backend scratch refusal across two discrete GPUs (clean context per subcase).
+    {
+        auto run_scratch_subcase = [&](const char * tag,
+                                       bool report_last_failure,
+                                       bool fail_unknown_size,
+                                       bool fail_non_memory,
+                                       size_t admission_reserve,
+                                       size_t init_free_vram,
+                                       size_t scratch_req_bytes,
+                                       uint32_t expected_ubatch,
+                                       uint32_t expected_q8_layers) -> bool {
+            fake_fit_gpu dgpu0(std::string("FakeScratchGPU0_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU, 512 * MiB, 1024 * MiB);
+            fake_fit_gpu dgpu1(std::string("FakeScratchGPU1_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU,  64 * MiB, 1024 * MiB);
+            dgpu0.track_allocations           = true;
+            dgpu1.track_allocations           = true;
+            dgpu1.enable_scratch_reserve      = true;
+            dgpu1.scratch_report_last_failure = report_last_failure;
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+            const float split[2] = { 0.5f, 0.5f };
+            mp.devices       = devs;
+            mp.tensor_split  = split;
+            mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded 2-GPU tiny moe model").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts;
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created 2-GPU SSD MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            const auto * ehomes = model->expert_homes();
+            const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0 &&
+                         model->dev_layer(1) == &dgpu0.device && model->dev_layer(3) == &dgpu1.device &&
+                         llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384) &&
+                         kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared 16384-cell F16 KV across dgpu0 (1) and dgpu1 (3)").c_str())) {
+                return false;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu1.free_vram                 = init_free_vram;
+                dgpu1.admission_reserve_bytes   = admission_reserve;
+                dgpu1.scratch_required_bytes    = scratch_req_bytes;
+                dgpu1.scratch_fail_unknown_size = fail_unknown_size;
+                dgpu1.scratch_fail_non_memory   = fail_non_memory;
+                dgpu1.scratch_reserve_calls     = 0;
+            }
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_synchronize(ctx.get());
+
+            bool sub_ok = true;
+            sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                             llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 1023 &&
+                             dgpu1.scratch_reserve_calls > 0,
+                             (std::string(tag) + ": decoded all 1024 tokens at expected ubatch after scratch refusal").c_str()) && sub_ok;
+            sub_ok = require(!kv->is_layer_quantized(1) &&
+                             kv->get_n_layers_quantized() == expected_q8_layers &&
+                             (expected_q8_layers == 0 || kv->is_layer_quantized(3)) &&
+                             ehomes->held_bytes() == homes_before,
+                             (std::string(tag) + ": matched expected per-GPU KV quantization with zero expert evictions").c_str()) && sub_ok;
+            return sub_ok;
+        };
+
+        // 10j-1a: Unknown scratch deficit (omitted get_last_reserve_failure proc): even though the
+        //         actual shortfall (~3.0 MiB <= 3.75 MiB) would fit if measured, missing deficit must NOT
+        //         speculatively convert KV (0/2 quantized through refit to 512).
+        ok = run_scratch_subcase("10j-1a", /*report=*/false, /*unknown=*/false, /*non_mem=*/false, 0,
+                                 (9 * MiB) + (512ull << 10), (6 * MiB) + (512ull << 10), 512, 0) && ok;
+        // 10j-1b: Unknown scratch deficit (has_deficit=false, e.g. cuBLAS handle OOM) -> 0/2 quantized through refit.
+        ok = run_scratch_subcase("10j-1b", /*report=*/true, /*unknown=*/true, /*non_mem=*/false, 0,
+                                 (9 * MiB) + (512ull << 10), (6 * MiB) + (512ull << 10), 512, 0) && ok;
+        // 10j-2: Known scratch deficit with insufficient savings (~4.5 MiB free after 6.04 MiB compute buffer,
+        //        12 MiB scratch -> ~7.5 MiB shortfall > 3.75 MiB reclaimable on dgpu1) -> 0/2 quantized through refit.
+        ok = run_scratch_subcase("10j-2", /*report=*/true, /*unknown=*/false, /*non_mem=*/false, 0,
+                                 (10 * MiB) + (512ull << 10), 12 * MiB, 512, 0) && ok;
+        // 10j-3: Non-memory scratch failure (is_memory_pressure=false, e.g. VMM cap) -> 0/2 quantized through refit.
+        ok = run_scratch_subcase("10j-3", /*report=*/true, /*unknown=*/false, /*non_mem=*/true, 0,
+                                 (10 * MiB) + (512ull << 10), (6 * MiB) + (512ull << 10), 512, 0) && ok;
+        // 10j-4: Recoverable known scratch deficit (~4.5 MiB free after 6.04 MiB compute buffer,
+        //        6.5 MiB scratch -> ~2.0 MiB shortfall <= 3.75 MiB reclaimable on dgpu1): compresses ONLY dgpu1
+        //        (layer 3 -> +3.75 MiB -> ~8.25 MiB >= 6.5 MiB), preserves full 1024 batch, keeps dgpu0 F16.
+        ok = run_scratch_subcase("10j-4", /*report=*/true, /*unknown=*/false, /*non_mem=*/false, 0,
+                                 (10 * MiB) + (512ull << 10), (6 * MiB) + (512ull << 10), 1024, 1) && ok;
+        // 10j-5: Two-reserve scratch admission (device reserve 24 MiB > context's own 0 reserve; ~22 MiB free
+        //        after 6.04 MiB compute buffer >> 7 MiB scratch so raw-free would compute 0, while actual
+        //        admission deficit is ~9 MiB > 3.75 MiB reclaimable) -> 0/2 quantized through refit to 512.
+        ok = run_scratch_subcase("10j-5", /*report=*/true, /*unknown=*/false, /*non_mem=*/false, 24 * MiB,
+                                 28 * MiB, 7 * MiB, 512, 0) && ok;
+        // 10j-6: Recoverable two-reserve scratch admission (24 MiB reserve, ~29 MiB free after compute buffer,
+        //        7 MiB scratch -> ~2 MiB admission deficit <= 3.75 MiB reclaimable) -> compresses ONLY dgpu1
+        //        and preserves full 1024 batch with dgpu0 staying F16.
+        ok = run_scratch_subcase("10j-6", /*report=*/true, /*unknown=*/false, /*non_mem=*/false, 24 * MiB,
+                                 35 * MiB, 7 * MiB, 1024, 1) && ok;
+    }
+
+    return ok;
+}
+
+// Test 10k, 10l, 10m:
+//   - F8:  Vulkan heap overage + attainable gather-enabled pass input sequence
+//   - F11: Vulkan OOM reclaimer callback request contract (partly free heap + low watermark)
+//   - F10: VMM-rounded & reallocated backend sizing + one-time rotation storage pool delta
+//   - F12: Strict over-budget replacement admission feasibility before destructive conversion
+bool test_vulkan_admission_and_vmm_rounding(
+        const std::filesystem::path & moe_path,
+        const std::filesystem::path & directory,
+        const llama_ssd_options * opts) {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr size_t KiB = size_t(1) << 10;
+
+    // Direct production helper checks (exact counterexamples from F8 & F11):
+    // 1. Vulkan heap overage: usage = budget + 32 MiB, need = 16 MiB -> 48 MiB (not clamped 16 MiB).
+    ok = require(ssd::gpu::vk_heap_budget_deficit(1024 * MiB, 1056 * MiB, 16 * MiB) == 48 * MiB &&
+                 ssd::gpu::vk_heap_budget_deficit(1024 * MiB, 1014 * MiB, 16 * MiB) == 6 * MiB &&
+                 ssd::gpu::vk_heap_budget_deficit(1024 * MiB, 1004 * MiB, 16 * MiB) == 0,
+                 "10k-unit: vk_heap_budget_deficit preserves full heap overage") && ok;
+
+    // 2. F11: Vulkan OOM reclaimer request contract on a partly free heap with low watermark enabled.
+    //    384 MiB free (budget 1024 MiB, usage 640 MiB), 512 MiB request, 256 MiB low watermark,
+    //    128 MiB blocks: callback receives 512 MiB request (not 128 MiB deficit), computes
+    //    shortfall = 512 + 256 - 384 = 384 MiB -> reclaims 3 blocks (384 MiB), preserving 256 MiB
+    //    watermark after 512 MiB admission, while pre-reclaim deficit stays 128 MiB.
+    {
+        const size_t deficit_part = ssd::gpu::vk_heap_budget_deficit(1024 * MiB, 640 * MiB, 512 * MiB);
+        const size_t reclaim_req  = ssd::gpu::vk_reclaim_request_bytes(1024 * MiB, 640 * MiB, 512 * MiB);
+        const size_t shortfall    = ssd::gpu::vk_reclaim_shortfall_bytes(reclaim_req, 384 * MiB, 256 * MiB);
+        const size_t blocks       = (shortfall + 128 * MiB - 1) / (128 * MiB);
+        const size_t free_after   = 384 * MiB + blocks * 128 * MiB - 512 * MiB;
+        ok = require(deficit_part == 128 * MiB && reclaim_req == 512 * MiB &&
+                     shortfall == 384 * MiB && blocks == 3 && free_after == 256 * MiB,
+                     "10k-reclaim: partly free heap passes request size and reclaims 3 blocks preserving watermark") && ok;
+        // Over-budget heap (usage = budget + 32 MiB, free = 0, 16 MiB request, 256 MiB watermark):
+        // passes full 48 MiB (overage + need) so reclaim clears overage, request, and watermark.
+        const size_t over_req       = ssd::gpu::vk_reclaim_request_bytes(1024 * MiB, 1056 * MiB, 16 * MiB);
+        const size_t over_shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(over_req, 0, 256 * MiB);
+        ok = require(over_req == 48 * MiB && over_shortfall == 304 * MiB,
+                     "10k-reclaim: over-budget heap includes overage in reclaim request") && ok;
+    }
+
+    // 3. F8: Exact production allocation sequence boundary (1024 tokens, width 4096, 256-byte alignment):
+    //    in_need = 16 MiB + 4 KiB, x_need = 16 MiB, idx_need = 8 KiB, w_need = 8 KiB, norm_need = 16 KiB.
+    //    When post-output space is exactly 16 MiB + 4 KiB, GPU gather (x + idx) rolls back x cleanly and
+    //    prefill_in_buf succeeds BEFORE optional idx/w/norm allocations; 1 byte less fails with deficit 1.
+    {
+        const auto req = ssd::gpu::vk_prefill_min_input_requirement(
+            /*gpu_gather_ok=*/true, /*ntokens=*/1024, /*x_rows=*/1024,
+            /*x_need=*/16 * MiB, /*idx_need=*/8 * KiB, /*in_need=*/16 * MiB + 4 * KiB, /*buft_max_size=*/256 * MiB);
+        const ggml_backend_alloc_failure_info out_short = { true, false, true, 4 * MiB - 4 * KiB };
+        const auto fail = ssd::gpu::vk_prefill_pass_failure(out_short, true, req.possible, req.min_bytes);
+        ok = require(req.possible && req.min_bytes == 16 * MiB + 4 * KiB &&
+                     fail.cause == SSD_RESERVE_FAIL_RESOURCE && fail.has_deficit &&
+                     fail.deficit_bytes == 20 * MiB && !fail.host_pool,
+                     "10k-unit: gather-enabled Vulkan pass includes full input path in output-refusal deficit") && ok;
+
+        const auto imposs = ssd::gpu::vk_prefill_min_input_requirement(
+            true, 1024, 1024, 16 * MiB, 8 * KiB, 16 * MiB + 4 * KiB, /*buft_max_size=*/8 * MiB);
+        const auto fail_imposs = ssd::gpu::vk_prefill_pass_failure(out_short, true, imposs.possible, imposs.min_bytes);
+        ok = require(!imposs.possible && fail_imposs.cause == SSD_RESERVE_FAIL_OTHER && !fail_imposs.has_deficit,
+                     "10k-unit: over-cap input path marks pass failure non-resource/unmeasured") && ok;
+
+        auto run_seq = [&](size_t avail_bytes, ssd_reserve_failure & out_fail,
+                           ssd::gpu::vk_prefill_mandatory_allocs<size_t> & out_bufs) -> bool {
+            size_t cur_free = avail_bytes;
+            ggml_backend_alloc_failure_info lf = {};
+            bool have_lf = false;
+            auto alloc = [&](size_t sz) -> size_t {
+                have_lf = false;
+                lf = {};
+                if (sz > cur_free) {
+                    have_lf = true;
+                    lf = { true, false, true, sz - cur_free };
+                    return 0;
+                }
+                cur_free -= sz;
+                return sz;
+            };
+            auto release = [&](size_t sz) { cur_free += sz; };
+            auto last_fail = [&](ggml_backend_alloc_failure_info * out) -> bool {
+                if (!have_lf) { return false; }
+                *out = lf;
+                return true;
+            };
+            const ssd::gpu::vk_prefill_mandatory_spec spec = {
+                /*gpu_gather_ok=*/true, 1024, 1024,
+                /*work=*/4 * MiB, /*out=*/4 * MiB,
+                /*x=*/16 * MiB, /*idx=*/8 * KiB, /*in=*/16 * MiB + 4 * KiB, /*max=*/256 * MiB,
+            };
+            const bool res = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                spec, alloc, release, last_fail, out_bufs, out_fail);
+            if (!res) {
+                // Rollback must return every byte cleanly.
+                ok = require(cur_free == avail_bytes, "10k-seq: failed sequence rolls back all allocations") && ok;
+            } else {
+                // Best-effort optional allocations run strictly after mandatory buffers succeed.
+                (void) alloc(8 * KiB);
+                (void) alloc(16 * KiB);
+            }
+            return res;
+        };
+
+        ssd_reserve_failure f_exact = {}, f_short = {}, f_out = {};
+        ssd::gpu::vk_prefill_mandatory_allocs<size_t> b_exact = {}, b_short = {}, b_out = {};
+        const size_t min_total = 4 * MiB + 4 * MiB + (16 * MiB + 4 * KiB);
+        // Output fails by 4 MiB - 4 KiB -> reports exact 20 MiB deficit.
+        const bool ok_out = run_seq(min_total - 20 * MiB, f_out, b_out);
+        ok = require(!ok_out && f_out.cause == SSD_RESERVE_FAIL_RESOURCE &&
+                     f_out.has_deficit && f_out.deficit_bytes == 20 * MiB,
+                     "10k-seq: output refusal reports exact 20 MiB deficit") && ok;
+        // Exact boundary (+20 MiB -> leaves 16 MiB + 4 KiB after out): succeeds via rolled-back CPU input!
+        const bool ok_exact = run_seq(min_total, f_exact, b_exact);
+        ok = require(ok_exact && b_exact.in == 16 * MiB + 4 * KiB && b_exact.x == 0 && b_exact.idx == 0,
+                     "10k-seq: exact minimum post-output space is attainable through real sequence") && ok;
+        // 1 byte below minimum: fails cleanly with exact deficit 1 byte.
+        const bool ok_short = run_seq(min_total - 1, f_short, b_short);
+        ok = require(!ok_short && f_short.cause == SSD_RESERVE_FAIL_RESOURCE &&
+                     f_short.has_deficit && f_short.deficit_bytes == 1,
+                     "10k-seq: 1 byte below minimum fails cleanly with deficit=1") && ok;
+    }
+
+    auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {
+        auto * mem = ctx->get_memory();
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) { return kv; }
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) { return hyb->get_mem_attn(); }
+        return nullptr;
+    };
+
+    // 10k-1..10k-4b: End-to-end refit tests for Vulkan heap overage (with strict replacement admission)
+    //                and gather-enabled pass exact-sequence boundary.
+    {
+        auto run_vk_pass_subcase = [&](const char * tag,
+                                       bool heap_mode,
+                                       uint64_t heap_budget,
+                                       uint64_t heap_usage,
+                                       size_t pass_req,
+                                       bool gather_mode,
+                                       size_t init_free_vram,
+                                       size_t work_need,
+                                       size_t out_need,
+                                       size_t x_need,
+                                       size_t idx_need,
+                                       size_t in_need,
+                                       uint32_t expected_ubatch,
+                                       uint32_t expected_q8_layers) -> bool {
+            fake_fit_gpu dgpu0(std::string("FakeVkPassGPU0_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU, 512 * MiB, 1024 * MiB);
+            fake_fit_gpu dgpu1(std::string("FakeVkPassGPU1_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU,  64 * MiB, 1024 * MiB);
+            dgpu0.track_allocations = true;
+            dgpu1.track_allocations = true;
+            dgpu0.enable_ssd_provider(0);
+            dgpu1.enable_ssd_provider(1);
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+            const float split[2] = { 0.5f, 0.5f };
+            mp.devices       = devs;
+            mp.tensor_split  = split;
+            mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded 2-GPU tiny moe model").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts;
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created 2-GPU SSD MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            const auto * ehomes = model->expert_homes();
+            const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0 &&
+                         model->dev_layer(1) == &dgpu0.device && model->dev_layer(3) == &dgpu1.device &&
+                         llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384) &&
+                         kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared 16384-cell F16 KV on dgpu1").c_str())) {
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu0.pass_vram_required_bytes = 2 * MiB;
+                dgpu1.free_vram                = init_free_vram;
+                dgpu1.pass_vram_required_bytes = pass_req;
+                dgpu1.pass_vk_heap_mode        = heap_mode;
+                dgpu1.strict_kv_admission      = heap_mode;
+                dgpu1.pass_vk_heap_budget      = heap_budget;
+                dgpu1.pass_vk_heap_usage       = heap_usage;
+                dgpu1.pass_vk_gather_mode      = gather_mode;
+                dgpu1.pass_vk_work_need        = work_need;
+                dgpu1.pass_vk_out_need         = out_need;
+                dgpu1.pass_vk_x_need           = x_need;
+                dgpu1.pass_vk_idx_need         = idx_need;
+                dgpu1.pass_vk_in_need          = in_need;
+                dgpu1.pass_vk_w_need           = 32 * KiB;
+                dgpu1.pass_vk_norm_need        = 32 * KiB;
+                dgpu1.pass_reserve_calls       = 0;
+            }
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_synchronize(ctx.get());
+            {
+                std::lock_guard<std::mutex> lk0(dgpu0.alloc_mtx);
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu0.pass_vram_required_bytes = 0;
+                dgpu1.pass_vram_required_bytes = 0;
+                dgpu1.pass_vk_heap_mode        = false;
+                dgpu1.strict_kv_admission      = false;
+                dgpu1.pass_vk_gather_mode      = false;
+            }
+
+            bool sub_ok = true;
+            sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                             llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 1023 &&
+                             dgpu1.pass_reserve_calls > 0,
+                             (std::string(tag) + ": decoded all 1024 tokens at expected ubatch").c_str()) && sub_ok;
+            sub_ok = require(!kv->is_layer_quantized(1) &&
+                             kv->get_n_layers_quantized() == expected_q8_layers &&
+                             (expected_q8_layers == 0 || kv->is_layer_quantized(3)) &&
+                             kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                             ehomes->held_bytes() == homes_before,
+                             (std::string(tag) + ": matched expected per-GPU KV quantization with zero spill/eviction").c_str()) && sub_ok;
+            return sub_ok;
+        };
+
+        // 10k-1: Vulkan heap overage (3 MiB overage + 3 MiB pass = 6 MiB > 3.75 MiB - 16 KiB reclaimable;
+        //        clamping free to 0 would falsely report 3 MiB <= reclaimable and quantize!) -> 0 conversions.
+        ok = run_vk_pass_subcase("10k-1", /*heap=*/true, 64 * MiB, 67 * MiB, 3 * MiB,
+                                 /*gather=*/false, 64 * MiB, 0, 0, 0, 0, 0, 512, 0) && ok;
+        // 10k-2: Recoverable Vulkan heap overage with strict admission on replacement itself
+        //        (1 MiB overage + 2 MiB pass = 3 MiB <= 3.75 MiB - 16 KiB; 1 MiB overage <= 3.75 MiB saving) -> recovers 1024.
+        ok = run_vk_pass_subcase("10k-2", /*heap=*/true, 64 * MiB, 65 * MiB, 2 * MiB,
+                                 /*gather=*/false, 64 * MiB, 0, 0, 0, 0, 0, 1024, 1) && ok;
+        // 10k-3: Gather-enabled Vulkan pass output fails 2 MiB short + 4 MiB pending input = 6 MiB > reclaimable -> 0 conversions.
+        ok = run_vk_pass_subcase("10k-3", /*heap=*/false, 0, 0, 0,
+                                 /*gather=*/true, 2 * MiB + 4 * KiB, 4 * KiB, 4 * MiB, 4 * MiB, 8 * KiB, 4 * MiB + 4 * KiB, 512, 0) && ok;
+        // 10k-4: Exact-boundary gather-enabled Vulkan pass through the real allocation sequence:
+        //        work=4 KiB, out=2 MiB, x=2 MiB, idx=32 KiB, in=2 MiB + 16 KiB (min_total = 4 MiB + 20 KiB),
+        //        plus optional w=32 KiB, norm=32 KiB (96 KiB total optional metadata). Reclaimable on dgpu1 =
+        //        3.75 MiB - 16 KiB (3 MiB + 752 KiB). Starting at 292 KiB free leaves 2 MiB + 22.4 KiB after
+        //        out (including ~6.4 KiB released decode buffer), strictly less than 32 KiB optional idx +
+        //        in_need, so 1024 succeeds ONLY because optional idx/w/norm run strictly after in_buf!
+        ok = run_vk_pass_subcase("10k-4", /*heap=*/false, 0, 0, 0,
+                                 /*gather=*/true, 292 * KiB, 4 * KiB, 2 * MiB, 2 * MiB, 32 * KiB, 2 * MiB + 16 * KiB, 1024, 1) && ok;
+        // 10k-4b: Below the boundary (276 KiB: even after releasing ~6.4 KiB decode buffer, deficit still
+        //         exceeds reclaimable) -> 0 conversions through refit to 512.
+        ok = run_vk_pass_subcase("10k-4b", /*heap=*/false, 0, 0, 0,
+                                 /*gather=*/true, 276 * KiB, 4 * KiB, 2 * MiB, 2 * MiB, 32 * KiB, 2 * MiB + 16 * KiB, 512, 0) && ok;
+    }
+
+    // 10l-1..10l-4: VMM-rounded commitment granularity (2 MiB) feasibility, selection, and actual savings tracking.
+    {
+        auto run_vmm_subcase = [&](const char * tag,
+                                   uint32_t kv_cells,
+                                   size_t commit_gran,
+                                   bool report_gran,
+                                   size_t expected_reclaimable,
+                                   size_t init_free_vram,
+                                   size_t scratch_req_bytes,
+                                   uint32_t expected_ubatch,
+                                   uint32_t expected_q8_layers) -> bool {
+            fake_fit_gpu dgpu0(std::string("FakeVmmGPU0_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU, 512 * MiB, 1024 * MiB);
+            fake_fit_gpu dgpu1(std::string("FakeVmmGPU1_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU,  64 * MiB, 1024 * MiB);
+            dgpu0.track_allocations           = true;
+            dgpu1.track_allocations           = true;
+            dgpu1.commit_granularity_bytes    = commit_gran;
+            dgpu1.report_commit_granularity   = report_gran;
+            dgpu1.enable_scratch_reserve      = true;
+            dgpu1.scratch_report_last_failure = true;
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+            const float split[2] = { 0.5f, 0.5f };
+            mp.devices       = devs;
+            mp.tensor_split  = split;
+            mp.split_mode    = LLAMA_SPLIT_MODE_LAYER;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded 2-GPU tiny moe model").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts;
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created 2-GPU SSD MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            const auto * ehomes = model->expert_homes();
+            const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() && homes_before > 0 &&
+                         model->dev_layer(1) == &dgpu0.device && model->dev_layer(3) == &dgpu1.device &&
+                         llama_ssd_prefill_phase(ctx.get(), true, kv_cells, kv_cells) &&
+                         kv->get_size() >= kv_cells && kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared F16 KV across dgpu0 and dgpu1").c_str())) {
+                return false;
+            }
+
+            const size_t got_reclaimable = ctx->get_memory()->reclaimable_device_f16_bytes(&dgpu1.device);
+            bool sub_ok = true;
+            sub_ok = require(got_reclaimable == expected_reclaimable,
+                             (std::string(tag) + ": reclaimable_device_f16_bytes reflects VMM-rounded commitment and rotation").c_str()) && sub_ok;
+            if (expected_reclaimable == 0) {
+                int64_t probe_freed = 12345;
+                sub_ok = require(!ctx->get_memory()->compress_one_device_f16_layer(&dgpu1.device, &probe_freed) &&
+                                 probe_freed == 0 && kv->get_n_layers_quantized() == 0,
+                                 (std::string(tag) + ": layer selection skips zero-savings mapping").c_str()) && sub_ok;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk1(dgpu1.alloc_mtx);
+                dgpu1.free_vram              = init_free_vram;
+                dgpu1.scratch_min_tokens     = 896;
+                dgpu1.scratch_required_bytes = scratch_req_bytes;
+                dgpu1.scratch_reserve_calls  = 0;
+            }
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            const int rc = llama_decode(ctx.get(), batch);
+            llama_synchronize(ctx.get());
+
+            sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                             llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 1023 &&
+                             dgpu1.scratch_reserve_calls > 0,
+                             (std::string(tag) + ": decoded all 1024 tokens at expected ubatch").c_str()) && sub_ok;
+            sub_ok = require(!kv->is_layer_quantized(1) &&
+                             kv->get_n_layers_quantized() == expected_q8_layers &&
+                             (expected_q8_layers == 0 || kv->is_layer_quantized(3)) &&
+                             ehomes->held_bytes() == homes_before,
+                             (std::string(tag) + ": matched expected per-GPU KV quantization with zero expert evictions").c_str()) && sub_ok;
+            return sub_ok;
+        };
+
+        // 10l-1: 8,192 cells, 2 MiB VMM granularity: K & V go 2 MiB F16 -> 1.0625 MiB Q8_0 (still 2 MiB mapped!).
+        //        Releasable = 0; 1.04 MiB deficit must refit to 896 with ZERO conversions.
+        ok = run_vmm_subcase("10l-1", 8192, 2 * MiB, /*report=*/true, /*reclaimable=*/0,
+                             12 * MiB, 7 * MiB, 896, 0) && ok;
+        // 10l-2: 24,576 cells, 2 MiB VMM granularity: K & V go 6 MiB F16 -> 4 MiB Q8_0 (4 MiB store saving)
+        //        minus 16 KiB newly allocated 64x64 F32 rotation matrix = 4 MiB - 16 KiB (< 5.04 MiB deficit).
+        ok = run_vmm_subcase("10l-2", 24576, 2 * MiB, /*report=*/true, /*reclaimable=*/4 * MiB - 16 * KiB,
+                             12 * MiB, 11 * MiB, 896, 0) && ok;
+        // 10l-3: 24,576 cells, 2 MiB VMM granularity: net releasable = 4 MiB - 16 KiB >= ~3.04 MiB deficit -> preserves 1024.
+        ok = run_vmm_subcase("10l-3", 24576, 2 * MiB, /*report=*/true, /*reclaimable=*/4 * MiB - 16 * KiB,
+                             12 * MiB, 9 * MiB, 1024, 1) && ok;
+        // 10l-4: Unexported commit granularity proc on growable buffer at 24,576 cells -> reclaimable = 0 -> 0 conversions.
+        ok = run_vmm_subcase("10l-4", 24576, 2 * MiB, /*report=*/false, /*reclaimable=*/0,
+                             12 * MiB, 7 * MiB, 896, 0) && ok;
+    }
+
+    // 10l-5: Reported release matches exact tracked pool delta on BOTH first conversion (allocating 16 KiB
+    //        shared 64x64 F32 rotation matrix on the GPU) and subsequent conversion (reusing rotation matrix).
+    {
+        fake_fit_gpu dgpu("FakeRotDeltaGPU", GGML_BACKEND_DEVICE_TYPE_GPU, 256 * MiB, 512 * MiB);
+        dgpu.track_allocations        = true;
+        dgpu.commit_granularity_bytes = 2 * MiB;
+
+        auto model = make_model(/*layers=*/2, /*n_head_kv=*/2, /*head_dim_k=*/64, /*head_dim_v=*/64);
+        model->hparams.n_ctx_train = 32768;
+
+        auto kv = std::make_unique<llama_kv_cache>(
+            *model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false,
+            /*unified=*/true, /*kv_size=*/32768, /*n_seq_max=*/1, /*n_pad=*/1,
+            /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, llama_memory_i::layer_filter_cb{}, llama_memory_i::layer_reuse_cb{},
+            "", /*n_grow=*/8192, &dgpu.device);
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->dynamic_q8 = true;
+        budget->host_buft  = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        budget->device_limit[&dgpu.device]  = 512 * MiB;
+        budget->device_shared[&dgpu.device] = false;
+        budget->host_limit                  = 512 * MiB;
+
+        ok = require(kv->set_kv_spill(budget) && kv->grow_cells(24576) && kv->get_n_layers_quantized() == 0,
+                     "10l-5: prepared 2-layer 24576-cell F16 KV on 2 MiB VMM GPU") && ok;
+
+        // Before 1st conversion: 2 * 4 MiB store reduction - 16 KiB rotation matrix once.
+        ok = require(kv->reclaimable_device_f16_bytes(&dgpu.device) == 8 * MiB - 16 * KiB,
+                     "10l-5: pre-check accounts for 16 KiB rotation matrix once across 2 layers") && ok;
+
+        size_t free_before_1 = 0, total = 0;
+        ggml_backend_dev_memory(&dgpu.device, &free_before_1, &total);
+        int64_t freed_1 = 0;
+        const bool ok_1 = kv->compress_one_device_f16_layer(&dgpu.device, &freed_1);
+        size_t free_after_1 = 0;
+        ggml_backend_dev_memory(&dgpu.device, &free_after_1, &total);
+        const int64_t delta_1 = int64_t(free_after_1) - int64_t(free_before_1);
+        ok = require(ok_1 && freed_1 == int64_t(4 * MiB - 16 * KiB) && freed_1 == delta_1,
+                     "10l-5: 1st conversion reported release matches exact tracked pool delta (4 MiB - 16 KiB)") && ok;
+
+        // Before 2nd conversion: rotation matrix is already resident -> full 4 MiB reclaimable.
+        ok = require(kv->reclaimable_device_f16_bytes(&dgpu.device) == 4 * MiB,
+                     "10l-5: subsequent pre-check does not re-deduct existing rotation matrix") && ok;
+
+        size_t free_before_2 = 0;
+        ggml_backend_dev_memory(&dgpu.device, &free_before_2, &total);
+        int64_t freed_2 = 0;
+        const bool ok_2 = kv->compress_one_device_f16_layer(&dgpu.device, &freed_2);
+        size_t free_after_2 = 0;
+        ggml_backend_dev_memory(&dgpu.device, &free_after_2, &total);
+        const int64_t delta_2 = int64_t(free_after_2) - int64_t(free_before_2);
+        ok = require(ok_2 && freed_2 == int64_t(4 * MiB) && freed_2 == delta_2,
+                     "10l-5: 2nd conversion reported release matches exact tracked pool delta (4 MiB)") && ok;
+    }
+
+    // 10l-6: Discrete non-VMM reallocated stores (HIP/CUDA without VMM, width 256, 131,072 cells):
+    //        F16 = 64 MiB per store (128 MiB pair); raw Q8 = 34 MiB + 272 B quantized row-padding tail
+    //        -> padded to 128 B alignment (34 MiB + 384 B) -> rounded to 2 MiB device pages = 36 MiB per
+    //        store (72 MiB pair -> 56 MiB store saving, NOT 60 MiB!), plus 2 MiB page-rounded rotation
+    //        storage once (54 MiB net on 1st conversion, 56 MiB on 2nd). A 58 MiB deficit is rejected.
+    {
+        fake_fit_gpu dgpu("FakeReallocHipGPU", GGML_BACKEND_DEVICE_TYPE_GPU, 512 * MiB, 1024 * MiB);
+        dgpu.track_allocations       = true;
+        dgpu.enable_growable_buft    = false; // forces home_realloc = true (non-VMM reallocated stores)
+        dgpu.alloc_granularity_bytes = 2 * MiB;
+        dgpu.buft_alignment_bytes    = 128;
+        dgpu.quantized_row_padding   = 512;   // MATRIX_ROW_PADDING -> adds 272 B tail for width=256 Q8_0
+
+        auto model = make_model(/*layers=*/2, /*n_head_kv=*/4, /*head_dim_k=*/64, /*head_dim_v=*/64);
+        model->hparams.n_ctx_train = 262144;
+
+        auto kv = std::make_unique<llama_kv_cache>(
+            *model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false,
+            /*unified=*/true, /*kv_size=*/262144, /*n_seq_max=*/1, /*n_pad=*/1,
+            /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, llama_memory_i::layer_filter_cb{}, llama_memory_i::layer_reuse_cb{},
+            "", /*n_grow=*/131072, &dgpu.device);
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->dynamic_q8 = true;
+        budget->host_buft  = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        budget->device_limit[&dgpu.device]  = 1024 * MiB;
+        budget->device_shared[&dgpu.device] = false;
+        budget->host_limit                  = 512 * MiB;
+
+        ok = require(kv->set_kv_spill(budget) && kv->get_size() == 131072 && kv->get_n_layers_quantized() == 0,
+                     "10l-6: prepared 2-layer 131072-cell width-256 non-VMM reallocated F16 KV") && ok;
+
+        // 2 layers * 56 MiB - 2 MiB rot = 110 MiB (unpadded raw Q8 estimate would falsely give 120 MiB!).
+        ok = require(kv->reclaimable_device_f16_bytes(&dgpu.device) == 110 * MiB,
+                     "10l-6: reallocated estimate includes quantized tail, alignment, 2 MiB pages, and 2 MiB rot") && ok;
+
+        size_t free_before_1 = 0, total = 0;
+        ggml_backend_dev_memory(&dgpu.device, &free_before_1, &total);
+        int64_t freed_1 = 0;
+        const bool ok_1 = kv->compress_one_device_f16_layer(&dgpu.device, &freed_1);
+        size_t free_after_1 = 0;
+        ggml_backend_dev_memory(&dgpu.device, &free_after_1, &total);
+        const int64_t delta_1 = int64_t(free_after_1) - int64_t(free_before_1);
+        ok = require(ok_1 && freed_1 == int64_t(54 * MiB) && freed_1 == delta_1,
+                     "10l-6: 1st reallocated conversion releases exact 54 MiB (56 MiB KV - 2 MiB rot)") && ok;
+
+        // Remaining single layer saves exact 56 MiB (< 58 MiB deficit, NOT 60 MiB!).
+        const size_t rem_reclaimable = kv->reclaimable_device_f16_bytes(&dgpu.device);
+        ok = require(rem_reclaimable == 56 * MiB && rem_reclaimable < 58 * MiB,
+                     "10l-6: single reallocated layer saves 56 MiB (< 58 MiB deficit)") && ok;
+
+        size_t free_before_2 = 0;
+        ggml_backend_dev_memory(&dgpu.device, &free_before_2, &total);
+        int64_t freed_2 = 0;
+        const bool ok_2 = kv->compress_one_device_f16_layer(&dgpu.device, &freed_2);
+        size_t free_after_2 = 0;
+        ggml_backend_dev_memory(&dgpu.device, &free_after_2, &total);
+        const int64_t delta_2 = int64_t(free_after_2) - int64_t(free_before_2);
+        ok = require(ok_2 && freed_2 == int64_t(56 * MiB) && freed_2 == delta_2,
+                     "10l-6: 2nd reallocated conversion releases exact 56 MiB matching tracked pool delta") && ok;
+    }
+
+    // 10m-1..10m-3 (F12): Strict admission enforced on Q8 replacement itself on an over-budget heap.
+    //   8 attention layers (16-layer MoE, interval=2) on one discrete GPU, 16,384 cells x width 128:
+    //   each layer holds 8 MiB F16 -> 4.25 MiB Q8_0 (3.75 MiB saving; 30 MiB - 16 KiB aggregate).
+    //   - 10m-1: 12 MiB over budget + 8 MiB graph request = 20 MiB deficit (<= 30 MiB aggregate),
+    //            but freeing the 1st F16 pair releases 8 MiB leaving 4 MiB over budget so strict
+    //            admission refuses even next_k! Must report reclaimable=0 and refit cleanly with
+    //            0 layers quantized, 0 spilled, and no throw.
+    //   - 10m-2: 2 MiB over budget (<= 3.75 MiB single-layer saving) + 5 MiB pass request = 7 MiB
+    //            deficit: strict admission passes on next_k, next_v, and attn_rot, all 8 layers
+    //            stay RESIDENT, and ubatch=1024 is preserved!
+    //   - 10m-3: Unestablished admission headroom (e.g. Vulkan without VK_EXT_memory_budget):
+    //            must report reclaimable=0 and refit cleanly with 0 conversions.
+    {
+        const auto moe16_path = directory / "tiny-moe-16l-f12.gguf";
+        if (!write_tiny_moe_gguf(moe16_path, /*n_expert=*/2, /*n_layer=*/16)) {
+            return false;
+        }
+        std::string escaped;
+        for (char c : moe16_path.string()) {
+            if (c == '\\' || c == '"') { escaped.push_back('\\'); }
+            escaped.push_back(c);
+        }
+        const std::string expert_src = "[\"" + escaped + "\"]";
+        const llama_ssd_override ovs[] = {
+            { "expert.source", expert_src.c_str() },
+        };
+        char err_buf[256] = {};
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts16(
+            llama_ssd_options_create(nullptr, ovs, 1, nullptr, err_buf, sizeof(err_buf)),
+            llama_ssd_options_free);
+        if (!require(bool(opts16), "10m: created SSD options for 16-layer MoE")) { return false; }
+
+        auto run_f12_subcase = [&](const char * tag,
+                                   uint64_t heap_budget,
+                                   uint64_t heap_usage,
+                                   size_t pass_req,
+                                   bool report_headroom,
+                                   size_t expected_reclaimable,
+                                   uint32_t expected_ubatch,
+                                   uint32_t expected_q8_min,
+                                   uint32_t expected_q8_max) -> bool {
+            fake_fit_gpu dgpu(std::string("FakeStrictOverageGPU_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU, 256 * MiB, 512 * MiB);
+            dgpu.track_allocations = true;
+            dgpu.enable_ssd_provider(0);
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &dgpu.device, nullptr };
+            mp.devices       = devs;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe16_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded 16-layer MoE model").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts16.get();
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created 16-layer MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() &&
+                         llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384) &&
+                         kv->get_size() >= 16384 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                         kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared 8 resident 16384-cell F16 KV layers").c_str())) {
+                return false;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(dgpu.alloc_mtx);
+                dgpu.pass_vk_heap_mode         = true;
+                dgpu.strict_heap_admission     = true;
+                dgpu.strict_kv_admission       = true;
+                dgpu.strict_heap_min_alloc     = 0;
+                dgpu.strict_alloc_refusals     = 0;
+                dgpu.pass_vk_heap_budget       = heap_budget;
+                dgpu.pass_vk_heap_usage        = heap_usage;
+                dgpu.free_vram                 = heap_usage < heap_budget ? size_t(heap_budget - heap_usage) : 0;
+                dgpu.pass_vram_required_bytes  = pass_req;
+                dgpu.report_admission_headroom = report_headroom;
+                dgpu.pass_reserve_calls        = 0;
+            }
+
+            bool sub_ok = true;
+            sub_ok = require(ctx->get_memory()->reclaimable_device_f16_bytes(&dgpu.device) == expected_reclaimable,
+                             (std::string(tag) + ": reclaimable reflects strict resident replacement feasibility").c_str()) && sub_ok;
+
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            if (expected_q8_max == 0) {
+                // Step 1: With strict admission active on ALL allocations (graph buffers, KV replacements, and
+                // rotation storage), reserving ubatch=1024 refuses cleanly without converting, spilling, or throwing.
+                const bool ok_1024 = ctx->reserve_graph_ubatch(1024, 16384);
+                sub_ok = require(!ok_1024 && dgpu.strict_alloc_refusals > 0 &&
+                                 kv->get_n_layers_quantized() == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 0,
+                                 (std::string(tag) + ": over-budget 1024 refusal retained all 8 F16 layers resident without throw/spill").c_str()) && sub_ok;
+                // Step 2: Allow the smaller <=512 compute buffer (~3.1 MiB) while keeping strict admission active on
+                // >4 MiB graph buffers and ALL KV replacements -> refit lands cleanly at 512 with 0 conversions.
+                {
+                    std::lock_guard<std::mutex> lk(dgpu.alloc_mtx);
+                    dgpu.strict_heap_min_alloc = 4 * MiB;
+                    dgpu.strict_alloc_refusals = 0;
+                }
+                const int rc = llama_decode(ctx.get(), batch);
+                llama_synchronize(ctx.get());
+                sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                                 dgpu.strict_alloc_refusals > 0 &&
+                                 kv->get_n_layers_quantized() == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 0,
+                                 (std::string(tag) + ": refit completed cleanly with 0 conversions and all 8 layers resident F16").c_str()) && sub_ok;
+            } else {
+                // On 10m-2 (2 MiB overage + 6.21 MiB compute buffer = 8.21 MiB deficit): strict admission stays
+                // active on EVERY allocation (KV replacement next_k/next_v, attn_rot, and compute buffers).
+                const int rc = llama_decode(ctx.get(), batch);
+                llama_synchronize(ctx.get());
+                const uint32_t q8_n = kv->get_n_layers_quantized();
+                sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                                 dgpu.strict_alloc_refusals > 0 &&
+                                 q8_n >= expected_q8_min && q8_n <= expected_q8_max &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 0,
+                                 (std::string(tag) + ": strict overage recovery kept all 8 layers resident and preserved 1024").c_str()) && sub_ok;
+            }
+            {
+                std::lock_guard<std::mutex> lk(dgpu.alloc_mtx);
+                dgpu.pass_vram_required_bytes  = 0;
+                dgpu.pass_vk_heap_mode         = false;
+                dgpu.strict_heap_admission     = false;
+                dgpu.strict_kv_admission       = false;
+                dgpu.strict_heap_min_alloc     = 0;
+                dgpu.report_admission_headroom = true;
+            }
+            return sub_ok;
+        };
+
+        // 10m-1: 12 MiB over budget (usage=76 MiB, budget=64 MiB) + 6.21 MiB compute buffer = 18.21 MiB deficit
+        //        (<= 30 MiB aggregate), single-layer saving 3.75 MiB < 12 MiB overage -> reclaimable=0, 0 conversions, 0 spills, no throw!
+        ok = run_f12_subcase("10m-1", 64 * MiB, 76 * MiB, 8 * MiB, /*report=*/true,
+                             /*expected_reclaimable=*/0, /*expected_ubatch=*/640, 0, 0) && ok;
+        // 10m-2: 2 MiB over budget (usage=130 MiB, budget=128 MiB) + 6.21 MiB compute buffer = 8.21 MiB deficit;
+        //        3.75 MiB single-layer saving >= 2 MiB overage -> strict admission passes on next_k, next_v,
+        //        attn_rot, AND compute buffers, keeping all 8 layers resident and preserving 1024!
+        ok = run_f12_subcase("10m-2", 128 * MiB, 130 * MiB, 5 * MiB, /*report=*/true,
+                             /*expected_reclaimable=*/30 * MiB - 16 * KiB, /*expected_ubatch=*/1024, 2, 8) && ok;
+        // 10m-3: Unestablished admission headroom (report_headroom=false) -> reclaimable=0, 0 conversions!
+        ok = run_f12_subcase("10m-3", 64 * MiB, 66 * MiB, 5 * MiB, /*report=*/false,
+                             /*expected_reclaimable=*/0, /*expected_ubatch=*/640, 0, 0) && ok;
+
+        // 10n-unit (F12 unified CUDA + shared-DRAM staging):
+        //   Exact unified-memory boundary: 1,024 MiB effective reserve, 2 MiB VMM pages, 16,384 cells,
+        //   8 KV heads x 128 head_dim (1024 width). Each layer holds 64 MiB F16 -> two 18 MiB Q8_0 stores
+        //   (28 MiB store saving) while staging two live 17 MiB host Q8 copies (34 MiB) on the SAME pool.
+        //   - 960 MiB free (64 MiB below reserve): refuses conversion, both F16 layers stay intact.
+        //   - 1025 MiB free (1 MiB above reserve, but 1 + 28 = 29 MiB < 34 MiB live staging -> V would fail
+        //     5 MiB short and throw): refuses BEFORE releasing either F16 store!
+        //   - 1030 MiB free (6 MiB above reserve -> 6 + 28 == 34 MiB exact boundary): commits both K and V
+        //     cleanly while all 34 MiB staging is charged to the same pool and 1024 MiB reserve is enforced!
+        {
+            fake_fit_gpu ugpu("FakeUnifiedCudaF12", GGML_BACKEND_DEVICE_TYPE_GPU, 2048 * MiB, 4096 * MiB);
+            ugpu.track_allocations           = true;
+            ugpu.shares_host_memory_override = true;
+            ugpu.commit_granularity_bytes    = 2 * MiB;
+            ugpu.enforce_reserve_on_commit   = true;
+            ugpu.charge_shared_kv_staging    = true;
+
+            auto model = make_model(/*layers=*/2, /*n_head_kv=*/8, /*head_dim_k=*/128, /*head_dim_v=*/128);
+            model->hparams.n_ctx_train = 32768;
+
+            auto kv = std::make_unique<llama_kv_cache>(
+                *model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false,
+                /*unified=*/true, /*kv_size=*/32768, /*n_seq_max=*/1, /*n_pad=*/1,
+                /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, llama_memory_i::layer_filter_cb{}, llama_memory_i::layer_reuse_cb{},
+                "", /*n_grow=*/16384, &ugpu.device);
+            auto budget = std::make_shared<llama_kv_spill_budget>();
+            budget->dynamic_q8 = true;
+            budget->host_buft  = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+            budget->device_limit[&ugpu.device]  = 4096 * MiB;
+            budget->device_shared[&ugpu.device] = true;
+            budget->host_limit                  = 4096 * MiB;
+
+            ok = require(kv->set_kv_spill(budget) && kv->get_size() == 16384 && kv->get_n_layers_quantized() == 0,
+                         "10n-unit: prepared 2-layer 16384-cell width-1024 unified-CUDA F16 KV") && ok;
+
+            // Case 1: 960 MiB free vs 1024 MiB reserve (overage = 64 MiB).
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram               = 960 * MiB;
+                ugpu.admission_reserve_bytes = 1024 * MiB;
+            }
+            int64_t freed = 999;
+            ok = require(kv->reclaimable_device_f16_bytes(&ugpu.device) == 0 &&
+                         !kv->compress_one_device_f16_layer(&ugpu.device, &freed) &&
+                         freed == 0 && kv->get_n_layers_quantized() == 0 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2,
+                         "10n-unit: unified CUDA 960 MiB free vs 1024 MiB reserve refuses conversion intact") && ok;
+
+            // Case 2: 1025 MiB free vs 1024 MiB reserve (1 MiB above reserve, 34 MiB shared staging > 29 MiB).
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram = 1025 * MiB;
+            }
+            freed = 999;
+            ok = require(kv->reclaimable_device_f16_bytes(&ugpu.device) == 0 &&
+                         !kv->compress_one_device_f16_layer(&ugpu.device, &freed) &&
+                         freed == 0 && kv->get_n_layers_quantized() == 0 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                         ugpu.shared_staging_held == 0,
+                         "10n-unit: unified CUDA 1025 MiB free refuses before releasing F16 when 34 MiB staging would fail V") && ok;
+
+            // Case 3: 1030 MiB free vs 1024 MiB reserve (6 MiB above reserve -> exact 34 MiB staging boundary).
+            //         Rotation for head_dim 128: nrot_k=128 (64 KiB) + nrot_v=64 (16 KiB) = 80 KiB.
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram = 1030 * MiB;
+            }
+            ok = require(kv->reclaimable_device_f16_bytes(&ugpu.device) == 2 * 28 * MiB - 80 * KiB,
+                         "10n-unit: 1030 MiB free qualifies both layers with exact net savings (56 MiB - 80 KiB rot)") && ok;
+            size_t free_before = 0, total = 0;
+            ggml_backend_dev_memory(&ugpu.device, &free_before, &total);
+            freed = 0;
+            const bool conv_ok = kv->compress_one_device_f16_layer(&ugpu.device, &freed);
+            size_t free_after = 0;
+            ggml_backend_dev_memory(&ugpu.device, &free_after, &total);
+            ok = require(conv_ok && freed == int64_t(28 * MiB - 80 * KiB) &&
+                         freed == int64_t(free_after) - int64_t(free_before) &&
+                         kv->get_n_layers_quantized() == 1 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                         ugpu.shared_staging_held == 0,
+                         "10n-unit: 1030 MiB free commits both K & V above reserve while 34 MiB staging is live") && ok;
+        }
+
+        // 10n-e2e-1..10n-e2e-3: End-to-end prefill refit on unified-CUDA shared pool (8 attention layers,
+        //   24,576 cells x width 128, 2 MiB VMM pages, 128 MiB effective reserve):
+        //   each layer holds 12 MiB F16 -> 8 MiB Q8_0 (4 MiB saving) with 6.375 MiB live shared staging
+        //   (needs >= 2.375 MiB above the 128 MiB reserve for both K and V to commit cleanly!).
+        auto run_unified_f12_subcase = [&](const char * tag,
+                                           size_t init_free_vram,
+                                           size_t expected_reclaimable,
+                                           uint32_t expected_ubatch,
+                                           uint32_t expected_q8_min,
+                                           uint32_t expected_q8_max) -> bool {
+            fake_fit_gpu ugpu(std::string("FakeUnifiedCudaE2E_") + tag, GGML_BACKEND_DEVICE_TYPE_GPU, 256 * MiB, 512 * MiB);
+            ugpu.track_allocations           = true;
+            ugpu.shares_host_memory_override = true;
+            ugpu.commit_granularity_bytes    = 2 * MiB;
+            ugpu.enforce_reserve_on_commit   = true;
+            ugpu.charge_shared_kv_staging    = true;
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &ugpu.device, nullptr };
+            mp.devices       = devs;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(moe16_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), (std::string(tag) + ": loaded 16-layer MoE on unified CUDA GPU").c_str())) { return false; }
+
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 1024;
+            cp.type_k          = GGML_TYPE_F16;
+            cp.type_v          = GGML_TYPE_F16;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts16.get();
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (!require(bool(ctx), (std::string(tag) + ": created 16-layer MoE context").c_str())) { return false; }
+
+            auto * kv = get_kv(ctx.get());
+            if (!require(kv != nullptr && kv->get_can_dynamic_q8() &&
+                         llama_ssd_prefill_phase(ctx.get(), true, 24576, 24576) &&
+                         kv->get_size() >= 24576 &&
+                         kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                         kv->get_n_layers_quantized() == 0,
+                         (std::string(tag) + ": prepared 8 resident 24576-cell F16 KV layers").c_str())) {
+                return false;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.free_vram               = init_free_vram;
+                ugpu.admission_reserve_bytes = 128 * MiB;
+                ugpu.fail_alloc_over_free    = true;
+                ugpu.fail_alloc_min_size     = 0;
+                ugpu.strict_alloc_refusals   = 0;
+            }
+
+            bool sub_ok = true;
+            sub_ok = require(ctx->get_memory()->reclaimable_device_f16_bytes(&ugpu.device) == expected_reclaimable,
+                             (std::string(tag) + ": reclaimable respects unified reserve and shared staging").c_str()) && sub_ok;
+
+            std::vector<llama_token> tokens(1024, 1);
+            llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+            if (expected_q8_max == 0) {
+                const bool ok_1024 = ctx->reserve_graph_ubatch(1024, 24576);
+                sub_ok = require(!ok_1024 && ugpu.strict_alloc_refusals > 0 &&
+                                 kv->get_n_layers_quantized() == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                                 ugpu.shared_staging_held == 0,
+                                 (std::string(tag) + ": 1024 refusal kept all 8 F16 layers intact without throw").c_str()) && sub_ok;
+                {
+                    std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                    ugpu.fail_alloc_min_size   = 4 * MiB;
+                    ugpu.strict_alloc_refusals = 0;
+                }
+                const int rc = llama_decode(ctx.get(), batch);
+                llama_synchronize(ctx.get());
+                sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                                 ugpu.strict_alloc_refusals > 0 &&
+                                 kv->get_n_layers_quantized() == 0 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8,
+                                 (std::string(tag) + ": refit completed cleanly with 0 conversions and intact F16").c_str()) && sub_ok;
+            } else {
+                const int rc = llama_decode(ctx.get(), batch);
+                llama_synchronize(ctx.get());
+                const uint32_t q8_n = kv->get_n_layers_quantized();
+                sub_ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == expected_ubatch &&
+                                 ugpu.strict_alloc_refusals > 0 &&
+                                 q8_n >= expected_q8_min && q8_n <= expected_q8_max &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                                 ugpu.shared_staging_held == 0,
+                                 (std::string(tag) + ": unified recovery committed above reserve with live staging and preserved 1024").c_str()) && sub_ok;
+            }
+            {
+                std::lock_guard<std::mutex> lk(ugpu.alloc_mtx);
+                ugpu.fail_alloc_over_free      = false;
+                ugpu.enforce_reserve_on_commit = false;
+                ugpu.charge_shared_kv_staging  = false;
+                ugpu.admission_reserve_bytes   = 0;
+            }
+            return sub_ok;
+        };
+
+        // 10n-e2e-1: Over-reserve (120 MiB free < 128 MiB reserve) -> 0 conversions, refits cleanly.
+        ok = run_unified_f12_subcase("10n-e2e-1", 120 * MiB, /*reclaimable=*/0, /*ubatch=*/640, 0, 0) && ok;
+        // 10n-e2e-2: Above reserve (129 MiB free = +1 MiB) but < 2.375 MiB needed for 6.375 MiB live staging -> 0 conversions.
+        ok = run_unified_f12_subcase("10n-e2e-2", 129 * MiB, /*reclaimable=*/0, /*ubatch=*/640, 0, 0) && ok;
+        // 10n-e2e-3: Recoverable (131 MiB free = +3 MiB >= 2.375 MiB staging margin; 6.21 MiB compute buffer needs 3.21 MiB
+        //            more -> 1 layer frees 4 MiB - 16 KiB while staging is charged against the same pool) -> preserves 1024!
+        ok = run_unified_f12_subcase("10n-e2e-3", 131 * MiB, /*reclaimable=*/32 * MiB - 16 * KiB, /*ubatch=*/1024, 1, 8) && ok;
+    }
+
+    return ok;
+}
+
+// Test 11: End-to-end soft_q8_limit preserves runtime_headroom + prefill compute headroom on a
+//   shared-memory GPU with homed experts: short KV stays lossless F16, while KV growing into
+//   the runtime_headroom band proactively compresses to Q8_0 before graph allocation fails.
+bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path & moe_path, const llama_ssd_options * opts) {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // 11a: 32 MiB free on a 256 MiB unified GPU -> runtime_headroom = 256 MiB / 16 = 16 MiB.
+    // With ~30 MiB hard limit and ~1 MiB homed experts:
+    //   - without prefill headroom: soft_q8_limit ≈ 29 MiB (16 MiB F16 KV stays uncompressed, starving headroom!)
+    //   - with prefill headroom:    soft_q8_limit ≈ 13 MiB (8 MiB F16 stays lossless; 16 MiB compresses to Q8_0!)
+    {
+        fake_fit_gpu igpu("FakeHeadroomUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 32 * MiB, 256 * MiB);
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "11a: loaded tiny moe model")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = 1024;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "11a: created SSD MoE context")) { return false; }
+
+        auto * mem = ctx->get_memory();
+        auto * kv  = dynamic_cast<llama_kv_cache *>(mem);
+        if (!kv) {
+            if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+                kv = hyb->get_mem_attn();
+            }
+        }
+        if (!require(kv != nullptr && kv->get_can_dynamic_q8(), "11a: dynamic Q8 KV armed")) { return false; }
+
+        // 8192 cells = 8 MiB F16 <= soft (~12 MiB): stays lossless F16.
+        ok = require(kv->grow_cells(8192) && kv->get_n_layers_quantized() == 0,
+                     "11a: 8 MiB F16 KV below soft_q8_limit stays lossless F16") && ok;
+        // 16384 cells = 16 MiB F16 > soft (~12 MiB, yet < hard - held ≈ 31 MiB): proactively compresses to Q8_0!
+        ok = require(kv->grow_cells(16384) && kv->get_n_layers_quantized() > 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "11a: 16 MiB F16 KV proactively compresses to RESIDENT Q8_0 to preserve runtime_headroom") && ok;
+    }
+
+    // 11b: Context-sized one-pass MoE configuration (n_batch = n_ubatch = 32768) with all 4 trunk
+    //      routed layers held: causal prefill caps the effective target at 2048 tokens (granularity 1),
+    //      NOT 32768. Both the cold estimate (~6 MiB instead of 96 MiB) and the measured prefill_memo
+    //      estimate (~12.4 MiB instead of ~198 MiB) must price the effective capped target so KV stays
+    //      lossless F16 until the effective headroom (16 MiB runtime reserve + capped prefill graph) is
+    //      actually needed.
+    {
+        ok = require(llama_prefill_target_ubatch(32768, 32768,   1, true, 0) == 2048 &&
+                     llama_prefill_target_ubatch(32768, 32768, 384, true, 0) == 1920 &&
+                     llama_prefill_target_ubatch(32768, 32768,   1, true, 1) == 32768,
+                     "11b: llama_prefill_target_ubatch enforces trunk residency cap and granularity") && ok;
+
+        fake_fit_gpu igpu("FakeContextMaxUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 56 * MiB, 256 * MiB);
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices       = devs;
+        mp.n_gpu_layers  = 999;
+        mp.defer_experts = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+        if (!require(bool(model), "11b: loaded tiny moe model")) { return false; }
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 32768;
+        cp.n_ubatch        = 32768;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "11b: created context-sized SSD MoE context")) { return false; }
+
+        auto * mem = ctx->get_memory();
+        auto * kv  = dynamic_cast<llama_kv_cache *>(mem);
+        if (!kv) {
+            if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+                kv = hyb->get_mem_attn();
+            }
+        }
+        const auto * ehomes = model->expert_homes();
+        ok = require(llama_n_ctx(ctx.get()) == 32768 && ehomes != nullptr &&
+                     ehomes->total_layers_before(4) == 4 && ehomes->held_layers_before(4) == 4,
+                     "11b: n_ctx=32768 with all 4 trunk routed layers held") && ok;
+        if (!require(kv != nullptr && kv->get_can_dynamic_q8(), "11b: dynamic Q8 KV armed")) { return false; }
+
+        // Cold estimate: soft ≈ 55.8 - 0.8 - (16 + 5.8) = 33.2 MiB (would be 0 if scaled to 32768!).
+        // 16384 cells (16 MiB F16) must stay 100% lossless F16.
+        ok = require(llama_ssd_prefill_phase(ctx.get(), true, 16384, 16384) &&
+                     kv->get_size() >= 16384 && kv->get_n_layers_quantized() == 0,
+                     "11b: cold soft_q8_limit caps at 2048 tokens so 16 MiB F16 KV stays uncompressed") && ok;
+
+        // Populate prefill_memo via a 1024-token prompt reserve (~6.2 MiB -> ~6.2 KiB/tok -> ~12.4 MiB
+        // at effective target 2048, so soft ≈ 55.8 - 0.8 - (16 + 12.2) = 26.8 MiB; would be 0 at 32768!).
+        ok = require(ctx->reserve_graph_ubatch(1024, 16384),
+                     "11b: 1024-token prompt reserve succeeded and populated prefill_memo") && ok;
+        ok = require(kv->grow_cells(24576) && kv->get_n_layers_quantized() == 0,
+                     "11b: measured prefill_memo caps at 2048 tokens so 24 MiB F16 KV stays uncompressed") && ok;
+        // 32768 cells (32 MiB F16 > ~26.8 MiB effective soft limit) compresses proactively to Q8_0!
+        ok = require(kv->grow_cells(32768) && kv->get_n_layers_quantized() > 0 &&
+                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                     !kv->has_ssd_backing(),
+                     "11b: 32 MiB F16 KV proactively compresses to RESIDENT Q8_0 once effective headroom is needed") && ok;
+    }
+
+    return ok;
+}
+
+// Test 12 (F1): A decode graph built over mapped RAM-cache slots that fits GPU working set only after
+// reserve_compute_graph() calls release_host_imports() must invalidate and rebuild against the new slot
+// generation (CPU expert path) instead of allocating/executing tensors backed by freed slot buffers.
+bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts) {
+    bool ok = true;
+    constexpr size_t KiB = size_t(1) << 10;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    fake_fit_gpu igpu("FakeSlotsUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+    igpu.enable_slot_mapping   = true;
+    igpu.slot_map_charge_bytes = 2 * MiB;
+    igpu.enable_ssd_provider(0);
+
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+    mp.devices       = devs;
+    mp.n_gpu_layers  = 999;
+    mp.defer_experts = true;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+    if (!require(bool(model), "12: loaded tiny moe model")) { return false; }
+
+    // Keep all routed layers off GPU homes so decode exercises the RAM-cache slot mapping path.
+    if (llama_expert_homes * homes = model->expert_homes()) {
+        for (size_t il = 0; il < model->layers.size(); ++il) {
+            if (model->layers[il].ffn_down_exps) {
+                homes->add_tensor(int(il), nullptr, model->layers[il].ffn_down_exps);
+            }
+        }
+        homes->finish();
+    }
+
+    struct eval_counts {
+        int resolve_ops  = 0;
+        int cpu_sink_ops = 0;
+    } counts;
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 8192;
+    cp.n_batch         = 64;
+    cp.n_ubatch        = 64;
+    cp.n_seq_max       = 1;
+    cp.type_k          = GGML_TYPE_F16;
+    cp.type_v          = GGML_TYPE_F16;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    cp.ssd_options     = opts;
+    cp.cb_eval         = [](ggml_tensor * t, bool ask, void * ud) {
+        auto & c = *static_cast<eval_counts *>(ud);
+        if (ask && t->op == GGML_OP_CUSTOM) {
+            if (t->type == GGML_TYPE_I32) { ++c.resolve_ops; }
+            else { ++c.cpu_sink_ops; }
+        }
+        return false;
+    };
+    cp.cb_eval_user_data = &counts;
+
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+        llama_init_from_model(model.get(), cp), llama_free);
+    if (!require(bool(ctx), "12: created SSD MoE context for mapped-slot rebuild test")) { return false; }
+
+    auto * mem = ctx->get_memory();
+    if (!require(mem != nullptr, "12: located KV memory")) { return false; }
+
+    auto run_tokens = [&](llama_pos p0, int32_t n_tok, bool all_logits = false) -> int {
+        llama_batch batch = llama_batch_init(n_tok, 0, 1);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            batch.token[i]     = (llama_token) ((p0 + i) % 32 + 1);
+            batch.pos[i]       = p0 + i;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = (all_logits || i + 1 == n_tok) ? 1 : 0;
+        }
+        batch.n_tokens = n_tok;
+        const int rc = llama_decode(ctx.get(), batch);
+        llama_batch_free(batch);
+        return rc;
+    };
+
+    // Prompt pass -> opens decode phase cleanly.
+    ok = require(llama_ssd_prefill_phase(ctx.get(), true, 4, 4), "12: begin prompt phase") && ok;
+    ok = require(run_tokens(0, 4) == 0, "12: prompt pass decoded") && ok;
+    ok = require(llama_ssd_prefill_phase(ctx.get(), false, 0, 0), "12: end prompt phase") && ok;
+
+    // Decode token 1 populates cache / starts async mapping; token 2 executes in mapped slots.
+    ok = require(run_tokens(4, 1) == 0, "12: decode token 1 succeeded") && ok;
+    counts = {};
+    ok = require(run_tokens(5, 1) == 0, "12: decode token 2 succeeded") && ok;
+    ok = require(counts.resolve_ops > 0 && counts.cpu_sink_ops == 0 &&
+                 igpu.slot_maps_created >= 4 && igpu.slot_maps_freed == 0,
+                 "12: decode token 2 ran in mapped RAM-cache slots") && ok;
+
+    // Commit 4096 tokens into KV with non-FA attention so n_kv outgrows the initial decode compute buffer
+    // (needs_realloc=true inside process_ubatch() -> reserve_compute_graph()), then tighten free_vram so the
+    // graph only fits after release_host_imports() drops the 4 mapped slot buffers (returning 8 MiB).
+    ok = require(apply_tokens(*mem, model->vocab, model->hparams.n_embd, 6, 4096),
+                 "12: committed KV tokens to trigger compute buffer realloc on 1-token decode") && ok;
+    {
+        std::lock_guard<std::mutex> lk(igpu.alloc_mtx);
+        igpu.free_vram = 32 * KiB;
+    }
+    counts = {};
+    ok = require(run_tokens(4102, 1) == 0,
+                 "12: decode graph rebuilt on CPU path and succeeded after releasing slot mappings") && ok;
+    ok = require(igpu.slot_maps_freed >= 4 && counts.resolve_ops == 0 && counts.cpu_sink_ops > 0,
+                 "12: release_host_imports dropped mappings and rebuilt graph without dangling slot tensors") && ok;
+
     return ok;
 }
 
@@ -2173,6 +6096,7 @@ bool test_q8_restore_rollback_fallback(ggml_backend_t cpu, fake_gpu_growable & g
         static bool s_fail_host_commit = false;
         static bool (*s_real_set_committed)(ggml_backend_buffer_t, size_t) = fake_gpu_growable::s_cpu_set_committed;
         static size_t (*s_real_get_committed)(ggml_backend_buffer_t)       = fake_gpu_growable::s_cpu_get_committed;
+        static size_t (*s_real_get_gran)(ggml_backend_buffer_t)            = fake_gpu_growable::s_cpu_get_commit_granularity;
         s_fail_host_commit = false;
         ggml_backend_reg host_reg = *ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu));
         host_reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
@@ -2183,6 +6107,9 @@ bool test_q8_restore_rollback_fallback(ggml_backend_t cpu, fake_gpu_growable & g
             }
             if (std::strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
                 return reinterpret_cast<void *>(s_real_get_committed);
+            }
+            if (std::strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
+                return reinterpret_cast<void *>(s_real_get_gran);
             }
             return nullptr;
         };
@@ -2221,6 +6148,7 @@ bool test_q8_restore_rollback_fallback(ggml_backend_t cpu, fake_gpu_growable & g
 
 int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(cpu, 1);
     if (!llama_kv_growable_buft(ggml_backend_get_device(cpu))) {
         std::printf("kv_dynamic_q8: skipped, the CPU's cache does not grow here\n");
         ggml_backend_free(cpu);

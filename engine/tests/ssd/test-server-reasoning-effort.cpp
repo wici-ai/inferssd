@@ -217,14 +217,19 @@ static void test_model_templates() {
         require(f.prompt("low") != f.prompt("none") && f.prompt("low").find("Keep your thinking brief") != std::string::npos,
                 "Qwen3.8 must retain its own low effort despite sharing Qwen4's model architecture");
     }
-    {
-        const fixture f(read_file("models/templates/deepseek-ai-DeepSeek-V4.1.jinja"));
-        require(offers(f, true, {"low", "medium", "high", "max"}, "high"), "DeepSeek-V4.1" + offer(f));
-        require(f.prompt("none") != f.prompt(nullptr), "DeepSeek-V4.1: \"none\" must turn thinking off");
-        require(f.prompt("minimal") == f.prompt("low"), "DeepSeek-V4.1: minimal must run as low");
-        require(f.prompt("xhigh") == f.prompt("high"), "DeepSeek-V4.1: xhigh must run as high");
-        require(f.prompt("ultra") == f.prompt("max"), "DeepSeek-V4.1: ultra must run as max");
-        require(f.prompt("on") == f.prompt(nullptr) && f.prompt("high") == f.prompt(nullptr), "DeepSeek-V4.1: high is its default");
+    // DeepSeek-V4.1 runs the template in its GGUF: unsloth's takes DeepSeek's own efforts, ISTA-DASLab's has no medium.
+    for (const bool medium : {true, false}) {
+        const std::string name = medium ? "unsloth-DeepSeek-V4.1-Flash-1017" : "ISTA-DASLab-DeepSeek-V4.1-Flash-1017";
+        const fixture f(read_file("models/templates/" + name + ".jinja"));
+        const std::vector<std::string> efforts =
+            medium ? std::vector<std::string>{"low", "medium", "high", "max"} : std::vector<std::string>{"low", "high", "max"};
+        require(offers(f, true, efforts, "high"), name + offer(f));
+        require(f.prompt("none") != f.prompt(nullptr), name + ": \"none\" must turn thinking off");
+        require(f.prompt("minimal") == f.prompt("low"), name + ": minimal must run as low");
+        require(medium || f.prompt("medium") == f.prompt("low"), name + ": medium must run as low, the highest below it");
+        require(f.prompt("xhigh") == f.prompt("high"), name + ": xhigh must run as high");
+        require(f.prompt("ultra") == f.prompt("max"), name + ": ultra must run as max");
+        require(f.prompt("on") == f.prompt(nullptr) && f.prompt("high") == f.prompt(nullptr), name + ": high is its default");
     }
     {
         const fixture f(read_file("models/templates/muse-spark.jinja"));

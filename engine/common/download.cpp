@@ -832,6 +832,111 @@ static hf_plan plan_hf_files(const hf_cache::hf_files & all,
     return plan;
 }
 
+struct hf_option {
+    std::string quant; // selects exactly model_files as the plan's quant with require_unique; empty when none does
+    hf_cache::hf_files model_files;
+    hf_cache::hf_files projector_files;
+};
+
+static bool hf_quant_selects(const hf_cache::hf_files & all, const std::string & quant, const hf_cache::hf_files & files) {
+    try {
+        const auto found = find_best_model(all, quant, common_hf_file_role::model, true);
+        return std::equal(found.begin(), found.end(), files.begin(), files.end(),
+            [](const auto & a, const auto & b) { return a.path == b.path; });
+    } catch (const std::invalid_argument &) {
+        return false;
+    }
+}
+
+// The tags `-hf REPO:TAG` takes, in the launcher as in the server: a letter or digit, then letters, digits, '_', '.', '-'.
+static bool hf_tag_syntax(const std::string & tag) {
+    static const std::regex syntax("^[A-Za-z0-9][A-Za-z0-9_.-]*$");
+    return std::regex_match(tag, syntax);
+}
+
+// Every complete set of main weights in a listing (one file, or every shard of one split), in listing order, each
+// with the projector the plan pairs with it, or none where that projector is a split with a shard missing (a download
+// of it, which completes every set it fetches, refuses it). Drafts, adapters, projectors and other companion roles are
+// no option. An option's quant is what its name adds to the name every option shares ("UD-Q4_K_XL" from
+// "Model-UD-Q4_K_XL" beside "Model-Q8_0"), or the quantization at its end when it is the only option, taken
+// further left a part at a time until it selects that set alone; empty when no such tag has the `-hf` form.
+static std::vector<hf_option> list_hf_options(const hf_cache::hf_files & all) {
+    std::vector<hf_option> options;
+    std::vector<std::string> names;
+    for (const auto & f : all) {
+        if (!gguf_filename_is_model(f.path) || gguf_filename_role(f.path) != common_hf_file_role::model) {
+            continue;
+        }
+        const auto split = get_gguf_split_info(f.path);
+        if ((split.count > 1 && split.index != 1) || get_split_files(all, f).empty()) {
+            continue;
+        }
+        auto model_files = get_split_files(all, f);
+        const auto projector = find_best_mmproj(all, model_files.front().path);
+        auto projector_files = projector.path.empty() ? hf_cache::hf_files{} : get_split_files(all, projector);
+        options.push_back({"", std::move(model_files), std::move(projector_files)});
+        const auto slash = split.prefix.rfind('/');
+        names.push_back(split.prefix.substr(slash == std::string::npos ? 0 : slash + 1));
+    }
+    // A label starts at the start of the name or just after a '-' or '.'.
+    const auto part_start = [](const std::string & name, size_t end) {
+        const auto cut = end == 0 ? std::string::npos : name.find_last_of("-.", end - 1);
+        return cut == std::string::npos ? size_t(0) : cut + 1;
+    };
+    size_t shared = 0;
+    if (names.size() > 1) {
+        shared = names[0].size();
+        for (const auto & name : names) {
+            shared = std::mismatch(names[0].begin(), names[0].begin() + std::min(shared, name.size()), name.begin()).first
+                - names[0].begin();
+        }
+        shared = part_start(names[0], shared);
+    }
+    for (size_t i = 0; i < options.size(); ++i) {
+        const auto & name = names[i];
+        size_t start = shared;
+        if (names.size() == 1) {
+            const auto tag = get_gguf_split_info(options[i].model_files.front().path).tag;
+            start = tag.size() < name.size() ? name.size() - tag.size() : 0;
+        }
+        if (start >= name.size()) {
+            start = 0;
+        }
+        for (;;) {
+            const auto quant = name.substr(start);
+            if (hf_tag_syntax(quant) && hf_quant_selects(all, quant, options[i].model_files)) {
+                options[i].quant = quant;
+                break;
+            }
+            if (start == 0) {
+                break;
+            }
+            start = part_start(name, start - 1);
+        }
+    }
+    return options;
+}
+
+// Every complete draft-role set in a listing (MTP heads, draft models, DFlash and the like), one GGUF or every shard
+// of one split, in listing order. Which of them a launch drafts with is the launch's to decide.
+static std::vector<hf_cache::hf_files> list_hf_drafts(const hf_cache::hf_files & all) {
+    std::vector<hf_cache::hf_files> drafts;
+    for (const auto & f : all) {
+        if (!gguf_filename_is_model(f.path) || gguf_filename_role(f.path) != common_hf_file_role::draft) {
+            continue;
+        }
+        const auto split = get_gguf_split_info(f.path);
+        if (split.count > 1 && split.index != 1) {
+            continue;
+        }
+        auto shards = get_split_files(all, f);
+        if (!shards.empty()) {
+            drafts.push_back(std::move(shards));
+        }
+    }
+    return drafts;
+}
+
 static hf_plan get_hf_plan(const common_params_model & model,
                            const common_download_opts & opts,
                            bool download_mmproj) {
@@ -878,6 +983,37 @@ bool common_print_hf_plan() {
             return result;
         };
         std::cout << json{{"model", paths(plan.model_files)}, {"projector", paths(plan.projector_files)}}.dump(-1, ' ', true) << '\n';
+        return true;
+    } catch (const std::exception & error) {
+        fprintf(stderr, "error: %s\n", error.what());
+        return false;
+    }
+}
+
+bool common_print_hf_options() {
+    try {
+        const auto input = json::parse(std::cin);
+        hf_cache::hf_files files;
+        for (auto & name : input.at("files").get<std::vector<std::string>>()) {
+            files.emplace_back().path = std::move(name);
+        }
+        const auto paths = [](const hf_cache::hf_files & entries) {
+            std::vector<std::string> result;
+            for (const auto & entry : entries) {
+                result.push_back(entry.path);
+            }
+            return result;
+        };
+        auto options = json::array();
+        for (const auto & option : list_hf_options(files)) {
+            options.push_back({{"quant", option.quant}, {"model", paths(option.model_files)},
+                {"projector", paths(option.projector_files)}});
+        }
+        auto drafts = json::array();
+        for (const auto & draft : list_hf_drafts(files)) {
+            drafts.push_back({{"files", paths(draft)}});
+        }
+        std::cout << json{{"options", options}, {"drafts", drafts}}.dump(-1, ' ', true) << '\n';
         return true;
     } catch (const std::exception & error) {
         fprintf(stderr, "error: %s\n", error.what());

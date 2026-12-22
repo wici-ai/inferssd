@@ -16,10 +16,6 @@ A descriptor is ordinary JSON. Relative paths resolve against its own directory:
   "build": 301,
   "date": "2026-11-19",
   "branch": "main",
-  "templates": {
-    "dsv": "templates/deepseek-ai-DeepSeek-V4.1.jinja",
-    "muse": "templates/muse-spark.jinja"
-  },
   "probes": {},
   "libraries": {},
   "capabilities": {
@@ -60,8 +56,7 @@ and `vram.reserve_mib` settings against the build's backends (`CUDA`, `ROCm` or
 GPU lane on integrated Vulkan GPUs. Without the `gpu_backends` field,
 the launch reads the backends from the `CMakeCache.txt` of the build holding the
 server; when neither says, the launch strategy takes them to be those of the
-machine's GPUs. Only `dsv` and `muse` select bundled chat templates by default.
-Other profiles use the chat template in their GGUF. The optional `libraries` map
+machine's GPUs. Every model uses the chat template in its GGUF. The optional `libraries` map
 names shared libraries shipped beside the server, such as `io` for
 `libinferssd_io`. Missing selected resources or incompatible
 contract versions fail before engine startup. The descriptor is an operator's
@@ -76,8 +71,8 @@ python3 scripts/dev/engine-resources.py --build build-linux-cuda --output engine
 
 This inspects the schema without running a model, and reads the GPU backends from
 the build's `CMakeCache.txt`. It describes existing paths;
-for a standalone deployment, copy the executable and its runtime libraries plus
-templates, then use paths relative to the deployed descriptor. The framework wheel needs only its standard-library Python runtime. Model
+for a standalone deployment, copy the executable and its runtime libraries,
+then use paths relative to the deployed descriptor. The framework wheel needs only its standard-library Python runtime. Model
 metadata and routed-expert layouts come from the native server via
 `inferssd-server --ssd-model-facts`, without importing engine source files or
 requiring a separate GGUF Python installation.

@@ -67,12 +67,11 @@ def test_engine_resources_libraries_and_io_library_path(tmp_path: Path) -> None:
     server_name = executable(plat, "inferssd-server")
     server = bin_dir / server_name
     server.write_text("", encoding="utf-8")
-    template = tmp_path / "template.jinja"
-    template.write_text("", encoding="utf-8")
     io_lib = bin_dir / shared_library(plat, "inferssd_io")
     io_lib.write_text("", encoding="utf-8")
 
-    # Descriptor without libraries remains valid and backwards-compatible.
+    # An older descriptor, without libraries and with the chat templates engines once named,
+    # stays valid.
     old_desc = tmp_path / "old-resources.json"
     old_desc.write_text(
         json.dumps(
@@ -100,7 +99,6 @@ def test_engine_resources_libraries_and_io_library_path(tmp_path: Path) -> None:
             {
                 "schema": "inferssd-engine 1",
                 "binary": f"bin/{server_name}",
-                "templates": {"default": "template.jinja"},
                 "libraries": {"io": alt_lib.name},
                 "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
             }
@@ -135,10 +133,7 @@ def test_engine_resources_libraries_and_io_library_path(tmp_path: Path) -> None:
         io_library_path("darwin", None, None, "/repo", virtual_files.__contains__)
         == "/repo/build-macos-metal/bin/libinferssd_io.dylib"
     )
-    win_res = EngineResources(
-        r"C:\inferssd\bin\inferssd-server.exe",
-        (("default", r"C:\inferssd\template.jinja"),),
-    )
+    win_res = EngineResources(r"C:\inferssd\bin\inferssd-server.exe")
     assert (
         io_library_path("windows", None, win_res, "", virtual_files.__contains__)
         == r"C:\inferssd\bin\inferssd_io.dll"
@@ -154,7 +149,7 @@ def test_engine_resources_libraries_and_io_library_path(tmp_path: Path) -> None:
     assert shared_library("windows", "inferssd_io") == "inferssd_io.dll"
 
     # Explicit EngineResources construction without libraries keeps default ().
-    manual = EngineResources(str(server), (("default", str(template)),))
+    manual = EngineResources(str(server))
     assert manual.libraries == ()
 
 

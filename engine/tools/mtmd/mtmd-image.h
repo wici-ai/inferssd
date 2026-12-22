@@ -102,11 +102,47 @@ struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 
+// GLM 5.3 flash, similar to dyn_size, but each edge is aligned up to patch_size*n_merge, and max budget is met by a search over the height with the width scaled proportionally
+// a canvas that still misses a limit takes the aligned grid within both
+struct mtmd_image_preprocessor_glm5v : mtmd_image_preprocessor {
+    mtmd_image_preprocessor_glm5v(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
+    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+    // padded canvas size (multiples of patch_size*n_merge) for an image of the given size, exposed for tests
+    static clip_image_size get_canvas_size(const clip_hparams & hparams, const clip_image_size & img_size);
+};
+
 // similar to mtmd_image_preprocessor_dyn_size, but resize the image to have longest edge equal to hparams.image_longest_edge, while preserving aspect ratio
 struct mtmd_image_preprocessor_longest_edge : mtmd_image_preprocessor {
     mtmd_image_preprocessor_longest_edge(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
     static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & original_size);
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+};
+
+// ref: inference/image_processor.py in the HF repo (DeepSeek-V4-Flash-Vision)
+struct mtmd_image_preprocessor_deepseek4v : mtmd_image_preprocessor {
+    mtmd_image_preprocessor_deepseek4v(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
+    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+    // target pixel size (multiples of patch_size) for an image of the given size, exposed for tests
+    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & orig);
+
+private:
+    struct grid_info {
+        int n_llm_h;
+        int n_llm_w;
+        int n_tokens; // token count of the block (incl. newline/pad rows and start/end, excl. lead pads)
+    };
+    static grid_info grid_tokens(int best_height, int best_width, int patch_size, int r);
+    static void solve_resize_ratio(int height, int width, int p, int r, int max_n_token, int & best_height, int & best_width);
+    static void safe_resize(int height, int width, int & best_height, int & best_width, int p, int r, int max_n_token);
+};
+
+// ref: inference/image_processor.py in the HF repo (DeepSeek-V4.1-Flash): plan_image_grid / load_image
+struct mtmd_image_preprocessor_deepseek41v : mtmd_image_preprocessor {
+    mtmd_image_preprocessor_deepseek41v(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
+    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+    // target pixel size (multiples of patch_size) for an image of the given size, exposed for tests
+    static void plan_grid(int width, int height, int p, int r, int max_n_token, int min_n_token, int min_pixels,
+                          int & best_width, int & best_height);
 };
 
 // custom llava-uhd slicing logic for LFM2
@@ -177,4 +213,12 @@ private:
 struct mtmd_image_preprocessor_youtuvl : mtmd_image_preprocessor {
     mtmd_image_preprocessor_youtuvl(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+};
+
+// pad bottom-right to a multiple of patch_size*n_merge; resize only if that padded grid is outside the pixel limits
+struct mtmd_image_preprocessor_inkling2v : mtmd_image_preprocessor {
+    using mtmd_image_preprocessor::mtmd_image_preprocessor;
+    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+    // size the image is resized to before the padding (the input size when no resize is needed), exposed for tests
+    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & input);
 };

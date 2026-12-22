@@ -25,8 +25,8 @@ def golden(name):
     return next(item for item in GOLDENS if item["case"]["name"] == name)
 
 
-def render(case):
-    files, written = set(case["files"]), {}
+def _resolve_case(case, *, mmproj=None, extra=(), environment=(), extra_files=()):
+    files, written = set(case["files"]) | set(extra_files), {}
 
     def observe(fact):
         name, arguments = fact.name, fact.arguments
@@ -53,9 +53,10 @@ def render(case):
         case["settings_file"],
         tuple((key, value) for key, value in case["overrides"]),
         threads=Threads(pools.get("decode"), pools.get("batch"), tuple(pools.get("cpus", ()))),
+        mmproj=mmproj,
     )
     result = prepare(
-        LaunchInput(case["repo"], (), (), case["profile"]),
+        LaunchInput(case["repo"], tuple(environment), tuple(extra), case["profile"]),
         resolver=partial(
             resolve_typed,
             spec=spec,
@@ -66,6 +67,11 @@ def render(case):
         observe=observe,
         emit=lambda _: None,
     )
+    return result, written
+
+
+def render(case):
+    result, written = _resolve_case(case)
     assert result.code == 0 and not result.assigned_environment
     return {"argv": list(result.argv), "scope": list(result.scope), "settings": written}
 
@@ -95,8 +101,7 @@ def test_windows_passes_cli_settings_and_pins_threads():
     argv = golden("windows-dsv")["argv"]
     assert argv[argv.index("--ssd-host-budget-mib") + 1] == "14336"
     assert argv[argv.index("-C") + 1] == argv[argv.index("-Cb") + 1] == "0xf"
-    template = argv[argv.index("--chat-template-file") + 1]
-    assert template == "C:\\inferssd\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja"
+    assert "--chat-template-file" not in argv  # DeepSeek-V4.1 too renders with its GGUF's template
 
 
 def test_linux_qwen4exp_keeps_the_linux_launch():
@@ -128,3 +133,105 @@ def test_windows_owned_execution_reaches_the_owned_runtime(tmp_path, monkeypatch
     command += ["--runtime-policy", "policy.json", "--output-dir", "run"]
     assert typed_command.main(command) == 0
     assert calls == ["windows"] and not list(tmp_path.iterdir())
+
+
+def test_mmproj_is_forwarded_to_server_and_validated():
+    expected = golden("windows-qwen4exp")
+    case = expected["case"]
+    projector = "C:\\inferssd\\models\\mmproj-F16.gguf"
+
+    result, _ = _resolve_case(case, mmproj=projector, extra_files=[projector])
+    assert result.code == 0
+    argv = list(result.argv)
+    idx = argv.index("--mmproj")
+    assert argv[idx + 1] == projector
+    assert argv[:idx] + argv[idx + 2 :] == expected["argv"]
+
+    with pytest.raises(ValueError, match="missing mmproj GGUF file"):
+        _resolve_case(case, mmproj=projector)
+
+    with pytest.raises(ValueError, match="--mmproj requires a GGUF file path"):
+        _resolve_case(case, mmproj="   ")
+
+    for duplicate in (("--mmproj", projector), (f"--mmproj={projector}",)):
+        with pytest.raises(ValueError, match="cannot be set both directly and after --"):
+            _resolve_case(case, mmproj=projector, extra=duplicate, extra_files=[projector])
+
+    for short_flag in (("-mm", projector), ("-mmu", "https://example.invalid/mmproj.gguf")):
+        with pytest.raises(ValueError, match="explicit typed launch options"):
+            _resolve_case(case, mmproj=projector, extra=short_flag, extra_files=[projector])
+
+    for conflict in (
+        ("--mmproj-url", "https://example.invalid/mmproj.gguf"),
+        ("--mmproj-url=https://example.invalid/mmproj.gguf",),
+        ("--mmproj_url=https://example.invalid/mmproj.gguf",),
+        ("--mmproj-auto",),
+        ("--no-mmproj",),
+        ("--no-mmproj-auto",),
+        ("--no_mmproj_auto",),
+    ):
+        with pytest.raises(ValueError, match="--mmproj cannot be combined with"):
+            _resolve_case(case, mmproj=projector, extra=conflict, extra_files=[projector])
+
+    for env_pair in (
+        ("LLAMA_ARG_MMPROJ", projector),
+        ("LLAMA_ARG_MMPROJ_URL", "https://example.invalid/mmproj.gguf"),
+        ("LLAMA_ARG_MMPROJ_AUTO", "0"),
+        ("LLAMA_ARG_MMPROJ_AUTO", ""),
+        ("LLAMA_ARG_NO_MMPROJ_AUTO", "1"),
+        ("llama_arg_mmproj_auto", "0"),
+    ):
+        with pytest.raises(ValueError, match="--mmproj cannot be combined with environment"):
+            _resolve_case(case, mmproj=projector, environment=(env_pair,), extra_files=[projector])
+
+    # Offload controls remain allowed alongside typed --mmproj.
+    offload, _ = _resolve_case(
+        case,
+        mmproj=projector,
+        extra=("--no-mmproj-offload", "--image-min-tokens", "256"),
+        environment=(("LLAMA_ARG_MMPROJ_OFFLOAD", "0"),),
+        extra_files=[projector],
+    )
+    assert offload.code == 0
+    assert "--mmproj" in offload.argv and "--no-mmproj-offload" in offload.argv
+
+    # Legacy passthrough and environment controls stay untouched when typed --mmproj is unset.
+    for extra, env in (
+        (("--mmproj", projector), ()),
+        (("--mmproj-url", "https://example.invalid/mmproj.gguf"), ()),
+        (("--no-mmproj-auto",), ()),
+        (
+            (),
+            (
+                ("LLAMA_ARG_MMPROJ_AUTO", "0"),
+                ("LLAMA_ARG_MMPROJ_URL", "https://example.invalid/p.gguf"),
+            ),
+        ),
+    ):
+        legacy, _ = _resolve_case(case, extra=extra, environment=env)
+        assert legacy.code == 0
+        if extra:
+            assert list(legacy.argv)[-len(extra) :] == list(extra)
+
+
+@pytest.mark.parametrize("option", ["--mmproj", "-mm"])
+def test_typed_command_parses_mmproj_into_launch_spec(tmp_path, option):
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command")
+    typed_command.add_command(commands)
+    model = tmp_path / "model.gguf"
+    projector = tmp_path / "mmproj-F16.gguf"
+    args = parser.parse_args(
+        [
+            "launch",
+            "--dry-run",
+            "--model",
+            str(model),
+            option,
+            str(projector),
+            "--runtime-policy",
+            str(tmp_path / "policy.json"),
+        ]
+    )
+    spec = typed_command.specification(args)
+    assert spec.mmproj == str(projector.resolve())

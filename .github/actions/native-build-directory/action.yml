@@ -13,6 +13,15 @@ inputs:
   configure-flags:
     description: Explicit CMake configure options that affect cached defaults.
     default: ''
+  retain-count:
+    description: Maximum number of cached build directories to keep per preset on self-hosted runners.
+    default: '2'
+  active-protection-minutes:
+    description: Minimum directory age (minutes) before another slot may evict it; must exceed the longest caller job timeout (240 min in package-windows.yml) plus startup/teardown margin.
+    default: '255'
+  min-free-gib:
+    description: Low-space reserve (GiB) below which inactive cached build directories across presets are purged; sized for largest toolchain image pull (ROCm ~14.7 GiB) + 4-way concurrent Linux build/bundle/scratch peak (~6 GiB) + margin, which also covers cold Windows 8-arch CUDA+Vulkan packaging (~10-14 GiB).
+    default: '25'
 runs:
   using: composite
   steps:
@@ -23,6 +32,9 @@ runs:
         TOOLCHAIN_IMAGE: ${{ inputs.toolchain-image }}
         BUILD_PURPOSE: ${{ inputs.purpose }}
         CONFIGURE_FLAGS: ${{ inputs.configure-flags }}
+        RETAIN_COUNT: ${{ inputs.retain-count }}
+        ACTIVE_PROTECTION_MINUTES: ${{ inputs.active-protection-minutes }}
+        MIN_FREE_GIB: ${{ inputs.min-free-gib }}
         PRESET_INPUTS: ${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', 'engine/CMakeLists.txt', 'engine/**/CMakeLists.txt', 'engine/cmake/**', 'engine/ggml/cmake/**', 'engine/ggml/src/ggml-cpu/cmake/**') }}
       run: |
         set -euo pipefail
@@ -77,10 +89,98 @@ runs:
           fi
           mkdir -p "$build_dir"
           touch "$build_dir"
-          # Reclaim stale build directories from older CMakeLists.txt keys without touching active slots.
+
+          # Active-slot invariant (applies to both retention eviction and low-space purging):
+          # Every caller touches $build_dir here near job start; nested builds may not update the
+          # top-level directory mtime. Because GitHub Actions terminates any job at its
+          # timeout-minutes ceiling and the longest caller is package-windows.yml (240 min; all
+          # other callers are <= 90 min), any directory whose top-level mtime is older than
+          # ACTIVE_PROTECTION_MINUTES (default 255 = 240 + 15 min buffer) cannot belong to an
+          # active job. Never delete a directory younger than this threshold.
+          active_protection_min=${ACTIVE_PROTECTION_MINUTES:-255}
+          if ! [[ "$active_protection_min" =~ ^[0-9]+$ && "$active_protection_min" -ge 1 ]]; then
+            active_protection_min=255
+          fi
+
+          is_managed_sibling() {
+            local base suffix
+            base=$(basename "$1")
+            if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
+              [[ "$base" =~ ^iv-[0-9a-f]{16}$ ]]
+              return
+            fi
+            [[ "$base" == "${PRESET}-"* ]] || return 1
+            suffix=${base#"${PRESET}-"}
+            [[ "$suffix" =~ ^[0-9a-f]{40}$ ]]
+          }
+
+          is_inactive_slot() {
+            local candidate="$1"
+            [[ -n "$candidate" && "$candidate" != "$build_dir" && "$candidate" != "$prune_parent" ]] || return 1
+            find "$candidate" -maxdepth 0 -mmin "+$active_protection_min" 2>/dev/null | grep -q .
+          }
+
+          # Reclaim stale build directories older than 7 days (strictly > active_protection_min).
           while IFS= read -r stale; do
-            [[ -n "$stale" && "$stale" != "$build_dir" ]] && rm -rf "$stale" 2>/dev/null || true
+            is_managed_sibling "$stale" && is_inactive_slot "$stale" && rm -rf "$stale" 2>/dev/null || true
           done < <(find "$prune_parent" -maxdepth 1 -mindepth 1 -type d -name "$prune_glob" -mtime +7 2>/dev/null || true)
+
+          # Keep at most RETAIN_COUNT newest directories per preset (default 2: covers dual CUDA
+          # arch entries 120a/121a or main + PR branch) while honoring the active-slot invariant.
+          retain_limit=${RETAIN_COUNT:-2}
+          if [[ "$retain_limit" =~ ^[0-9]+$ && "$retain_limit" -ge 1 ]]; then
+            shopt -s nullglob
+            siblings=()
+            for entry in "$prune_parent"/$prune_glob; do
+              [[ -d "$entry" ]] && is_managed_sibling "$entry" && siblings+=("$entry")
+            done
+            shopt -u nullglob
+            if (( ${#siblings[@]} > retain_limit )); then
+              kept=0
+              while IFS= read -r candidate; do
+                [[ -n "$candidate" ]] || continue
+                kept=$((kept + 1))
+                if (( kept > retain_limit )) && is_inactive_slot "$candidate"; then
+                  rm -rf "$candidate" 2>/dev/null || true
+                fi
+              done < <(ls -1dt -- "${siblings[@]}" 2>/dev/null || true)
+            fi
+          fi
+
+          # Low-space safeguard: if free space falls below MIN_FREE_GIB (default 25 GiB), purge
+          # other inactive cached build directories across presets while honoring the same
+          # active-slot invariant (age > active_protection_min).
+          # Reserve sizing basis across supported self-hosted runners:
+          #   - Co-located Linux build host (4 runners sharing one disk): largest single pinned
+          #     toolchain image pull (ROCm 7.2.4, ~14.7 GiB) + 4 concurrent builds/bundle/scratch
+          #     (measured build dirs: vulkan 455 MiB, rocm 270 MiB, cuda 266 MiB, cpu 236 MiB;
+          #     linux-ci-bundle.tar 124 MiB; ~1 GiB/job linker/overlay scratch -> ~6 GiB) + ~4 GiB
+          #     margin = 25 GiB.
+          #   - Windows packaging runner (CUDA 8-arch + Vulkan concurrent): package-windows-x64-cuda
+          #     703 MiB + vulkan 57 MiB + uncompressed staging/build/toolkit headroom (~10-14 GiB),
+          #     covered by the same 25 GiB reserve.
+          #   - macOS packaging/CI runner: package-macos 28 MiB + build/venv (~2 GiB), also covered.
+          min_free_gib=${MIN_FREE_GIB:-25}
+          if [[ "$min_free_gib" =~ ^[0-9]+$ && "$min_free_gib" -ge 1 ]]; then
+            min_free_kb=$((min_free_gib * 1048576))
+            avail_kb=$(df -Pk "$prune_parent" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}' || true)
+            if [[ -n "$avail_kb" && "$avail_kb" -lt "$min_free_kb" ]]; then
+              echo "Low disk space (${avail_kb} KiB free < ${min_free_kb} KiB reserve); pruning inactive cached build directories."
+              if [[ "$BUILD_PURPOSE" == package-vulkan ]]; then
+                while IFS= read -r candidate; do
+                  is_managed_sibling "$candidate" || continue
+                  is_inactive_slot "$candidate" && rm -rf "$candidate" 2>/dev/null || true
+                done < <(find "$cache_root" -maxdepth 1 -mindepth 1 -type d -name 'iv-*' 2>/dev/null || true)
+              fi
+              purge_root="$cache_root/inferssd-build"
+              if [[ -d "$purge_root" ]]; then
+                while IFS= read -r candidate; do
+                  [[ "$(basename "$candidate")" =~ -[0-9a-f]{40}$ ]] || continue
+                  is_inactive_slot "$candidate" && rm -rf "$candidate" 2>/dev/null || true
+                done < <(find "$purge_root" -maxdepth 2 -mindepth 1 -type d -name '*-*' 2>/dev/null || true)
+              fi
+            fi
+          fi
         fi
         if [[ "$RUNNER_OS" == Windows ]]; then
           build_dir=$(cygpath -m "$build_dir")

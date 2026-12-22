@@ -528,7 +528,7 @@ llama_context::llama_context(
                 }
                 for (const auto & group : groups) {
                     cpu_sink_runtime->add(epoch, group.second, ssd_runtime->settings, *group.first, ssd_runtime->sources,
-                        ssd_runtime->probe_mode);
+                        ssd_runtime->probe_mode, ssd_runtime->device_for(*group.first));
                 }
             }
             auto * registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
@@ -1792,10 +1792,29 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
     const llama_expert_homes * ehomes = model.expert_homes();
     const llama_dense_homes  * dhomes = model.dense_homes();
 
-    for (const auto & [dev, hard] : kv_spill_budget->device_limit) {
-        if (hard == SIZE_MAX) {
-            continue;
+    const auto sat_add_size = [](size_t a, size_t b) noexcept -> size_t {
+        return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+    };
+    const int n_trunk = int(model.hparams.n_layer);
+    const bool trunk_all_held = ehomes && ehomes->total_layers() > 0 &&
+        ehomes->held_layers_before(n_trunk) >= ehomes->total_layers_before(n_trunk);
+    uint32_t prefill_target_ubatch = 0u;
+    if (cpu_sink_enabled && cpu_sink_runtime && cpu_prefill_actual_shape_enabled) {
+        if (cpu_prefill_quota_ubatch > 0) {
+            prefill_target_ubatch = cpu_prefill_quota_ubatch;
+        } else if (trunk_all_held) {
+            // Fully resident causal trunks cap prefill at LLAMA_PREFILL_RESIDENT_UBATCH_CAP
+            // (aligned to granularity). Partially resident trunks size each pass from the
+            // actual prompt tokens; wait for the active pass instead of pricing an uncapped
+            // context-sized configured maximum.
+            prefill_target_ubatch = prefill_target_ubatch_for(cparams.causal_attn ? cparams.n_ctx : 0u);
         }
+    }
+    const bool is_inkling2_arch =
+        model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+
+    size_t shared_prefill_headroom = 0;
+    for (const auto & [dev, hard] : kv_spill_budget->device_limit) {
         const bool shared = kv_spill_budget->device_shared.count(dev) && kv_spill_budget->device_shared.at(dev);
         size_t demand = 0;
         size_t held   = 0;
@@ -1814,13 +1833,80 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
                 demand += std::min(e_raw, e_cap);
             }
         }
-        const size_t soft = llama_kv_soft_q8_limit(hard, demand, held);
+
+        // Reserve prefill runtime working-set headroom (matching reserve_compute_graph()) plus
+        // prefill compute overhead not already deducted from `hard` (which only subtracted the
+        // load-time 1-token decode compute buffer under actual-shape prefill).
+        size_t rt_headroom = 0;
+        if (cpu_sink_runtime && shared) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            rt_headroom = size_t(std::min<uint64_t>(
+                llama_shared_gpu_runtime_headroom(uint64_t(total_b)), SIZE_MAX));
+        }
+        size_t prefill_extra = 0;
+        if (prefill_target_ubatch > 1) {
+            const uint64_t base_comp = kv_base_compute_bytes.count(dev)
+                ? uint64_t(kv_base_compute_bytes.at(dev))
+                : 0ull;
+            uint64_t est_comp = 0;
+            if (prefill_memo.valid && prefill_memo.dev == dev && prefill_memo.bytes_per_tok > 0.0) {
+                est_comp = uint64_t(std::ceil(prefill_memo.bytes_per_tok * double(prefill_target_ubatch)));
+            } else {
+                const uint64_t ub     = prefill_target_ubatch;
+                const uint64_t n_embd = model.hparams.n_embd;
+                const uint64_t n_exp  = model.hparams.n_expert_used;
+                uint64_t max_ffn_elems  = 0;
+                uint64_t max_attn_elems = 0;
+                bool matched_layer = false;
+                for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+                    if (model.dev_layer(il) != dev) {
+                        continue;
+                    }
+                    matched_layer = true;
+                    const uint64_t n_ff_il = model.hparams.n_ff(il);
+                    uint64_t ffn_il = uint64_t(2) * n_ff_il + n_embd;
+                    if (n_exp > 0 && held > 0) {
+                        const uint64_t n_ff_exp_il = model.hparams.n_ff_exp_arr[il] > 0
+                            ? uint64_t(model.hparams.n_ff_exp_arr[il])
+                            : (model.hparams.n_ff_exp > 0 ? uint64_t(model.hparams.n_ff_exp) : n_ff_il);
+                        ffn_il = std::max<uint64_t>(ffn_il, n_exp * (uint64_t(2) * n_ff_exp_il + n_embd));
+                    }
+                    max_ffn_elems = std::max<uint64_t>(max_ffn_elems, ffn_il);
+                    const uint64_t attn_il =
+                        uint64_t(model.hparams.n_head(il)) * uint64_t(model.hparams.n_embd_head_k(il)) +
+                        uint64_t(model.hparams.n_embd_k_gqa(il)) +
+                        uint64_t(model.hparams.n_embd_v_gqa(il));
+                    max_attn_elems = std::max<uint64_t>(max_attn_elems, attn_il);
+                }
+                if (matched_layer) {
+                    const uint64_t inkling2_bias = is_inkling2_arch ? inkling2_rel_bias_budget_bytes() : 0ull;
+                    const uint64_t ffn_bytes  = ub * max_ffn_elems * sizeof(float);
+                    const uint64_t attn_bytes = ub * max_attn_elems * sizeof(float) + inkling2_bias;
+                    // ggml_backend_sched_split_graph_impl() duplicates only graph/split inputs under
+                    // pipeline_parallel, not layer-internal FFN/attention scratch; once a prefill pass
+                    // runs, prefill_memo replaces this cold estimate with the observed per-device requirement.
+                    est_comp = std::max<uint64_t>(ffn_bytes, attn_bytes);
+                }
+            }
+            if (est_comp > base_comp) {
+                prefill_extra = size_t(std::min<uint64_t>(est_comp - base_comp, SIZE_MAX));
+            }
+        }
+        const size_t dev_prefill_headroom = sat_add_size(rt_headroom, prefill_extra);
+        if (shared) {
+            shared_prefill_headroom = sat_add_size(shared_prefill_headroom, dev_prefill_headroom);
+        }
+        if (hard == SIZE_MAX) {
+            continue;
+        }
+        const size_t soft = llama_kv_soft_q8_limit(hard, demand, held, dev_prefill_headroom);
         if (soft < hard) {
             kv_spill_budget->device_q8_limit[dev] = soft;
             if (log_quota) {
-                LLAMA_LOG_INFO("[ssd_kv_quota] dev=%s soft_q8_mib=%.1f hard_mib=%.1f elastic_demand_mib=%.1f elastic_held_mib=%.1f\n",
+                LLAMA_LOG_INFO("[ssd_kv_quota] dev=%s soft_q8_mib=%.1f hard_mib=%.1f elastic_demand_mib=%.1f elastic_held_mib=%.1f prefill_headroom_mib=%.1f\n",
                         ggml_backend_dev_name(dev), soft / 1048576.0, hard / 1048576.0,
-                        demand / 1048576.0, held / 1048576.0);
+                        demand / 1048576.0, held / 1048576.0, dev_prefill_headroom / 1048576.0);
             }
         }
     }
@@ -1839,13 +1925,13 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
             host_demand += routed_total_bytes > e_held_disc ? routed_total_bytes - e_held_disc : 0;
             host_held   += e_held_unified;
         }
-        const size_t soft = llama_kv_soft_q8_limit(kv_spill_budget->host_limit, host_demand, host_held);
+        const size_t soft = llama_kv_soft_q8_limit(kv_spill_budget->host_limit, host_demand, host_held, shared_prefill_headroom);
         if (soft < kv_spill_budget->host_limit) {
             kv_spill_budget->host_q8_limit = soft;
             if (log_quota) {
-                LLAMA_LOG_INFO("[ssd_kv_quota] host soft_q8_mib=%.1f hard_mib=%.1f elastic_demand_mib=%.1f elastic_held_mib=%.1f\n",
+                LLAMA_LOG_INFO("[ssd_kv_quota] host soft_q8_mib=%.1f hard_mib=%.1f elastic_demand_mib=%.1f elastic_held_mib=%.1f prefill_headroom_mib=%.1f\n",
                         soft / 1048576.0, kv_spill_budget->host_limit / 1048576.0,
-                        host_demand / 1048576.0, host_held / 1048576.0);
+                        host_demand / 1048576.0, host_held / 1048576.0, shared_prefill_headroom / 1048576.0);
             }
         }
     }
@@ -2548,6 +2634,26 @@ uint64_t llama_context::prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) c
     return cpu_sink_runtime->reclaimable_tier_device_bytes_for(svc);
 }
 
+uint32_t llama_context::prefill_target_ubatch_for(uint32_t prefill_tokens) const {
+    const llama_expert_homes * homes = model.expert_homes();
+    const int n_trunk = int(model.hparams.n_layer);
+    const size_t trunk_total = homes ? homes->total_layers_before(n_trunk) : 0;
+    const size_t trunk_held  = homes ? homes->held_layers_before(n_trunk) : 0;
+    // Appended draft/MTP layers (il >= n_layer) never run routed MoE FFN during prefill.
+    const size_t unheld_routed_layers = homes && homes->total_layers() > 0
+        ? (trunk_total > trunk_held ? trunk_total - trunk_held : 0)
+        : size_t(1);
+    const uint32_t configured = cpu_prefill_configured_ubatch > 0
+        ? cpu_prefill_configured_ubatch
+        : cparams.n_ubatch;
+    return llama_prefill_target_ubatch(
+        prefill_tokens,
+        configured,
+        cpu_prefill_graph_granularity,
+        cparams.causal_attn,
+        unheld_routed_layers);
+}
+
 uint32_t llama_context::memory_n_pos() const {
     if (!memory) {
         return 0;
@@ -2795,19 +2901,15 @@ void llama_context::sched_reserve() {
         auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes);
         bool trimmed_graph_caches = false;
         while (!gf && !model.hparams.no_alloc) {
-            if (last_reserve_refused_cpu_fallback) {
-                // Placement fallback (decode-GPU op pushed to CPU at this ubatch) cannot be cured by
-                // quantizing/spilling KV or evicting weights, and recovery clears decode_gpu_nodes.
-                // Let prefill_refit() shrink the ubatch instead.
+            if (last_reserve_failure.kind == reserve_failure_kind::placement ||
+                    last_reserve_failure.kind == reserve_failure_kind::other) {
+                // Placement / topology refusals or non-memory errors (e.g. unreadable host memory
+                // limit) cannot be cured by quantizing/spilling KV or evicting weights, and
+                // recovery clears decode_gpu_nodes.
                 break;
             }
             if (kv_stage_cache) {
                 ggml_backend_kv_stage_cache_clear(kv_stage_cache.get());
-            }
-            if (refit_before_evict) {
-                // Prefer shrinking an oversized prompt ubatch via prefill_refit() over evicting
-                // GPU-homed expert layers or spilling resident KV layers.
-                break;
             }
             if (!trimmed_graph_caches) {
                 trimmed_graph_caches = true;
@@ -2817,19 +2919,58 @@ void llama_context::sched_reserve() {
                     continue;
                 }
             }
-            if (cparams.pipeline_parallel) {
+            if (!refit_before_evict && cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 rebuild_sched();
                 gf = graph_reserve(nt, ns, no, mctx.get());
                 continue;
             }
-            // Prefer compressing resident F16 KV layers in-place to Q8_0 (nearly halving VRAM with zero
-            // PCIe spill) before evicting GPU-homed expert/dense layers or spilling KV layers off-device.
-            if (memory && memory->compress_one_device_f16_layer()) {
-                ggml_backend_sched_reset(sched.get());
-                gf = graph_reserve(nt, ns, no, mctx.get());
-                continue;
+            // Prefer compressing resident F16 KV layers in-place to Q8_0 ONLY on the confirmed
+            // constrained memory pool when reclaimable KV savings can cover the full shortfall
+            // (nearly halving VRAM with zero expert eviction or off-device spill) before shrinking
+            // ubatch via prefill_refit() or evicting homed layers.
+            if (!kv_pinned_tuner_reserving_alt && memory &&
+                    last_reserve_failure.kind == reserve_failure_kind::memory &&
+                    last_reserve_failure.has_shortfall &&
+                    last_reserve_failure.shortfall_bytes > 0 &&
+                    last_reserve_failure.kv_compression_feasible) {
+                bool compressed = false;
+                if (ggml_backend_dev_t dev = last_reserve_failure.limiting_dev) {
+                    const uint64_t reclaimable = memory->reclaimable_device_f16_bytes(dev);
+                    if (reclaimable > 0 && reclaimable >= last_reserve_failure.shortfall_bytes) {
+                        int64_t freed = 0;
+                        compressed = memory->compress_one_device_f16_layer(dev, &freed) && freed > 0;
+                    }
+                } else if (last_reserve_failure.host_constrained && kv_spill_budget) {
+                    uint64_t reclaimable = 0;
+                    for (const auto & [dev, is_shared] : kv_spill_budget->device_shared) {
+                        if (is_shared) {
+                            const uint64_t r = memory->reclaimable_device_f16_bytes(dev);
+                            reclaimable = r > UINT64_MAX - reclaimable ? UINT64_MAX : reclaimable + r;
+                        }
+                    }
+                    if (reclaimable > 0 && reclaimable >= last_reserve_failure.shortfall_bytes) {
+                        for (const auto & [dev, is_shared] : kv_spill_budget->device_shared) {
+                            int64_t freed = 0;
+                            if (is_shared && memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
+                                compressed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (compressed) {
+                    host_note_memory_change();
+                    ggml_backend_sched_reset(sched.get());
+                    gf = graph_reserve(nt, ns, no, mctx.get());
+                    continue;
+                }
+            }
+            if (refit_before_evict) {
+                // Prefer shrinking an oversized prompt ubatch via prefill_refit() over evicting
+                // GPU-homed expert layers or spilling resident KV layers.
+                break;
             }
             llama_expert_homes * ehomes = model.expert_homes();
             if (ehomes && ehomes->held_bytes() > 0 &&
@@ -3412,6 +3553,10 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     }
     if (!active) {
         prefill_phase_active = false;
+        if (cpu_prefill_quota_ubatch != 0) {
+            cpu_prefill_quota_ubatch = 0;
+            update_kv_q8_limits(/*log_quota=*/false);
+        }
     }
     kv_page_cache_last_probe_us = 0; // re-evaluate Tier-3 KV page-cache gate cleanly at phase transitions
     auto complete_vram_phase = [&](bool decode) {
@@ -3465,6 +3610,13 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
     const bool fit_pass = batch_limit && cpu_prefill_actual_shape_enabled && memory && memory->get_can_grow();
     prefill_batch_prefix.reset();
     if (fit_pass) { prefill_batch_prefix = requested_tokens - prefill_tokens; }
+    if (active && cpu_prefill_actual_shape_enabled && !fit_pass) {
+        const uint32_t pass_quota = prefill_target_ubatch_for(prefill_tokens);
+        if (cpu_prefill_quota_ubatch != pass_quota) {
+            cpu_prefill_quota_ubatch = pass_quota;
+            update_kv_q8_limits(/*log_quota=*/false);
+        }
+    }
     if (active && memory && !fit_pass && !fit_prefill_cells(prefill_tokens)) {
         return false;
     }
@@ -3497,6 +3649,10 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             // Keep the request's selected ceiling for the next batch. This graph and its
             // KV only cover the rows the caller can submit before its next boundary.
             cparams.n_ubatch = std::min(cpu_prefill_selected_ubatch, *batch_limit);
+            if (cpu_prefill_quota_ubatch != cparams.n_ubatch) {
+                cpu_prefill_quota_ubatch = cparams.n_ubatch;
+                update_kv_q8_limits(/*log_quota=*/false);
+            }
             if (!fit_prefill_pass(cparams.n_ubatch)) {
                 if (!prefill_refit()) { return false; }
                 *batch_limit = cparams.n_ubatch;
@@ -3543,20 +3699,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
                 cpu_prefill_reserve_pending = true;
                 return admit_batch(false);
             }
-            const llama_expert_homes * homes = model.expert_homes();
-            const int n_trunk = int(model.hparams.n_layer);
-            const size_t trunk_total = homes ? homes->total_layers_before(n_trunk) : 0;
-            const size_t trunk_held = homes ? homes->held_layers_before(n_trunk) : 0;
-            // Appended draft/MTP layers (il >= n_layer) never run routed MoE FFN during prefill.
-            const size_t unheld_routed_layers = homes && homes->total_layers() > 0
-                ? (trunk_total > trunk_held ? trunk_total - trunk_held : 0)
-                : size_t(1);
-            uint32_t target = llama_prefill_target_ubatch(
-                prefill_tokens,
-                cpu_prefill_configured_ubatch,
-                cpu_prefill_graph_granularity,
-                cparams.causal_attn,
-                unheld_routed_layers);
+            uint32_t target = prefill_target_ubatch_for(prefill_tokens);
             last_prefill_refit_failure = {};
             cpu_prefill_refit = {};
             cpu_prefill_used_memo = false;
@@ -3568,14 +3711,19 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             }
             if (prefill_memo.valid && !cpu_prefill_compute_retained && cparams.causal_attn &&
                     target > 1 && prefill_memo.dev != nullptr && prefill_memo.bytes_per_tok > 0.0) {
+                const double needed_d = prefill_memo.bytes_per_tok * double(target);
+                const uint64_t needed = needed_d >= double(UINT64_MAX) ? UINT64_MAX : uint64_t(std::ceil(needed_d));
                 size_t free = 0, total = 0;
                 ggml_backend_dev_memory(prefill_memo.dev, &free, &total);
+                if (total > 0 && cpu_sink_runtime && cpu_sink_runtime->maps_slots() &&
+                        (free < prefill_memo.keep_bytes || free - prefill_memo.keep_bytes < needed)) {
+                    cpu_sink_runtime->release_host_imports(); // the RAM cache's slots the GPU maps for decode
+                    ggml_backend_dev_memory(prefill_memo.dev, &free, &total);
+                }
                 if (total > 0) {
                     const uint64_t avail = llama_prefill_effective_avail_bytes(
                         free, total, prefill_memo.keep_bytes,
                         prefill_reclaimable_tier_bytes(prefill_memo.dev));
-                    const double needed_d = prefill_memo.bytes_per_tok * double(target);
-                    const uint64_t needed = needed_d >= double(UINT64_MAX) ? UINT64_MAX : uint64_t(std::ceil(needed_d));
                     if (needed > avail) {
                         const uint32_t req = prefill_tokens ? prefill_tokens : target;
                         const uint32_t memo_u = llama_prefill_estimate_ubatch(
@@ -3615,6 +3763,10 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
             cpu_prefill_used_sink = false;
             cpu_prefill_actual_shape_active = true;
             cpu_prefill_selected_ubatch = target;
+            if (!fit_pass && cpu_prefill_quota_ubatch != target) {
+                cpu_prefill_quota_ubatch = target;
+                update_kv_q8_limits(/*log_quota=*/false);
+            }
             cpu_prefill_reserve_pending = true;
             if (ssd_runtime && !ssd_runtime->diagnostics.prefill_graph(
                     prefill_tokens, cpu_prefill_configured_ubatch, target)) { return false; }
@@ -3919,6 +4071,10 @@ bool llama_context::prefill_refit() {
     const bool freed_graph_mem = trimmed_instances > 0 || (have_refreshed_mem && free_after_trim > free_before_trim);
 
     auto try_reserve = [&](uint32_t ubatch) {
+        if (cpu_prefill_quota_ubatch != ubatch) {
+            cpu_prefill_quota_ubatch = ubatch;
+            update_kv_q8_limits(/*log_quota=*/false);
+        }
         if (prefill_batch_prefix) {
             drop_scheduler(/*keep_kv_stage=*/true);
             if (!fit_prefill_pass(ubatch)) { return false; }
@@ -3976,6 +4132,10 @@ bool llama_context::prefill_refit() {
     }
     cparams.n_ubatch = fallback;
     cpu_prefill_selected_ubatch = fallback;
+    if (cpu_prefill_quota_ubatch != fallback) {
+        cpu_prefill_quota_ubatch = fallback;
+        update_kv_q8_limits(/*log_quota=*/false);
+    }
     cpu_prefill_refit.probed_ubatch = fallback;
     if (ssd_runtime && !ssd_runtime->diagnostics.prefill_graph(cpu_prefill_requested_tokens, 0, fallback)) { return false; }
     LLAMA_LOG_WARN("[ssd_cpu_prefill_graph] event=fallback requested_tokens=%u target_ubatch=%u selected_ubatch=%u "
@@ -4764,6 +4924,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set, n_seqs, so the distinct sequences decide)
     const bool prompt_pass = ubatch.n_tokens > ubatch.n_seqs_unq && !cpu_sink_decode_active;
 
+    // One begin per decode ubatch, on new and reused graphs: a token, or the rows a draft verification adds to one
+    // sequence, named by its first position. Rows of several sequences decode without the caches' sequence.
+    const bool cache_sequence = cpu_sink_cache_batch_decode &&
+        (gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
+        ubatch.n_seqs_unq == 1 && ubatch.n_seq_id[0] == 1 && ubatch.pos[0] >= 0;
+    const auto begin_decode = [&](bool cache_decode) {
+        ggml_backend_sched_synchronize(sched.get());
+        auto * registry = backend_cpu ? ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)) : nullptr;
+        sync_cpu_sink_layer_priority();
+        cpu_sink_runtime->begin(registry, cache_decode ? static_cast<uint64_t>(ubatch.pos[0]) : 0,
+            cache_decode, cache_decode ? ubatch.seq_id[0][0] : 0);
+    };
+    // Where a GPU computes decode's experts in the RAM cache's slots, the graph is of the slots it maps: the token begins
+    // in the cache, and the GPU maps its slots, first.
+    const bool map_slots = cache_sequence && cpu_sink_runtime && cpu_sink_runtime->maps_slots();
+    if (map_slots) {
+        begin_decode(true);
+        if (cpu_sink_runtime->map_slots()) { clear_gf_cache(); } // graphs of mappings now gone
+    } else if (cpu_sink_runtime) {
+        cpu_sink_runtime->leave_slots();
+    }
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams_check = graph_params(res, ubatch, mctx, gtype);
@@ -4850,8 +5032,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
             bool allocated = false;
             bool inputs_prefetched = false;
+            bool kv_compressed_in_loop = false;
             for (;;) {
                 const uint64_t homes_gen = expert_homes_generation();
+                const uint32_t mem_gen   = memory ? memory->get_generation() : 0u;
+                const uint64_t slot_gen  = cpu_sink_runtime ? cpu_sink_runtime->slot_generation() : 0u;
                 if (prompt_pass && cpu_sink_runtime && !decode_gpu_nodes_valid && !mtp_draft && memory) {
                     if (auto reserve_mctx = memory_init_reserve()) {
                         refresh_decode_gpu_nodes(cparams.n_seq_max, reserve_mctx.get());
@@ -4907,11 +5092,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 if (allocated) {
                     break;
                 }
+                if (memory && memory->get_generation() != mem_gen) {
+                    // Compressed KV layers in-place during reservation; rebuild so KV tensors/rotations match.
+                    kv_compressed_in_loop = true;
+                    continue;
+                }
                 if (expert_homes_generation() != homes_gen) {
                     // Evicted held expert layers during reservation; rebuild so evicted layers route via cpu_sink.
                     continue;
                 }
+                if (cpu_sink_runtime && cpu_sink_runtime->slot_generation() != slot_gen) {
+                    // Released mapped decode slot buffers during reservation; rebuild on the CPU expert path.
+                    clear_gf_cache();
+                    continue;
+                }
                 break;
+            }
+            if (allocated && kv_compressed_in_loop && prompt_pass && cpu_prefill_actual_shape_active && memory) {
+                memory_generation_reserved = memory->get_generation();
+                sched_need_reserve         = false;
             }
             if (!allocated) {
                 LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -4973,18 +5172,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // Phase/token tracking is also required by a VRAM-only tier and by
     // zero-cache profiling. Skip when the graph has no CPU-sink nodes and no sink is active.
-    if (cpu_sink_cache_batch_decode && cpu_sink_runtime &&
+    if (!map_slots && cpu_sink_cache_batch_decode && cpu_sink_runtime &&
             (!res->cpu_sink_nodes.empty() || cpu_sink_runtime->has_active_sink())) {
-        // One begin per decode ubatch, on new and reused graphs: a token, or the rows a draft verification adds to
-        // one sequence, named by its first position. Rows of several sequences decode without the caches' sequence.
-        ggml_backend_sched_synchronize(sched.get());
-        const bool cache_decode = cpu_sink_cache_batch_decode &&
-            (gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) && !res->cpu_sink_nodes.empty() &&
-            ubatch.n_seqs_unq == 1 && ubatch.n_seq_id[0] == 1 && ubatch.pos[0] >= 0;
-        auto * registry = backend_cpu ? ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)) : nullptr;
-        sync_cpu_sink_layer_priority();
-        cpu_sink_runtime->begin(registry, cache_decode ? static_cast<uint64_t>(ubatch.pos[0]) : 0,
-            cache_decode, cache_decode ? ubatch.seq_id[0][0] : 0);
+        begin_decode(cache_sequence && !res->cpu_sink_nodes.empty());
     }
     // a decode ubatch of several rows runs on the decode pool, the threads the sink's decode is sized for
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1 && !cpu_sink_decode_active, mctx);
@@ -6780,10 +6970,121 @@ void llama_context::refresh_decode_gpu_nodes(uint32_t n_seqs, const llama_memory
 
 bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, const std::function<void()> & admitted,
         uint32_t pass_tokens, const llm_graph_result * pass_graph) {
-    last_reserve_refused_cpu_fallback = false;
+    last_reserve_failure = {};
+    const uint64_t gpu_reserve = ssd_runtime ? ssd_runtime->services.gpu_reserve_bytes : 0;
+    const auto device_full_shortfall = [](uint64_t need, uint64_t keep, uint64_t free) noexcept -> uint64_t {
+        const uint64_t target = need > UINT64_MAX - keep ? UINT64_MAX : need + keep;
+        return target > free ? target - free : 0;
+    };
+    const auto reclaimable_shared_kv_bytes_from = [&](const std::map<ggml_backend_dev_t, uint64_t> * extra_shared) -> uint64_t {
+        if (kv_pinned_tuner_reserving_alt || !memory) {
+            return 0;
+        }
+        uint64_t total = 0;
+        std::unordered_set<ggml_backend_dev_t> seen;
+        auto add_dev = [&](ggml_backend_dev_t dev) {
+            if (dev && seen.insert(dev).second) {
+                const uint64_t r = memory->reclaimable_device_f16_bytes(dev);
+                total = r > UINT64_MAX - total ? UINT64_MAX : total + r;
+            }
+        };
+        if (extra_shared) {
+            for (const auto & [dev, need] : *extra_shared) {
+                (void) need;
+                add_dev(dev);
+            }
+        }
+        if (kv_spill_budget) {
+            for (const auto & [dev, is_shared] : kv_spill_budget->device_shared) {
+                if (is_shared) {
+                    add_dev(dev);
+                }
+            }
+        }
+        return total;
+    };
+    const auto record_sched_failure = [&](const ggml_backend_sched_reserve_failure_info & info,
+            const std::map<ggml_backend_dev_t, uint64_t> * extra_shared) {
+        if (info.kind == GGML_BACKEND_SCHED_RESERVE_FAIL_PLACEMENT) {
+            last_reserve_failure.kind = reserve_failure_kind::placement;
+            return;
+        }
+        if (info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_BUFFER &&
+                info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH) {
+            return;
+        }
+        if (!info.is_memory_pressure) {
+            last_reserve_failure.kind = reserve_failure_kind::other;
+            return;
+        }
+        const int failed_b = info.failed_backend_id;
+        if (info.host_pool) {
+            last_reserve_failure.kind             = reserve_failure_kind::memory;
+            last_reserve_failure.limiting_dev     = nullptr;
+            last_reserve_failure.host_constrained = true;
+        } else if (info.kind == GGML_BACKEND_SCHED_RESERVE_FAIL_BUFFER) {
+            if (failed_b < 0 || size_t(failed_b) >= backend_buft.size()) {
+                return;
+            }
+            ggml_backend_buffer_type_t buft = backend_buft[size_t(failed_b)];
+            if (ggml_backend_buft_is_host(buft)) {
+                last_reserve_failure.kind             = reserve_failure_kind::memory;
+                last_reserve_failure.host_constrained = true;
+                last_reserve_failure.limiting_dev     = nullptr;
+            } else {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                if (!dev && size_t(failed_b) < backend_ptrs.size() && backend_ptrs[size_t(failed_b)]) {
+                    dev = ggml_backend_get_device(backend_ptrs[size_t(failed_b)]);
+                }
+                if (!dev) {
+                    return;
+                }
+                last_reserve_failure.kind             = reserve_failure_kind::memory;
+                last_reserve_failure.limiting_dev     = dev;
+                last_reserve_failure.host_constrained = ssd::gpu::shares_host_memory(dev);
+            }
+        } else {
+            if (failed_b < 0 || size_t(failed_b) >= backend_ptrs.size() || !backend_ptrs[size_t(failed_b)]) {
+                return;
+            }
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[size_t(failed_b)]);
+            if (!dev) {
+                return;
+            }
+            last_reserve_failure.kind = reserve_failure_kind::memory;
+            const auto dev_type = ggml_backend_dev_type(dev);
+            if (dev_type == GGML_BACKEND_DEVICE_TYPE_CPU || dev_type == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                last_reserve_failure.limiting_dev     = nullptr;
+                last_reserve_failure.host_constrained = true;
+            } else {
+                last_reserve_failure.limiting_dev     = dev;
+                last_reserve_failure.host_constrained = ssd::gpu::shares_host_memory(dev);
+            }
+        }
+        // Carry the admission owner's measured deficit directly without reconstructing from
+        // raw free memory or a single context's reserve. Unmeasured failures stay ineligible.
+        if (!info.has_deficit || info.deficit_bytes == 0) {
+            return;
+        }
+        const uint64_t shortfall = uint64_t(info.deficit_bytes);
+        last_reserve_failure.has_shortfall   = true;
+        last_reserve_failure.shortfall_bytes = shortfall;
+        if (ggml_backend_dev_t dev = last_reserve_failure.limiting_dev) {
+            const uint64_t reclaimable = memory ? memory->reclaimable_device_f16_bytes(dev) : 0;
+            last_reserve_failure.kv_compression_feasible = (reclaimable > 0 && reclaimable >= shortfall);
+        } else if (last_reserve_failure.host_constrained) {
+            const uint64_t reclaimable = reclaimable_shared_kv_bytes_from(extra_shared);
+            last_reserve_failure.kv_compression_feasible = (reclaimable > 0 && reclaimable >= shortfall);
+        }
+    };
     if (!cpu_sink_runtime) {
         if (admitted) { admitted(); }
-        return ggml_backend_sched_reserve(sched.get(), graph);
+        if (ggml_backend_sched_reserve(sched.get(), graph)) {
+            return true;
+        }
+        const auto sched_info = ggml_backend_sched_get_reserve_failure_info(sched.get());
+        record_sched_failure(sched_info, nullptr);
+        return false;
     }
     const bool refit_before_evict = prefill_refit_protects_homes(prefill, pass_tokens) ||
         kv_pinned_tuner_reserving_alt;
@@ -6806,7 +7107,12 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     std::vector<size_t> required(backend_ptrs.size(), 0);
     // A GPU backend refuses an op whose tensors outgrow what its kernels address. Where the op writes into that GPU's
     // own buffer (a state cache), it cannot move: the scheduler cannot place the graph, and the graph is refused here.
-    if (!ggml_backend_sched_prepare_graph(sched.get(), graph, required.data())) { return false; }
+    if (!ggml_backend_sched_prepare_graph(sched.get(), graph, required.data())) {
+        const auto sched_info = ggml_backend_sched_get_reserve_failure_info(sched.get());
+        record_sched_failure(sched_info, nullptr);
+        ggml_backend_sched_reset(sched.get());
+        return false;
+    }
     // Elsewhere the scheduler runs such an op on the CPU: for a long prompt in one ubatch, minutes a layer. So a
     // prompt's graph runs on the GPU what the decode graph runs there; one that would not is refused as well. A graph
     // refused either way is one that gets no memory: the batch is split again (prefill_refit) into ubatches whose ops
@@ -6819,7 +7125,9 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         const char * first = nullptr;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             ggml_tensor * node = ggml_graph_node(graph, i);
-            if (llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) &&
+            // a custom op (the CPU sink's experts) runs on the host by design, where decode may compute them on the GPU
+            if (node->op != GGML_OP_CUSTOM && llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) &&
+                    llama_node_computes(node) &&
                     llama_sched_runs_on_host(sched.get(), node) && !llama_is_spilled_kv_gather(node)) {
                 first = first ? first : node->name;
                 ++moved;
@@ -6828,7 +7136,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         if (moved) {
             LLAMA_LOG_WARN("%s: the prompt graph would run %d nodes on the CPU that decode runs on the GPU, the first %s\n",
                 __func__, moved, first);
-            last_reserve_refused_cpu_fallback = true;
+            last_reserve_failure.kind = reserve_failure_kind::placement;
             ggml_backend_sched_reset(sched.get());
             return false;
         }
@@ -6857,6 +7165,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                     last_prefill_refit_failure.needed_bytes > 0) {
                 prefill_memo.bytes_per_tok =
                     double(last_prefill_refit_failure.needed_bytes) / double(pass_tokens);
+                update_kv_q8_limits(/*log_quota=*/false);
             }
             pass_reserved = false;
         }
@@ -6912,11 +7221,65 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             name && std::strncmp(name, "Vulkan", 6) == 0 && cpu_sink_runtime->has_active_sink() &&
             cpu_sink_runtime->tier_device_bytes_for(nullptr) == 0;
     }
+    const auto reclaimable_shared_kv_bytes = [&]() -> uint64_t {
+        return reclaimable_shared_kv_bytes_from(&shared_bytes);
+    };
+    const auto try_compress_shared_kv = [&](bool has_deficit, uint64_t shortfall_bytes) -> bool {
+        if (kv_pinned_tuner_reserving_alt || !memory || !has_deficit || shortfall_bytes == 0) {
+            return false;
+        }
+        const uint64_t reclaimable = reclaimable_shared_kv_bytes();
+        if (reclaimable == 0 || reclaimable < shortfall_bytes) {
+            return false;
+        }
+        bool compressed = false;
+        for (const auto & [dev, need] : shared_bytes) {
+            (void) need;
+            int64_t freed = 0;
+            if (memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
+                compressed = true;
+                break;
+            }
+        }
+        if (!compressed && kv_spill_budget) {
+            for (const auto & [dev, is_shared] : kv_spill_budget->device_shared) {
+                int64_t freed = 0;
+                if (is_shared && memory->compress_one_device_f16_layer(dev, &freed) && freed > 0) {
+                    compressed = true;
+                    break;
+                }
+            }
+        }
+        if (compressed) {
+            host_note_memory_change();
+        }
+        return compressed;
+    };
     const auto take_graph_room = [&](const char * caller) {
         if (host_bytes > 0 || device_bytes > 0 || pages != UINT64_MAX) {
             auto room = cpu_sink_runtime->primary().take_room(host_bytes, device_bytes, pages);
             if (!room) {
                 const auto & observed = room.value.observation();
+                if (room.code == ssd::status::resource) {
+                    const uint64_t host_shortfall = observed.limits_shortage > 0
+                        ? observed.limits_shortage
+                        : observed.shortage();
+                    const bool has_deficit = (observed.limits == ssd::host::room_pressure || host_shortfall > 0) &&
+                        host_shortfall > 0;
+                    if (try_compress_shared_kv(has_deficit, host_shortfall)) {
+                        rollback_pass();
+                        ggml_backend_sched_reset(sched.get());
+                        return false;
+                    }
+                    last_reserve_failure.kind                    = reserve_failure_kind::memory;
+                    last_reserve_failure.host_constrained        = true;
+                    last_reserve_failure.has_shortfall           = has_deficit;
+                    last_reserve_failure.shortfall_bytes         = has_deficit ? host_shortfall : 0;
+                    last_reserve_failure.kv_compression_feasible = false;
+                } else {
+                    last_reserve_failure.kind                    = reserve_failure_kind::other;
+                    last_reserve_failure.kv_compression_feasible = false;
+                }
                 LLAMA_LOG_ERROR("%s: host budget refused the graph's %.1f MiB on the host and %.1f MiB on devices (%.1f MiB short "
                         "of the limits, %.1f MiB left in the envelope): %s\n", caller, host_bytes/1048576.0,
                         device_bytes/1048576.0, observed.limits_shortage/1048576.0, observed.cgroup_surplus/1048576.0,
@@ -6944,7 +7307,62 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             sync_cpu_sink_layer_priority();
             cpu_sink_runtime->prepare_graph(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)));
         }
-        if (!cpu_sink_runtime->reserve_pass(pass_tokens)) {
+        ggml_backend_dev_t failed_pass_exec_dev = nullptr;
+        ssd_reserve_failure pass_fail = {};
+        if (!cpu_sink_runtime->reserve_pass(pass_tokens, &failed_pass_exec_dev, &pass_fail)) {
+            if (pass_fail.cause == SSD_RESERVE_FAIL_RESOURCE) {
+                bool compressed = false;
+                const bool has_deficit = pass_fail.has_deficit && pass_fail.deficit_bytes > 0;
+                if (has_deficit) {
+                    if (pass_fail.host_pool) {
+                        compressed = try_compress_shared_kv(true, pass_fail.deficit_bytes);
+                    } else if (failed_pass_exec_dev != nullptr && !kv_pinned_tuner_reserving_alt && memory) {
+                        uint64_t remaining_deficit = pass_fail.deficit_bytes;
+                        int64_t total_net_freed = 0;
+                        if (memory->reclaimable_device_f16_bytes(failed_pass_exec_dev) >= remaining_deficit) {
+                            while (remaining_deficit > 0 &&
+                                    memory->reclaimable_device_f16_bytes(failed_pass_exec_dev) >= remaining_deficit) {
+                                int64_t freed = 0;
+                                if (!memory->compress_one_device_f16_layer(failed_pass_exec_dev, &freed)) {
+                                    break;
+                                }
+                                total_net_freed += freed;
+                                if (freed > 0) {
+                                    remaining_deficit = uint64_t(freed) >= remaining_deficit
+                                        ? 0
+                                        : remaining_deficit - uint64_t(freed);
+                                } else if (freed < 0) {
+                                    const uint64_t cost = uint64_t(-freed);
+                                    remaining_deficit = cost > UINT64_MAX - remaining_deficit
+                                        ? UINT64_MAX
+                                        : remaining_deficit + cost;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        compressed = total_net_freed > 0;
+                        if (compressed) {
+                            host_note_memory_change();
+                        }
+                    }
+                }
+                if (compressed) {
+                    room_ticket.cancel();
+                    ggml_backend_sched_reset(sched.get());
+                    return false;
+                }
+                last_reserve_failure.kind                    = reserve_failure_kind::memory;
+                last_reserve_failure.limiting_dev            = pass_fail.host_pool ? nullptr : failed_pass_exec_dev;
+                last_reserve_failure.host_constrained        = pass_fail.host_pool ||
+                    (failed_pass_exec_dev != nullptr && ssd::gpu::shares_host_memory(failed_pass_exec_dev));
+                last_reserve_failure.has_shortfall           = has_deficit;
+                last_reserve_failure.shortfall_bytes         = has_deficit ? pass_fail.deficit_bytes : 0;
+                last_reserve_failure.kv_compression_feasible = false;
+            } else {
+                last_reserve_failure.kind                    = reserve_failure_kind::other;
+                last_reserve_failure.kv_compression_feasible = false;
+            }
             room_ticket.cancel();
             ggml_backend_sched_reset(sched.get());
             return false;
@@ -6961,7 +7379,6 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // recommended working set resident, and past it a command buffer fails when it runs, though the allocation went
     // through. Check what the device reports free after the GPU tier has given back any reclaimable blocks.
     // If homed layers occupy the working set, give back tail layers and rebuild. Discrete allocations can fail below.
-    const uint64_t gpu_reserve = ssd_runtime ? ssd_runtime->services.gpu_reserve_bytes : 0;
     auto record_device_failure = [&](const std::map<ggml_backend_dev_t, uint64_t> & demands) {
         if (!prefill || pass_tokens <= 1 || demands.empty()) {
             return;
@@ -6983,7 +7400,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             }
             if (f > t) { f = 0; }
             const uint64_t rt_headroom = ssd::gpu::shares_host_memory(d)
-                ? std::min<uint64_t>(512ULL << 20, t / 16)
+                ? llama_shared_gpu_runtime_headroom(uint64_t(t))
                 : 0;
             const uint64_t k = gpu_reserve > UINT64_MAX - rt_headroom
                 ? UINT64_MAX
@@ -7011,6 +7428,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                 prefill_memo.homes_gen     = expert_homes_generation();
                 prefill_memo.dev           = fail.limiting_dev;
                 prefill_memo.keep_bytes    = fail.limiting_keep;
+                update_kv_q8_limits(/*log_quota=*/false);
             }
         }
     };
@@ -7021,8 +7439,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         // Keep runtime headroom inside a unified-memory GPU's working set (such as Metal's
         // recommendedMaxWorkingSetSize) for command buffers, residency sets, and in-flight
         // host-memory imports so execution cannot hit command-buffer OOM.
-        const uint64_t runtime_headroom = (prefill && total > 0)
-            ? std::min<uint64_t>(512ULL << 20, total / 16)
+        const uint64_t runtime_headroom = prefill
+            ? llama_shared_gpu_runtime_headroom(uint64_t(total))
             : 0;
         const uint64_t keep = gpu_reserve > UINT64_MAX - runtime_headroom
             ? UINT64_MAX
@@ -7030,7 +7448,18 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         uint64_t avail = free > keep ? free - keep : 0;
         if (total > 0 && bytes > avail) {
             if (cpu_sink_runtime->has_active_sink()) {
+                const uint64_t slot_gen_before = cpu_sink_runtime->slot_generation();
                 cpu_sink_runtime->release_host_imports();
+                if (cpu_sink_runtime->slot_generation() != slot_gen_before) {
+                    // Unmapping decode slot buffers invalidated the built graph's weight pointers
+                    // and cleared device_slots; abort reservation so callers rebuild against the
+                    // updated slot generation before allocating.
+                    host_note_memory_change();
+                    room_ticket.cancel();
+                    rollback_pass();
+                    ggml_backend_sched_reset(sched.get());
+                    return false;
+                }
                 ggml_backend_dev_memory(dev, &free, &total);
                 if (total > 0 && free > total) { free = 0; }
                 avail = free > keep ? free - keep : 0;
@@ -7038,8 +7467,39 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                     continue;
                 }
             }
+            // Compress uncompressed F16 KV layers in-place to Q8_0 on this device ONLY when
+            // total reclaimable KV savings can cover the full shortfall (including reserved
+            // headroom `keep`, i.e., `bytes + keep - free`). Skip futile conversions when even
+            // quantizing every F16 layer on `dev` cannot make the graph fit.
+            uint64_t shortfall = device_full_shortfall(bytes, keep, free);
+            if (!kv_pinned_tuner_reserving_alt && memory && shortfall > 0 &&
+                    memory->reclaimable_device_f16_bytes(dev) >= shortfall) {
+                int64_t total_net_freed = 0;
+                while (bytes > avail &&
+                        memory->reclaimable_device_f16_bytes(dev) >= shortfall) {
+                    int64_t freed = 0;
+                    if (!memory->compress_one_device_f16_layer(dev, &freed)) {
+                        break;
+                    }
+                    total_net_freed += freed;
+                    ggml_backend_dev_memory(dev, &free, &total);
+                    if (total > 0 && free > total) { free = 0; }
+                    avail     = free > keep ? free - keep : 0;
+                    shortfall = device_full_shortfall(bytes, keep, free);
+                    if (freed == 0) {
+                        break;
+                    }
+                }
+                if (total_net_freed > 0) {
+                    host_note_memory_change();
+                    room_ticket.cancel();
+                    rollback_pass();
+                    ggml_backend_sched_reset(sched.get());
+                    return false;
+                }
+            }
             if (!refit_before_evict &&
-                    give_expert_layers(dev, size_t(std::min<uint64_t>(bytes - avail, SIZE_MAX)))) {
+                    give_expert_layers(dev, size_t(std::min<uint64_t>(shortfall, SIZE_MAX)))) {
                 sync_cpu_sink_layer_priority();
                 room_ticket.cancel();
                 rollback_pass();
@@ -7047,6 +7507,12 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                 return false;
             }
             record_device_failure(shared_bytes);
+            last_reserve_failure.kind                    = reserve_failure_kind::memory;
+            last_reserve_failure.limiting_dev            = dev;
+            last_reserve_failure.host_constrained        = ssd::gpu::shares_host_memory(dev);
+            last_reserve_failure.has_shortfall           = true;
+            last_reserve_failure.shortfall_bytes         = shortfall;
+            last_reserve_failure.kv_compression_feasible = false;
             LLAMA_LOG_ERROR("%s: %s refused: the graph needs %.1f MiB more of it, %.1f of %.1f MiB are free (keeping %.1f MiB headroom)\n",
                 __func__, ggml_backend_dev_name(dev), bytes / 1048576.0, free / 1048576.0, total / 1048576.0, keep / 1048576.0);
             room_ticket.cancel();
@@ -7064,7 +7530,25 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // and refuses an oversized pass before touching compute allocations or starting input prefetches.
     GGML_ASSERT(!prefill || pass_tokens <= 1 || pass_graph);
     if (want_workspace) {
-        if (!cpu_sink_runtime->reserve_workspace(pass_tokens, pass_graph->cpu_sink_nodes)) {
+        ssd_reserve_failure ws_fail = {};
+        if (!cpu_sink_runtime->reserve_workspace(pass_tokens, pass_graph->cpu_sink_nodes, &ws_fail)) {
+            if (ws_fail.cause == SSD_RESERVE_FAIL_RESOURCE) {
+                const bool has_deficit = ws_fail.has_deficit && ws_fail.deficit_bytes > 0;
+                if (try_compress_shared_kv(has_deficit, ws_fail.deficit_bytes)) {
+                    room_ticket.cancel();
+                    rollback_pass();
+                    ggml_backend_sched_reset(sched.get());
+                    return false;
+                }
+                last_reserve_failure.kind                    = reserve_failure_kind::memory;
+                last_reserve_failure.host_constrained        = true;
+                last_reserve_failure.has_shortfall           = has_deficit;
+                last_reserve_failure.shortfall_bytes         = has_deficit ? ws_fail.deficit_bytes : 0;
+                last_reserve_failure.kv_compression_feasible = false;
+            } else {
+                last_reserve_failure.kind                    = reserve_failure_kind::other;
+                last_reserve_failure.kv_compression_feasible = false;
+            }
             room_ticket.cancel();
             rollback_pass();
             ggml_backend_sched_reset(sched.get());
@@ -7081,7 +7565,75 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // the room is taken, the pages the graph gathers among it: what reads them may start
     if (admitted) { admitted(); }
     if (!ggml_backend_sched_reserve_prepared(sched.get(), graph)) {
-        record_device_failure(device_growth);
+        // Propagate the exact failed pool, cause, and measured admission deficit reported by the scheduler.
+        // Never infer the failing device or deficit by re-comparing original requests against raw free
+        // memory or a single context's reserve, and never speculatively compress KV when unmeasured.
+        const auto sched_info = ggml_backend_sched_get_reserve_failure_info(sched.get());
+        record_sched_failure(sched_info, &shared_bytes);
+        if (!kv_pinned_tuner_reserving_alt && memory &&
+                last_reserve_failure.kind == reserve_failure_kind::memory &&
+                last_reserve_failure.has_shortfall &&
+                last_reserve_failure.shortfall_bytes > 0 &&
+                last_reserve_failure.kv_compression_feasible) {
+            bool compressed = false;
+            if (ggml_backend_dev_t dev = last_reserve_failure.limiting_dev) {
+                uint64_t remaining_deficit = last_reserve_failure.shortfall_bytes;
+                int64_t total_net_freed = 0;
+                if (memory->reclaimable_device_f16_bytes(dev) >= remaining_deficit) {
+                    while (remaining_deficit > 0 &&
+                            memory->reclaimable_device_f16_bytes(dev) >= remaining_deficit) {
+                        int64_t freed = 0;
+                        if (!memory->compress_one_device_f16_layer(dev, &freed)) {
+                            break;
+                        }
+                        total_net_freed += freed;
+                        if (freed > 0) {
+                            remaining_deficit = uint64_t(freed) >= remaining_deficit
+                                ? 0
+                                : remaining_deficit - uint64_t(freed);
+                        } else if (freed < 0) {
+                            const uint64_t cost = uint64_t(-freed);
+                            remaining_deficit = cost > UINT64_MAX - remaining_deficit
+                                ? UINT64_MAX
+                                : remaining_deficit + cost;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                compressed = total_net_freed > 0;
+                if (!compressed) {
+                    last_reserve_failure.kv_compression_feasible = false;
+                }
+            } else if (last_reserve_failure.host_constrained) {
+                compressed = try_compress_shared_kv(
+                    last_reserve_failure.has_shortfall && last_reserve_failure.shortfall_bytes > 0,
+                    last_reserve_failure.shortfall_bytes);
+                if (!compressed) {
+                    last_reserve_failure.kv_compression_feasible = false;
+                }
+            }
+            if (compressed) {
+                host_note_memory_change();
+                room_ticket.cancel();
+                rollback_pass();
+                ggml_backend_sched_reset(sched.get());
+                return false;
+            }
+        }
+        // Prevent outer sched_reserve() from retrying conversion on a failure already ruled infeasible.
+        last_reserve_failure.kv_compression_feasible = false;
+        if (ggml_backend_dev_t dev = last_reserve_failure.limiting_dev) {
+            uint64_t dev_need = 0;
+            if (auto it = device_growth.find(dev); it != device_growth.end() && it->second > 0) {
+                dev_need = it->second;
+            } else if (auto it2 = device_required.find(dev); it2 != device_required.end() && it2->second > 0) {
+                dev_need = it2->second;
+            }
+            if (dev_need > 0) {
+                record_device_failure({ { dev, dev_need } });
+            }
+        }
         if (!refit_before_evict) {
             bool evicted = false;
             // First evict only the actual free-memory deficit on devices short of their compute
@@ -7147,7 +7699,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             }
             if (f > t) { f = 0; }
             const uint64_t rt_headroom = ssd::gpu::shares_host_memory(d)
-                ? std::min<uint64_t>(512ULL << 20, t / 16)
+                ? llama_shared_gpu_runtime_headroom(uint64_t(t))
                 : 0;
             const uint64_t k = gpu_reserve > UINT64_MAX - rt_headroom
                 ? UINT64_MAX
@@ -7173,6 +7725,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         }
         if (memo.valid) {
             prefill_memo = memo;
+            update_kv_q8_limits(/*log_quota=*/false);
         }
     }
     return true;
@@ -7180,7 +7733,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
-    last_reserve_refused_cpu_fallback = false;
+    last_reserve_failure = {};
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -7228,6 +7781,8 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_cgraph * gf = nullptr;
     for (;;) {
         const uint64_t homes_gen = expert_homes_generation();
+        const uint32_t mem_gen   = memory ? memory->get_generation() : 0u;
+        const uint64_t slot_gen  = cpu_sink_runtime ? cpu_sink_runtime->slot_generation() : 0u;
         if (!split_only && n_tokens > n_seqs && !cpu_sink_decode_active &&
                 cpu_sink_runtime && !decode_gpu_nodes_valid && !mtp_draft) {
             refresh_decode_gpu_nodes(n_seqs, mctx);
@@ -7260,8 +7815,10 @@ ggml_cgraph * llama_context::graph_reserve(
                 cpu_prefill_reserve_pending && !cpu_sink_decode_active ? n_tokens : 0, res)) {
             break;
         }
-        if (expert_homes_generation() != homes_gen) {
-            // Evicted held expert layers during reservation; rebuild so evicted layers route via cpu_sink.
+        if (expert_homes_generation() != homes_gen ||
+                (memory && memory->get_generation() != mem_gen) ||
+                (cpu_sink_runtime && cpu_sink_runtime->slot_generation() != slot_gen)) {
+            // Evicted held expert layers, compressed KV layers, or released mapped decode slots during reservation; rebuild the graph.
             ggml_backend_sched_reset(sched.get());
             continue;
         }
@@ -7683,6 +8240,7 @@ llm_graph_params llama_context::graph_params(
         /*.cpu_sink_runtime =*/ cpu_sink_runtime.get(),
         /*.expert_homes =*/ cpu_sink_enabled ? model.expert_homes() : nullptr,
         /*.expert_homes_gen =*/ cpu_sink_enabled ? expert_homes_generation() : 0,
+        /*.slot_generation =*/ cpu_sink_runtime ? cpu_sink_runtime->slot_generation() : 0,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
         /*.n_ctx_reserve =*/ sched_reserve_n_ctx ? sched_reserve_n_ctx : cparams.n_ctx,
@@ -7927,8 +8485,9 @@ ggml_status llama_context::graph_compute(
             LLAMA_LOG_ERROR("%s: %s; no fallback\n", __func__, e.what());
             return GGML_STATUS_FAILED;
         }
-        // Decode runs on the pool's threads that the machine's other work leaves a CPU each; the others wait.
-        if (!batched) { n_threads = cpu_sink_runtime->primary().decode_threads(n_threads); }
+        // Decode runs on the pool's threads that the machine's other work leaves a CPU each; the others wait. Where the
+        // GPU computes every layer's experts, the CPU's part of the graph is bookkeeping: one thread, none woken.
+        if (!batched) { n_threads = gf_res_prev->cpu_sink_computes ? cpu_sink_runtime->primary().decode_threads(n_threads) : 1; }
     }
 
     // set the number of threads for all the backends

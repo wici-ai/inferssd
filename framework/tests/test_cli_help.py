@@ -1,4 +1,4 @@
-"""The inferssd command offers serve, cli, profile and diffusion, and lists all four."""
+"""The inferssd command offers serve, cli, model-options, profile and diffusion, and lists all."""
 
 import json
 from importlib import metadata
@@ -13,10 +13,11 @@ def test_help_lists_every_command(capsys):
     with pytest.raises(SystemExit) as error:
         main(["--help"])
     text = " ".join(capsys.readouterr().out.split())
-    assert error.value.code == 0 and "{cli,serve,profile,diffusion}" in text
+    assert error.value.code == 0 and "{cli,serve,model-options,profile,diffusion}" in text
     for line in (
         "chat in the terminal",
         "start the OpenAI-compatible API",
+        "list the models a folder's or repository's GGUF files hold, as JSON",
         "measure this machine",
         "direct NVMe weight prefetch utilities",
     ):

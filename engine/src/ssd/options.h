@@ -56,6 +56,7 @@ struct llama_ssd_context {
     void attach_backend(ggml_backend_t backend, llama_split_mode mode);
     const ssd::runtime_services & services_for(ggml_backend_dev_t device) const;
     const ssd::runtime_services * bound_services_for(ggml_backend_dev_t device) const;
+    ggml_backend_dev_t device_for(const ssd::runtime_services & target) const;
 };
 
 struct llama_ssd_host_reservation {

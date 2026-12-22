@@ -4,6 +4,7 @@
 #include "clip.h"
 #include "clip-impl.h"
 
+#include <algorithm>
 #include <array>
 #include <vector>
 #include <unordered_set>
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 enum ffn_op_type {
     FFN_GELU,
@@ -37,6 +39,73 @@ enum resize_algo {
     RESIZE_ALGO_BICUBIC_OPENCV,
     // RESIZE_ALGO_LANCZOS, // TODO
 };
+
+// deepseek4v / deepseek41v: the fewest and the most tokens of the image block of an n_llm_w x n_llm_h grid; a
+// deepseek4v block also takes up to dsv4_max_lead_pad lead pads, which depend on its position in the prompt
+struct dsv_block_tokens {
+    int lo;
+    int hi;
+};
+
+static inline dsv_block_tokens dsv_get_block_tokens(projector_type proj, int n_llm_w, int n_llm_h) {
+    if (proj == PROJECTOR_TYPE_DEEPSEEK4V) {
+        const int n = dsv4_get_block_layout(n_llm_w, n_llm_h, 0).n_out;
+        return {n, n + dsv4_max_lead_pad};
+    }
+    const int n = dsv41_n_block_tokens(n_llm_w, n_llm_h);
+    return {n, n};
+}
+
+// the grid whose block takes from min_tokens to max_tokens with any lead pads and best keeps the aspect ratio
+// (width / height), the most tokens on a tie; false if there is none
+static inline bool dsv_find_grid(projector_type proj, double aspect, int min_tokens, int max_tokens,
+                                 int & n_llm_w, int & n_llm_h) {
+    double best_err = std::numeric_limits<double>::infinity();
+    int best_hi = -1;
+    // a block grows with its width and its height, so at each height the widths within both limits form a range
+    for (int h = 1; dsv_get_block_tokens(proj, 1, h).hi <= max_tokens; ++h) {
+        // widest within the maximum; a block holds at least h * (w + 1) tokens
+        int a = 1;
+        int b = std::max(1, max_tokens / h);
+        while (a < b) {
+            const int m = a + (b - a + 1) / 2;
+            if (dsv_get_block_tokens(proj, m, h).hi <= max_tokens) {
+                a = m;
+            } else {
+                b = m - 1;
+            }
+        }
+        const int w_max = a;
+        if (dsv_get_block_tokens(proj, w_max, h).lo < min_tokens) {
+            continue;
+        }
+        // narrowest at the minimum
+        a = 1;
+        b = w_max;
+        while (a < b) {
+            const int m = a + (b - a) / 2;
+            if (dsv_get_block_tokens(proj, m, h).lo >= min_tokens) {
+                b = m;
+            } else {
+                a = m + 1;
+            }
+        }
+        const int w_min = a;
+        const double ideal = aspect * h;
+        for (const double cand : {std::floor(ideal), std::ceil(ideal)}) {
+            const int w = static_cast<int>(std::min(std::max(cand, double(w_min)), double(w_max)));
+            const double err = std::fabs(std::log(double(w) / h) - std::log(aspect));
+            const int hi = dsv_get_block_tokens(proj, w, h).hi;
+            if (err + 1e-12 < best_err || (std::fabs(err - best_err) <= 1e-12 && hi > best_hi)) {
+                best_err = err;
+                best_hi = hi;
+                n_llm_w = w;
+                n_llm_h = h;
+            }
+        }
+    }
+    return best_hi >= 0;
+}
 
 struct clip_hparams {
     int32_t image_size = 0;
@@ -84,10 +153,18 @@ struct clip_hparams {
 
     float eps = 1e-6;
     float rope_theta = 0.0;
+
+    float swiglu_clamp = 0.0f;
     std::unordered_set<int32_t> vision_feature_layer;
     int32_t attn_window_size = 0;
     int32_t n_wa_pattern = 0;
     std::unordered_set<int32_t> wa_layer_indexes; // explicit layer indexes that use full attention (for irregular patterns like YoutuVL)
+
+    // deepseek4v: resize solver caps the LLM token count of the aligner grid
+    int32_t dsv4_max_n_token  = 0;
+    int32_t dsv4_max_wh_ratio = 0;
+    // deepseek4v / deepseek41v: an explicit minimum of the LLM token block (0: none)
+    int32_t dsv4_min_n_token  = 0;
 
     // deepseek-ocr (sam)
     int32_t sam_n_layer = 0;
@@ -114,7 +191,8 @@ struct clip_hparams {
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
 
-    void set_limit_image_tokens(int n_tokens_min, int n_tokens_max) {
+    // pixels of n_tokens merged patches; an --image-*-tokens override can be any int, so the product is checked
+    int32_t image_tokens_to_pixels(int64_t n_tokens) const {
         const uint64_t cur_merge = n_merge <= 0 ? 1u : static_cast<uint64_t>(n_merge);
         const uint64_t patch_step = patch_size > 0 ? static_cast<uint64_t>(patch_size) * cur_merge : 0u;
         const uint64_t max_int = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
@@ -122,16 +200,93 @@ struct clip_hparams {
             throw std::runtime_error("vision patch area overflows int32");
         }
         const uint64_t patch_area = patch_step * patch_step;
-        const int64_t min_tok = custom_image_min_tokens > 0 ? custom_image_min_tokens : n_tokens_min;
-        const int64_t max_tok = custom_image_max_tokens > 0 ? custom_image_max_tokens : n_tokens_max;
-        if (min_tok < 0 || max_tok < 0 ||
-                static_cast<uint64_t>(min_tok) > max_int / patch_area ||
-                static_cast<uint64_t>(max_tok) > max_int / patch_area) {
-            throw std::runtime_error("vision image pixel limit overflows int32");
+        if (n_tokens < 0 || static_cast<uint64_t>(n_tokens) > max_int / patch_area) {
+            throw std::runtime_error(string_format(
+                "vision image token limit %lld is out of range: at most %llu tokens of %llu pixels fit an int32 pixel count",
+                static_cast<long long>(n_tokens), static_cast<unsigned long long>(max_int / patch_area),
+                static_cast<unsigned long long>(patch_area)));
         }
-        image_min_pixels = static_cast<int32_t>(static_cast<uint64_t>(min_tok) * patch_area);
-        image_max_pixels = static_cast<int32_t>(static_cast<uint64_t>(max_tok) * patch_area);
+        return static_cast<int32_t>(static_cast<uint64_t>(n_tokens) * patch_area);
+    }
+
+    void set_limit_image_tokens(int n_tokens_min, int n_tokens_max) {
+        const int32_t min_pixels = image_tokens_to_pixels(custom_image_min_tokens > 0 ? custom_image_min_tokens : n_tokens_min);
+        const int32_t max_pixels = image_tokens_to_pixels(custom_image_max_tokens > 0 ? custom_image_max_tokens : n_tokens_max);
+        image_min_pixels = min_pixels;
+        image_max_pixels = max_pixels;
         warmup_image_size = static_cast<int32_t>(std::sqrt(image_max_pixels));
+    }
+
+    // used by longest_edge preprocessor (no model-specific value for min/max tokens)
+    void set_limit_image_tokens() {
+        if (custom_image_min_tokens > 0) {
+            image_min_pixels = image_tokens_to_pixels(custom_image_min_tokens);
+        }
+        if (custom_image_max_tokens > 0) {
+            image_max_pixels = image_tokens_to_pixels(custom_image_max_tokens);
+        }
+    }
+
+    // deepseek4v / deepseek41v: --image-min-tokens and --image-max-tokens bound the whole LLM token block, with any
+    // lead pads. A maximum below the block of a one-cell grid, or limits that no block of the layout fits, fail. An
+    // explicit minimum also sets the pixel count a small image is first upscaled to; the model's own minimum is only
+    // that pixel count.
+    void set_limit_dsv4_tokens(projector_type proj, int32_t default_max_tokens) {
+        const dsv_block_tokens smallest = dsv_get_block_tokens(proj, 1, 1);
+        dsv4_max_n_token = default_max_tokens;
+        if (custom_image_max_tokens > 0) {
+            if (custom_image_max_tokens < smallest.hi) {
+                throw std::runtime_error(string_format(
+                    "--image-max-tokens %d is below %d, the token block of the smallest image (one grid cell with its "
+                    "sentinel tokens)", custom_image_max_tokens, smallest.hi));
+            }
+            dsv4_max_n_token = custom_image_max_tokens;
+        }
+        image_max_pixels = image_tokens_to_pixels(dsv4_max_n_token);
+        dsv4_min_n_token = 0;
+        if (custom_image_min_tokens > 0) {
+            image_min_pixels = image_tokens_to_pixels(custom_image_min_tokens);
+            int w = 0;
+            int h = 0;
+            if (!dsv_find_grid(proj, 1.0, custom_image_min_tokens, dsv4_max_n_token, w, h)) {
+                throw std::runtime_error(dsv4_no_block_message(proj, smallest));
+            }
+            dsv4_min_n_token = custom_image_min_tokens;
+        } else {
+            // a small max token count also lowers the model's min-pixel upscale threshold
+            image_min_pixels = std::min(image_min_pixels, image_max_pixels);
+        }
+        // avoid OOM on warmup
+        const int warmup_side = static_cast<int>(std::sqrt(static_cast<double>(std::min(256, dsv4_max_n_token))));
+        set_warmup_n_tokens(warmup_side * warmup_side);
+    }
+
+    // names the blocks closest to an explicit minimum and a maximum that no block fits between
+    std::string dsv4_no_block_message(projector_type proj, const dsv_block_tokens & smallest) const {
+        const int spread = smallest.hi - smallest.lo;
+        auto block_from = [&](int lo) {
+            int w = 0;
+            int h = 0;
+            return dsv_find_grid(proj, 1.0, lo, lo + spread, w, h);
+        };
+        auto range = [spread](int lo) {
+            return spread > 0 ? std::to_string(lo) + "-" + std::to_string(lo + spread) : std::to_string(lo);
+        };
+        int below = dsv4_max_n_token - spread;
+        while (!block_from(below)) {
+            --below;
+        }
+        int above = std::max(custom_image_min_tokens, smallest.lo);
+        while (!block_from(above)) {
+            ++above;
+        }
+        std::string msg = "--image-min-tokens " + std::to_string(custom_image_min_tokens) + " and a maximum of " +
+            std::to_string(dsv4_max_n_token) + " image tokens admit no image: the nearest blocks take " + range(below) +
+            " and " + range(above) + " tokens";
+        if (spread > 0) {
+            msg += " (with 0 to " + std::to_string(spread) + " lead pads, which depend on the image's position)";
+        }
+        return msg;
     }
 
     void set_warmup_n_tokens(int n_tokens) {
@@ -313,6 +468,7 @@ struct clip_model {
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;
+    ggml_tensor * class_position_embedding = nullptr;
     ggml_tensor * patch_embeddings_0 = nullptr;
     ggml_tensor * patch_embeddings_1 = nullptr;  // second Conv2D kernel when we decouple Conv3D along temporal dimension (Qwen2VL)
     ggml_tensor * patch_bias = nullptr;
@@ -452,6 +608,11 @@ struct clip_model {
 
     // pixtral, glm4v
     ggml_tensor * token_embd_img_break = nullptr;
+
+    // deepseek4v sentinel embeddings (image_newline is reused for IMAGE_NEW_LINE)
+    ggml_tensor * token_embd_img_start = nullptr;
+    ggml_tensor * token_embd_img_end   = nullptr;
+    ggml_tensor * token_embd_img_pad   = nullptr;
     ggml_tensor * mm_patch_merger_w = nullptr;
     ggml_tensor * mm_patch_merger_b = nullptr;
 

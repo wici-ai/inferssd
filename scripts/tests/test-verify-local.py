@@ -48,6 +48,32 @@ class VerifyLocalTests(unittest.TestCase):
                 verify_local.main(["--candidate-build", ".", "--model", "model", "--only-e2e-scenario", *extra])
             self.assertIn("--only-e2e-scenario requires", err.getvalue())
 
+    def test_responses_stream_accepts_a_token_limit_only_where_a_turn_caps_its_output(self):
+        def stream(terminal, status, reason):
+            response = {"id": "resp-1", "status": status, "output": [
+                {"type": "message", "id": "msg-1", "role": "assistant", "status": status,
+                 "content": [{"type": "output_text", "text": "{\"a\":"}]}],
+                "usage": {"input_tokens": 20, "output_tokens": 16, "total_tokens": 36}}
+            if reason:
+                response["incomplete_details"] = {"reason": reason}
+            return [("response.created", {"type": "response.created", "response": {"id": "resp-1", "status": "in_progress"}}),
+                    ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "{\"a\":"}),
+                    (terminal, {"type": terminal, "response": response})]
+        cut = stream("response.incomplete", "incomplete", "max_output_tokens")
+        self.assertEqual(verify_local._validate_responses_stream(cut, label="t", allow_token_limit=True)["status"], "incomplete")
+        with self.assertRaisesRegex(RuntimeError, "after response.incomplete"):
+            verify_local._validate_responses_stream(cut + [cut[-1]], label="t", allow_token_limit=True)
+        with self.assertRaisesRegex(RuntimeError, "response.incomplete with status 'incomplete'"):
+            verify_local._validate_responses_stream(cut, label="t")
+        with self.assertRaisesRegex(RuntimeError, "incomplete reason 'time_limit'"):
+            verify_local._validate_responses_stream(stream("response.incomplete", "incomplete", "time_limit"),
+                                                    label="t", allow_token_limit=True)
+        with self.assertRaisesRegex(RuntimeError, "json_schema structured output did not complete"):
+            verify_local._validate_codex_schema_response(
+                verify_local._validate_responses_stream(cut, label="t", allow_token_limit=True))
+        done = stream("response.completed", "completed", None)
+        self.assertEqual(verify_local._validate_responses_stream(done, label="t", allow_token_limit=True)["status"], "completed")
+
     def test_tool_stream_rejects_incomplete_mixed_and_miscounted_turns(self):
         def read(chunks, done=True):
             return verify_local._read_tool_call([("", c) for c in chunks], done)
@@ -153,6 +179,10 @@ class VerifyLocalTests(unittest.TestCase):
         self.assertGreaterEqual(len(verify_local._trace_turn(cc_trace, "turn1_initial")["tools"]), 10)
         cc_long = verify_local._trace_turn(cc_trace, "turn3_long")
         self.assertGreaterEqual(len(cc_long["messages"]), 6)
+        document = verify_local._long_document(cc_trace)  # the instructions, the system prompt and the eight source excerpts
+        self.assertGreater(len(document), 175000)
+        self.assertIn(cc_long["system"] if isinstance(cc_long.get("system"), str) else cc_long["messages"][1]["content"],
+                      document)
         _, cx_trace, _ = verify_local.resolve_trace("codex_cli")
         self.assertEqual(cx_trace["endpoint"], "/v1/responses")
         self.assertIn("format", verify_local._trace_turn(cx_trace, "turn3_output_schema").get("text") or {})
@@ -463,8 +493,9 @@ class VerifyLocalTests(unittest.TestCase):
             "cc_turn2_cached": 15200,
             "cx_turn2_cached": 14100,
             "post_cancel_cc_cached": 16150,
-            "long_cached_tokens": 16150,
-            "long_uncached_tokens": 44000,
+            "doc_prompt_tokens": 62000,
+            "doc_cached_tokens": 0,
+            "doc_follow_up_cached": 61000,
             "count_tokens_enabled": True,
             "cc_stream_mode": "ok",
             "cx_stream_mode": "ok",
@@ -474,7 +505,7 @@ class VerifyLocalTests(unittest.TestCase):
             "seen_anthropic_ua": False,
             "seen_codex_ua": False,
             "seen_vision": False,
-            "seen_long_turn3": False,
+            "seen_long_document": False,
             "isolation_mode": "ok",
             "req_seq": 0,
             "cc_turn2_calls": 0,
@@ -534,9 +565,7 @@ class VerifyLocalTests(unittest.TestCase):
                         self.end_headers()
                         return
                     msgs = req.get("messages") or []
-                    if len(msgs) >= 6:
-                        n_tok = state["long_cached_tokens"] + state["long_uncached_tokens"]
-                    elif 4 <= len(msgs) < 6:
+                    if 4 <= len(msgs) < 6:
                         n_tok = 16180
                     elif req.get("tools") or req.get("system"):
                         n_tok = 15300
@@ -553,7 +582,6 @@ class VerifyLocalTests(unittest.TestCase):
                         mid = f"msg-{state['req_seq']}"
                     msgs = req.get("messages") or []
                     is_cancel_probe = len(msgs) <= 2 and req.get("max_tokens") == 512
-                    is_long_turn3 = len(msgs) >= 6
                     is_turn2 = 4 <= len(msgs) < 6
 
                     if is_cancel_probe:
@@ -612,14 +640,10 @@ class VerifyLocalTests(unittest.TestCase):
                                 first_cancel_closed.set()
                         return
 
-                    if is_long_turn3:
-                        state["seen_long_turn3"] = True
-                        cached = state["long_cached_tokens"]
-                        uncached = state["long_uncached_tokens"]
-                    elif is_turn2:
+                    if is_turn2:
                         with state_lock:
                             state["cc_turn2_calls"] += 1
-                            is_replay = state["cc_turn2_calls"] >= 3 and (req.get("output_config") or {}).get("effort") != "high"
+                            is_replay = state["cc_turn2_calls"] >= 2
                         cached = state["post_cancel_cc_cached"] if is_replay else state["cc_turn2_cached"]
                         total_in = 16180
                         uncached = max(0, total_in - cached)
@@ -780,6 +804,18 @@ class VerifyLocalTests(unittest.TestCase):
 
                 if self.path == "/v1/chat/completions":
                     msgs = req.get("messages") or []
+                    if isinstance(msgs[0].get("content"), str) and len(msgs[0]["content"]) > 100000:
+                        state["seen_long_document"] = True
+                        prompt = state["doc_prompt_tokens"] + (30 if len(msgs) > 1 else 0)
+                        if prompt > state["n_ctx"]:
+                            return self._send_json(400, {"error": {"code": 400, "type": "exceed_context_size_error",
+                                                                   "n_ctx": state["n_ctx"], "n_prompt_tokens": prompt}})
+                        cached = state["doc_follow_up_cached"] if len(msgs) > 1 else state["doc_cached_tokens"]
+                        self._send_json(200, {"model": "local", "choices": [
+                            {"message": {"role": "assistant", "content": "files"}, "finish_reason": "length"}],
+                            "usage": {"prompt_tokens": prompt, "completion_tokens": 2, "total_tokens": prompt + 2,
+                                      "prompt_tokens_details": {"cached_tokens": cached}}})
+                        return
                     if msgs[-1]["role"] == "tool":
                         # The first request counts as reused only when its call came back as it was generated
                         # and the request is otherwise the one that produced it.
@@ -839,8 +875,6 @@ class VerifyLocalTests(unittest.TestCase):
                 "run_vision": True,
             }
             res = verify_local._run_e2e_session(cfg)
-            self.assertNotIn("long_prompt_tier", res)
-            self.assertNotIn("long_prompt_reason", res)
             scenarios = res["scenarios"]
             self.assertEqual(
                 set(scenarios),
@@ -854,19 +888,16 @@ class VerifyLocalTests(unittest.TestCase):
                 self.assertEqual(info["status"], "pass", f"{name} failed: {info}")
             self.assertTrue(state["seen_anthropic_ua"])
             self.assertTrue(state["seen_codex_ua"])
-            self.assertTrue(state["seen_long_turn3"])
+            self.assertTrue(state["seen_long_document"])
             self.assertTrue(state["seen_vision"])
             self.assertEqual(scenarios["claude_code_trace"]["turn2_cache_read_tokens"], 15200)
             self.assertEqual(scenarios["codex_cli_trace"]["turn2_cached_tokens"], 14100)
             self.assertEqual(scenarios["codex_cli_trace"]["schema_component"], "KV001")
             self.assertEqual(scenarios["concurrent_cancel_and_cache"]["claude_turn2_cached_tokens"], 16150)
             self.assertEqual(res["actual_n_ctx"], 131072)
-            self.assertNotIn("tier", scenarios["long_prompt"])
-            self.assertEqual(scenarios["long_prompt"]["trace_turn"], "turn3_long")
-            self.assertEqual(scenarios["long_prompt"]["n_ctx"], 131072)
-            self.assertEqual(scenarios["long_prompt"]["input_tokens"], 60150)
-            self.assertEqual(scenarios["long_prompt"]["cached_tokens"], 16150)
-            self.assertEqual(scenarios["long_prompt"]["uncached_tokens"], 44000)
+            doc = scenarios["long_prompt"]
+            self.assertEqual((doc["n_ctx"], doc["input_tokens"], doc["cached_tokens"], doc["uncached_tokens"],
+                              doc["follow_up_cached_tokens"]), (131072, 62000, 0, 62000, 61000))
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n"], 6)
             self.assertEqual(scenarios["mtp_multiturn"]["turns"][0]["draft_n_accepted"], 4)
             md = verify_local.format_markdown_summary(e2e=res)
@@ -882,7 +913,28 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertEqual(focused["scenarios"]["chat_completions"]["status"], "pass")
             self.assertIn("focused retry", verify_local.format_markdown_summary(e2e=focused))
 
-            # Default E2E session (no optional flags) includes the long prompt.
+            # The release check runs the suite without the long prompt (--skip-e2e-scenario long_prompt), then the
+            # long prompt alone on a server of its own (--only-e2e-scenario long_prompt) and reads it from the
+            # report under "long_prompt": the document is sent exactly once, by the second run.
+            self.assertIn("long_prompt", verify_local.E2E_SCENARIOS)
+            state["seen_long_document"] = False
+            state["cc_turn2_calls"] = 0
+            state["last_abort_id"] = None
+            regular = verify_local._run_e2e_session(dict(cfg, skip_scenarios=["long_prompt"], run_mtp=False,
+                                                         run_vision=False))
+            self.assertFalse(state["seen_long_document"])
+            self.assertEqual(regular["scenarios"]["long_prompt"]["status"], "skipped")
+            for name, info in regular["scenarios"].items():
+                if name != "long_prompt":
+                    self.assertEqual(info["status"], "pass", f"regular {name} failed: {info}")
+            alone = verify_local._run_e2e_session(dict(cfg, only_scenarios=["long_prompt"], run_mtp=False,
+                                                       run_vision=False))
+            self.assertTrue(state["seen_long_document"])
+            self.assertEqual(list(alone["scenarios"]), ["long_prompt"])
+            self.assertEqual(alone["scenarios"]["long_prompt"]["status"], "pass")
+            self.assertEqual(alone["scenarios"]["long_prompt"]["cached_tokens"], 0)
+
+            # Default E2E session (no optional flags) includes the long document.
             state["cc_turn2_calls"] = 0
             state["last_abort_id"] = None
             res_default = verify_local._run_e2e_session(
@@ -991,7 +1043,7 @@ class VerifyLocalTests(unittest.TestCase):
             for ct_on in (True, False):
                 with self.subTest(standalone_small_cache_count_tokens=ct_on):
                     state["count_tokens_enabled"] = ct_on
-                    state["cc_turn2_calls"] = 2
+                    state["cc_turn2_calls"] = 1
                     state["last_abort_id"] = None
                     neg_sa = verify_local._run_e2e_session(
                         dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "long_prompt"], run_mtp=False, run_vision=False)
@@ -1065,30 +1117,26 @@ class VerifyLocalTests(unittest.TestCase):
             self.assertEqual(neg_ord["scenarios"]["concurrent_cancel_and_cache"]["status"], "fail")
             self.assertIn("ordering failed", neg_ord["scenarios"]["concurrent_cancel_and_cache"]["error"])
 
-            # Long-turn negative 1: total > 32768 but uncached (total - cached) <= 32768 MUST FAIL!
-            state["long_cached_tokens"] = 16150
-            state["long_uncached_tokens"] = 30000
-            neg_uncached = verify_local._run_e2e_session(
-                dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache"], run_mtp=False, run_vision=False)
-            )
-            self.assertEqual(neg_uncached["scenarios"]["long_prompt"]["status"], "fail")
-            self.assertIn("uncached tokens", neg_uncached["scenarios"]["long_prompt"]["error"])
-
-            # Long-turn negative 2: actual n_ctx smaller than total (cached + uncached + out) MUST FAIL
-            # explicitly with actual n_ctx and required token count (both via count_tokens pre-check and post-check).
-            state["long_uncached_tokens"] = 44000
-            state["n_ctx"] = 57344
-            for ct_on in (True, False):
-                with self.subTest(count_tokens_enabled=ct_on):
-                    state["count_tokens_enabled"] = ct_on
-                    neg_ctx = verify_local._run_e2e_session(
-                        dict(cfg, skip_scenarios=["claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache"], run_mtp=False, run_vision=False)
-                    )
-                    self.assertEqual(neg_ctx["scenarios"]["long_prompt"]["status"], "fail")
-                    err = neg_ctx["scenarios"]["long_prompt"]["error"]
-                    self.assertIn("actual n_ctx=57344", err)
-                    self.assertIn("60152 tokens", err)
-            state["count_tokens_enabled"] = True
+            # Long document negatives: a reused prefix (not a new conversation), too little to prefill at once, a
+            # follow-up that prefills the document again, and a context too small (refused before, or by the server).
+            only_doc = dict(cfg, only_scenarios=["long_prompt"], run_mtp=False, run_vision=False)
+            for field, value, message in (("doc_cached_tokens", 20000, "not a new conversation"),
+                                          ("doc_prompt_tokens", 30000, "uncached tokens"),
+                                          ("doc_follow_up_cached", 100, "the follow-up reused 100")):
+                with self.subTest(**{field: value}):
+                    before = state[field]
+                    state[field] = value
+                    neg_doc = verify_local._run_e2e_session(only_doc)["scenarios"]["long_prompt"]
+                    state[field] = before
+                    self.assertEqual(neg_doc["status"], "fail")
+                    self.assertIn(message, neg_doc["error"])
+            for n_ctx, message in ((20000, "actual n_ctx=20000"), (40000, "actual n_ctx=40000 cannot hold the long")):
+                with self.subTest(n_ctx=n_ctx):
+                    state["n_ctx"] = n_ctx
+                    neg_doc = verify_local._run_e2e_session(only_doc)["scenarios"]["long_prompt"]
+                    self.assertEqual(neg_doc["status"], "fail")
+                    self.assertIn(message, neg_doc["error"])
+            state["n_ctx"] = 131072
         finally:
             cancel_release.set()
             srv.shutdown()

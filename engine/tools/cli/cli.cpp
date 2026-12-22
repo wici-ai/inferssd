@@ -3,6 +3,7 @@
 #include "arg.h"
 #include "console.h"
 #include "fit.h"
+#include "inferssd/chat-templates.h"
 // #include "log.h"
 
 #include "server-common.h"
@@ -208,6 +209,7 @@ struct cli_context {
 
         common_chat_templates_inputs inputs;
         inputs.messages              = common_chat_msgs_parse_oaicompat(messages);
+        inferssd::chat::cli_media_parts(chat_params.tmpls.get(), inputs.messages, get_media_marker());
         inputs.tools                 = {}; // TODO
         inputs.tool_choice           = COMMON_CHAT_TOOL_CHOICE_NONE;
         inputs.json_schema           = ""; // TODO

@@ -11,6 +11,7 @@ struct llama_ssd_cpu_prefill_runtime {
     decltype(&ssd_cpu_prefill_destroy) destroy = nullptr;
     decltype(&ssd_cpu_prefill_reserve) reserve = nullptr;
     decltype(&ssd_cpu_prefill_release) release = nullptr;
+    decltype(&ssd_cpu_prefill_last_reserve_failure) last_reserve_failure = nullptr;
 
     void reset() {
         if (context) {
@@ -35,6 +36,7 @@ struct llama_ssd_cpu_prefill_runtime {
         destroy = api->prefill_destroy;
         reserve = api->prefill_reserve;
         release = api->prefill_release;
+        last_reserve_failure = api->prefill_last_reserve_failure;
         char error[512] = {};
         context = create(sink, error, sizeof(error));
         if (!context) {

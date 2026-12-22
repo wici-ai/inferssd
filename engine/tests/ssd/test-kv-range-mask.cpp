@@ -9,6 +9,8 @@
 //    masks across causal/non-causal, all four SWA modes (NONE/STANDARD/CHUNKED/SYMMETRIC),
 //    multi-sequence unified and per-stream caches, seq_cp forks, and falls back to dense cleanly
 //    on holes, ring wraparound, ALiBi, 2D positions, and non-swa_full ring reserve.
+// 4) With hparams.swa_full_non_causal (DeepSeek-V4), the dense mask of a non-causal ubatch (an image
+//    span) shows each token the whole span and keeps older cells clipped to the window.
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-kv-cache.h"
@@ -296,7 +298,7 @@ struct kv_fixture {
     std::unique_ptr<llama_kv_cache> kv;
 
     kv_fixture(llama_swa_type swa_type, uint32_t n_swa, uint32_t n_ctx_param, bool unified,
-               uint32_t kv_size, uint32_t n_seq_max, bool use_alibi = false) {
+               uint32_t kv_size, uint32_t n_seq_max, bool use_alibi = false, bool swa_full_non_causal = false) {
         auto & hp = model.hparams;
         hp.n_layer = 1;
         hp.n_embd = 4;
@@ -309,6 +311,7 @@ struct kv_fixture {
         hp.n_swa = n_swa;
         hp.use_alibi = use_alibi;
         hp.f_max_alibi_bias = use_alibi ? 8.0f : 0.0f;
+        hp.swa_full_non_causal = swa_full_non_causal;
 
         cparams.n_ctx       = n_ctx_param;
         cparams.n_batch     = 32;
@@ -441,6 +444,60 @@ struct kv_fixture {
                 std::string("unexpected 2D range eligibility: got=") + (all_range ? "true" : "false") +
                 " expect=" + (expect_range ? "true" : "false"));
         return all_range;
+    }
+
+    // Decode positions [p_lo, p_hi) of sequence 0 and check the dense F16 mask of each ubatch cell by cell against
+    // visible(p0, p1); the visible count also requires every visible position decoded so far to still have its cell.
+    template <typename F>
+    void decode_and_check_visible(llama_pos p_lo, llama_pos p_hi, bool causal_attn, F visible) {
+        const int32_t n = p_hi - p_lo;
+        std::vector<llama_pos> pos(n);
+        for (int32_t i = 0; i < n; ++i) { pos[i] = p_lo + i; }
+        std::vector<float> embd(size_t(n) * 4, 0.0f);
+        std::vector<int32_t> n_seq_id(n, 1);
+        std::vector<llama_seq_id> seq_storage(n, 0);
+        std::vector<llama_seq_id *> seq_ptrs(n + 1, nullptr);
+        for (int32_t i = 0; i < n; ++i) { seq_ptrs[i] = &seq_storage[i]; }
+        std::vector<int8_t> output(n, 0);
+
+        llama_batch batch = { n, nullptr, embd.data(), pos.data(), n_seq_id.data(), seq_ptrs.data(), output.data() };
+        llama_batch_allocr balloc(1);
+        require(balloc.init(batch, vocab, kv.get(), 4, cparams.n_seq_max, false), "balloc.init failed");
+        auto mctx = kv->init_batch(balloc, 32, !cparams.kv_unified);
+        require(mctx && mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS, "init_batch failed");
+
+        do {
+            require(mctx->apply(), "apply failed");
+            const auto * kctx = static_cast<const llama_kv_cache_context *>(mctx.get());
+            const auto & ub   = mctx->get_ubatch();
+            const int64_t n_kv = kctx->get_n_kv();
+
+            ggml_init_params params = { 2 * ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr ctx(ggml_init(params));
+            ggml_tensor * dense = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, n_kv, ub.n_tokens, 1, 1);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+            kctx->set_input_kq_mask(dense, &ub, causal_attn);
+
+            const auto * d     = static_cast<const ggml_fp16_t *>(dense->data);
+            const auto & cells = kv->get_cells(0);
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                const llama_pos p1 = ub.pos[i];
+                int64_t n_vis = 0;
+                for (int64_t j = 0; j < n_kv; ++j) {
+                    const bool keep = !cells.is_empty(j) && cells.seq_has(j, 0) && visible(cells.pos_get(j), p1);
+                    const float m = ggml_fp16_to_fp32(d[i * n_kv + j]);
+                    require(m == (keep ? 0.0f : -INFINITY),
+                            "mask of token pos " + std::to_string(p1) + " at cell " + std::to_string(j) +
+                            (keep ? " should be visible" : " should be masked"));
+                    n_vis += keep;
+                }
+                int64_t n_expect = 0;
+                for (llama_pos p0 = 0; p0 < p_hi; ++p0) {
+                    n_expect += visible(p0, p1);
+                }
+                require(n_vis == n_expect, "token pos " + std::to_string(p1) + " lost the cell of a visible position");
+            }
+        } while (mctx->next());
     }
 };
 
@@ -596,12 +653,42 @@ void test_kv_cache_mask_equivalence() {
     }
 }
 
+void test_kv_cache_swa_full_non_causal() {
+    // Text [0, 48), an image span [48, 56) decoded non-causally in one ubatch, then text [56, 60). The span is longer
+    // than the window. The text before it reaches back past the window plus the 32 positions within which the dense
+    // mask recomputes each token's row, so the cells whose mask every token copies from the first row are covered too.
+    constexpr llama_pos n_swa   = 4;
+    constexpr llama_pos span_lo = 48;
+    constexpr llama_pos span_hi = 56;
+
+    const auto causal_window = [&](llama_pos p0, llama_pos p1) {
+        return p0 <= p1 && p1 - p0 < n_swa;
+    };
+
+    for (bool span_full : {true, false}) {
+        kv_fixture fx(LLAMA_SWA_TYPE_STANDARD, n_swa, /*n_ctx=*/64, /*unified=*/true, /*kv_size=*/64, 1,
+                      /*use_alibi=*/false, /*swa_full_non_causal=*/span_full);
+
+        fx.decode_and_check_visible(0, span_lo, /*causal=*/true, causal_window);
+
+        // DeepSeek-V4: the whole span sees itself; cells before it stay clipped to the window of each token.
+        // Without the flag (Gemma 3), the window applies between the span's own tokens too.
+        fx.decode_and_check_visible(span_lo, span_hi, /*causal=*/false, [&](llama_pos p0, llama_pos p1) {
+            return (span_full && p0 >= span_lo) || p1 - p0 < n_swa;
+        });
+
+        // later text is causal and windowed again, the span included
+        fx.decode_and_check_visible(span_hi, span_hi + 4, /*causal=*/true, causal_window);
+    }
+}
+
 } // namespace
 
 int main() {
     test_cpu_fa_range_vs_dense();
     test_kv_cells_seq_range();
     test_kv_cache_mask_equivalence();
+    test_kv_cache_swa_full_non_causal();
     std::printf("test-kv-range-mask: all passed\n");
     return 0;
 }

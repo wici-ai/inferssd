@@ -118,6 +118,11 @@ export interface ApiModelListResponse {
 }
 
 export interface ApiLlamaCppServerProps {
+	reasoning?: {
+		can_turn_off: boolean;
+		efforts: string[];
+		default_effort: string | null;
+	} | null;
 	default_generation_settings: {
 		id: number;
 		id_task: number;
@@ -186,6 +191,7 @@ export interface ApiLlamaCppServerProps {
 	};
 	total_slots: number;
 	model_path: string;
+	model_alias?: string;
 	role: ServerRole;
 	modalities: {
 		vision: boolean;

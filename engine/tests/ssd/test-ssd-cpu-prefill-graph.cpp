@@ -448,7 +448,7 @@ static void multi_chunk_prefill_rearm_and_tier_avail_cases() {
     mock_cpu_api.vram_device_bytes = mock_device_bytes;
 
     static const ssd_vram_residency_api dummy_residency = { 3, sizeof(ssd_vram_residency_api), nullptr };
-    static const ssd_vram_elastic_api dummy_elastic = { 8, sizeof(ssd_vram_elastic_api), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    static const ssd_vram_elastic_api dummy_elastic = { 9, sizeof(ssd_vram_elastic_api), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     auto make_provider = [&](bool has_residency, bool has_elastic, bool unified) {
         ssd::gpu::provider_v1 p = {};
         p.version = 2;

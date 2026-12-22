@@ -157,6 +157,47 @@ MODEL_OPTIONS = frozenset(
     ("-m", "--model", "-mu", "--model-url", "-dr", "--docker-repo")
     + ("-hf", "-hfr", "--hf-repo", "-hff", "--hf-file")
 )
+# Server flags and environment variables that conflict with an explicit typed --mmproj path
+# by naming another projector source or disabling multimodal loading. Offload controls
+# (--mmproj-offload / --no-mmproj-offload / LLAMA_ARG_MMPROJ_OFFLOAD) stay allowed.
+MMPROJ_CONFLICT_OPTIONS = frozenset(
+    (
+        "-mm",
+        "--mmproj",
+        "-mmu",
+        "--mmproj-url",
+        "--mmproj-auto",
+        "--no-mmproj",
+        "--no-mmproj-auto",
+    )
+)
+MMPROJ_CONFLICT_ENV = frozenset(
+    (
+        "LLAMA_ARG_MMPROJ",
+        "LLAMA_ARG_MMPROJ_URL",
+        "LLAMA_ARG_MMPROJ_AUTO",
+        "LLAMA_ARG_NO_MMPROJ_AUTO",
+    )
+)
+
+
+def reject_mmproj_conflicts(
+    extra: Sequence[str], environment: Mapping[str, str], *, platform: str = ""
+) -> None:
+    """Reject passthrough flags and environment variables that override or disable --mmproj."""
+    for item in extra:
+        name = item.split("=", 1)[0]
+        if name.startswith("--"):
+            name = name.replace("_", "-")
+        if name in ("-mm", "--mmproj"):
+            raise ValueError("--mmproj cannot be set both directly and after --")
+        if name in MMPROJ_CONFLICT_OPTIONS:
+            raise ValueError(f"--mmproj cannot be combined with {name} after --")
+    for env_name in environment:
+        key = env_name.upper() if platform == "windows" else env_name
+        if key in MMPROJ_CONFLICT_ENV:
+            raise ValueError(f"--mmproj cannot be combined with environment variable {env_name}")
+
 
 # Keep the original profile order and defaults, including ordinary-graph variants.
 ARCHITECTURES = {
@@ -243,10 +284,8 @@ ROUTED_ONLY = (
     "zaya1",
 )
 SSD_ARCHITECTURES = {**ARCHITECTURES, **{arch: arch for arch in ROUTED_ONLY}}
-# Only these two profiles replace the chat template embedded in the GGUF.
-PROFILES: dict[str, Optional[str]] = dict.fromkeys(SSD_ARCHITECTURES.values())
-PROFILES["dsv"] = "deepseek-ai-DeepSeek-V4.1.jinja"
-PROFILES["muse"] = "muse-spark.jinja"
+# Every model renders with the chat template its GGUF carries; --template names another file.
+PROFILES: tuple[str, ...] = tuple(dict.fromkeys(SSD_ARCHITECTURES.values()))
 # The server's default sampling for each profile, from the model's own
 # generation config where the GGUF carries none; a request's values win.
 SAMPLING: dict[str, tuple[str, ...]] = {
@@ -299,6 +338,8 @@ class LaunchSpec:
     # External paired draft GGUF (DSpark / DFlash2 / DFlash), "off" to suppress auto-drafting,
     # or None for automatic discovery.
     draft_model: Optional[str] = None
+    # Multimodal projector GGUF passed to the server with --mmproj.
+    mmproj: Optional[str] = None
 
 
 def gpu_arguments(spec: LaunchSpec) -> list[str]:
@@ -354,8 +395,8 @@ BATCH = 512
 # The disk prompt cache's size limit per model, unless the launch names one. A cache holds the
 # conversations someone may go on with; the least recently used are dropped past the limit.
 PROMPT_CACHE_MIB = 4096
-# DeepSeek-V4.1's template drops earlier turns' thinking by default, so a
-# history rendered again differs from the cached prompt; keep it.
+# DeepSeek-V4.1's chat templates, in its GGUFs as in its maker's repository, drop earlier
+# turns' thinking by default, so a history rendered again differs from the cached prompt; keep it.
 DSV_TEMPLATE_KWARGS = '{"drop_thinking": false}'
 
 
@@ -587,6 +628,14 @@ def _resolve(
     # Host paths follow the launch platform's conventions, wherever this resolver runs.
     os_path = ntpath if platform == "windows" else posixpath
     model = s.text("resolved_path", spec.model)
+    mmproj: Optional[str] = None
+    if spec.mmproj is not None:
+        if not spec.mmproj.strip():
+            raise ValueError("--mmproj requires a GGUF file path")
+        reject_mmproj_conflicts(s.inputs.extra, s.env, platform=platform)
+        mmproj = s.text("resolved_path", spec.mmproj)
+        if not s.value("is_file", mmproj):
+            raise ValueError("missing mmproj GGUF file: " + mmproj)
     if spec.draft_model is not None:
         if spec.draft_model.lower() == "off":
             draft_override: tuple[str, ...] = ("--spec-type", "none")
@@ -629,15 +678,7 @@ def _resolve(
         gpu_backends = None if built is None else tuple(cast(list[str], built))
     # K3 fits its non-expert weights before the SSD tier takes the remaining memory.
     fit_layers = profile == "kimi-k3" and bool(gpu_backends)
-    bundled = PROFILES[profile] if profile else None
-    template_path = spec.template
-    if not template_path and profile and bundled:
-        template_path = resources.template(profile) if resources else None
-        if not template_path and s.inputs.repo:
-            template_path = os_path.join(s.inputs.repo, "engine", "models", "templates", bundled)
-        if not template_path:
-            raise ValueError("provide --template or an engine resource descriptor")
-    template = s.text("resolved_path", template_path) if template_path else None
+    template = s.text("resolved_path", spec.template) if spec.template else None
     if template is not None and not s.value("is_file", template):
         raise ValueError("missing chat template: " + template)
     if configured is None:
@@ -775,6 +816,8 @@ def _resolve(
         command = [binary, "-m", model, *placement]
         for shard in spec.shards:
             command += ["--shard", shard]
+        if mmproj is not None:
+            command += ["--mmproj", mmproj]
         command += ["--ssd-settings", settings, "--ssd-telemetry", telemetry]
         if not spec.layer_events:
             command.append("--ssd-no-layer-events")

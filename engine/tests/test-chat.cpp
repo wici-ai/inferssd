@@ -13,10 +13,12 @@
 #include "chat.h"
 #include "common.h"
 #include "ggml.h"
+#include "inferssd/chat-templates.h"
 #include "log.h"
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -4940,8 +4942,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
-// What the chat template inferssd serve runs for each supported model offers for thinking: the models' own templates
-// for DeepSeek and Muse, which replace the GGUF's, and the template in Qwen3.6's GGUF.
+// What the chat template inferssd serve runs for each supported model offers for thinking: the template in the model's
+// GGUF, here DeepSeek-V4.1's in unsloth's and ISTA-DASLab's GGUFs, Muse's (its maker's) and Qwen3.6's.
 static void test_template_reasoning() {
     printf("[%s]\n", __func__);
     struct expected {
@@ -4951,7 +4953,9 @@ static void test_template_reasoning() {
         std::string              default_effort;
     };
     const std::vector<expected> cases = {
-        { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",       true,  { "low", "medium", "high", "max" },            "high"  },
+        { "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",     true, { "low", "medium", "high", "max" }, "high" },
+        // ISTA-DASLab's template takes no "medium"; a request's medium runs as its low (resolve_reasoning_effort).
+        { "models/templates/ISTA-DASLab-DeepSeek-V4.1-Flash-1017.jinja", true, { "low", "high", "max" },           "high" },
         { "models/templates/muse-spark.jinja",                      false, { "low", "medium", "high", "xhigh" },          "xhigh" },
         { "models/templates/thinkingmachines-Inkling-2-Mini.jinja", true,  { "minimal", "low", "medium", "high", "xhigh" }, "high" },
         { "models/templates/unsloth-Qwen3.6-35B-A3B.jinja",         true,  {},                                            ""      },
@@ -5081,6 +5085,186 @@ static void test_reka_edge_common_path() {
         if (string_ends_with(params.prompt, "<sep>")) {
             throw std::runtime_error("Reka Edge continue_final_message unexpectedly closed the assistant turn");
         }
+    }
+}
+
+// The messages llama-cli renders for one user message with this content: it writes its media markers into the string.
+static std::vector<common_chat_msg> cli_messages(const common_chat_templates * tmpls, const std::string & content,
+                                                 const std::string & marker) {
+    common_chat_msg msg;
+    msg.role    = "user";
+    msg.content = content;
+    std::vector<common_chat_msg> msgs = { msg };
+    inferssd::chat::cli_media_parts(tmpls, msgs, marker);
+    return msgs;
+}
+
+static void assert_same_render(const common_chat_params & expected, const common_chat_params & actual) {
+    assert_equals(expected.prompt, actual.prompt);
+    assert_equals(expected.prompt_input_spans.size(), actual.prompt_input_spans.size());
+    for (size_t i = 0; i < expected.prompt_input_spans.size(); ++i) {
+        assert_equals(expected.prompt_input_spans[i].offset, actual.prompt_input_spans[i].offset);
+        assert_equals(expected.prompt_input_spans[i].length, actual.prompt_input_spans[i].length);
+    }
+}
+
+// Inkling gives each image a message block of its own, <|message_user|><|content_image|>...<|end_message|>: the prompt
+// holds <|message_user|>, the media marker and <|end_message|>, and mtmd puts <|content_image|> before the image. Text
+// parts keep a <|content_text|> block each.
+static void test_inkling_media_blocks() {
+    printf("[%s]\n", __func__);
+    auto tmpls = read_templates("models/templates/thinkingmachines-Inkling-2-Mini.jinja");
+    const std::string M = "<__media_test__>";
+    const std::string U = "<|message_user|>";
+    const std::string T = "<|content_text|>";
+    const std::string E = "<|end_message|>";
+
+    const auto render = [&](const std::vector<std::pair<std::string, std::string>> & parts, bool prompt_only) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & [type, text] : parts) {
+            common_chat_msg_content_part part;
+            part.type = type;
+            part.text = text;
+            msg.content_parts.push_back(part);
+        }
+        common_chat_templates_inputs inputs;
+        inputs.messages = { msg };
+        inputs.prompt_only = prompt_only;
+        return common_chat_templates_apply(tmpls.get(), inputs);
+    };
+    const auto assert_span_at = [](const common_chat_params & params, const std::string & text) {
+        const size_t pos = params.prompt.find(text);
+        const bool found = pos != std::string::npos && std::any_of(params.prompt_input_spans.begin(),
+            params.prompt_input_spans.end(), [&](const llama_tokenize_input_span & span) {
+                return size_t(span.offset) == pos && size_t(span.length) == text.size();
+            });
+        if (!found) {
+            throw std::runtime_error("no input span for '" + text + "' in: " + params.prompt);
+        }
+    };
+
+    const std::vector<std::pair<std::string, std::string>> with_images = {
+        { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "briefly" } };
+    const auto full = render(with_images, false);
+    const std::string blocks = U + T + "Describe" + E + U + M + E + U + M + E + U + T + "briefly" + E;
+    if (full.prompt.find(blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling image blocks: expected " + blocks + " in: " + full.prompt);
+    }
+    assert_span_at(full, "Describe");
+    assert_span_at(full, M);
+    assert_span_at(full, "briefly");
+
+    // the prompt-only render of the prefix cache gives the same prompt and spans
+    assert_same_render(full, render(with_images, true));
+
+    // a text-only request keeps one block per part
+    const auto text_only = render({ { "text", "Describe" }, { "text", "briefly" } }, false);
+    const std::string text_blocks = U + T + "Describe" + E + U + T + "briefly" + E;
+    if (text_only.prompt.find(text_blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling text blocks: expected " + text_blocks + " in: " + text_only.prompt);
+    }
+
+    // llama-cli writes the media marker and the text of its message into one string: the image gets the block a
+    // server request gives it, and the caption a block of its own
+    common_chat_templates_inputs cli_inputs;
+    cli_inputs.messages = cli_messages(tmpls.get(), M + "caption", M);
+    const auto from_cli = common_chat_templates_apply(tmpls.get(), cli_inputs);
+    const std::string cli_blocks = U + M + E + U + T + "caption" + E;
+    if (from_cli.prompt.find(cli_blocks) == std::string::npos) {
+        throw std::runtime_error("Inkling CLI image blocks: expected " + cli_blocks + " in: " + from_cli.prompt);
+    }
+    assert_same_render(render({ { "media_marker", M }, { "text", "caption" } }, false), from_cli);
+
+    // a CLI message without a marker keeps its string, and so does a message for another template
+    assert_equals(std::string("caption"), cli_messages(tmpls.get(), "caption", M).at(0).content);
+    auto gemma = read_templates("models/templates/google-gemma-4-31B-it.jinja");
+    assert_equals(M + "caption", cli_messages(gemma.get(), M + "caption", M).at(0).content);
+}
+
+// DeepSeek V4.1 joins the content blocks of a message with two newlines, an image being the block <｜deepseek_image｜>,
+// in the bundled template and in the templates of the unsloth and ISTA-DASLab GGUFs. A message with images gets that
+// layout with the media marker in place of each image (mtmd puts the image there). A message without one keeps its
+// rendering, its text parts joined with one newline.
+static void test_deepseek_v41_media_blocks() {
+    printf("[%s]\n", __func__);
+    const std::string M    = "<__media_test__>";
+    const std::string IMG  = "<｜deepseek_image｜>";
+    const std::string USER = "<｜User｜>";
+    const auto user = [](const std::vector<std::pair<std::string, std::string>> & parts) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & [type, text] : parts) {
+            msg.content_parts.push_back({ type, text });
+        }
+        return msg;
+    };
+    common_chat_msg answer;
+    answer.role    = "assistant";
+    answer.content = "ok";
+    common_chat_templates_inputs inputs;
+    const auto with_images =
+        user({ { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "briefly" } });
+    inputs.messages = { user({ { "text", "a" }, { "text", "b" } }), answer, with_images };
+    inputs.add_generation_prompt = true;
+    inputs.enable_thinking       = false;
+    const std::string expected = "<｜begin▁of▁sentence｜>" + USER + "a\nb<｜Assistant｜></think>ok<｜end▁of▁sentence｜>" +
+                                 USER + "Describe\n\n" + M + "\n\n" + M + "\n\nbriefly<｜Assistant｜></think>";
+
+    for (const std::string path : { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
+                                    "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
+                                    "models/templates/ISTA-DASLab-DeepSeek-V4.1-Flash-1017.jinja" }) {
+        auto tmpls = read_templates(path);
+        inputs.prompt_only = false;
+        const auto full = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(expected, full.prompt);
+
+        // the template's own rendering of image blocks, with the marker in place of each
+        common_chat_template          tmpl(read_file(path), "", "");
+        autoparser::generation_params own;
+        own.messages = json::array({
+            { { "role", "user" }, { "content", "a\nb" } },
+            { { "role", "assistant" }, { "content", "ok" } },
+            { { "role", "user" }, { "content", json::array({ { { "type", "text" }, { "text", "Describe" } },
+                                                             { { "type", "image" } },
+                                                             { { "type", "image" } },
+                                                             { { "type", "text" }, { "text", "briefly" } } }) } },
+        });
+        own.add_generation_prompt = true;
+        own.enable_thinking       = false;
+        std::string own_prompt    = common_chat_template_direct_apply(tmpl, own);
+        string_replace_all(own_prompt, IMG, M);
+        assert_equals(own_prompt, full.prompt);
+
+        // each text part and each marker is message input, the separators between them are the template's
+        std::string inputs_in_turn;
+        for (const auto & span : full.prompt_input_spans) {
+            if (size_t(span.offset) > full.prompt.rfind(USER)) {
+                inputs_in_turn += "[" + full.prompt.substr(span.offset, span.length) + "]";
+            }
+        }
+        assert_equals("[Describe][" + M + "][" + M + "][briefly]", inputs_in_turn);
+
+        // the prompt-only render of the prefix cache gives the same prompt and spans
+        inputs.prompt_only = true;
+        assert_same_render(full, common_chat_templates_apply(tmpls.get(), inputs));
+
+        // llama-cli writes its media markers and text into one string: an image given there renders as the same
+        // parts do in a server request, and a CLI message without a marker keeps its string
+        const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> cli_cases = {
+            { M + "caption", { { "media_marker", M }, { "text", "caption" } } },
+            { "Describe" + M + M + "caption",
+              { { "text", "Describe" }, { "media_marker", M }, { "media_marker", M }, { "text", "caption" } } },
+        };
+        for (const auto & [content, parts] : cli_cases) {
+            common_chat_templates_inputs cli_inputs;
+            cli_inputs.messages = cli_messages(tmpls.get(), content, M);
+            common_chat_templates_inputs server_inputs;
+            server_inputs.messages = { user(parts) };
+            assert_same_render(common_chat_templates_apply(tmpls.get(), server_inputs),
+                               common_chat_templates_apply(tmpls.get(), cli_inputs));
+        }
+        assert_equals(std::string("caption"), cli_messages(tmpls.get(), "caption", M).at(0).content);
     }
 }
 
@@ -5354,6 +5538,140 @@ static void test_prompt_only() {
     }
 }
 
+// Render the end-to-end suite's tool-result turns on bundled templates and parse any tool grammar the server emits.
+// Claude Code sends 12 tools with tool_use and tool_result history to /v1/messages. Codex CLI sends a function call
+// and its output to /v1/responses. This catches Jinja errors and unparseable grammars without a model, including
+// regressions on the 524288-character limit in Claude Code's Workflow schema. Skip templates without tool support.
+//
+// The pairs below fail today, each for the reason given, and are to be fixed: each must still fail with its reason,
+// so that another failure does not hide behind it, and a pair that passes must be removed from the list.
+struct known_trace_failure {
+    const char * template_file;
+    const char * client;
+    const char * reason;  // a part of the error the pair gives
+};
+
+static const known_trace_failure known_trace_failures[] = {
+    { "Apertus-8B-Instruct.jinja", "Codex CLI", "Invalid message role" },
+    { "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "Claude Code", "Function has no builtins" },
+    { "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "Codex CLI", "Function has no builtins" },
+    { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
+    { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Codex CLI", "conversation roles must alternate" },
+    { "Qwen-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
+    { "Qwen3.5-4B.jinja", "Codex CLI", "System message must be at the beginning" },
+    { "bartowski-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
+    { "mistralai-Ministral-3-14B-Reasoning-2512.jinja", "Codex CLI", "conversation roles must alternate" },
+    { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
+    { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Codex CLI", "conversation roles must alternate" },
+};
+
+// Templates left out of this test, with the reason, to be fixed: Reka-Edge takes about 15 s to render each trace on
+// a fast x86-64 CPU (most templates take under 0.3 s), which would add half a minute to every CI run.
+static const std::pair<const char *, const char *> slow_trace_templates[] = {
+    { "Reka-Edge.jinja", "renders each trace in about 15 s" },
+};
+
+static void test_bundled_templates_take_client_traces() {
+    const auto turn_of = [](const std::string & file, const std::string & turn) {
+        json trace = json::parse(read_file("../scripts/dev/traces/" + file));
+        for (const auto & entry : trace.at("turns")) {
+            if (entry.at("name") == turn) {
+                return std::make_pair(entry.at("body"), trace.at("headers").value("user-agent", std::string()));
+            }
+        }
+        throw std::runtime_error(file + " has no " + turn);
+    };
+    const auto [claude_body, claude_agent] = turn_of("claude-code-multiturn.json", "turn2_tool_result");
+    const auto [codex_body, codex_agent]   = turn_of("codex-cli-multiturn.json", "turn2_tool_result");
+    const std::vector<std::pair<std::string, json>> requests = {
+        { "Claude Code", server_chat_convert_anthropic_to_oai(claude_body, claude_agent) },
+        { "Codex CLI", server_chat_convert_responses_to_chatcmpl(codex_body, codex_agent) },
+    };
+
+    // Match read_file when running the executable from a build directory directly under engine.
+    std::filesystem::path template_dir = "models/templates";
+    if (!std::filesystem::is_directory(template_dir)) {
+        template_dir = ".." / template_dir;
+    }
+    std::vector<std::filesystem::path> paths;
+    for (const auto & entry : std::filesystem::directory_iterator(template_dir)) {
+        if (entry.path().extension() == ".jinja") {
+            paths.push_back(entry.path());
+        }
+    }
+    std::sort(paths.begin(), paths.end());
+    if (paths.size() < 60) {
+        throw std::runtime_error("expected the repository's templates in models/templates, found " +
+                                 std::to_string(paths.size()));
+    }
+
+    // Automatic tool choice can omit the grammar when the parser finds no trigger marker.
+    const auto failure_of = [](const server_chat_params & opt, const json & request) -> std::string {
+        json                    body = request;
+        std::vector<raw_buffer> files;
+        json                    params;
+        try {
+            params = oaicompat_chat_params_parse(body, opt, files);
+        } catch (const std::exception & e) {
+            return e.what();
+        }
+        const std::string grammar = params.value("grammar", std::string());
+        return grammar.empty() || build_grammar(grammar) ? "" : "the grammar for its tools does not parse";
+    };
+
+    size_t with_tools = 0;
+    size_t known      = 0;
+    for (const auto & [file, reason] : slow_trace_templates) {
+        if (std::find(paths.begin(), paths.end(), template_dir / file) == paths.end()) {
+            throw std::runtime_error(std::string(file) + " is in slow_trace_templates but not in models/templates");
+        }
+    }
+    for (const auto & path : paths) {
+        const std::string file = path.filename().string();
+        if (std::any_of(std::begin(slow_trace_templates), std::end(slow_trace_templates),
+                        [&](const auto & slow) { return file == slow.first; })) {
+            continue;
+        }
+        server_chat_params opt{};
+        opt.use_jinja         = true;
+        opt.prefill_assistant = true;
+        opt.reasoning_format  = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.tmpls             = read_templates(path.generic_string());
+        opt.reasoning         = common_chat_templates_reasoning(opt.tmpls.get());
+        const auto caps       = common_chat_templates_get_caps(opt.tmpls.get());
+        if (!caps.at("supports_tools") || !caps.at("supports_tool_calls")) {
+            continue;
+        }
+        ++with_tools;
+        for (const auto & [client, request] : requests) {
+            const known_trace_failure * expected = nullptr;
+            for (const auto & k : known_trace_failures) {
+                if (file == k.template_file && client == k.client) {
+                    expected = &k;
+                }
+            }
+            const std::string error = failure_of(opt, request);
+            if (expected == nullptr && !error.empty()) {
+                throw std::runtime_error(file + " cannot take " + client + "'s tool-result turn: " + error);
+            }
+            if (expected != nullptr && error.empty()) {
+                throw std::runtime_error(file + " now takes " + client +
+                                         "'s tool-result turn: remove it from known_trace_failures");
+            }
+            if (expected != nullptr && error.find(expected->reason) == std::string::npos) {
+                throw std::runtime_error(file + " fails " + client + "'s tool-result turn for another reason than \"" +
+                                         expected->reason + "\": " + error);
+            }
+            known += expected != nullptr;
+        }
+    }
+    if (known != std::size(known_trace_failures)) {
+        throw std::runtime_error("a pair in known_trace_failures names no template with tools in models/templates");
+    }
+    std::cout << "[chat] Checked " << with_tools << " templates against Claude Code and Codex CLI traces, "
+              << known << " known template/client failures, " << std::size(slow_trace_templates) << " left out as slow\n";
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -5436,9 +5754,12 @@ int main(int argc, char ** argv) {
         test_responses_user_context();
         test_anthropic_system_messages();
         test_reka_edge_common_path();
+        test_inkling_media_blocks();
+        test_deepseek_v41_media_blocks();
         test_template_reasoning();
         test_reasoning_end_layouts();
         test_prompt_only();
+        test_bundled_templates_take_client_traces();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

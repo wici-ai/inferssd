@@ -257,6 +257,12 @@ copies carried LGPL-2.1-or-later notices and the fdlibm copies carried Sun
 Microsystems notices. That component is not part of this source tree. This
 note acknowledges its origin and does not relicense it.
 
+Local Assistant artwork
+-----------------------
+
+The embedded Local Assistant uses the WiCi AI Infer brand mark and wordmark
+(https://wici.ai/images/infer/logo-lockup-white.svg). Copyright 2026 WiCi AI.
+
 External runtime dependencies
 -----------------------------
 

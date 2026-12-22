@@ -87,12 +87,35 @@ No administrator rights are used. Models, settings and previous releases are pre
         $pendingCommand = Join-Path $binDir ('.inferssd-' + $id + '.cmd')
         $previousCommand = Join-Path $binDir ('.previous-' + $id + '.cmd')
         $moved = $false; $published = $false; $commandPublished = $false; $finished = $false
-        Write-Batch $pendingCommand @(
-            '@echo off',
-            "if not defined INFERSSD_HOME set `"INFERSSD_HOME=$installHome`"",
-            "if not defined INFERSSD_RESOURCES set `"INFERSSD_RESOURCES=$Resources`"",
-            "`"$Command`" %*"
+        # cmd reads the file using the caller's code page, which need not match
+        # the installer. Resolve the normal bin directory at run time instead
+        # of encoding the user's path. Keep both files pinned to this release.
+        $lines = @('@echo off', 'setlocal DisableDelayedExpansion')
+        if ([IO.Path]::GetDirectoryName($binDir) -eq $installHome) {
+            $lines += 'for %%H in ("%~dp0..") do set "_inferRoot=%%~fH"'
+        } else {
+            # A separate command directory has no fixed relation to the home.
+            # Decode the literal before restoring the caller's page for the CLI.
+            $literal = $installHome.Replace('%', '%%')
+            if ($literal -match '[^\x00-\x7f]') {
+                $lines += @(
+                    'for /f "tokens=2 delims=:" %%P in (''chcp'') do set "_inferPage=%%P"',
+                    'chcp 65001 >nul || exit /b 1',
+                    "set `"_inferRoot=$literal`"",
+                    'chcp %_inferPage% >nul || exit /b 1'
+                )
+            } else {
+                $lines += "set `"_inferRoot=$literal`""
+            }
+        }
+        $commandPath = $Command.Substring($installHome.Length).TrimStart('\')
+        $resourcesPath = $Resources.Substring($installHome.Length).TrimStart('\')
+        $lines += @(
+            'if not defined INFERSSD_HOME set "INFERSSD_HOME=%_inferRoot%"',
+            "if not defined INFERSSD_RESOURCES set `"INFERSSD_RESOURCES=%_inferRoot%\$resourcesPath`"",
+            "`"%_inferRoot%\$commandPath`" %*"
         )
+        [IO.File]::WriteAllLines($pendingCommand, $lines, [Text.UTF8Encoding]::new($false))
         New-Item -ItemType Junction -Path $pending -Value $Package | Out-Null
         try {
             if (Test-Path -LiteralPath $current) {

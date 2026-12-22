@@ -421,7 +421,10 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
 }
 
 static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc,
-        enum ggml_backend_buffer_usage usage, size_t host_prefault_page_size) {
+        enum ggml_backend_buffer_usage usage, size_t host_prefault_page_size,
+        bool * out_alloc_failed, size_t * out_remaining_bytes) {
+    if (out_alloc_failed)    { *out_alloc_failed    = false; }
+    if (out_remaining_bytes) { *out_remaining_bytes = 0; }
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
@@ -431,6 +434,17 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
         size_t chunk_size = talloc->chunks[n]->max_size;
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
+            if (out_alloc_failed) {
+                *out_alloc_failed = true;
+            }
+            if (out_remaining_bytes) {
+                size_t rem = 0;
+                for (int m = n + 1; m < talloc->n_chunks; m++) {
+                    size_t next_sz = talloc->chunks[m]->max_size;
+                    rem = next_sz > SIZE_MAX - rem ? SIZE_MAX : rem + next_sz;
+                }
+                *out_remaining_bytes = rem;
+            }
             ggml_vbuffer_free(buf);
             return NULL;
         }
@@ -513,6 +527,9 @@ struct ggml_gallocr {
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
+    int last_failed_buffer_id;
+    bool last_failed_buffer_alloc_failed;
+    size_t last_failed_buffer_remaining_bytes;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -562,6 +579,7 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     }
     galloc->auto_reserve = true;
     galloc->n_buffers = n_bufs;
+    galloc->last_failed_buffer_id = -1;
 
     return galloc;
 }
@@ -1705,6 +1723,9 @@ static bool ggml_gallocr_buffer_needs_realloc(ggml_gallocr_t galloc, int i, size
 }
 
 static bool ggml_gallocr_commit_buffers(ggml_gallocr_t galloc, bool no_alloc) {
+    galloc->last_failed_buffer_id              = -1;
+    galloc->last_failed_buffer_alloc_failed    = false;
+    galloc->last_failed_buffer_remaining_bytes = 0;
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
@@ -1734,11 +1755,14 @@ static bool ggml_gallocr_commit_buffers(ggml_gallocr_t galloc, bool no_alloc) {
             }
 #endif
             ggml_vbuffer_free(galloc->buffers[i]);
+            bool alloc_failed = false;
+            size_t remaining_bytes = 0;
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i],
-                        GGML_BACKEND_BUFFER_USAGE_COMPUTE, galloc->host_prefault_page_size);
+                        GGML_BACKEND_BUFFER_USAGE_COMPUTE, galloc->host_prefault_page_size,
+                        &alloc_failed, &remaining_bytes);
             }
             for (int k = i + 1; k < galloc->n_buffers; k++) {
                 if (galloc->buf_tallocs[k] == galloc->buf_tallocs[i]) {
@@ -1746,6 +1770,9 @@ static bool ggml_gallocr_commit_buffers(ggml_gallocr_t galloc, bool no_alloc) {
                 }
             }
             if (!no_alloc && galloc->buffers[i] == NULL) {
+                galloc->last_failed_buffer_id              = i;
+                galloc->last_failed_buffer_alloc_failed    = alloc_failed;
+                galloc->last_failed_buffer_remaining_bytes = remaining_bytes;
                 GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                 return false;
             }
@@ -1964,6 +1991,21 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+int ggml_gallocr_get_last_failed_buffer(ggml_gallocr_t galloc) {
+    return galloc ? galloc->last_failed_buffer_id : -1;
+}
+
+bool ggml_gallocr_get_last_failed_buffer_alloc(ggml_gallocr_t galloc, int * buffer_id, size_t * remaining_bytes) {
+    if (buffer_id)       { *buffer_id       = -1; }
+    if (remaining_bytes) { *remaining_bytes = 0; }
+    if (!galloc || galloc->last_failed_buffer_id < 0 || !galloc->last_failed_buffer_alloc_failed) {
+        return false;
+    }
+    if (buffer_id)       { *buffer_id       = galloc->last_failed_buffer_id; }
+    if (remaining_bytes) { *remaining_bytes = galloc->last_failed_buffer_remaining_bytes; }
+    return true;
 }
 
 uint64_t ggml_gallocr_get_buffer_epoch(ggml_gallocr_t galloc) {

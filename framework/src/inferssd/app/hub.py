@@ -17,6 +17,9 @@ from inferssd.platform.captured_command import run_captured
 MODELS = {model.repo: model.quantization for model in catalog.MODELS}
 HEADS = {model.repo: model.head for model in catalog.MODELS if model.head}
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
+# The quantization after -hf REPO:, the form the engine's model options give their tags in
+# (docs/reference/model-options.md).
+QUANT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 GLOB_LITERAL = str.maketrans({"[": "[[]", "*": "[*]", "?": "[?]"})
 
 
@@ -35,7 +38,7 @@ def selection(reference: str) -> tuple[str, str]:
         or any(part.strip(".-") != part for part in repo.split("/"))
     ):
         raise ValueError("-hf requires a Hugging Face repository in owner/name form")
-    if colon and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", quant):
+    if colon and not QUANT.fullmatch(quant):
         raise ValueError("invalid Hugging Face quantization; use -hff to select an exact GGUF path")
     return repo, quant
 
@@ -100,6 +103,54 @@ def native_plan(
     if not model or (not auto_projector and projector):
         raise ValueError("invalid model or projector selection in engine Hub download plan")
     return model, projector
+
+
+def native_options(binary: str, names: Sequence[str]) -> dict[str, list[dict[str, object]]]:
+    """Ask the installed engine which models and draft-role files the files NAMES hold.
+
+    See docs/reference/model-options.md.
+    """
+    result = run_captured(
+        [binary, "--ssd-hub-options"], input_text=json.dumps({"files": list(names)}), timeout=30.0
+    )
+    if result.returncode:
+        errors = [
+            line.removeprefix("error: ")
+            for line in result.stderr.splitlines()
+            if line.startswith("error: ")
+        ]
+        raise ValueError(
+            "the engine cannot list the models: " + (errors[-1] if errors else "query failed")
+        )
+    value = json.loads(result.stdout)
+    options = value.get("options") if isinstance(value, dict) else None
+    drafts = value.get("drafts") if isinstance(value, dict) else None
+    available = set(names)
+
+    def listed(files: object, nonempty: bool) -> bool:
+        return (
+            isinstance(files, list)
+            and (bool(files) or not nonempty)
+            and all(isinstance(name, str) and name in available for name in files)
+        )
+
+    if (
+        not isinstance(options, list)
+        or not isinstance(drafts, list)
+        or any(
+            not isinstance(option, dict)
+            or not isinstance(option.get("quant"), str)
+            or (option["quant"] != "" and not QUANT.fullmatch(option["quant"]))
+            or not listed(option.get("model"), True)
+            or not listed(option.get("projector"), False)
+            for option in options
+        )
+        or any(
+            not isinstance(draft, dict) or not listed(draft.get("files"), True) for draft in drafts
+        )
+    ):
+        raise ValueError("invalid engine model options")
+    return {"options": options, "drafts": drafts}
 
 
 def download(

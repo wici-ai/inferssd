@@ -67,6 +67,7 @@ struct snapshot {
     bool configured = false, unified = false, reclaimable_file = false;
     uint64_t client_id = 0, reserve = 0, margin = 0, explicit_reserve = 0, floor = 0;
     uint64_t prefill_pages = 0, all_prefill_pages = 0, pending_bytes = 0, device_held = 0, all_device_held = 0;
+    uint64_t returning = 0;
     uint64_t page_cache_held = 0;
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
     uint64_t granted = 0, margin_updates = 0, overlap_skips = 0;
@@ -143,6 +144,9 @@ class context_client {
     // Unified memory: device memory held by elastic homed GPU expert layers on this context,
     // tracked independently from the executor's GPU tier so neither overwrites the other.
     [[nodiscard]] result<void> set_homes_device_held(uint64_t) noexcept;
+    // Observability only: bytes of this context's RAM cache marked for deferred discard while still mapped on the GPU.
+    // Never credited toward admission or hard limits until the pages are actually discarded; 0 once they are gone.
+    [[nodiscard]] result<void> set_returning(uint64_t) noexcept;
     // Lowest-priority warm file page-cache tier (e.g. background PLE warming), tracked on both
     // unified and discrete hosts. Not deducted from fits()/surplus() so it never blocks expert
     // caches, homed layers, KV growth, or fit_context; proactively trimmed when surplus dips below it.

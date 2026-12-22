@@ -1,15 +1,14 @@
 #!/bin/sh
 # Put an engine build and the framework in PACKAGE as the Docker image holds them
 # (scripts/release/docker/cuda.Dockerfile): the engine descriptor with every path relative to it, the binaries
-# and libraries in bin, the chat templates, the licenses, and a virtual environment with the
-# framework.
+# and libraries in bin, the licenses, and a virtual environment with the framework.
 #
 # Usage, from the repository root: scripts/release/docker/package.sh BUILD PACKAGE
 set -eu
 build=$1
 package=$2
 
-mkdir -p "$package/bin" "$package/templates" "$package/licenses"
+mkdir -p "$package/bin" "$package/licenses"
 python3 scripts/dev/engine-resources.py --build "$build" --output "$package/engine-resources.json"
 cp -P "$build"/bin/*.so* "$package/bin/"
 python3 - "$package" <<'PY'
@@ -32,7 +31,6 @@ def place(path, folder):
 
 
 data["binary"] = place(data["binary"], "bin")
-data["templates"] = {name: place(path, "templates") for name, path in data["templates"].items()}
 data["probes"] = {name: place(path, "bin") for name, path in data["probes"].items()}
 descriptor.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY

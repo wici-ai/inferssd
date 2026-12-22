@@ -68,8 +68,75 @@ static void reserve_is_kept_against_what_this_process_holds() {
     require(budget.reachable() == budget.held() + line);
 }
 
+// Two registered contexts (1024 and 2048 MiB) share one device admission floor (2048 MiB).
+// Admission deficit must use the maximum registered/dynamic reserve rather than a single
+// context's smaller reserve.
+static void two_reserve_admission_deficit() {
+    constexpr size_t mib = size_t{1} << 20;
+    ssd::gpu::reserve_registry<2> registry;
+    const int ctx1 = 1, ctx2 = 2;
+    require(registry.add(&ctx1, 0, 1024 * mib) == ssd::status::ok);
+    require(registry.add(&ctx2, 0, 2048 * mib) == ssd::status::ok);
+    const size_t effective_reserve = registry.maximum(0);
+    require(effective_reserve == 2048 * mib);
+
+    ssd::gpu::reserve_budget budget;
+    budget.anchor(2112 * mib);
+    const size_t available = budget.free_bytes(2112 * mib, effective_reserve);
+    require(available == 2112 * mib);
+
+    // 128 MiB request with 2112 MiB available and 2048 MiB effective reserve is 64 MiB short,
+    // even though ctx1's own 1024 MiB reserve would compute zero deficit.
+    require(ssd::gpu::reserve_admission_deficit(128 * mib, available, effective_reserve) == 64 * mib);
+    require(ssd::gpu::reserve_admission_deficit(128 * mib, available, 1024 * mib) == 0);
+
+    // Exact fit yields zero deficit; available below reserve adds the missing reserve headroom.
+    require(ssd::gpu::reserve_admission_deficit(128 * mib, 2176 * mib, effective_reserve) == 0);
+    require(ssd::gpu::reserve_admission_deficit(128 * mib, 1000 * mib, effective_reserve) == 1176 * mib);
+
+    // Dynamic reserve larger than context registrations binds admission as well.
+    const size_t dynamic_reserve = std::max(size_t(2560) * mib, effective_reserve);
+    require(ssd::gpu::reserve_admission_deficit(128 * mib, available, dynamic_reserve) == 576 * mib);
+
+    // Overflowing size + reserve saturates cleanly instead of wrapping.
+    require(ssd::gpu::reserve_admission_deficit(SIZE_MAX - 16, available, effective_reserve) == SIZE_MAX - available);
+
+    require(registry.remove(&ctx1) == ssd::status::ok);
+    require(registry.remove(&ctx2) == ssd::status::ok);
+}
+
+// Unified-memory CUDA enforces max(dynamic_reserve, context_reserve) against live free memory
+// (MemAvailable), matching ggml_cuda_reserve_memory on VMM commits and regular allocations.
+static void unified_and_discrete_admission_headroom() {
+    constexpr size_t mib = size_t{1} << 20;
+    ssd::gpu::reserve_budget budget;
+    budget.anchor(2048 * mib);
+
+    size_t free_h = 0, overage_h = 0;
+
+    // Unified memory below 1024 MiB effective reserve (960 MiB free -> 0 allocatable, 64 MiB overage).
+    ssd::gpu::cuda_admission_headroom(/*unified=*/true, budget, 960 * mib, 0, 1024 * mib, &free_h, &overage_h);
+    require(free_h == 0 && overage_h == 64 * mib);
+
+    // Unified memory with dynamic reserve > context reserve.
+    ssd::gpu::cuda_admission_headroom(/*unified=*/true, budget, 960 * mib, 1280 * mib, 1024 * mib, &free_h, &overage_h);
+    require(free_h == 0 && overage_h == 320 * mib);
+
+    // Unified memory 1 MiB above 1024 MiB reserve (1025 MiB free -> 1 MiB allocatable, 0 overage).
+    ssd::gpu::cuda_admission_headroom(/*unified=*/true, budget, 1025 * mib, 1024 * mib, 512 * mib, &free_h, &overage_h);
+    require(free_h == 1 * mib && overage_h == 0);
+
+    // Discrete GPU uses budget.free_bytes against context reserve while still respecting larger dynamic reserve.
+    ssd::gpu::cuda_admission_headroom(/*unified=*/false, budget, 960 * mib, 1024 * mib, 1024 * mib, &free_h, &overage_h);
+    require(free_h == 960 * mib && overage_h == 0);
+    ssd::gpu::cuda_admission_headroom(/*unified=*/false, budget, 960 * mib, 2048 * mib, 1024 * mib, &free_h, &overage_h);
+    require(free_h == 0 && overage_h == 64 * mib);
+}
+
 int main() {
     reserve_is_kept_against_what_this_process_holds();
+    two_reserve_admission_deficit();
+    unified_and_discrete_admission_headroom();
     ssd::gpu::reserve_registry<2> registry;
     const int first = 1, second = 2, other = 3, zero = 4;
     constexpr size_t mib = size_t{1} << 20;

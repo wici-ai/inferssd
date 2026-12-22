@@ -150,7 +150,7 @@ def main() -> None:
         if not Path(module.__file__).resolve().is_relative_to(package):
             raise ValueError(f"module escaped package: {module.__name__}")
     resources = json.loads((package / "engine-resources.json").read_text(encoding="utf-8"))
-    for relative in [resources["binary"], *resources["templates"].values(), *resources["probes"].values()]:
+    for relative in [resources["binary"], *resources["probes"].values()]:
         path = package / relative
         if Path(relative).is_absolute() or not path.resolve().is_relative_to(package) or not path.is_file():
             raise ValueError("nonrelocatable engine resource: " + relative)

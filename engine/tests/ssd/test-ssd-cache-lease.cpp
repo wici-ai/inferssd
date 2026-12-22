@@ -18,6 +18,50 @@ static void lay_out(sink_cache & c, size_t stride, size_t role) {
     for (auto & l : c.layers) { l.stride = stride; std::fill(l.role_bytes, l.role_bytes + 3, role); }
     c.layout_slots();
 }
+#if defined(__linux__)
+// Deterministic cgroup/proc reader for Linux surplus/cap tests so concurrent memory changes or
+// kernel per-CPU charge batching cannot shift room readings between setup and reclaim.
+struct controlled_host {
+    uint64_t limit = 8ull << 30;
+    uint64_t base_used = 1ull << 30;
+    uint64_t available = 8ull << 30;
+    const uint64_t * committed = nullptr;
+    std::shared_ptr<ssd::host::process_arbiter> owner;
+    std::unique_ptr<ssd::host::context_client> client;
+    controlled_host() {
+        owner = std::make_shared<ssd::host::process_arbiter>([this](const std::string & path, std::string & out) -> bool {
+            if (path == "/proc/self/cgroup") { out = "0::/fixture\n"; return true; }
+            if (path == "/sys/fs/cgroup/fixture/memory.max") { out = std::to_string(limit) + "\n"; return true; }
+            if (path == "/sys/fs/cgroup/fixture/memory.current") {
+                const uint64_t used = base_used + (committed ? *committed : 0);
+                out = std::to_string(used) + "\n";
+                return true;
+            }
+            if (path == "/sys/fs/cgroup/fixture/memory.stat") {
+                out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                return true;
+            }
+            if (path == "/proc/meminfo") {
+                out = "MemAvailable: " + std::to_string(available / 1024) + " kB\n";
+                return true;
+            }
+            return false;
+        });
+        auto made = owner->make_client();
+        if (!made) { throw std::runtime_error(made.error); }
+        client = std::move(made.value);
+    }
+    void attach(ssd::host::expert_cache_options & opt) { opt.host = client.get(); }
+    void track(const sink_cache & c) { committed = &c.stats.committed_bytes; }
+    void untrack() { committed = nullptr; }
+};
+#else
+struct controlled_host {
+    void attach(ssd::host::expert_cache_options &) {}
+    void track(const sink_cache &) {}
+    void untrack() {}
+};
+#endif
 int main() {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
@@ -915,6 +959,344 @@ int main() {
         c.release();
     }
     {
+        // Slots a device maps for decode (one_range): two layers of six, every slot filled with its expert's number.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = 12 * c.stride;
+        c.epoch = 1;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 12));
+        const auto holds = [&](size_t slot, int32_t id) { // the expert, wherever it was moved from
+            const auto * bytes = reinterpret_cast<const int32_t *>(c.arena + c.offsets[slot]);
+            return c.entries[slot].valid && c.entries[slot].id == id && bytes[0] == id && bytes[c.stride / 4 - 1] == id;
+        };
+        for (size_t i = 0; i < 12; ++i) {
+            auto & x = c.entries[i];
+            x.layer_index = i / 6; x.id = int32_t(40 + i); x.enabled = x.resident = x.valid = true;
+            x.last_touch = i % 6 == 1 || i % 6 == 3 ? i + 1 : 100 + i; // the coldest lie in the layer's midst
+            std::fill_n(reinterpret_cast<int32_t *>(c.arena + c.offsets[i]), c.stride / 4, x.id);
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 12 * c.stride;
+        int let_go = 0;
+        c.one_range = true;
+        c.let_go_arg = &let_go;
+        c.let_go = [](void * n) { ++*static_cast<int *>(n); };
+        c.begin(1, 1, true);
+        require(!c.layers[0].device_slots); // none until the device is to map them
+        c.settle(true, 1);
+        require(c.layers[0].device_slots == 6 && c.layers[1].device_slots == 6);
+
+        // A reclaim that may give back two slots' bytes stops at two mapped ones, though their pages go only later.
+        require(c.shrink_to(8, true, "test_device", false, 2 * c.stride) == 10 && !c.stats.released_bytes);
+        require(c.entries[1].returning && c.entries[3].returning && c.ledger.state().returning == 2 * c.stride);
+
+        // Given back while a graph of the device's may use the mapping: out of use at once, the pages with the device
+        // still, the ledger counting them as gone.
+        require(c.shrink_to(8, true, "test_device", false) == 8);
+        for (size_t i : { 1, 3, 7, 9 }) {
+            require(!c.entries[i].enabled && !c.entries[i].valid && c.entries[i].returning && c.entries[i].resident);
+        }
+        require(!let_go && c.ledger.state().returning == 4 * c.stride && c.stats.committed_bytes == 12 * c.stride);
+        // ... where an in_place run that finds no other slot takes one again.
+        require(c.take_back(c.layers[1]) == 7 && c.entries[7].enabled && !c.entries[7].returning &&
+                c.ledger.state().returning == 3 * c.stride);
+        require(c.shrink_to(8, true, "test_device", false) == 8 && c.entries[7].returning);
+
+        // The next token: each layer's slots one range again, the last ones' experts moved into the holes.
+        c.begin(1, 2, true);
+        c.settle(true, 1);
+        require(c.layers[0].device_slots == 4 && c.layers[1].device_slots == 4);
+        for (size_t i : { 0, 2, 6, 8 }) { require(holds(i, int32_t(40 + i))); }
+        for (size_t layer : { 0, 6 }) {
+            std::vector<int32_t> moved = { c.entries[layer + 1].id, c.entries[layer + 3].id };
+            std::sort(moved.begin(), moved.end());
+            require(moved == std::vector<int32_t>({ int32_t(44 + layer), int32_t(45 + layer) }));
+            for (size_t i : { 1, 3 }) { require(holds(layer + i, c.entries[layer + i].id) && c.entries[layer + i].enabled); }
+            require(!c.entries[layer + 4].enabled && !c.entries[layer + 5].enabled);
+        }
+        require(c.stats.valid_bytes == 8 * c.stride && c.stats.evictions == 4 && c.stats.enabled_bytes == 8 * c.stride);
+        // The mapping before this one held the last slots' pages: they go at the token after, the device's to keep no more.
+        require(c.entries[4].resident && c.entries[5].resident && c.ledger.state().returning == 4 * c.stride);
+        c.begin(1, 3, true);
+        c.settle(true, 1);
+        require(!c.entries[4].resident && !c.entries[5].resident && !c.ledger.state().returning &&
+                c.stats.committed_bytes == 8 * c.stride && c.layers[0].device_slots == 4 && !let_go);
+
+        // A prompt leaves the mapping alone, and so does the token after it while the cache is not to grow. A later token
+        // takes the budget's slots back.
+        c.begin(0, 0, false);
+        c.begin(1, 4, true);
+        c.settle(false, 1);
+        require(c.layers[0].device_slots == 4 && c.enabled_slots() == 8);
+        c.begin(1, 5, true);
+        c.settle(true, 1);
+        require(!let_go && c.layers[0].device_slots == 6 && c.enabled_slots() == 12);
+
+        // A prompt that needs the room has the device let go, and the pages go at once.
+        c.begin(0, 0, false);
+        require(!let_go && c.layers[0].device_slots == 6);
+        require(c.shrink_to(6, true, "test_device", false) == 6);
+        require(let_go == 1 && !c.layers[0].device_slots && !c.layers[1].device_slots && !c.ledger.state().returning &&
+                c.stats.committed_bytes == 6 * c.stride && c.stats.enabled_bytes == 6 * c.stride);
+        // What a token gave back and no later one settled goes as the next prompt begins.
+        c.begin(1, 6, true);
+        c.settle(false, 1); // with nothing mapped that would stay, the budget's slots come back at once
+        require(c.layers[0].device_slots == 6);
+        require(c.shrink_to(10, true, "test_device", false) == 10 && c.ledger.state().returning > 0 && let_go == 1);
+        c.begin(0, 0, false);
+        require(let_go == 2 && !c.layers[0].device_slots && !c.ledger.state().returning);
+        // The arena never goes from under a mapping.
+        c.begin(1, 7, true);
+        c.settle(true, 1);
+        require(c.layers[0].device_slots == 6);
+        c.release();
+        require(let_go == 3 && !c.layers[0].device_slots && !c.ledger.state().returning);
+        c.let_go = nullptr;
+    }
+    {
+        // The same limit over a reclaim's rounds (reclaim_for_guard, as a read-ahead's staging asks): the mapped slots it
+        // gave back count though their pages go only at the next token, so the room still short of more stops it there.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = 12 * c.stride;
+        c.epoch = 1;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 12));
+        for (size_t i = 0; i < 12; ++i) {
+            auto & x = c.entries[i];
+            x.layer_index = i / 6; x.id = int32_t(i); x.enabled = x.resident = x.valid = true; x.last_touch = i + 1;
+            ssd::host::touch_pages(c.arena + c.offsets[i], size_t(c.stride), size_t(c.page_size));
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 12 * c.stride;
+        c.one_range = true;
+        c.begin(1, 1, true);
+        c.settle(true, 1);
+        require(c.layers[0].device_slots == 6 && c.layers[1].device_slots == 6);
+        uint64_t surplus = 0;
+        if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok && surplus != UINT64_MAX && surplus > c.stride) {
+            c.ledger.set_prefill_pages(surplus - c.stride); // one slot's room free
+            require(!c.reclaim_for_guard(6 * c.stride, "test_device", true, 2 * c.stride));
+            require(c.enabled_slots() == 10 && !c.stats.released_bytes && c.ledger.state().returning == 2 * c.stride);
+        }
+        c.release();
+    }
+    {
+        // A layer the GPU gives back (homed -> !homed) takes its share of the slots at once, while the device maps the
+        // others': a layer with fewer than its share takes none past its mapping, which the device would not see, until
+        // the next token maps it again.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 3; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 4); l.count = 4;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = sink_cache::auto_budget;
+        c.epoch = 1;
+        c.one_range = true;
+        require(!c.map_arena());
+        const int32_t homed[] = { 0 };
+        c.set_homed_layers(homed, 1);
+        for (size_t i = 4; i < 12; ++i) { c.entries[i].layer_index = i / 4; if (!c.entries[i].enabled) { c.enable_slot(i); } }
+        c.begin(1, 1, true);
+        c.regrow_due = nullptr; // the sizes are this test's, not the machine's
+        for (size_t i : { 5, 6, 7 }) { c.give_back_slot(i, "test"); }
+        c.settle(true, 1);
+        require(!c.layers[0].device_slots && c.layers[1].device_slots == 1 && c.layers[2].device_slots == 4);
+        c.set_homed_layers(nullptr, 0); // five slots for three layers: two, two and one
+        size_t of[3] = {};
+        for (size_t i = 0; i < 12; ++i) { of[i / 4] += c.entries[i].enabled; }
+        require(of[0] >= 1 && of[1] == 1 && !c.entries[5].enabled && of[2] < 4);
+        c.release();
+    }
+    {
+        // settle() must cap uncommitted enabled slots (e.g. from a fixed budget exceeding free RAM) to available
+        // host headroom and take a ledger ticket rather than blindly populating every enabled slot.
+        controlled_host host;
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        host.attach(opt);
+        sink_cache c(opt);
+        host.track(c);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        // Use slots larger than OS/cgroup accounting batch jitter so the surplus window is stable across platforms.
+        const size_t role_sz = std::max<size_t>(c.page_size, 512 * 1024);
+        lay_out(c, 3 * role_sz, role_sz);
+        c.stats.budget_bytes = 12 * c.stride;
+        c.epoch = 1;
+        c.one_range = true;
+        require(!c.map_arena());
+        for (size_t i = 0; i < 12; ++i) {
+            c.entries[i].layer_index = i / 6;
+            c.entries[i].enabled = true;
+        }
+        // Two slots per layer are already resident; the remaining four per layer are uncommitted.
+        for (size_t base : { size_t(0), size_t(6) }) {
+            require(c.commit_slots(base, 2));
+            for (size_t k = 0; k < 2; ++k) {
+                auto & e = c.entries[base + k];
+                e.resident = e.valid = true;
+                e.id = int32_t(base + k);
+                e.last_touch = base + k + 1;
+                ssd::host::touch_pages(c.arena + c.offsets[base + k], size_t(c.stride), size_t(c.page_size));
+            }
+        }
+        c.stats.enabled_bytes = 12 * c.stride;
+        c.stats.committed_bytes = c.stats.valid_bytes = 4 * c.stride;
+        c.begin(1, 1, true);
+        c.regrow_due = nullptr;
+        uint64_t surplus = 0;
+        if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok && surplus != UINT64_MAX) {
+            const uint64_t slot_touch = c.layers[0].slot_touch;
+            if (surplus > 3 * slot_touch) {
+                // Leave room for two uncommitted slots with margin against OS jitter, but strictly less than three.
+                c.ledger.set_prefill_pages(surplus - 2 * slot_touch - slot_touch / 2);
+                c.settle(true, 1);
+                require(c.layers[0].device_slots == 3 && c.layers[1].device_slots == 3);
+                require(c.enabled_slots() == 6 && c.stats.committed_bytes == 6 * c.stride);
+                for (const auto & l : c.layers) {
+                    for (size_t i = l.begin; i < l.begin + l.device_slots; ++i) {
+                        require(c.entries[i].enabled && c.entries[i].resident);
+                    }
+                    for (size_t i = l.begin + l.device_slots; i < l.begin + l.count; ++i) {
+                        require(!c.entries[i].enabled && !c.entries[i].resident);
+                    }
+                }
+            }
+        }
+        c.release();
+        host.untrack();
+    }
+    {
+        // F2 & F3: settle(false, ...) on a fully resident mapped cache must detect a new shortage and reclaim idle
+        // slots without a prior shrink call, and repeated reclaim under the same shortage must not double-evict.
+        controlled_host host;
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        host.attach(opt);
+        sink_cache c(opt);
+        host.track(c);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        const size_t role_sz = std::max<size_t>(c.page_size, 512 * 1024);
+        lay_out(c, 3 * role_sz, role_sz);
+        c.stats.budget_bytes = 12 * c.stride;
+        c.epoch = 1;
+        c.one_range = true;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 12));
+        for (size_t i = 0; i < 12; ++i) {
+            auto & e = c.entries[i];
+            e.layer_index = i / 6; e.id = int32_t(i); e.enabled = e.resident = e.valid = true; e.last_touch = i + 1;
+            ssd::host::touch_pages(c.arena + c.offsets[i], size_t(c.stride), size_t(c.page_size));
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 12 * c.stride;
+        c.begin(1, 1, true);
+        c.settle(true, 1);
+        require(c.layers[0].device_slots == 6 && c.layers[1].device_slots == 6);
+        uint64_t surplus = 0;
+        if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok && surplus != UINT64_MAX) {
+            // Create a shortage of ~2 slots while the cache is fully resident, then advance token and call settle(false, 1).
+            c.ledger.set_prefill_pages(surplus + 2 * c.stride);
+            c.begin(1, 2, true);
+            c.settle(false, 1);
+            const size_t enabled_after = c.enabled_slots();
+            const uint64_t returning_after = c.returning_bytes;
+            require(enabled_after < 12 && returning_after >= 2 * c.stride);
+            require(c.layers[0].device_slots + c.layers[1].device_slots == enabled_after);
+            // A second reclaim check under the exact same shortage while mapped must not double-evict.
+            require(c.reclaim_for_guard(0, "decode_headroom", true));
+            require(c.enabled_slots() == enabled_after && c.returning_bytes == returning_after);
+            // At the next token, the tail returning slots are discarded and returning_bytes returns to zero.
+            c.ledger.set_prefill_pages(0);
+            c.begin(1, 3, true);
+            c.settle(false, 1);
+            require(c.returning_bytes == 0 && c.ledger.state().returning == 0);
+            require(c.stats.committed_bytes == c.enabled_slots() * c.stride);
+        }
+        c.release();
+        host.untrack();
+    }
+    {
+        // F4: an automatic room-sized cache with one_range that initially fails metadata admission (retaining nonzero
+        // stride with zero capacity and no arena) must still clear that empty geometry in begin() and bootstrap once
+        // headroom returns during the same decode.
+        controlled_host host;
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        host.attach(opt);
+        sink_cache c(opt);
+        host.track(c);
+        c.one_range = true;
+        const int32_t prio[] = { 1, 2 };
+        const uint64_t reads[] = { 4096, 4096, 4096, 4096, 4096, 4096 };
+        c.configure(sink_cache::auto_budget, prio, 2, 4, reads, 8, true);
+        uint64_t surplus = 0;
+        if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok && surplus != UINT64_MAX) {
+            c.begin(1, 1, true);
+            // Exhaust room so geometry() fails metadata admission and leaves stride != 0, entries empty, arena == nullptr.
+            c.ledger.set_prefill_pages(surplus + (16ull << 20));
+            sink_request req = {};
+            req.id = 0;
+            for (int role = 0; role < 3; ++role) {
+                req.role[role] = { fd, uint64_t(role) * 4096, 4096 };
+            }
+            std::vector<sink_request> batch = { req };
+            ssd_cpu_sink_stats cur = {};
+            c.prepare(batch, 1, cur);
+            require(c.stride != 0 && c.entries.empty() && !c.arena && c.stats.capacity_bytes == 0);
+            // Restore headroom during the same decode; begin() must run regrow() even with one_range when !arena.
+            c.ledger.set_prefill_pages(0);
+            c.begin(1, 2, true);
+            require(c.stride == 0);
+            batch = { req };
+            cur = {};
+            c.prepare(batch, 1, cur);
+            require(c.arena != nullptr && !c.entries.empty() && c.stats.capacity_bytes > 0 && batch[0].cache_admit >= 0);
+            c.admit(batch[0], cur);
+            c.begin(1, 3, true);
+            c.settle(true, 1);
+            require(c.layers[0].device_slots > 0 && c.layers[1].device_slots > 0);
+        }
+        c.release();
+        host.untrack();
+    }
+    {
         // Regrowth cushion: empty caches (before == 0, e.g. after all-homed eviction) require only one slot
         // of cushion so they can bootstrap; populated caches also retain OS-level working-set headroom.
         const uint64_t os_headroom = ssd::platform::arena_regrow_headroom_bytes();
@@ -973,7 +1355,11 @@ int main() {
             c.release();
         }
         {
-            sink_cache c(opt);
+            controlled_host host;
+            ssd::host::expert_cache_options cap_opt = opt;
+            host.attach(cap_opt);
+            sink_cache c(cap_opt);
+            host.track(c);
             setup_uniform_40(c);
             uint64_t surplus = 0;
             if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok &&
@@ -986,6 +1372,7 @@ int main() {
                 require(c.enabled_slots() == 38);
             }
             c.release();
+            host.untrack();
         }
     }
     {
@@ -1049,7 +1436,11 @@ int main() {
             c.release();
         }
         {
-            sink_cache c(opt);
+            controlled_host host;
+            ssd::host::expert_cache_options cap_opt = opt;
+            host.attach(cap_opt);
+            sink_cache c(cap_opt);
+            host.track(c);
             setup_mixed_12(c);
             uint64_t surplus = 0;
             if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok &&
@@ -1063,6 +1454,7 @@ int main() {
                 require(c.stats.released_bytes == 10 * unit && c.stats.released_bytes <= cap);
             }
             c.release();
+            host.untrack();
         }
     }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d\n",checks); return 0;

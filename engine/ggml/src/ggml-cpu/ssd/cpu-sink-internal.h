@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
+#include <string>
 #include "ggml-ssd/telemetry/telemetry.h"
 
 inline bool ssd_cpu_sink_is_ungated(int kind) noexcept {
@@ -122,6 +124,13 @@ void ssd_cpu_sink_parallel(struct ssd_cpu_sink * sink,
 // envelope cannot hold, as the sink's own scratch is priced. Throws the refusal; call outside a run.
 // `bytes` of host memory outside the caches from the sink's ledger, then grow(): for the run (outside), or for a
 // prompt pass reserved with its graph (pass), whose refusal gives the prompt a smaller pass (ssd::host::requester).
+// Structured refusal thrown by ssd_cpu_sink_host_grow() carrying the arbiter's exact cause and full deficit.
+struct ssd_host_grow_error : std::runtime_error {
+    ssd_reserve_failure failure = {};
+    ssd_host_grow_error(const std::string & msg, const ssd_reserve_failure & f)
+        : std::runtime_error(msg), failure(f) {}
+};
+
 void ssd_cpu_sink_host_grow(struct ssd_cpu_sink * sink, uint64_t bytes, const std::function<void()> & grow,
         bool pass = false);
 void ssd_cpu_sink_host_note_change(struct ssd_cpu_sink * sink) noexcept;

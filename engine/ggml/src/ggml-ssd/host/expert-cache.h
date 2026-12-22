@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace ssd { namespace host {
@@ -90,6 +91,7 @@ struct cache_client_view {
     uint64_t floor() const { return state().floor; }
     uint64_t dram_bytes(uint64_t host, uint64_t device) const { return detail::cache_host_value(client->dram_bytes(host, device)); }
     void set_prefill_pages(uint64_t pages) { detail::cache_host_value(client->set_prefill_pages(pages)); }
+    void set_returning(uint64_t bytes) { detail::cache_host_value(client->set_returning(bytes)); }
     bool update_file_reserve() { return detail::cache_host_value(client->update_file_reserve()); }
     void begin_interval(uint64_t held) { detail::cache_host_value(client->begin_interval(held)); }
     bool end_interval(bool consecutive, uint64_t held, uint64_t & unknown) {
@@ -120,6 +122,8 @@ struct expert_cache {
         bool prefetched = false; // read ahead by the next-layer prefetch and not requested yet
         bool inflight = false;   // a prefetch read writes into the slot; nothing else may take it
         bool lent = false;       // a prefill read-ahead borrowed it for another layer (prefetch_borrow)
+        bool returning = false;  // given back while a device maps it: its pages go once no mapping holds them (settle)
+        bool aligned_zero = false; // true: each role's payload starts at offset 0 (ready for GPU mapped slots)
         uint32_t leases = 0;
         uint64_t generation = 0; // cache generation at a prefetch reservation
     };
@@ -139,6 +143,7 @@ struct expert_cache {
         std::map<int32_t, uint64_t> frequency;
         std::map<int32_t, double> count_frequency;
         uint64_t count_step = 0;
+        size_t device_slots = 0; // a device maps this many, from the layer's first (settle)
     };
     std::vector<layer> layers;
     std::vector<entry> entries;
@@ -150,6 +155,23 @@ struct expert_cache {
     // slot the largest layer's size. stride: that largest slot, 0 while the cache has no geometry.
     size_t stride = 0;
     std::vector<uint64_t> offsets;
+    // ---- Slots a device maps (ssd_cpu_sink_map_slots) ----
+    // A device that computes decode's experts where the cache holds them maps each layer's slots as one range, the
+    // enabled ones from the layer's first, and holds every page of it until it maps them again or lets them go. So such
+    // a cache (one_range) takes slots only as a decode token begins (settle), where the enabled ones are made one range,
+    // all of their pages in, and changes its size in steps (resize_band), since each layer it changes is mapped again.
+    // The mappings outlive a prompt that asks for none of their room. A slot given back while the device's graphs use
+    // them (device_computes) is out of use at once; its pages, which the device holds anyway, go once no mapping holds
+    // them, and the local reclaim loop subtracts those pending bytes (`returning_bytes`) so repeated pressure checks do
+    // not double-evict without crediting actual admissions or hard limits (the ledger records `returning` only for
+    // observability). At any other time the device lets go of every mapping first (let_go), and the pages go at once.
+    bool one_range = false, device_computes = false;
+    void (*let_go)(void *) = nullptr; // the device drops its mappings
+    void * let_go_arg = nullptr;
+    uint64_t returning_bytes = 0;
+    int64_t unmapped_at = 0; // when the device last let go of them (ggml_time_us)
+    const char * regrow_due = nullptr; // the token's regrow, for this reason, which begin left to settle
+    bool regrow_quiet = false;
     // the page tables of every slot paged in (layout_slots)
     uint64_t max_page_tables = 0;
     int32_t layer_experts = 0;
@@ -286,6 +308,15 @@ struct expert_cache {
         const uint64_t resident = add(multiply(ceil_div(add(bytes, 64), huge), huge), huge);
         return add(add(resident, page_tables(resident)), 64 * 1024);
     }
+    // The room a cache with one_range leaves free, and that a decode token gives back beyond a shortage (half of it): each
+    // change of its size costs the device a layer's mapping, whose pages it takes anew, so the cache changes size in steps
+    // with this much between growing and shrinking rather than follow the OS's own use back and forth each token. It also
+    // holds what a short prompt takes, which then leaves the mappings alone (DeepSeek-V4.1 Flash: up to 0.6 GB for 90
+    // tokens, 1.7 for 320). A thirty-second of the cache, between 128 MiB and 2 GiB.
+    uint64_t resize_band() const {
+        return one_range && (device_computes || mapped())
+            ? std::clamp<uint64_t>(stats.capacity_bytes / 32, 128ull << 20, 2ull << 30) : 0;
+    }
     bool guard(uint64_t extra) {
         stats.last_guard_extra_bytes = extra;
         stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
@@ -384,6 +415,10 @@ struct expert_cache {
     void release() {
         if (arena && before_release) { before_release(before_release_arg); }
         if (arena && before_unmap) { before_unmap(before_unmap_arg); }
+        if (arena && let_go) { let_go(let_go_arg); }
+        device_computes = false;
+        for (auto & l : layers) { l.device_slots = 0; }
+        if (returning_bytes) { returning_bytes = 0; ledger.set_returning(0); }
         if (arena && before_discard) { before_discard(before_discard_arg, 0, entries.size()); }
         ++generation;
         if (arena) {
@@ -475,6 +510,9 @@ struct expert_cache {
     }
     void begin(uint64_t next_epoch, uint64_t next_token, bool decode) {
         if (!decode) {
+            // A prompt pass or the like: no device computes in the slots until a decode token begins again (settle).
+            device_computes = false;
+            if (returning_bytes) { unmap_slots(); }
             // No run can be in flight under run_mutex. Grouped prefill may
             // lease retained valid entries read-only and admit SSD misses into
             // spare slots without evicting decode entries or exceeding headroom.
@@ -541,15 +579,17 @@ struct expert_cache {
         if (keep_across_requests && arena && next_epoch != epoch && !adopt) { release(); }
         // The first decode token after a prefill: the ledger no longer holds the prefill's pages, and the slots the
         // prefill gave back come back as far as the room allows now.
+        // (A cache a device maps resizes as the device maps it for the token, after this: settle.)
         if (!has_token) {
             ledger.set_prefill_pages(0);
-            regrow(adopt ? "load" : "prefill");
+            regrow_due = adopt ? "load" : "prefill"; regrow_quiet = false;
         } else if (room_sized()) {
             // A later token: the room can grow at times nothing here can know (a GPU driver frees a prompt's buffers
             // after the GPU's next work, another process exits), while the admission's reclaim gives slots back at
             // once when it is short. The cache follows it both ways at the token boundary.
-            regrow("decode", true);
+            regrow_due = "decode"; regrow_quiet = true;
         }
+        if ((!one_range || !arena) && regrow_due) { regrow(std::exchange(regrow_due, nullptr), regrow_quiet); }
         adopt = false;
         // A decode step may move past several positions (a verified draft's rows) or back to an earlier one (the rows
         // it rejected): the experts held do not depend on the position, so only another epoch releases them.
@@ -599,6 +639,241 @@ struct expert_cache {
     size_t enabled_slots() const {
         return size_t(std::count_if(entries.begin(), entries.end(), [](const entry & e) { return e.enabled; }));
     }
+    // Whether a device maps any slot now.
+    bool mapped() const {
+        return std::any_of(layers.begin(), layers.end(), [](const layer & l) { return l.device_slots != 0; });
+    }
+    // Whether a device maps slot `index` now.
+    bool on_device(size_t index) const {
+        return std::any_of(layers.begin(), layers.end(), [index](const layer & l) {
+            return index >= l.begin && index - l.begin < l.device_slots;
+        });
+    }
+    // A resident slot's pages back to the OS. `what` names the discard in an error.
+    void discard_slot(size_t index, const char * what) {
+        entry & e = entries[index];
+        const uint64_t bytes = slot_bytes(index);
+        if (arena && before_discard) { before_discard(before_discard_arg, index, 1); }
+        if (!arena || !ssd::platform::arena_discard(arena + offsets[index], size_t(bytes))) {
+            const auto error = detail::cache_sys_error(what);
+            release();
+            throw error;
+        }
+        e.resident = false;
+        e.was_released = true;
+        stats.committed_bytes -= bytes;
+        stats.released_bytes = add(stats.released_bytes, bytes);
+    }
+    // Slot `index`'s pages are to go (yes) once no mapping holds them, or stay after all.
+    void set_returning(size_t index, bool yes) {
+        entry & e = entries[index];
+        if (e.returning == yes) { return; }
+        e.returning = yes;
+        returning_bytes = yes ? add(returning_bytes, slot_bytes(index)) : returning_bytes - slot_bytes(index);
+        ledger.set_returning(returning_bytes);
+    }
+    // The bytes given back so far: the slots whose pages went, and the ones whose pages go once no mapping holds them.
+    uint64_t given_back() const { return add(stats.released_bytes, returning_bytes); }
+    // Slot `index` given back: its expert evicted, the slot disabled, its pages gone, or going (returning).
+    void give_back_slot(size_t index, const char * what) {
+        entry & e = entries[index];
+        const uint64_t bytes = slot_bytes(index);
+        if (!device_computes && on_device(index)) { unmap_slots(); }
+        if (on_device(index)) {
+            set_returning(index, true);
+        } else if (e.resident) {
+            discard_slot(index, what);
+        }
+        if (e.valid) {
+            e.valid = false;
+            e.aligned_zero = false;
+            stats.valid_bytes -= bytes;
+            ++stats.evictions;
+        }
+        e.enabled = false;
+        stats.enabled_bytes -= bytes;
+    }
+    // Slot `index` enabled; one whose pages have not gone yet keeps them.
+    void enable_slot(size_t index) {
+        set_returning(index, false);
+        entries[index].enabled = true;
+        stats.enabled_bytes = add(stats.enabled_bytes, slot_bytes(index));
+    }
+    // Runs [first, first + count) of slots whose pages are in (page_in, populate), counted as an admission counts the
+    // ones it touches.
+    void count_resident(const std::vector<std::pair<size_t, size_t>> & runs) {
+        for (const auto & run : runs) {
+            for (size_t i = run.first; i < run.first + run.second; ++i) {
+                count_page_tables(slot_tables(i));
+                if (std::exchange(entries[i].was_released, false)) {
+                    stats.refaulted_bytes = add(stats.refaulted_bytes, slot_bytes(i));
+                }
+                entries[i].resident = true;
+                stats.committed_bytes = add(stats.committed_bytes, slot_bytes(i));
+            }
+        }
+        stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
+    }
+    // Layer `l`'s enabled slots made one range from its first, while nothing reads or writes them: the last ones go
+    // instead of the holes, what they hold moved there.
+    void close_holes(const layer & l) {
+        size_t end = l.begin + l.count;
+        for (size_t at = l.begin; at < end; ++at) {
+            if (entries[at].enabled) { continue; }
+            while (end > at && !entries[end - 1].enabled) { --end; }
+            if (end == at) { return; }
+            --end;
+            enable_slot(at);
+            entry & from = entries[end];
+            entry & to = entries[at];
+            if (from.valid && (to.resident || page_in(at))) {
+                if (!to.resident) { count_resident({ { at, 1 } }); }
+                std::memcpy(arena + offsets[at], arena + offsets[end], size_t(slot_bytes(end)));
+                std::copy(from.source, from.source + 3, to.source);
+                to.id = from.id; to.layer_index = from.layer_index; to.last_touch = from.last_touch;
+                to.generation = from.generation; to.prefetched = from.prefetched;
+                to.aligned_zero = from.aligned_zero;
+                to.valid = true;
+                from.valid = false; // it lives on in `to`: no eviction
+                from.aligned_zero = false;
+            }
+            give_back_slot(end, "CPU sink cache slot discard");
+        }
+    }
+    // The pages of the slots given back go where no mapping holds them.
+    void discard_returning() {
+        for (const auto & l : layers) {
+            for (size_t i = l.begin + l.device_slots; returning_bytes && i < l.begin + l.count; ++i) {
+                if (!entries[i].returning) { continue; }
+                set_returning(i, false);
+                discard_slot(i, "CPU sink cache slot discard");
+            }
+        }
+    }
+    // The device lets go of every slot, no graph of its own using them, and the pages of those given back go.
+    void unmap_slots() {
+        const bool held = mapped();
+        if (let_go) { let_go(let_go_arg); }
+        device_computes = false;
+        for (auto & l : layers) { l.device_slots = 0; }
+        discard_returning();
+        if (held) { unmapped_at = ggml_time_us(); }
+    }
+    // A decode token begins, the GPU idle and no read on its way: the slots the device is to map for its graph. An
+    // in_place admission asks no ledger, so the token measures and reclaims here, once: slots go back when the room is
+    // short and come back (the regrow begin left, which while the device maps some waits for a token that may `grow`)
+    // when it allows more. Then each layer's enabled slots are made one range and the pages that are not in yet paged
+    // in, as the device holds them all from its first use, from up to `threads` threads as at load. The caller makes
+    // the device map the layers whose slots changed; the pages that the mappings before held go at the next token.
+    void settle(bool grow, int threads) {
+        if (!one_range || !arena || allocation == global || !gives_room_back() || !page_slots()) { return; }
+        device_computes = true;
+        discard_returning();
+        const uint64_t given_before = given_back();
+        (void) reclaim_for_guard(0, "decode_headroom", true);
+        if (regrow_due && (grow || !mapped()) && given_back() == given_before) {
+            regrow(std::exchange(regrow_due, nullptr), regrow_quiet);
+        }
+        // Cap uncommitted enabled slots (for example, an explicit budget larger than free RAM or a drop in room since
+        // geometry/regrow) to current free host headroom before compacting and populating them.
+        const auto disable_uncommitted = [&](size_t idx) {
+            entries[idx].enabled = false;
+            stats.enabled_bytes -= slot_bytes(idx);
+        };
+        bool has_uncommitted = false;
+        for (const auto & l : layers) {
+            if (l.homed) { continue; }
+            for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                if (entries[i].enabled && !entries[i].resident) { has_uncommitted = true; break; }
+            }
+            if (has_uncommitted) { break; }
+        }
+        if (has_uncommitted) {
+            uint64_t surplus = 0;
+            const room_state state = returning_bytes ? room_pressure : check_room(0, nullptr, &surplus, true);
+            uint64_t free_room = state == room_ok ? surplus : 0;
+            if (free_room != UINT64_MAX) {
+                std::vector<size_t> cursor(layers.size(), 0);
+                for (size_t li = 0; li < layers.size(); ++li) { cursor[li] = layers[li].begin; }
+                bool progressed = true;
+                while (progressed) {
+                    progressed = false;
+                    for (size_t li = 0; li < layers.size(); ++li) {
+                        const auto & l = layers[li];
+                        if (l.homed) { continue; }
+                        size_t & i = cursor[li];
+                        const size_t end = l.begin + l.count;
+                        while (i < end && (!entries[i].enabled || entries[i].resident)) { ++i; }
+                        if (i >= end) { continue; }
+                        const uint64_t cost = l.slot_touch ? l.slot_touch : slot_cost(slot_bytes(i));
+                        if (cost <= free_room) {
+                            free_room -= cost;
+                            ++i;
+                            progressed = true;
+                        }
+                    }
+                }
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    const auto & l = layers[li];
+                    if (l.homed) { continue; }
+                    for (size_t i = cursor[li]; i < l.begin + l.count; ++i) {
+                        if (entries[i].enabled && !entries[i].resident) { disable_uncommitted(i); }
+                    }
+                }
+            }
+        }
+        std::vector<std::pair<size_t, size_t>> fresh;
+        std::vector<size_t> slots(layers.size(), 0);
+        uint64_t fresh_touch = 0;
+        for (size_t li = 0; li < layers.size(); ++li) {
+            const auto & l = layers[li];
+            if (l.homed) { continue; }
+            close_holes(l);
+            for (size_t i = l.begin; i < l.begin + l.count && entries[i].enabled; ++i, ++slots[li]) {
+                if (entries[i].resident) { continue; }
+                fresh_touch = add(fresh_touch, l.slot_touch ? l.slot_touch : slot_cost(slot_bytes(i)));
+                if (fresh.empty() || fresh.back().first + fresh.back().second != i) { fresh.emplace_back(i, 0); }
+                ++fresh.back().second;
+            }
+        }
+        if (!fresh.empty()) {
+            stats.last_guard_extra_bytes = fresh_touch;
+            stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, fresh_touch);
+            auto ticket = ledger.client->try_take_free(fresh_touch, 0, ssd::host::requester::ram_cache, true,
+                ssd::host::allocation_class::tracked);
+            last_room = ticket.value.observation();
+            bool ok = bool(ticket);
+            for (size_t ri = 0; ok && ri < fresh.size(); ++ri) {
+                if (!commit_slots(fresh[ri].first, fresh[ri].second)) { ok = false; }
+            }
+            if (ok) {
+                populate(fresh, threads);
+                count_resident(fresh);
+                ticket.value.commit();
+            } else {
+                for (const auto & run : fresh) {
+                    for (size_t i = run.first; i < run.first + run.second; ++i) { disable_uncommitted(i); }
+                }
+                std::fill(slots.begin(), slots.end(), 0);
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    const auto & l = layers[li];
+                    if (l.homed) { continue; }
+                    close_holes(l);
+                    for (size_t i = l.begin; i < l.begin + l.count && entries[i].enabled && entries[i].resident; ++i) {
+                        ++slots[li];
+                    }
+                }
+            }
+        }
+        for (size_t li = 0; li < layers.size(); ++li) { layers[li].device_slots = slots[li]; }
+    }
+    // A slot of layer `l` given back since the device mapped it, taken again: entries.size() when there is none.
+    size_t take_back(const layer & l) {
+        for (size_t i = l.begin; i < l.begin + l.device_slots; ++i) {
+            if (entries[i].returning) { enable_slot(i); return i; }
+        }
+        return entries.size();
+    }
     size_t shrink_to(size_t target, bool guard_reclaim, const char * reason, bool strict,
                      uint64_t max_release_bytes = UINT64_MAX) {
         if ((!elastic && !partial_reclaim) || target > entries.size() || !stride || !page_slots()) {
@@ -608,6 +883,7 @@ struct expert_cache {
         if (target >= before) { return before; }
         const uint64_t started = ggml_time_us();
         const uint64_t released_before = stats.released_bytes;
+        const uint64_t given_before = given_back();
         // Regrowth enables slots before their first touch. Disabling those slots
         // cannot relieve memory pressure and would repeat the full reclaim scan.
         // Phase resizes and full drains still apply to all enabled slots.
@@ -621,32 +897,11 @@ struct expert_cache {
             if (max_release_bytes == UINT64_MAX) { return true; }
             const entry & e = entries[index];
             const uint64_t bytes = e.resident ? slot_bytes(index) : 0;
-            const uint64_t released_now = stats.released_bytes - released_before;
+            const uint64_t given = given_back();
+            const uint64_t released_now = given > given_before ? given - given_before : 0;
             return released_now <= max_release_bytes && bytes <= max_release_bytes - released_now;
         };
-        const auto give_back = [&](size_t index) {
-            entry & e = entries[index];
-            const uint64_t bytes = slot_bytes(index);
-            if (e.resident) {
-                if (arena && before_discard) { before_discard(before_discard_arg, index, 1); }
-                if (!arena || !ssd::platform::arena_discard(arena + offsets[index], size_t(bytes))) {
-                    const auto error = detail::cache_sys_error("CPU sink cache slot discard");
-                    release();
-                    throw error;
-                }
-                e.resident = false;
-                e.was_released = true;
-                stats.committed_bytes -= bytes;
-                stats.released_bytes = add(stats.released_bytes, bytes);
-            }
-            if (e.valid) {
-                e.valid = false;
-                stats.valid_bytes -= bytes;
-                ++stats.evictions;
-            }
-            e.enabled = false;
-            stats.enabled_bytes -= bytes;
-        };
+        const char * const discard = "CPU sink cache slot discard";
         size_t left = before;
         // For non-strict guard reclaims with a VRAM tier, shed idle redundant VRAM backup copies
         // (and empty resident slots) cross-layer before uniform per-layer shrinking so layers with
@@ -686,7 +941,7 @@ struct expert_cache {
             });
             for (size_t k = 0; k < redundant.size() && left > target; ++k) {
                 if (!fits_budget(redundant[k].index)) { continue; }
-                give_back(redundant[k].index);
+                give_back_slot(redundant[k].index, discard);
                 --left;
             }
         }
@@ -719,7 +974,7 @@ struct expert_cache {
                 size_t dropped = 0;
                 for (size_t offset = 0; offset < candidates.size() && dropped < want_drop; ++offset) {
                     if (!fits_budget(candidates[offset])) { continue; }
-                    give_back(candidates[offset]);
+                    give_back_slot(candidates[offset], discard);
                     ++dropped;
                 }
                 left -= dropped;
@@ -754,7 +1009,7 @@ struct expert_cache {
             });
             for (size_t k = 0; k < others.size() && left > target; ++k) {
                 if (!fits_budget(others[k])) { continue; }
-                give_back(others[k]);
+                give_back_slot(others[k], discard);
                 --left;
             }
         }
@@ -789,28 +1044,52 @@ struct expert_cache {
     }
     // Slots given back until the room for `extra` fits; full_boost for the host arbiter's admissions (the context's
     // reclaimer), which measure at the full watermark boost: stopping at MemAvailable as it is would leave them short by
-    // the boost's headroom. When max_release_bytes < UINT64_MAX, total resident bytes discarded never exceed it.
+    // the boost's headroom. When max_release_bytes < UINT64_MAX, total resident bytes given back (discarded, or going
+    // once no mapping holds them) never exceed it.
     bool reclaim_for_guard(uint64_t extra, const char * reason, bool full_boost = false,
                            uint64_t max_release_bytes = UINT64_MAX) {
         stats.last_guard_extra_bytes = extra;
         stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
         uint64_t shortage = 0;
-        room_state state = check_room(extra, &shortage, nullptr, full_boost);
+        // The device's driver holds the pages of mappings it has just dropped a while longer (most of them up to 50 ms on
+        // an M3 Ultra), and those given back are free only then: a shortage right after is one if it outlasts that.
+        // Keep projected reclaim from slots already marked `returning` on this cache local to the reclaim loop so
+        // repeated pressure checks do not double-evict before the next settlement, without crediting those resident pages
+        // to actual admission or hard limits.
+        const auto measure = [&] {
+            room_state state = check_room(extra, &shortage, nullptr, full_boost);
+            while (state == room_pressure && unmapped_at && ggml_time_us() - unmapped_at < 50000) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                state = check_room(extra, &shortage, nullptr, full_boost);
+            }
+            if (state == room_pressure && returning_bytes > 0) {
+                if (shortage <= returning_bytes) {
+                    shortage = 0;
+                    return room_ok;
+                }
+                shortage -= returning_bytes;
+            }
+            return state;
+        };
+        room_state state = measure();
         if (state == room_ok) { return true; }
         if (state == room_unreadable || !partial_reclaim || !arena || !stride) { return false; }
-        const uint64_t released_start = stats.released_bytes;
+        const uint64_t given_start = given_back();
         size_t before = enabled_slots();
+        uint64_t step = device_computes ? resize_band() / 2 : 0; // once
         while (state == room_pressure && before) {
-            const uint64_t released = stats.released_bytes - released_start;
+            const uint64_t given = given_back();
+            const uint64_t released = given > given_start ? given - given_start : 0;
             if (max_release_bytes != UINT64_MAX && released >= max_release_bytes) { break; }
             const uint64_t budget_left = max_release_bytes == UINT64_MAX
                 ? UINT64_MAX : max_release_bytes - released;
             // at least the shortage in the largest slots: the loop measures again after each shrink
-            const size_t slots = size_t(std::min<uint64_t>(before, ceil_div(shortage, stride)));
+            const size_t slots = size_t(std::min<uint64_t>(before, ceil_div(add(shortage, step), stride)));
+            step = 0;
             const size_t after = shrink_to(before - std::max<size_t>(slots, 1), true, reason, false, budget_left);
             if (after >= before) { break; }
             before = after;
-            state = check_room(extra, &shortage, nullptr, full_boost);
+            state = measure();
         }
         return state == room_ok;
     }
@@ -973,35 +1252,13 @@ struct expert_cache {
         const auto idle = [](const entry & e) {
             return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight && !e.lent;
         };
-        const auto give_back = [&](size_t index) {
-            entry & e = entries[index];
-            const uint64_t bytes = slot_bytes(index);
-            if (e.resident) {
-                if (arena && before_discard) { before_discard(before_discard_arg, index, 1); }
-                if (!arena || !ssd::platform::arena_discard(arena + offsets[index], size_t(bytes))) {
-                    const auto error = detail::cache_sys_error("CPU sink cache homed-layer discard");
-                    release();
-                    throw error;
-                }
-                e.resident = false;
-                e.was_released = true;
-                stats.committed_bytes -= bytes;
-                stats.released_bytes = add(stats.released_bytes, bytes);
-            }
-            if (e.valid) {
-                e.valid = false;
-                stats.valid_bytes -= bytes;
-                ++stats.evictions;
-            }
-            e.enabled = false;
-            stats.enabled_bytes -= bytes;
-        };
+        const char * const discard = "CPU sink cache homed-layer discard";
         const bool can_discard = !arena || (gives_room_back() && page_slots());
         if (any_newly_homed && can_discard) {
             for (const auto & l : layers) {
                 if (!l.homed) { continue; }
                 for (size_t i = l.begin; i < l.begin + l.count; ++i) {
-                    if (idle(entries[i])) { give_back(i); }
+                    if (idle(entries[i])) { give_back_slot(i, discard); }
                 }
             }
         }
@@ -1023,9 +1280,9 @@ struct expert_cache {
                     if (have <= wanted[layer_index]) { continue; }
                     std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) { return colder(a, b); });
                     const size_t drop = std::min(have - wanted[layer_index], candidates.size());
-                    for (size_t k = 0; k < drop; ++k) { give_back(candidates[k]); }
+                    for (size_t k = 0; k < drop; ++k) { give_back_slot(candidates[k], discard); }
                 }
-                enable_to(target);
+                enable_to(target, true);
                 if (!active) {
                     for (size_t i = 0; i < layers.size(); ++i) {
                         if (newly_unhomed[i]) { layers[i].homed_evicted = true; }
@@ -1290,8 +1547,9 @@ struct expert_cache {
         return stats.budget_bytes == auto_budget && !tier_caches && allocation == uniform && layer_quotas.empty() &&
             !elastic;
     }
-    // Enables slots evenly across active (non-homed) layers until `target` are enabled; disables none.
-    void enable_to(size_t target) {
+    // Enables slots evenly across active (non-homed) layers until `target` are enabled; disables none. in_range: between
+    // the device's mappings, when a layer it maps takes back slots of its range only (settle gives it more).
+    void enable_to(size_t target, bool in_range = false) {
         if (layers.empty()) { return; }
         // A busy layer may still exceed its share after a guard reclaim.
         // Charge those slots to the total before filling other layers.
@@ -1302,10 +1560,10 @@ struct expert_cache {
             const auto & item = layers[layer_index];
             size_t have = 0;
             for (size_t i = item.begin; i < item.begin + item.count; ++i) { have += entries[i].enabled; }
-            for (size_t i = item.begin; i < item.begin + item.count && have < wanted[layer_index]; ++i) {
+            const size_t end = item.begin + (in_range && item.device_slots ? item.device_slots : item.count);
+            for (size_t i = item.begin; i < end && have < wanted[layer_index]; ++i) {
                 if (entries[i].enabled) { continue; }
-                entries[i].enabled = true; ++have;
-                stats.enabled_bytes = add(stats.enabled_bytes, slot_bytes(i));
+                enable_slot(i); ++have;
                 if (++enabled == target) { return; }
             }
         }
@@ -1313,8 +1571,12 @@ struct expert_cache {
     // later: a later row of a decode run of several rows (the sink's prepare_rows_cache), which computes its rows after
     // all of their lookups. What its earlier rows hit stays protected and what they admitted stays reserved, and a
     // reserved entry is a hit, as the rows' own runs found it once the earlier row had admitted it.
+    // in_place: a run whose experts a device computes in their slots (ssd_cpu_sink_resolve_rows), which takes each from
+    // one. So a miss always takes a slot: the coldest entry's, be its own expert colder still, and when none is free one
+    // given back since the device mapped them. It asks no ledger, which the token asked (settle): the slots' pages are in,
+    // and the counters' map nodes are few, one an expert of the model.
     void prepare(std::vector<expert_request> & requests, int32_t id, ssd_cpu_sink_stats & current, bool later = false,
-                 const std::vector<expert_request> * batch = nullptr) {
+                 const std::vector<expert_request> * batch = nullptr, bool in_place = false) {
         if (!active || paused || !stats.budget_bytes) { return; }
         auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == id; });
         if (found == layers.end()) { return; }
@@ -1345,7 +1607,7 @@ struct expert_cache {
             });
             if ((policy == window && !repeat && (!previous || r == known.end())) ||
                     (r != known.end() && !matches(e, *r))) {
-                e.valid = e.reserved = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
+                e.valid = e.reserved = e.aligned_zero = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
             } else if (batch && r != known.end()) {
                 e.protected_now = true;
             }
@@ -1354,7 +1616,8 @@ struct expert_cache {
         if (!repeat && policy == count_decay2) {
             size_t nodes = 0;
             for (const auto & r : requests) { nodes += l.count_frequency.find(r.id) == l.count_frequency.end(); }
-            auto frequency_ticket = take_guard(multiply(nodes, allocation_cost(sizeof(std::pair<const int32_t, double>) + 4 * sizeof(void *))));
+            auto frequency_ticket = in_place ? ssd::result<ssd::host::allocation_ticket>{} :
+                take_guard(multiply(nodes, allocation_cost(sizeof(std::pair<const int32_t, double>) + 4 * sizeof(void *))));
             if (!frequency_ticket) {
                 reject_admission(requests, current, "cgroup_count_frequency_headroom"); return;
             }
@@ -1377,7 +1640,8 @@ struct expert_cache {
             for (const auto & r : requests) { nodes += l.frequency.find(r.id) == l.frequency.end(); }
             // Each map node may fault a different allocator page/THP. Duplicate
             // IDs deliberately overcount; no allocation occurs before this guard.
-            auto frequency_ticket = take_guard(multiply(nodes, allocation_cost(sizeof(std::pair<const int32_t, uint64_t>) + 4 * sizeof(void *))));
+            auto frequency_ticket = in_place ? ssd::result<ssd::host::allocation_ticket>{} :
+                take_guard(multiply(nodes, allocation_cost(sizeof(std::pair<const int32_t, uint64_t>) + 4 * sizeof(void *))));
             if (!frequency_ticket) {
                 reject_admission(requests, current, "cgroup_frequency_headroom"); return;
             }
@@ -1427,7 +1691,8 @@ struct expert_cache {
                         free = candidate; backup = b;
                     }
                 }
-                if (free != entries.begin() + l.begin + l.count && !backup && policy != lru && score(layer_index, r.id) < frequency(*free)) {
+                if (!in_place && free != entries.begin() + l.begin + l.count && !backup && policy != lru &&
+                        score(layer_index, r.id) < frequency(*free)) {
                     free = entries.begin() + l.begin + l.count;
                 }
                 if (free != entries.begin() + l.begin + l.count) {
@@ -1435,6 +1700,10 @@ struct expert_cache {
                     ++stats.evictions; stats.valid_bytes -= slot_bytes(size_t(free - entries.begin()));
                     if (free->prefetched) { free->prefetched = false; ++prefetch_unused; }
                 }
+            }
+            if (in_place && free == entries.begin() + l.begin + l.count) {
+                const size_t back = take_back(l);
+                if (back < entries.size()) { free = entries.begin() + std::ptrdiff_t(back); }
             }
             if (free == entries.begin() + l.begin + l.count) { ++stats.admission_skips; continue; }
             free->id = r.id; free->layer_index = layer_index; free->reserved = true; free->last_touch = ++clock;
@@ -1449,7 +1718,8 @@ struct expert_cache {
             }
         }
         // No unused slot or whole-layer quota is charged here.
-        auto slot_ticket = take_guard(add(new_touch, arena ? 0 : 64 * 1024));
+        auto slot_ticket = in_place ? ssd::result<ssd::host::allocation_ticket>{} :
+            take_guard(add(new_touch, arena ? 0 : 64 * 1024));
         if (!slot_ticket) {
             reject_admission(requests, current, "cgroup_headroom"); return;
         }
@@ -1534,8 +1804,6 @@ struct expert_cache {
         if (!keep_across_requests || !gives_room_back() || paused || !stats.budget_bytes || arena || layers.empty()) {
             return 0;
         }
-        std::vector<std::thread> pool;
-        pool.reserve(size_t(std::max(1, threads))); // before anything changes: a failure here leaves the cache as it was
         struct decode_view {
             bool & projection;
             explicit decode_view(bool & p) : projection(p) { projection = true; }
@@ -1591,25 +1859,8 @@ struct expert_cache {
             if (!commit_slots(run.first, run.second)) { release(); return skipped("commit_failed", last_room); }
         }
         const auto start = detail::cache_clock::now();
-        const size_t workers = size_t(std::max(1, std::min(threads, int(n))));
-        std::atomic<bool> touched{false};
-        // each worker pages in its share of every run
-        auto populate = [&](size_t w) {
-            for (const auto & run : runs) {
-                char * begin = arena + offsets[run.first + run.second * w / workers];
-                char * end = arena + offsets[run.first + run.second * (w + 1) / workers];
-                if (end > begin && !ssd::platform::arena_populate(begin, size_t(end - begin))) { touched = true; }
-            }
-        };
-        // this thread takes part 0 and whatever no started thread took (the pool's storage is reserved, so only a
-        // thread's creation can fail, and then nothing was added)
-        size_t started = 1;
-        try {
-            for (; started < workers; ++started) { pool.emplace_back(populate, started); }
-        } catch (...) {}
-        for (size_t w = started; w < workers; ++w) { populate(w); }
-        populate(0);
-        for (auto & t : pool) { t.join(); }
+        size_t workers = 1;
+        const bool touched = populate(runs, threads, &workers);
         // Page-aligned production strides are fully populated by the workers;
         // also touch the tail for a valid nonaligned legacy/test geometry.
         for (const auto & run : runs) { touch_pages(arena + offsets[run.first + run.second] - 1, 1, size_t(page_size)); }
@@ -1628,6 +1879,22 @@ struct expert_cache {
                 touched ? "touched" : "populated");
         return n;
     }
+    // Runs [first, first + count) of slots, committed, paged in from up to `threads` threads (as many as their first touch
+    // scales to: arena_populate_parallel). Whether the OS had to be made to by touching them; *workers, the threads it took.
+    bool populate(const std::vector<std::pair<size_t, size_t>> & runs, int threads, size_t * workers = nullptr) {
+        size_t n = 0;
+        std::vector<ssd::platform::arena_span> spans;
+        spans.reserve(runs.size());
+        for (const auto & run : runs) {
+            n += run.second;
+            char * begin = arena + offsets[run.first];
+            char * end = arena + offsets[run.first + run.second];
+            if (end > begin) { spans.push_back({ begin, size_t(end - begin) }); }
+        }
+        if (!n) { return false; }
+        return !ssd::platform::arena_populate_parallel(
+            spans.data(), spans.size(), std::max(1, std::min(threads, int(n))), workers);
+    }
     // The first decode token after a prefill (partial reclaim, not elastic): the slots the prefill gave back (the room
     // it held for its pages and its buffers, given back at its start) come back as far as the room allows now (an
     // automatic budget: geometry's price of a slot past the metadata room; a fixed one: all of them), so the cache
@@ -1645,7 +1912,7 @@ struct expert_cache {
     // `after` "decode": a later decode token of a room-sized cache; quiet: no line unless it grew.
     uint64_t regrow_cushion_bytes(size_t before) const noexcept {
         return before > 0
-            ? std::max<uint64_t>(slot_cost_bytes, ssd::platform::arena_regrow_headroom_bytes())
+            ? std::max<uint64_t>(slot_cost_bytes, std::max(ssd::platform::arena_regrow_headroom_bytes(), resize_band()))
             : slot_cost_bytes;
     }
     void regrow(const char * after, bool quiet = false) {
@@ -1694,6 +1961,8 @@ struct expert_cache {
             }
             more = low - before;
             if (!more) { return; }
+            // a token's regrow of a mapped cache is a step, or its last slots
+            if (quiet && low < cap && multiply(more, slot_cost_bytes) < resize_band() / 2) { return; }
         }
         enable_to(before + size_t(more));
         if (quiet && enabled_slots() == before) { return; }
@@ -1780,6 +2049,7 @@ struct expert_cache {
         uint64_t generation = 0;
         int32_t layer = -1;
         int32_t expert = -1;
+        bool aligned_zero = false;
     };
     bool begin_demote(const ssd_vram_request & victim, bool payload_align_zero,
             demote_reservation & out, void * dst_roles[3],
@@ -1819,7 +2089,7 @@ struct expert_cache {
         dst_roles[1] = data(dst, 1) + data_off[1];
         dst_roles[2] = data(dst, 2) + data_off[2];
         prefetch_issued(prior);
-        out = { dst, reserved_gen, victim.layer, victim.expert };
+        out = { dst, reserved_gen, victim.layer, victim.expert, payload_align_zero };
         return true;
     }
     bool end_demote(const demote_reservation & res, bool ok) {
@@ -1841,7 +2111,7 @@ struct expert_cache {
                 }
             }
         }
-        prefetch_done(res.slot, res.generation, ok, false);
+        prefetch_done(res.slot, res.generation, ok, false, nullptr, false, res.aligned_zero);
         return ok && same_gen;
     }
     template <class CopyFn>
@@ -1883,6 +2153,7 @@ struct expert_cache {
         evicted(e.prefetched);
         e.id = victim.expert;
         e.prefetched = false;
+        e.aligned_zero = payload_align_zero;
         e.last_touch = ++clock;
         return true;
     }
@@ -1919,7 +2190,7 @@ struct expert_cache {
     // What a slot held when a grouped prefill's read-ahead took it, before its read was issued: a read never issued
     // gives the slot back as it was (prefetch_restore), and only an issued one evicts the entry (prefetch_issued).
     struct prefetch_prior {
-        bool valid = false, prefetched = false;
+        bool valid = false, prefetched = false, aligned_zero = false;
         int32_t id = -1;
         size_t layer_index = 0;
         uint64_t last_touch = 0;
@@ -2100,12 +2371,13 @@ struct expert_cache {
     void take_victim(size_t index, prefetch_prior * prior) {
         entry & e = entries[index];
         if (prior) {
-            prior->valid = e.valid; prior->prefetched = e.prefetched; prior->id = e.id;
+            prior->valid = e.valid; prior->prefetched = e.prefetched; prior->aligned_zero = e.aligned_zero;
+            prior->id = e.id;
             prior->layer_index = e.layer_index; prior->last_touch = e.last_touch;
             for (int role = 0; role < 3; ++role) { prior->source[role] = e.source[role]; }
         }
         if (e.valid) {
-            e.valid = false; stats.valid_bytes -= slot_bytes(index);
+            e.valid = false; e.aligned_zero = false; stats.valid_bytes -= slot_bytes(index);
             if (!prior) { evicted(e.prefetched); }
         }
     }
@@ -2129,9 +2401,10 @@ struct expert_cache {
             lent.erase(std::remove(lent.begin(), lent.end(), size_t(index)), lent.end());
         }
         e.id = prior.id; e.layer_index = prior.layer_index; e.last_touch = prior.last_touch; e.prefetched = prior.prefetched;
+        e.aligned_zero = prior.aligned_zero;
         for (int role = 0; role < 3; ++role) { e.source[role] = prior.source[role]; }
         if (prior.valid && e.enabled && e.resident) { e.valid = true; stats.valid_bytes += slot_bytes(size_t(index)); }
-        else if (prior.valid) { evicted(prior.prefetched); e.id = -1; e.prefetched = false; }
+        else if (prior.valid) { evicted(prior.prefetched); e.id = -1; e.prefetched = false; e.aligned_zero = false; }
     }
     static bool lendable_now(const entry & e) {
         return e.enabled && e.resident && !e.reserved && !e.inflight && !e.leases && !e.protected_now && !e.lent;
@@ -2208,7 +2481,7 @@ struct expert_cache {
             auto & e = entries[index];
             if ((keep_layer >= 0 && layers[e.layer_index].id == keep_layer) || e.inflight || e.leases) { ++k; continue; }
             if (e.valid) { e.valid = false; stats.valid_bytes -= slot_bytes(index); }
-            e.id = -1; e.prefetched = false; e.lent = false;
+            e.id = -1; e.prefetched = false; e.lent = false; e.aligned_zero = false;
             for (size_t l = 0; l < layers.size(); ++l) {
                 if (index >= layers[l].begin && index < layers[l].begin + layers[l].count) { e.layer_index = l; break; }
             }
@@ -2219,18 +2492,19 @@ struct expert_cache {
     // read-ahead or demand admission publishes an ordinary entry). When `admitted` is provided on a direct cache-fill
     // read, updates admitted_bytes and the pass's cache_admitted counters alongside valid_bytes.
     void prefetch_done(int index, uint64_t reserved_generation, bool ok, bool prefetched = true,
-            ssd_cpu_sink_stats * admitted = nullptr, bool cold = false) {
+            ssd_cpu_sink_stats * admitted = nullptr, bool cold = false, bool aligned = false) {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.generation != reserved_generation) { return; }
         e.inflight = false;
         if (e.valid) { // published early as a hit
-            if (!ok) { e.valid = false; e.prefetched = false; e.id = -1; stats.valid_bytes -= slot_bytes(size_t(index)); }
+            if (!ok) { e.valid = false; e.prefetched = false; e.aligned_zero = false; e.id = -1; stats.valid_bytes -= slot_bytes(size_t(index)); }
+            else if (aligned) { e.aligned_zero = true; }
             return;
         }
         if (ok && e.enabled && e.resident) {
             const uint64_t bytes = slot_bytes(size_t(index));
-            e.valid = true; e.prefetched = prefetched; e.last_touch = cold ? 0 : ++clock;
+            e.valid = true; e.prefetched = prefetched; e.aligned_zero = aligned; e.last_touch = cold ? 0 : ++clock;
             stats.valid_bytes += bytes;
             if (admitted) {
                 stats.admitted_bytes += bytes;
@@ -2241,11 +2515,11 @@ struct expert_cache {
             e.id = -1;
         }
     }
-    bool prefetch_activate(int index, uint64_t reserved_generation) {
+    bool prefetch_activate(int index, uint64_t reserved_generation, bool aligned = false) {
         if (index < 0 || size_t(index) >= entries.size() || reserved_generation != generation) { return false; }
         auto & e = entries[size_t(index)];
         if (!e.inflight || e.valid || e.generation != reserved_generation || !e.enabled || !e.resident) { return false; }
-        e.valid = true; e.prefetched = true; e.last_touch = ++clock;
+        e.valid = true; e.prefetched = true; e.aligned_zero = aligned; e.last_touch = ++clock;
         stats.valid_bytes += slot_bytes(size_t(index));
         return true;
     }
@@ -2407,12 +2681,12 @@ struct expert_cache {
         return generation;
     }
     void commit_prefill_admit(int slot, uint64_t reserved_gen, bool ok, bool count_new_bytes,
-            ssd_cpu_sink_stats * stats_out) {
+            ssd_cpu_sink_stats * stats_out, bool aligned = false) {
         if (slot < 0) { return; }
         if (ok && reserved_gen == generation && size_t(slot) < entries.size() && !entries[size_t(slot)].resident) {
             paged_in(slot, reserved_gen, count_new_bytes && stats_out ? &stats_out->cache_new_slot_bytes : nullptr);
         }
-        prefetch_done(slot, reserved_gen, ok, false, ok ? stats_out : nullptr, /*cold=*/true);
+        prefetch_done(slot, reserved_gen, ok, false, ok ? stats_out : nullptr, /*cold=*/true, aligned);
     }
     void release_prefill_leases(std::vector<expert_request> & requests) {
         for (auto & request : requests) {
@@ -2421,14 +2695,14 @@ struct expert_cache {
             request.cache_lease = false;
         }
     }
-    void admit(const expert_request & request, ssd_cpu_sink_stats & current) {
+    void admit(const expert_request & request, ssd_cpu_sink_stats & current, bool aligned = false) {
         if (request.cache_admit < 0) { return; }
         auto & e = entries[request.cache_admit];
         if (!e.enabled || !e.resident) { throw std::runtime_error("CPU sink cache admitted a disabled slot"); }
         // All three reads completed and no compute worker retains this slot.
         // Publication changes metadata only; the expert payload never moves.
         const uint64_t bytes = slot_bytes(size_t(request.cache_admit));
-        e.valid = true; e.reserved = false;
+        e.valid = true; e.reserved = false; e.aligned_zero = aligned;
         stats.valid_bytes += bytes;
         stats.admitted_bytes += bytes;
         ++current.cache_admitted; current.cache_admitted_bytes += bytes;

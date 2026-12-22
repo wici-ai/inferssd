@@ -45,9 +45,10 @@ which are all the RAM cache keeps beside a tier there (with `vram.budget = 0`
 the RAM cache takes the envelope). Auto enables no resident VRAM tier where no
 CUDA, ROCm, or discrete Vulkan backend runs. On unified-memory Vulkan and Metal GPUs,
 the [GPU lane](../architecture/overview.md#the-gpu-lane) can run heavy prompt experts
-and supported decode batches from host memory. The lane holds no resident expert
-cache across layers. A nonzero budget or `auto` enables it, and `vram.budget = 0`
-keeps expert compute on the CPU. Without a GPU tier or lane, the CPU sink computes
+and supported decode batches from host memory, and Metal computes decode's experts
+[in the RAM cache](../architecture/overview.md#decode-in-the-ram-cache). Neither holds a
+resident expert cache across layers. A nonzero budget or `auto` enables them, and
+`vram.budget = 0` keeps expert compute on the CPU. Without a GPU tier or lane, the CPU sink computes
 every routed expert and an explicit nonzero budget is an error.
 
 A byte value for `vram.budget` is the size the tier starts at, not a limit. The
@@ -213,7 +214,10 @@ target, the file-backed pages above its file cache minimum
 (`vm.vm_page_filecache_min`), and the purgeable pages. Reusable pages are not
 counted: they stay resident while the kernel compresses other memory. So a slot
 the RAM cache gives back is freed at once on every OS (macOS: each slot is its
-own mapping, replaced by a fresh one). The RAM
+own mapping, replaced by a fresh one), except while a GPU actively maps the
+cache for decode: a mapped slot given back mid-token is removed from use
+immediately and its pages are discarded once the mapping is replaced at the next
+token or dropped before a prompt. The RAM
 expert cache admits only under a readable envelope. On a GPU
 that shares the host's memory (unified memory, such as GB10), a CUDA allocation
 is not charged to the cgroup, so the Linux envelope counts the CUDA expert

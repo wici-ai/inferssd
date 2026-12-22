@@ -17,11 +17,13 @@ add_library(mtmd
             models/models.h
             models/cogvlm.cpp
             models/conformer.cpp
+            models/deepseek4v.cpp
             models/dotsocr.cpp
             models/gemma4a.cpp
             models/gemma4v.cpp
             models/glm4v.cpp
             models/hunyuanocr.cpp
+            models/inkling2v.cpp
             models/internvl.cpp
             models/kimivl.cpp
             models/kimik25.cpp

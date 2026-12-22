@@ -238,6 +238,25 @@ def test_native_hub_plan_rejects_invalid_returned_paths(monkeypatch, role, path,
         hub.native_plan("engine", names, "", "", True)
 
 
+def test_native_options_tags_select_their_files_through_both_selectors():
+    binary = os.environ.get("INFERSSD_TEST_HUB_SERVER")
+    if not binary:
+        pytest.skip("set INFERSSD_TEST_HUB_SERVER to a built InferSSD server")
+    names = ["Model-Q4_K_M+LoRA.gguf", "Model-Q8_0.gguf"]
+    names += ["Model-UD-Q4_K_XL.gguf", "Model-Q4_K_XL.gguf"]
+    options = hub.native_options(binary, names)["options"]
+    assert [option["quant"] for option in options] == ["", "Q8_0", "UD-Q4_K_XL", "Model-Q4_K_XL"]
+    for option in options:
+        if option["quant"]:
+            # -hf REPO:TAG takes the tag, and the engine's unique plan picks this set with it.
+            reference = f"owner/model:{option['quant']}"
+            assert hub.selection(reference) == ("owner/model", option["quant"])
+            plan = hub.native_plan(binary, names, option["quant"], "", False, require_unique=True)
+        else:
+            plan = hub.native_plan(binary, names, "", option["model"][0], False)
+        assert plan == (option["model"], [])
+
+
 def test_native_hub_selector_on_the_packaged_entry_point():
     binary = os.environ.get("INFERSSD_TEST_HUB_SERVER")
     if not binary:
@@ -325,6 +344,50 @@ def test_native_hub_selector_on_the_packaged_entry_point():
     )
 
 
+def test_native_options_sends_the_listing_to_the_engine_query(monkeypatch):
+    names = ["Model-Q8_0.gguf", "mmproj-F16.gguf", "mtp-Model-Q8_0.gguf"]
+    answer = {
+        "options": [{"quant": "Q8_0", "model": [names[0]], "projector": [names[1]]}],
+        "drafts": [{"files": [names[2]]}],
+    }
+    runner = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(answer)))
+    monkeypatch.setattr(hub, "run_captured", runner)
+    assert hub.native_options("engine", names) == answer
+    assert runner.call_args.args == (["engine", "--ssd-hub-options"],)
+    assert json.loads(runner.call_args.kwargs["input_text"]) == {"files": names}
+
+
+OPTION = {"quant": "Q8_0", "model": ["Model-Q8_0.gguf"], "projector": []}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"options": [{**OPTION, "model": ["missing.gguf"]}], "drafts": []},
+        {"options": [{**OPTION, "model": []}], "drafts": []},
+        {"options": [{**OPTION, "projector": ["missing.gguf"]}], "drafts": []},
+        {"options": [{"model": ["Model-Q8_0.gguf"], "projector": []}], "drafts": []},
+        {"options": [OPTION], "drafts": [{"files": ["missing.gguf"]}]},
+        {"options": [OPTION], "drafts": [{"files": []}]},
+        {"options": [OPTION]},
+        {"options": [{**OPTION, "quant": "Q8_0+LoRA"}], "drafts": []},
+    ],
+)
+def test_native_options_rejects_files_the_listing_does_not_hold(monkeypatch, answer):
+    reply = SimpleNamespace(returncode=0, stdout=json.dumps(answer))
+    monkeypatch.setattr(hub, "run_captured", Mock(return_value=reply))
+    with pytest.raises(ValueError, match="invalid engine model options"):
+        hub.native_options("engine", ["Model-Q8_0.gguf"])
+
+
+def test_native_options_reports_the_engines_reason(monkeypatch):
+    reason = "incomplete GGUF shard set for 'mmproj-F16-00001-of-00002.gguf'"
+    reply = SimpleNamespace(returncode=1, stdout="", stderr=f"error: {reason}\n")
+    monkeypatch.setattr(hub, "run_captured", Mock(return_value=reply))
+    with pytest.raises(ValueError, match="the engine cannot list the models: incomplete GGUF"):
+        hub.native_options("engine", ["Model-Q8_0.gguf"])
+
+
 @pytest.fixture
 def ready_app(tmp_path, monkeypatch):
     monkeypatch.setenv("INFERSSD_HOME", str(tmp_path))
@@ -348,6 +411,44 @@ def ready_app(tmp_path, monkeypatch):
     model = tmp_path / "model.gguf"
     model.write_bytes(b"GGUF")
     return model
+
+
+def test_model_options_prints_the_engines_options(ready_app, monkeypatch, tmp_path, capsys):
+    names = ["Model-Q8_0.gguf", "mtp-Model-Q8_0.gguf", "README.md"]
+    answer = {
+        "options": [{"quant": "Q8_0", "model": names[:1], "projector": []}],
+        "drafts": [{"files": names[1:2]}],
+    }
+    query = Mock(return_value=answer)
+    monkeypatch.setattr(command, "native_options", query)
+    listing = tmp_path / "listing.json"
+    listing.write_text(json.dumps({"files": names}))
+    assert main(["model-options", str(listing)]) == 0
+    assert capsys.readouterr().out == json.dumps(answer, separators=(",", ":")) + "\n"
+    assert query.call_args.args == (str(tmp_path / "server"), names)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"files": names})))
+    assert main(["model-options", "-"]) == 0
+    assert json.loads(capsys.readouterr().out) == answer
+    listing.write_text(json.dumps(names))
+    with pytest.raises(SystemExit) as error:
+        main(["model-options", str(listing)])
+    assert error.value.code == 2 and '{"files": [NAME, ...]}' in capsys.readouterr().err
+
+
+def test_model_options_reads_utf8_from_a_file_and_a_pipe(ready_app, monkeypatch, tmp_path, capsys):
+    names = ["Café/Modèle-Q8_0.gguf"]
+    query = Mock(return_value={"options": [], "drafts": []})
+    monkeypatch.setattr(command, "native_options", query)
+    text = json.dumps({"files": names}, ensure_ascii=False)
+    listing = tmp_path / "listing.json"
+    listing.write_bytes(text.encode("utf-8"))
+    assert main(["model-options", str(listing)]) == 0
+    # A pipe whose text encoding is a legacy code page still carries UTF-8 JSON.
+    stdin = io.TextIOWrapper(io.BytesIO(text.encode("utf-8")), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    assert main(["model-options", "-"]) == 0
+    capsys.readouterr()
+    assert [call.args[1] for call in query.call_args_list] == [names, names]
 
 
 def test_serve_reuses_owned_launch_and_policy(ready_app, monkeypatch):
@@ -616,3 +717,48 @@ def test_extra_shards_reach_owned_launch(ready_app, monkeypatch, mode, option):
     assert main([mode, "-m", str(ready_app), option, table, option, "a.gguf,b.gguf"]) == 0
     args = launch.call_args.args[0]
     assert args.shards == [table, "a.gguf,b.gguf"]
+
+
+@pytest.mark.parametrize("mode", ["serve", "cli"])
+@pytest.mark.parametrize("option", ["--mmproj", "-mm"])
+def test_mmproj_reaches_owned_launch(ready_app, monkeypatch, mode, option):
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(command.typed_command, "run", launch)
+    monkeypatch.setattr(engine_command, "run_native", launch)
+    monkeypatch.chdir(ready_app.parent)
+    projector = ready_app.with_name("mmproj with spaces.gguf")
+    projector.write_bytes(b"GGUF")
+    assert main([mode, "-m", str(ready_app), option, "mmproj with spaces.gguf"]) == 0
+    args = launch.call_args.args[0]
+    assert args.mmproj == projector.absolute()
+
+
+def test_mmproj_works_with_hf_and_fails_before_download_when_missing(
+    ready_app, monkeypatch, capsys
+):
+    download = Mock(return_value=hub.Download(ready_app))
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(command, "download", download)
+    monkeypatch.setattr(command.typed_command, "run", launch)
+    missing = ready_app.with_name("missing-mmproj.gguf")
+    with pytest.raises(SystemExit) as error:
+        main(["serve", "-hf", "owner/model", "--mmproj", str(missing)])
+    assert error.value.code == 2
+    assert "mmproj file does not exist" in capsys.readouterr().err
+    download.assert_not_called()
+    launch.assert_not_called()
+
+    projector = ready_app.with_name("mmproj-F16.gguf")
+    projector.write_bytes(b"GGUF")
+    monkeypatch.setenv("LLAMA_ARG_MMPROJ_AUTO", "0")
+    with pytest.raises(SystemExit) as error:
+        main(["serve", "-hf", "owner/model", "--mmproj", str(projector)])
+    assert error.value.code == 2
+    assert "LLAMA_ARG_MMPROJ_AUTO" in capsys.readouterr().err
+    download.assert_not_called()
+    launch.assert_not_called()
+    monkeypatch.delenv("LLAMA_ARG_MMPROJ_AUTO")
+
+    assert main(["serve", "-hf", "owner/model", "--mmproj", str(projector)]) == 0
+    assert download.call_args.kwargs["auto_projector"] is False
+    assert launch.call_args.args[0].mmproj == projector.absolute()

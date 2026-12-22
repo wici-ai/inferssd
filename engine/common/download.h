@@ -41,6 +41,11 @@ std::pair<std::string, std::string> common_download_split_repo_tag(const std::st
 // Read a pinned Hub file listing as JSON from stdin and print the selected paths.
 bool common_print_hf_plan();
 
+// Read a file listing as JSON from stdin and print every model it holds: each set of main weights, the
+// quantization tag that selects it and the projector paired with it, and every draft-role set
+// (docs/reference/model-options.md).
+bool common_print_hf_options();
+
 // Result of common_list_cached_models
 struct common_cached_model_info {
     std::string repo;

@@ -775,10 +775,55 @@ static void synthetic_tests(fixture_inputs & inputs, int threads, int depth) {
         require(!ssd_cpu_prefill_reserve(r.prefill.get(), 256, 16, false, false, &refused_held, error, sizeof(error)),
             "tight_budget: oversized workspace was admitted alongside pending graph ticket");
         require(refused_held == 0, "tight_budget: refused reserve did not zero held_bytes");
+        // Owner must propagate the exact resource cause and full deficit (including reserve + pending graph)
+        // even though the refused workspace is already gone and measure(0) now sees zero shortage.
+        const auto zero_after = client->measure(0);
+        require(bool(zero_after) && zero_after.value.limits_shortage == 0 && zero_after.value.cgroup_shortage == 0,
+            "tight_budget: post-refusal measure(0) has zero shortage once refused workspace is discarded");
+        ssd_reserve_failure ws_fail = {};
+        ssd_cpu_prefill_last_reserve_failure(r.prefill.get(), &ws_fail);
+        require(ws_fail.cause == SSD_RESERVE_FAIL_RESOURCE && ws_fail.has_deficit &&
+            ws_fail.deficit_bytes >= 6 * MiB && ws_fail.host_pool,
+            "tight_budget: last_reserve_failure did not report full resource deficit for refused workspace");
+        // Unreadable cgroup usage (status::io) must report SSD_RESERVE_FAIL_OTHER with no deficit, not resource pressure.
+        {
+            bool unreadable_usage = false;
+            auto io_owner = std::make_shared<ssd::host::process_arbiter>([&](const std::string & path, std::string & out) -> bool {
+                if (path == "/proc/self/cgroup") { out = "0::/test\n"; return true; }
+                if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(cgroup_limit) + "\n"; return true; }
+                if (path == "/sys/fs/cgroup/test/memory.current") {
+                    if (unreadable_usage) { return false; }
+                    out = std::to_string(cgroup_current) + "\n";
+                    return true;
+                }
+                if (path == "/sys/fs/cgroup/test/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
+                if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
+                if (path == "/proc/meminfo") { out = "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"; return true; }
+                if (path == "/proc/sys/vm/watermark_boost_factor") { out = "0\n"; return true; }
+                if (path == "/proc/zoneinfo") { out = "Node 0, zone Normal\n  pages high 100\n"; return true; }
+                return false;
+            });
+            auto io_made = io_owner->make_client();
+            require(bool(io_made), "io test client failed: " + io_made.error);
+            auto io_client = std::move(io_made.value);
+            fixture_inputs io_in = inputs;
+            io_in.runtime.host = io_client.get();
+            executor io_ex(io_in, small, threads, depth);
+            unreadable_usage = true;
+            require(!ssd_cpu_prefill_reserve(io_ex.prefill.get(), 64, 16, false, false, &refused_held, error, sizeof(error)),
+                "tight_budget: unreadable cgroup usage must refuse workspace reserve");
+            ssd_reserve_failure io_fail = {};
+            ssd_cpu_prefill_last_reserve_failure(io_ex.prefill.get(), &io_fail);
+            require(io_fail.cause == SSD_RESERVE_FAIL_OTHER && !io_fail.has_deficit && io_fail.deficit_bytes == 0,
+                "tight_budget: unreadable cgroup usage must report SSD_RESERVE_FAIL_OTHER without deficit");
+        }
         // Cancel pending ticket: smaller pass now fits and runs cleanly.
         pending_graph.value.cancel();
         require(ssd_cpu_prefill_reserve(r.prefill.get(), 25, 8, false, false, &held, error, sizeof(error)), error);
         require(held > 0, "tight_budget: smaller reserve failed after pending ticket cancel");
+        ssd_cpu_prefill_last_reserve_failure(r.prefill.get(), &ws_fail);
+        require(ws_fail.cause == SSD_RESERVE_FAIL_NONE && !ws_fail.has_deficit && ws_fail.deficit_bytes == 0,
+            "tight_budget: successful reserve did not clear last_reserve_failure");
         compare_case(tight, "tight_budget_after_refusal", small, r, 1, synthetic_batch(small, 25));
         ssd_cpu_prefill_release(r.prefill.get());
         std::printf("RESERVE case=tight_budget_pending_ticket status=PASS\n");
@@ -1014,7 +1059,7 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
         [](void *, const int32_t *, int, char *, size_t) { return 0; },
         [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
         [](void *, int32_t, char *, size_t) { return 0; } };
-    static const ssd_vram_elastic_api elastic_api = { 8, sizeof(ssd_vram_elastic_api),
+    static const ssd_vram_elastic_api elastic_api = { 9, sizeof(ssd_vram_elastic_api),
         [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
         [](void *, char *, size_t) { return 0; },
         [](void *, int * s, char *, size_t) { *s = 0; return 0; },
@@ -1023,7 +1068,8 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
         [](void *, int tokens, char *, size_t) {
             active_mock->pass_bytes = size_t(tokens) * active_mock->latent * sizeof(float);
             return 0;
-        } };
+        },
+        [](void *, ssd_reserve_failure * out) { if (out) { *out = {}; } } };
     static const ssd_vram_host_api host_api = { 3, sizeof(ssd_vram_host_api),
         [](void *) { return 1; },
         [](void *, const ssd_vram_host_job * jobs, int count, int * accepted, char *, size_t) {
@@ -1689,13 +1735,14 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
                 c->host_call_us = 1e6;
                 c->host_expert_us = 1e6;
             } };
-        static const ssd_vram_elastic_api slm_elastic_api = { 8, sizeof(ssd_vram_elastic_api),
+        static const ssd_vram_elastic_api slm_elastic_api = { 9, sizeof(ssd_vram_elastic_api),
             [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
             [](void *, char *, size_t) { return 0; },
             [](void *, int * s, char *, size_t) { *s = 0; return 0; },
             [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * c, char *, size_t) {
                 *c = 0; return 0; },
-            [](void *, int, char *, size_t) { return 0; } };
+            [](void *, int, char *, size_t) { return 0; },
+            [](void *, ssd_reserve_failure * out) { if (out) { *out = {}; } } };
         static const ssd::gpu::provider_v1 slm_provider = { 2, sizeof(ssd::gpu::provider_v1), &api, nullptr, nullptr,
             &slm_prefill_api, &slm_elastic_api, nullptr, &slm_host_api, nullptr, &settings_api, &testing_api, nullptr,
             [](int) { return true; }, [](ggml_backend_t) { return 0; },
@@ -2019,13 +2066,14 @@ static void cache_prefill_read_tests(fixture_inputs & inputs, int threads, int d
             [](void *, const int32_t *, int, char *, size_t) { return 0; },
             [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
             [](void *, int32_t, char *, size_t) { return 0; } };
-        static const ssd_vram_elastic_api elastic_api = { 8, sizeof(ssd_vram_elastic_api),
+        static const ssd_vram_elastic_api elastic_api = { 9, sizeof(ssd_vram_elastic_api),
             [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
             [](void *, char *, size_t) { return 0; },
             [](void *, int * s, char *, size_t) { *s = 0; return 0; },
             [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * c, char *, size_t) {
                 *c = 0; return 0; },
-            [](void *, int, char *, size_t) { return 0; } };
+            [](void *, int, char *, size_t) { return 0; },
+            [](void *, ssd_reserve_failure * out) { if (out) { *out = {}; } } };
         static const ssd_vram_host_api host_api = { 3, sizeof(ssd_vram_host_api),
             [](void *) { return 0; },
             [](void *, const ssd_vram_host_job *, int, int * a, char *, size_t) { if (a) { *a = 0; } return 0; },
@@ -2300,13 +2348,14 @@ static void cache_prefill_read_tests(fixture_inputs & inputs, int threads, int d
             [](void *, const int32_t *, int, char *, size_t) { return 0; },
             [](void *, int32_t, const void *, const void *, const void *, char *, size_t) { return 0; },
             [](void *, int32_t, char *, size_t) { return 0; } };
-        static const ssd_vram_elastic_api elastic_api = { 8, sizeof(ssd_vram_elastic_api),
+        static const ssd_vram_elastic_api elastic_api = { 9, sizeof(ssd_vram_elastic_api),
             [](void *, int, char *, size_t) { return 0; }, [](void *, int, char *, size_t) { return 0; },
             [](void *, char *, size_t) { return 0; },
             [](void *, int * s, char *, size_t) { *s = 0; return 0; },
             [](void *, const ssd_vram_request *, const void *, const void *, const void *, int * c, char *, size_t) {
                 *c = 0; return 0; },
-            [](void *, int, char *, size_t) { return 0; } };
+            [](void *, int, char *, size_t) { return 0; },
+            [](void *, ssd_reserve_failure * out) { if (out) { *out = {}; } } };
         static const ssd_vram_host_api host_api = { 3, sizeof(ssd_vram_host_api),
             [](void *) { return 0; },
             [](void *, const ssd_vram_host_job *, int, int * a, char *, size_t) { if (a) { *a = 0; } return 0; },

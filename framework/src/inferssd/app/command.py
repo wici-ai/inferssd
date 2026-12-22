@@ -8,12 +8,13 @@ import os
 import sys
 import uuid
 from pathlib import Path
+from typing import Optional
 
-from inferssd.app.hub import download
+from inferssd.app.hub import download, native_options
 from inferssd.configuration.settings import host_platform, schema
 from inferssd.launch import typed_command
 from inferssd.launch.resources import data_directory, installed_resources, read_resources
-from inferssd.launch.typed import LOOPBACK, connect_host, listen_host
+from inferssd.launch.typed import LOOPBACK, connect_host, listen_host, reject_mmproj_conflicts
 from inferssd.platform.captured_command import run_captured
 from inferssd.platform.resources import scope_memory
 from inferssd.platform.windows import win32
@@ -45,6 +46,13 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             metavar="FNAME,...",
             help="extra GGUF shards of the model, comma separated, repeatable: a per-layer "
             "embedding table kept apart from the model, say",
+        )
+        parser.add_argument(
+            "-mm",
+            "--mmproj",
+            type=Path,
+            metavar="PATH",
+            help="multimodal projector GGUF for image or audio input",
         )
         parser.add_argument(
             "--draft-model",
@@ -106,6 +114,23 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
         if mode == "cli":
             parser.add_argument("-p", "--prompt", help="answer one prompt and exit")
             parser.add_argument("-n", "--max-tokens", type=int, default=512)
+    options = commands.add_parser(
+        "model-options",
+        help="list the models a folder's or repository's GGUF files hold, as JSON",
+        description="Read the names of one folder's or repository's files and print each model "
+        "they hold, with its files, the tag that selects it and its vision projector, and their "
+        "draft-role files (see docs/reference/model-options.md).",
+    )
+    options.add_argument(
+        "listing",
+        help='a JSON file {"files": [NAME, ...]} naming the files relative to the folder or '
+        "repository, or - for standard input",
+    )
+    options.add_argument(
+        "--resources",
+        type=Path,
+        help="engine descriptor of a source build (the installer sets this)",
+    )
 
 
 def physical_memory() -> int:
@@ -152,7 +177,28 @@ def default_policy(state: Path) -> dict[str, object]:
     }
 
 
+def model_options(args: argparse.Namespace) -> int:
+    # JSON is UTF-8 from a file or a pipe alike, whatever text encoding the process gives stdin.
+    if args.listing == "-":
+        stdin = getattr(sys.stdin, "buffer", None)
+        text = stdin.read().decode("utf-8") if stdin is not None else sys.stdin.read()
+        listing = json.loads(text)
+    else:
+        listing = json.loads(Path(args.listing).read_text(encoding="utf-8"))
+    files = listing.get("files") if isinstance(listing, dict) else None
+    if not isinstance(files, list) or any(not isinstance(name, str) for name in files):
+        raise ValueError('the listing must be a JSON object {"files": [NAME, ...]}')
+    resources = args.resources or installed_resources()
+    if not resources.is_file():
+        raise ValueError("engine not installed; run the installer or pass --resources FILE")
+    answer = native_options(read_resources(resources).binary, files)
+    print(json.dumps(answer, separators=(",", ":")))
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
+    if args.command == "model-options":
+        return model_options(args)
     from inferssd.app.chat import chat
     from inferssd.engine.command import run_native
 
@@ -166,6 +212,12 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("choose --machine or --reprofile")
     if args.hf_file is not None and not args.hf_repo:
         raise ValueError("--hf-file requires --hf-repo")
+    mmproj: Optional[Path] = None
+    if args.mmproj is not None:
+        mmproj = args.mmproj.expanduser().absolute()
+        if not mmproj.is_file():
+            raise ValueError(f"mmproj file does not exist: {mmproj}")
+        reject_mmproj_conflicts((), os.environ, platform=host_platform())
     resources = args.resources or installed_resources()
     if not resources.is_file():
         raise ValueError(
@@ -177,14 +229,12 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("engine resources target a different platform")
     if not Path(deployment.binary).is_file() or not os.access(deployment.binary, os.X_OK):
         raise ValueError("engine server is missing or not executable; rerun the installer")
-    for _, template in deployment.templates:
-        if not Path(template).is_file():
-            raise ValueError("engine chat template is missing; rerun the installer")
     state = (data_directory() / "state").resolve()
     state.mkdir(parents=True, exist_ok=True)
     policy_path = state / ("policy-" + uuid.uuid4().hex + ".json")
     if args.hf_repo:
-        # The managed launcher does not wire --mmproj yet, so skip companion projectors here.
+        # Only load a multimodal projector when explicitly passed via --mmproj, so text-only -hf
+        # launches stay unchanged.
         model = download(
             args.hf_repo,
             args.revision,
@@ -226,6 +276,8 @@ def run(args: argparse.Namespace) -> int:
             command.extend(["--" + name.replace("_", "-"), str(option)])
     for shard in args.shards:
         command.extend(["--shard", shard])
+    if mmproj is not None:
+        command.extend(["--mmproj", str(mmproj)])
     if args.draft_model is not None:
         draft_value = (
             "off"

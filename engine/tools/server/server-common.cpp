@@ -11,6 +11,7 @@
 #include "inferssd/identifiers.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <cstdio>
 #include <deque>
@@ -873,8 +874,10 @@ server_tokens process_mtmd_prompt(mtmd_context * mctx, std::string prompt, std::
         if (!bmp.ptr) {
             throw std::runtime_error("Failed to load image or audio file");
         }
-        // calculate bitmap hash (for KV caching)
-        std::string hash = fnv_hash(bmp.data(), bmp.n_bytes());
+        // calculate bitmap hash (for KV caching); the size is part of it, as images of other sizes can hold the
+        // same bytes (one color, say) and give as many tokens
+        std::string hash = fnv_hash(bmp.data(), bmp.n_bytes()) + ":" + std::to_string(bmp.nx()) + "x" +
+                std::to_string(bmp.ny());
         bmp.set_id(hash.c_str());
         bitmaps.entries.push_back(std::move(bmp));
     }
@@ -1972,6 +1975,98 @@ json oaicompat_chat_params_parse(
             return common;
         };
 
+        // For templates that render the leading system messages only with a user message after them (Qwen3.5 to
+        // Qwen3.8 raise "No user query found" otherwise): where the first user message's text (message n) starts.
+        // The messages up to it are rendered with one other character for its text, and the length they share with
+        // the prompt, up to the start of the line it ends in, is the answer if all of the last system message's
+        // rendered text lies inside that returned prefix; 0 otherwise. Every conversation of the same setup starts
+        // with that much, so it stands for the system messages and the tools rendered on their own. A line start is
+        // where tokenizers start a token.
+        const auto user_text_start_chars = [&](size_t n) -> size_t {
+            const auto text_of = [](const common_chat_msg & msg, bool media_too, bool join_parts_with_nl) {
+                std::string text = msg.content;
+                bool last_was_media = false;
+                for (const auto & part : msg.content_parts) {
+                    if (part.type == "text") {
+                        if (join_parts_with_nl && !last_was_media && !text.empty()) {
+                            text += '\n';
+                        }
+                        last_was_media = false;
+                        text += part.text;
+                    } else if (media_too) {
+                        last_was_media = true;
+                        text += '<';
+                    } else if (part.type == "media_marker") {
+                        last_was_media = true;
+                    }
+                }
+                return text;
+            };
+            const auto is_ws = [](char c) {
+                return std::isspace(static_cast<unsigned char>(c)) != 0;
+            };
+            const auto trimmed_tail = [&](const std::string & raw) -> std::string {
+                size_t first = 0;
+                while (first < raw.size() && is_ws(raw[first])) {
+                    ++first;
+                }
+                if (first == raw.size()) {
+                    return {};
+                }
+                size_t last = raw.size();
+                while (last > first && is_ws(raw[last - 1])) {
+                    --last;
+                }
+                const size_t len = last - first;
+                const size_t take = std::min<size_t>(len, 64);
+                return raw.substr(last - take, take);
+            };
+            common_chat_templates_inputs probe_inputs = inputs;
+            probe_inputs.messages.resize(n + 1);
+            probe_inputs.add_generation_prompt = false;
+            common_chat_msg & first = probe_inputs.messages.back();
+            const std::string words = text_of(first, true, false);
+            size_t at_words = 0;
+            while (at_words < words.size() && is_ws(words[at_words])) {
+                ++at_words;
+            }
+            first.content = at_words < words.size() && words[at_words] == '-' ? "+" : "-";
+            first.content_parts.clear();
+            std::string probe;
+            try {
+                probe = common_chat_templates_apply(opt.tmpls.get(), probe_inputs).prompt;
+            } catch (const std::exception &) {
+                return 0;
+            }
+            const std::string & prompt = chat_params.prompt;
+            size_t common = 0;
+            while (common < probe.size() && common < prompt.size() && probe[common] == prompt[common]) {
+                ++common;
+            }
+            if (common == 0) {
+                return 0;
+            }
+            const size_t line = prompt.rfind('\n', common - 1);
+            if (line == std::string::npos) {
+                return 0;
+            }
+            const size_t prefix_end = line + 1;
+            const std::string_view prefix_view(prompt.data(), prefix_end);
+            // Templates may trim both ends of a message's text, and string-only templates join text parts with '\n'
+            // (render_message_to_json) while typed-content templates concatenate parts directly. Restrict the search
+            // to the returned prefix so the probe's stand-in user character at offset `common` cannot hide a match.
+            const auto & last_system = inputs.messages[n - 1];
+            const auto contains_tail = [&](const std::string & raw) {
+                const std::string tail = trimmed_tail(raw);
+                return !tail.empty() && prefix_view.rfind(tail) != std::string_view::npos;
+            };
+            if (!contains_tail(text_of(last_system, false, false)) &&
+                (last_system.content_parts.empty() || !contains_tail(text_of(last_system, false, true)))) {
+                return 0;
+            }
+            return prefix_end;
+        };
+
         size_t n_system = 0;
         while (n_system < inputs.messages.size() &&
                 (inputs.messages[n_system].role == "system" || inputs.messages[n_system].role == "developer")) {
@@ -1995,6 +2090,9 @@ json oaicompat_chat_params_parse(
             } else {
                 n_chars = prefix_chars(n_system);
                 n_system_end = n_chars;
+                if (n_chars == 0 && inputs.messages[n_system].role == "user") {
+                    n_chars = user_text_start_chars(n_system);
+                }
                 if (first_user_context_chars > 0 && inputs.messages[n_system].role == "user") {
                     n_context_chars = words_start_chars(n_system, first_user_context_chars);
                 }

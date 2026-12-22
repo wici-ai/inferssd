@@ -94,7 +94,7 @@ partially downloaded shard may require more free space than its remaining bytes.
 The engine reads the routed experts from these files directly; no expert pack is needed.
 
 Both commands use the owned runtime, machine measurement, model profile
-selection and chat templates. They need no memory settings: the engine
+selection and the chat template in the GGUF. They need no memory settings: the engine
 uses the memory it finds available and keeps its own margin for the host. The
 runtime enforces its Linux cgroup requirements; on Windows a job object holds the
 owned processes and their memory budget.
@@ -151,11 +151,11 @@ python3 scripts/dev/engine-resources.py \
   --build build-macos-metal --output engine-resources.json
 ```
 
-A launch applies static typed settings across Linux, macOS, and Windows. On Apple Silicon, Metal runs dense layers and can accelerate heavy prompt experts and selected decode batches via the [GPU lane](../architecture/overview.md#the-gpu-lane). The CPU sink streams routed experts from SSD so unified memory need not hold the full expert set. See [Apple Silicon deployment](apple-silicon.md) for cache and thread settings.
+A launch applies static typed settings across Linux, macOS, and Windows. On Apple Silicon, Metal runs the dense layers and decode's routed experts, and can accelerate a prompt's heavy experts via the [GPU lane](../architecture/overview.md#the-gpu-lane). The CPU sink streams routed experts from SSD so unified memory need not hold the full expert set. See [Apple Silicon deployment](apple-silicon.md) for cache and thread settings.
 
 ## Muse on Mac
 
-Use the same Metal build and point `-m` at the first Muse GGUF shard; the launch selects the `muse` profile from the GGUF's architecture. The deployment descriptor selects `engine/models/templates/muse-spark.jinja`, which replaces the chat template embedded in the GGUF. Keep the complete shard set and use a separate source index or matching pack for each checkpoint.
+Use the same Metal build and point `-m` at the first Muse GGUF shard; the launch selects the `muse` profile from the GGUF's architecture. Keep the complete shard set and use a separate source index or matching pack for each checkpoint.
 
 ## Windows
 

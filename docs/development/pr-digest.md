@@ -28,11 +28,17 @@ two kinds of copy in the same file.
   Simplified Chinese summary in `zh` and optionally an English one in `en`.
   Check the suggested `topic` against `model`, `ssd`, `engine`, `hardware`,
   `launch`, `server`, `tests` and `project`. Each PR gets its own poster entry.
-- In `highlights` and `performance`, group related PRs into a single English
-  release bullet. Use a list of PR numbers as strings in `prs` and plain text in
-  `en`. The formatter adds the links. List each PR in at most one group. Only
-  include measurements supported by a source PR. Specify the model, hardware,
-  workload and metric, and identify synthetic results.
+- In `highlights`, select the changes with the greatest impact on users, such
+  as newly supported models, fixed failures or lower memory requirements.
+  Start each bullet with the result. Combine related work into one bullet.
+  Put the lead PR first in `prs` so its poster topic determines the heading.
+  The formatter reuses the poster's English topic names and order, skips empty
+  topics and preserves your bullet order within each topic.
+- In `performance`, include measurements supported by the source PRs. Specify
+  the model, hardware, workload and metric, and identify synthetic results.
+- Both lists take PR numbers as strings in `prs` and plain text in `en`.
+  The formatter adds links. Use a PR only once across both lists. Keep all
+  PRs in `poster`, including routine work omitted from Highlights.
 
 ```json
 {
@@ -79,11 +85,14 @@ numbers. GitHub supplies the author credits and comparison link. The release
 keeps the matching CHANGELOG introduction and folds the pinned install commands
 at the end. No translated files are attached to the GitHub release.
 
-The default input is `{}`. If any PR in a group is missing or has a different
-title, that entire summary is discarded. Uncovered PRs keep their own links
-under Highlights with their matched English entry or original title. A title
-rejected by the public title rules gets a neutral label. The poster uses the
-original English title when a translation is missing or stale.
+If a group contains a missing PR or a changed title, its summary is discarded.
+When at least one highlight matches, only the selected summaries appear under
+Highlights. The full comparison link and the poster's All PRs view still cover
+the whole release. If no highlights match, including with the default `{}`
+input, Highlights lists each PR outside Performance under its topic using the
+matched English entry or original title. A title rejected by the public title
+rules gets a neutral label. The poster uses the original English title when a
+translation is missing or stale.
 
 After publication, a read-only job captures the bilingual two-column poster.
 Its default view shows one example per topic. Use the language and scope

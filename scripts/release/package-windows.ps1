@@ -156,7 +156,7 @@ try {
   }
   Native cmake $configure
   Native cmake (@('--build', $build, '--parallel', [string]$Jobs, '--target') + $targets)
-  foreach ($folder in 'bin', 'templates', 'licenses') { [IO.Directory]::CreateDirectory((Join-Path $package $folder)) | Out-Null }
+  foreach ($folder in 'bin', 'licenses') { [IO.Directory]::CreateDirectory((Join-Path $package $folder)) | Out-Null }
   Get-ChildItem -LiteralPath (Join-Path $build 'bin') -Filter '*.dll' | Copy-Item -Destination (Join-Path $package 'bin')
   foreach ($name in $targets) {
     Copy-Item -LiteralPath (Join-Path $build "bin\$name.exe") -Destination (Join-Path $package 'bin')
@@ -203,11 +203,6 @@ try {
     $resource.branch = if ($env:GITHUB_HEAD_REF) { $env:GITHUB_HEAD_REF } else { $env:GITHUB_REF_NAME }
   }
   $resource.binary = 'bin/inferssd-server.exe'
-  foreach ($property in @($resource.templates.PSObject.Properties)) {
-    $file = Get-Item -LiteralPath $property.Value
-    Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $package 'templates')
-    $property.Value = 'templates/' + $file.Name
-  }
   foreach ($property in @($resource.probes.PSObject.Properties)) { $property.Value = 'bin/' + [IO.Path]::GetFileName($property.Value) }
   $utf8 = [Text.UTF8Encoding]::new($false)
   [IO.File]::WriteAllText((Join-Path $package 'engine-resources.json'), ($resource | ConvertTo-Json -Depth 8), $utf8)

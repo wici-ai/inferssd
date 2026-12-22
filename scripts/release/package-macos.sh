@@ -47,7 +47,7 @@ cmake --build "$build" --parallel "$jobs" --target inferssd-server inferssd-cpup
 stage=$(mktemp -d "${TMPDIR:-/tmp}/inferssd-package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 package="$stage/package"
-mkdir -p "$package/bin" "$package/templates" "$package/licenses"
+mkdir -p "$package/bin" "$package/licenses"
 # The libraries keep their version links; each binary names @rpath/lib<name>.0.dylib.
 cp -P "$build"/bin/*.dylib "$package/bin/"
 
@@ -158,7 +158,6 @@ def place(path, folder):
 
 
 data["binary"] = place(data["binary"], "bin")
-data["templates"] = {name: place(path, "templates") for name, path in data["templates"].items()}
 data["probes"] = {name: place(path, "bin") for name, path in data["probes"].items()}
 (package / "engine-resources.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 if not label(data.get("build"), data.get("date"), data.get("revision")) or not data.get("version"):

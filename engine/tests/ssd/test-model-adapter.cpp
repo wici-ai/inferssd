@@ -223,6 +223,15 @@ void ungated_relu_sqr_admission() {
     CHECK(ergo_req.quantization == llama_ssd::expert_quantization::executor_checked);
     CHECK(ergo_req.activation == llama_ssd::expert_activation::relu_sqr);
     CHECK(ergo_req.clamp == 0.0f && !ergo_req.finite_clamp && ergo_req.require_post_norm);
+    {
+        llama_hparams ergo_nonuniform{};
+        ergo_nonuniform.n_layer = 3;
+        ergo_nonuniform.n_ff_exp_ergo[0] = 384;
+        ergo_nonuniform.n_ff_exp_ergo[1] = 192;
+        ergo_nonuniform.n_ff_exp_ergo[2] = 384;
+        CHECK(llama_ssd::describe_experts(LLM_ARCH_ERGO, ergo_nonuniform, -1).activation ==
+              llama_ssd::expert_activation::unsupported);
+    }
 
     fixture f;
     auto in = f.inputs();

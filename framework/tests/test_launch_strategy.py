@@ -764,7 +764,7 @@ def test_probe_lookup_order():
         "/repo/build/bin/inferssd-memprobe",
         "/repo/build-linux-cpu/bin/inferssd-memprobe",
     }
-    resources = EngineResources("/x", (), (("ssd", "/res/ssd"), ("cpu", "/res/cpu")))
+    resources = EngineResources("/x", (("ssd", "/res/ssd"), ("cpu", "/res/cpu")))
     found = probe_paths(
         "linux", "/opt/server/bin/inferssd-server", resources, "/repo", present.__contains__
     )

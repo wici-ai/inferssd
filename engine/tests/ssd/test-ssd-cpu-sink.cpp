@@ -6694,6 +6694,330 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
     std::printf("CPU_SINK_ROWS_OK threads=%d ring_experts=%d\n", threads, depth);
 }
 
+// ---- Decode on a device that maps the RAM cache's slots: ssd_cpu_sink_serve_slots, _map_slots and _resolve_rows ----
+
+// The fixture's experts again as a GGUF holds them, each starting anywhere in the 4 KiB block its read starts with.
+static void unalign(fixture & f) {
+    ssd::platform::close_fd(f.fd); f.fd = -1;
+    std::ofstream file(f.path, std::ios::binary | std::ios::trunc);
+    uint64_t end = 4096;
+    for (auto & kv : f.entries) {
+        end = (end + 31) & ~uint64_t(31);
+        kv.second.offset = end;
+        kv.second.read_bytes = size_t(aligned(size_t(end % 4096) + kv.second.raw_bytes));
+        file.seekp(std::streamoff(end));
+        file.write(reinterpret_cast<const char *>(kv.second.data.data()), std::streamsize(kv.second.raw_bytes));
+        end += kv.second.raw_bytes + 32;
+    }
+    file.close(); require(bool(file), "unaligned fixture write failed");
+    f.fd = test_resources::open_direct(f.path);
+    f.native_ranges = true;
+}
+// The experts a decode step selects, in the slots a device maps: each is whole in the slot named for it, its matrices
+// where the slots' description puts every expert's, whether it was there, read for the step or read ahead; and the RAM
+// cache is as the same steps' CPU runs leave it. A drive's reads ahead that hold the rest of a small cache's slots are
+// waited for, not an error. The device lets go before the cache ends; a step the sink cannot serve is refused.
+static void slots_tests(fixture_inputs & inputs, int threads, int depth) {
+    ggml_cpu_init(); // as in rows_tests
+    for (const auto & kv : { std::pair<const char *, const char *>{ "ready_first", "1" }, { "early_up_gate", "1" },
+            { "role_major", "1" }, { "nonblocking_down_sched", "1" }, { "dynamic_rows", "1" },
+            { "dynamic_chunk_rows", "64" }, { "cache_allocation", "uniform" }, { "cache_policy", "lru" },
+            { "cache_keep", "1" }, { "cache_partial_reclaim", "1" } }) {
+        require(inputs.set(kv.first, kv.second) == 0, "set slots test environment");
+    }
+    fixture f; make_synthetic(f); unalign(f);
+    // the largest slot of the two layers' triplets, and more than the six of each the quota allows
+    const uint64_t budget = 64 * cache_slot_bytes(inputs, triplet_bytes(f) + 3 * 4096);
+    const ssd_cpu_sink_activation situ = { SSD_CPU_SINK_ACTIVATION_SITU, 4.0f, 25.0f, 0.0f, nullptr, 0.0f };
+    int let_go = 0;
+    const auto serve = [&](ssd_cpu_sink * sink) {
+        ssd_cpu_sink_serve_slots(sink, [](void * n) { ++*static_cast<int *>(n); }, &let_go);
+    };
+    const auto map = [&](ssd_cpu_sink * sink, int want) {
+        std::vector<ssd_cpu_sink_slots> slots(2);
+        require(ssd_cpu_sink_map_slots(sink, slots.data(), 2, true) == 2, "slots: not every routed layer described");
+        for (const auto & s : slots) { require(s.count == want, "slots: " + std::to_string(s.count) + " of a layer's " + std::to_string(want)); }
+        return slots;
+    };
+    const auto resolve_of = [&](ssd_cpu_sink * sink, const rows_step & s, const ssd_cpu_sink_slots & slots, const std::string & what,
+            const fixture & f, bool contents = true) {
+        std::vector<int32_t> at(s.ids.size(), -7);
+        ssd_cpu_sink_stats stats = {};
+        char error[512] = {};
+        require(ssd_cpu_sink_resolve_rows(sink, s.layer, s.ids.data(), s.nslots, s.rows(), at.data(), &stats, error, sizeof(error)),
+            what + ": " + error);
+        for (size_t i = 0; i < at.size(); ++i) {
+            require(at[i] >= 0 && at[i] < slots.count, what + ": a route without a slot of the mapping");
+            for (int role = 0; role < 3 && s.ids[i] >= 0 && contents; ++role) {
+                const auto & e = f.entries.at({ tensor_name(s.layer, role), s.ids[i] });
+                require(!std::memcmp(slots.base + uint64_t(at[i]) * slots.stride + slots.role[role], e.data.data(), e.raw_bytes),
+                    what + ": expert " + std::to_string(s.ids[i]) + " is not in its slot (role " + std::to_string(role) + ")");
+            }
+        }
+        require(stats.experts == s.experts(), what + ": its experts miscounted");
+        return stats;
+    };
+    const auto resolve = [&](ssd_cpu_sink * sink, const rows_step & s, const ssd_cpu_sink_slots & slots, const std::string & what) {
+        return resolve_of(sink, s, slots, what, f);
+    };
+
+    // Three tokens of both layers, as rows_tests' first case. The first finds no RAM cache yet and runs on the CPU.
+    {
+        auto device = make_sink(inputs, f, threads, depth), own = make_sink(inputs, f, threads, depth);
+        serve(device.get());
+        for (auto * s : { device.get(), own.get() }) { configure_cache(s, budget, { 1, 2 }, 6); }
+        const std::vector<std::vector<rows_step>> tokens = {
+            { make_rows(1, 4, { 1, 2, -1, 3,  2, 1, 1, -1,  4, -1, -1, -1,  3, 4, 2, 1 }),
+              make_rows(2, 4, { 10, 11, 12, 13,  13, 12, 11, 10,  -1, -1, -1, -1,  14, 10, -1, 11 }) },
+            { make_rows(1, 4, { 5, 1, 6, -1,  6, 5, 5, 7,  1, -1, 7, 6,  7, 6, 5, 1 }),
+              make_rows(2, 4, { 15, 16, 10, -1,  16, 15, 17, 10,  17, -1, -1, 15,  10, 16, 17, 18 }) },
+            { make_rows(1, 4, { 2, 8, 9, 3,  8, 2, -1, -1,  9, 3, 8, 2,  3, 3, 3, 3 }),
+              make_rows(2, 4, { 11, 19, -1, 12,  12, 11, 19, -1,  19, 12, 11, 0,  0, 0, -1, -1 }) },
+        };
+        uint64_t token = 1;
+        for (const auto & steps : tokens) {
+            for (auto * s : { device.get(), own.get() }) { begin_cache(s, 51, token); }
+            const auto slots = map(device.get(), token == 1 ? 0 : 6);
+            for (const auto & step : steps) {
+                const std::string what = "slots_token" + std::to_string(token) + "_layer" + std::to_string(step.layer);
+                const auto input = rows_input(f, step.rows(), int(token));
+                ssd_cpu_sink_stats one = {}, cpu = {};
+                if (token == 1) { run_rows_step(inputs, f, device.get(), step, input, true, situ, one); }
+                else { one = resolve(device.get(), step, slots[size_t(step.layer - 1)], what); }
+                run_rows_step(inputs, f, own.get(), step, input, true, situ, cpu);
+                require(one.cache_hits == cpu.cache_hits && one.cache_misses == cpu.cache_misses && one.read_requests == cpu.read_requests,
+                    what + ": read otherwise than its CPU run");
+                const auto x = cache_snapshot(device.get()), y = cache_snapshot(own.get());
+                require(x.hits == y.hits && x.admitted_bytes == y.admitted_bytes && x.evictions == y.evictions && x.valid_bytes == y.valid_bytes,
+                    what + ": the RAM cache is not as the CPU run leaves it");
+                require(token == 1 || x.committed_bytes == x.enabled_bytes, what + ": the device maps pages the cache does not count");
+                std::printf("case=%s experts=%zu hits=%llu reads=%llu status=PASS\n", what.c_str(), step.experts(),
+                    (unsigned long long) one.cache_hits, (unsigned long long) one.read_requests);
+            }
+            ++token;
+        }
+        // a prompt in between leaves the slots as they were
+        begin_cache(device.get(), 0, 0, false);
+        begin_cache(device.get(), 51, token);
+        const auto slots = map(device.get(), 6);
+        require(resolve(device.get(), make_rows(1, 3, { 2, 8, 9 }), slots[0], "slots_after_prompt").cache_hits == 3,
+            "slots: a prompt lost the decode's experts");
+        require(!let_go, "slots: the device was made to let go for nothing");
+        // a prompt whose graph needs the device's memory has it let go: the experts stay for the mapping after it
+        begin_cache(device.get(), 0, 0, false);
+        require(!ssd_cpu_sink_map_slots(device.get(), nullptr, 0, false) && let_go == 1, "slots: the device keeps its mappings");
+        begin_cache(device.get(), 51, ++token);
+        const auto again = map(device.get(), 6);
+        require(resolve(device.get(), make_rows(1, 3, { 2, 8, 9 }), again[0], "slots_mapped_again").cache_hits == 3,
+            "slots: letting go of the mappings lost the decode's experts");
+        ssd_cpu_sink_cache_reset(device.get());
+        require(let_go == 2, "slots: the RAM cache went from under the device's mapping");
+        // and one for the device to map is there again only once a run has made it
+        begin_cache(device.get(), 51, token + 1);
+        map(device.get(), 0);
+        int32_t at[2];
+        const int32_t ids[] = { 3, 4 };
+        char error[512] = {};
+        require(!ssd_cpu_sink_resolve_rows(device.get(), 1, ids, 2, 1, at, nullptr, error, sizeof(error)) &&
+            std::strstr(error, "no slot the device maps"), std::string("slots_refused: a step without a mapping: ") + error);
+        std::printf("case=slots_prompt_reset status=PASS\n");
+    }
+
+    // A device can compute an expert nowhere else, so one colder than all the layer holds takes a slot too, where the CPU
+    // would read it past the cache (count_decay2).
+    {
+        scoped_fixture_input policy(inputs, "cache_policy", "count_decay2");
+        auto sink = make_sink(inputs, f, threads, depth);
+        serve(sink.get());
+        configure_cache(sink.get(), budget, { 1, 2 }, 6);
+        ssd_cpu_sink_stats stats = {};
+        for (uint64_t token = 1; token < 7; ++token) {
+            begin_cache(sink.get(), 52, token);
+            for (int layer : { 1, 2 }) {
+                const auto hot = make_rows(layer, 6, { 0, 1, 2, 3, 4, 5 });
+                run_rows_step(inputs, f, sink.get(), hot, rows_input(f, 1, 1), true, situ, stats);
+            }
+        }
+        begin_cache(sink.get(), 52, 7);
+        const auto slots = map(sink.get(), 6);
+        for (int32_t cold : { 6, 7, 8 }) {
+            require(resolve(sink.get(), make_rows(1, 2, { 0, cold }), slots[0], "slots_cold").cache_admitted == 1, "slots_cold: not admitted");
+        }
+        std::printf("case=slots_cold status=PASS\n");
+    }
+
+    // The next layer's experts read ahead into its slots: the run takes them as hits, or waits for the reads under way,
+    // which for experts of 3 MiB it finds just begun, coming at once, whether or not it has reads of its own. With six
+    // slots a layer, those it has no use for can hold the slots it needs: it then waits for them too.
+    {
+        scoped_fixture_input prefetch(inputs, "prefetch_depth", "4");
+        fixture big;
+        big.latent = big.hidden = 1024; big.type = big.down_type = GGML_TYPE_Q8_0; big.experts = 18;
+        make_synthetic(big); unalign(big);
+        auto sink = make_sink(inputs, big, threads, depth);
+        serve(sink.get());
+        configure_cache(sink.get(), 64 * cache_slot_bytes(inputs, triplet_bytes(big) + 3 * 4096), { 1, 2 }, 6);
+        begin_cache(sink.get(), 53, 1);
+        ssd_cpu_sink_stats stats = {};
+        for (int layer : { 1, 2 }) {
+            run_rows_step(inputs, big, sink.get(), make_rows(layer, 2, { 0, 1 }), rows_input(big, 1, 1), true, situ, stats);
+        }
+        for (uint64_t token = 2; token < 34; ++token) {
+            begin_cache(sink.get(), 53, token);
+            const auto slots = map(sink.get(), 6);
+            const int32_t e = int32_t(token % 4) * 4; // four the layer does not hold: its six last were the tokens' before
+            const int32_t hint[] = { e, e + 1, e + 2, e + 3 };
+            ssd_cpu_sink_prefetch_hint(sink.get(), 2, hint, 4);
+            resolve_of(sink.get(), make_rows(1, 2, { 0, 1 }), slots[0], "slots_ahead_layer1", big, /* contents */ false);
+            const auto step = token % 3 ? make_rows(2, 2, { e, e + 1, e + 2, e + 3 }) :
+                make_rows(2, 3, { e, (e + 4) % 16, (e + 5) % 16, (e + 6) % 16, 16, 17 });
+            resolve_of(sink.get(), step, slots[1], "slots_ahead_layer2", big);
+        }
+        std::printf("case=slots_ahead status=PASS\n");
+    }
+#if defined(__linux__)
+    // The same with the reads ahead held: they have the layer's four free slots when a run comes that needs three, and one
+    // of them is what the run after it asks for.
+    for (const bool asked : { false, true }) {
+        scoped_fixture_input prefetch(inputs, "prefetch_depth", "4");
+        auto sink = make_sink(inputs, f, threads, depth);
+        serve(sink.get());
+        configure_cache(sink.get(), budget, { 1, 2 }, 6);
+        begin_cache(sink.get(), 54, 1);
+        ssd_cpu_sink_stats stats = {};
+        for (int layer : { 1, 2 }) {
+            run_rows_step(inputs, f, sink.get(), make_rows(layer, 2, { 0, 1 }), rows_input(f, 1, 1), true, situ, stats);
+        }
+        begin_cache(sink.get(), 54, 2);
+        const auto slots = map(sink.get(), 6);
+        std::vector<uint64_t> offsets;
+        const int32_t hint[] = { 2, 3, 4, 5 };
+        for (int32_t e : hint) {
+            for (int role = 0; role < 3; ++role) { offsets.push_back(f.entries.at({ tensor_name(2, role), e }).offset & ~uint64_t(4095)); }
+        }
+        pread_hold_guard hold(f.fd, offsets);
+        ssd_cpu_sink_prefetch_hint(sink.get(), 2, hint, 4);
+        resolve(sink.get(), make_rows(1, 2, { 0, 1 }), slots[0], "slots_held_layer1");
+        hold.wait(1);
+        std::thread later([&] { std::this_thread::sleep_for(std::chrono::milliseconds(100)); hold.release(); });
+        try {
+            resolve(sink.get(), asked ? make_rows(2, 3, { 0, 2, 3 }) : make_rows(2, 5, { 0, 1, 7, 8, 9 }), slots[1], "slots_held_layer2");
+        } catch (...) { hold.release(); later.join(); throw; }
+        later.join();
+        std::printf("case=slots_held asked=%d status=PASS\n", int(asked));
+    }
+#endif
+
+    // F5: trace records from resolve_rows must accurately report ram_resident_before on cold then warm lookups.
+    {
+        scoped_fixture_input trace_on(inputs, "trace", "1");
+        auto sink = make_sink(inputs, f, threads, depth);
+        serve(sink.get());
+        configure_cache(sink.get(), budget, { 1, 2 }, 6);
+        // Token 1 populates the arena on the CPU path so token 2 can map slots.
+        begin_cache(sink.get(), 56, 1);
+        ssd_cpu_sink_stats warm_stats = {};
+        run_rows_step(inputs, f, sink.get(), make_rows(1, 2, { 0, 1 }), rows_input(f, 1, 1), true, situ, warm_stats);
+        stderr_capture log;
+        begin_cache(sink.get(), 56, 2);
+        const auto slots = map(sink.get(), 6);
+        // Cold resolve of experts 10 and 11.
+        resolve(sink.get(), make_rows(1, 2, { 10, 11 }), slots[0], "slots_trace_cold");
+        // Warm resolve of the same experts 10 and 11 (now resident in RAM cache).
+        begin_cache(sink.get(), 56, 3);
+        const auto slots2 = map(sink.get(), 6);
+        resolve(sink.get(), make_rows(1, 2, { 10, 11 }), slots2[0], "slots_trace_warm");
+        std::istringstream lines(log.read());
+        std::string line;
+        std::vector<nlohmann::json> records;
+        const std::string tp = "[ssd_cpu_sink_trace] ";
+        while (std::getline(lines, line)) {
+            if (line.compare(0, tp.size(), tp) == 0) {
+                auto rec = nlohmann::json::parse(line.substr(tp.size()));
+                if (rec.at("event") == "layer") { records.push_back(std::move(rec)); }
+            }
+        }
+        require(records.size() == 2, "slots_trace: expected 2 trace layer records");
+        const auto expect_false = nlohmann::json::array({ false, false });
+        const auto expect_true  = nlohmann::json::array({ true, true });
+        require(records[0].at("selected_experts") == nlohmann::json::array({ 10, 11 }) &&
+                records[0].at("ram_resident_before") == expect_false &&
+                records[0].at("cache_hit") == expect_false,
+                "slots_trace: cold resolve reported wrong residency");
+        require(records[1].at("selected_experts") == nlohmann::json::array({ 10, 11 }) &&
+                records[1].at("ram_resident_before") == expect_true &&
+                records[1].at("cache_hit") == expect_true,
+                "slots_trace: warm resolve reported wrong residency");
+        std::printf("case=slots_trace status=PASS\n");
+    }
+
+    // refusals: an expert the layer does not have, a layer the sink does not route
+    {
+        auto sink = make_sink(inputs, f, threads, depth);
+        serve(sink.get());
+        configure_cache(sink.get(), budget, { 1, 2 }, 6);
+        int32_t at[2];
+        char error[512] = {};
+        for (const auto & bad : { make_rows(1, 2, { 1, 20 }), make_rows(3, 2, { 1, 2 }) }) {
+            begin_cache(sink.get(), 55, 1);
+            require(!ssd_cpu_sink_resolve_rows(sink.get(), bad.layer, bad.ids.data(), 2, 1, at, nullptr, error, sizeof(error)) && error[0],
+                "slots_refused: a step the sink cannot serve");
+            begin_cache(sink.get(), 0, 0, false);
+        }
+        std::printf("case=slots_refused status=PASS\n");
+    }
+
+    // slot placement gap observation and preference reporting in map_slots
+    {
+        auto sink = make_sink(inputs, f, threads, depth);
+        serve(sink.get());
+        configure_cache(sink.get(), budget, { 1, 2 }, 6);
+        std::vector<ssd_cpu_sink_slots> mapped(2);
+        begin_cache(sink.get(), 66, 1);
+        require(ssd_cpu_sink_map_slots(sink.get(), mapped.data(), 2, true) == 2, "slots_place: initial map_slots");
+        require(mapped[0].prefer_mapped && mapped[1].prefer_mapped &&
+                mapped[0].prefer_mapped_multi && mapped[1].prefer_mapped_multi,
+                "slots_place: layers default to mapped before calibration");
+        // Run layer 1 & 2 on CPU-sink (token 1), observe gap, then resolve on token 2 and observe gap.
+        const rows_step l1 = make_rows(1, 2, { 0, 1 });
+        const rows_step l2 = make_rows(2, 2, { 0, 1 });
+        const std::vector<float> in(size_t(f.latent), 0.25f);
+        std::vector<float> out(size_t(f.latent), 0.0f);
+        ssd_cpu_sink_activation act = {};
+        act.kind = SSD_CPU_SINK_ACTIVATION_SITU;
+        act.situ_beta = 1.0f;
+        char error[512] = {};
+        require(ssd_cpu_sink_run_activation(sink.get(), l1.layer, in.data(), l1.ids.data(), l1.weights.data(),
+                l1.nslots, &act, out.data(), nullptr, error, sizeof(error)), "slots_place: token 1 layer 1 cpu");
+        ssd_cpu_sink_observe_slot_gap(sink.get(), l1.layer, false, 1, 1500.0, true);
+        require(ssd_cpu_sink_run_activation(sink.get(), l2.layer, in.data(), l2.ids.data(), l2.weights.data(),
+                l2.nslots, &act, out.data(), nullptr, error, sizeof(error)), "slots_place: token 1 layer 2 cpu");
+        // Non-routed layer and non-positive gap must be ignored cleanly.
+        ssd_cpu_sink_observe_slot_gap(sink.get(), 99, false, 1, 1500.0, true);
+        ssd_cpu_sink_observe_slot_gap(sink.get(), l1.layer, false, 1, -1.0, true);
+
+        begin_cache(sink.get(), 66, 2);
+        require(ssd_cpu_sink_map_slots(sink.get(), mapped.data(), 2, true) == 2, "slots_place: token 2 map_slots");
+        // Token 1 admitted experts 0,1 unaligned via CPU-sink; token 2 resolve_rows must align them to offset 0
+        // on cache hit, and token 3 CPU-sink must still match the exact unaligned token 1 output bit-for-bit.
+        resolve(sink.get(), l1, mapped[0], "slots_place: token 2 layer 1 hit align");
+        ssd_cpu_sink_observe_slot_gap(sink.get(), l1.layer, true, 1, 1700.0, true);
+        resolve(sink.get(), l2, mapped[1], "slots_place: token 2 layer 2 hit align");
+
+        begin_cache(sink.get(), 66, 3);
+        require(ssd_cpu_sink_map_slots(sink.get(), mapped.data(), 2, true) == 2, "slots_place: token 3 map_slots");
+        require(mapped[0].prefer_mapped && mapped[1].prefer_mapped,
+            "slots_place: tiny warm fixture remains mapped after calibration");
+        std::vector<float> out_after(size_t(f.latent), 0.0f);
+        require(ssd_cpu_sink_run_activation(sink.get(), l2.layer, in.data(), l2.ids.data(), l2.weights.data(),
+                l2.nslots, &act, out_after.data(), nullptr, error, sizeof(error)), "slots_place: token 3 cpu hit after align");
+        require(out_after == out, "slots_place: CPU-sink output must be bit-identical before and after slot alignment");
+        begin_cache(sink.get(), 0, 0, false);
+        std::printf("case=slots_place status=PASS\n");
+    }
+    std::printf("CPU_SINK_SLOTS_OK threads=%d ring_experts=%d\n", threads, depth);
+}
+
 int main(int argc, char ** argv) {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
@@ -6708,7 +7032,7 @@ int main(int argc, char ** argv) {
         bool cache_policy_mode = false, cache_large_mode = false, cache_pressure_transition = false, cache_unbounded = false;
         bool activation_mode = false, q2_activation_mode = false, dsv41_iq_mode = false, muse_q8_mode = false, muse_bf16_mode = false;
         bool auto_ring_mode = false, prefetch_mode = false, cache_load_mode = false, work_reclaim_mode = false, threadpool_mode = false;
-        bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, prefill_admit_mode = false, rows_mode = false, expert_bias_mode = false, weight_before_mode = false;
+        bool swiglu_mode = false, swiglu_q2_mode = false, lookahead_mode = false, prefill_admit_mode = false, rows_mode = false, slots_mode = false, expert_bias_mode = false, weight_before_mode = false;
         bool swiglu_graph_only = false;
         std::string pack, prefix, swiglu_workspace_shape;
         for (int i = 1; i < argc; ++i) {
@@ -6761,6 +7085,7 @@ int main(int argc, char ** argv) {
             else if (!std::strcmp(argv[i], "--lookahead-tests")) { lookahead_mode = true; }
             else if (!std::strcmp(argv[i], "--prefill-admit-tests")) { prefill_admit_mode = true; }
             else if (!std::strcmp(argv[i], "--rows-tests")) { rows_mode = true; }
+            else if (!std::strcmp(argv[i], "--slots-tests")) { slots_mode = true; }
             else { throw std::runtime_error("usage: test-ssd-cpu-sink [--registered-lifecycle|--cache-tests|--cache-pressure] [--threads N] [--fixture KEY=VALUE] [--real-pack FILE --fixture-prefix PREFIX --ring-experts N --repeats N --warmup N --policy fixture|top16|top8|mass085 --jsonl FILE --resident-dir TMPFS]"); }
         }
         require(options.threads >= 2 && options.threads <= 128 && options.ring_experts >= 1 && options.ring_experts <= 32, "invalid thread/ring count");
@@ -6824,6 +7149,7 @@ int main(int argc, char ** argv) {
         if (lookahead_mode) { lookahead_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (prefill_admit_mode) { prefill_admit_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (rows_mode) { rows_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
+        if (slots_mode) { slots_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (trace_profile_mode) { trace_profile_test(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (prefetch_mode) { prefetch_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }
         if (cache_policy_mode) { cache_policy_tests(inputs, options.threads, ring_set ? options.ring_experts : 2); return 0; }

@@ -14,8 +14,7 @@
         "/models/DeepSeek-V4.1-00001-of-00002.gguf",
         "/models/DeepSeek-V4.1-00002-of-00002.gguf",
         "/models/DeepSeek-V4.1.experts.tsv",
-        "/src/inferssd/build-linux-cuda/bin/inferssd-server",
-        "/src/inferssd/engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja"
+        "/src/inferssd/build-linux-cuda/bin/inferssd-server"
       ],
       "settings_file": "/runs/settings-input.ssd",
       "settings": "inferssd-settings 1\nexpert.source = [\"/models/DeepSeek-V4.1.experts.tsv\"]  # prepared index\nprefetch.depth = 4\n",
@@ -153,8 +152,6 @@
       "1",
       "--cpu-strict-batch",
       "1",
-      "--chat-template-file",
-      "/src/inferssd/engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
       "--chat-template-kwargs",
       "{\"drop_thinking\": false}",
       "--temp",
@@ -202,8 +199,7 @@
       ],
       "files": [
         "/models/muse-spark.gguf",
-        "/src/inferssd/build/bin/inferssd-server",
-        "/src/inferssd/engine/models/templates/muse-spark.jinja"
+        "/src/inferssd/build/bin/inferssd-server"
       ],
       "settings_file": null,
       "settings": null,
@@ -310,8 +306,6 @@
       "512",
       "-ub",
       "512",
-      "--chat-template-file",
-      "/src/inferssd/engine/models/templates/muse-spark.jinja",
       "--cache-ram",
       "0",
       "--host",
@@ -352,8 +346,7 @@
         "/Volumes/models/muse-spark-00001-of-00003.gguf",
         "/Volumes/models/muse-spark-00002-of-00003.gguf",
         "/Volumes/models/muse-spark-00003-of-00003.gguf",
-        "/opt/inferssd/build-macos-metal/bin/inferssd-server",
-        "/opt/inferssd/engine/models/templates/muse-spark.jinja"
+        "/opt/inferssd/build-macos-metal/bin/inferssd-server"
       ],
       "settings_file": "/opt/inferssd/settings.ssd",
       "settings": "inferssd-settings 1\nhost.budget_mib = 20480\n",
@@ -462,8 +455,6 @@
       "8",
       "-tb",
       "12",
-      "--chat-template-file",
-      "/opt/inferssd/engine/models/templates/muse-spark.jinja",
       "--cache-ram",
       "0",
       "--host",
@@ -766,8 +757,7 @@
       ],
       "files": [
         "D:\\models\\DeepSeek-V4.1.gguf",
-        "C:\\inferssd\\build\\bin\\inferssd-server.exe",
-        "C:\\inferssd\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja"
+        "C:\\inferssd\\build\\bin\\inferssd-server.exe"
       ],
       "settings_file": null,
       "settings": null,
@@ -888,8 +878,6 @@
       "1",
       "--cpu-strict-batch",
       "1",
-      "--chat-template-file",
-      "C:\\inferssd\\engine\\models\\templates\\deepseek-ai-DeepSeek-V4.1.jinja",
       "--chat-template-kwargs",
       "{\"drop_thinking\": false}",
       "--temp",

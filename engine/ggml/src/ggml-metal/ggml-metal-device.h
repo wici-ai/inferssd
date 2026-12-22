@@ -320,6 +320,7 @@ bool ggml_metal_device_supports_growable(ggml_metal_device_t dev);
 bool   ggml_metal_buffer_set_committed(ggml_metal_buffer_t buf, size_t bytes);
 bool   ggml_metal_buffer_is_growable  (ggml_metal_buffer_t buf);
 size_t ggml_metal_buffer_get_committed(ggml_metal_buffer_t buf);
+size_t ggml_metal_buffer_get_commit_granularity(ggml_metal_buffer_t buf);
 
 void   ggml_metal_buffer_free     (ggml_metal_buffer_t buf);
 void * ggml_metal_buffer_get_base (ggml_metal_buffer_t buf);

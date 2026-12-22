@@ -612,21 +612,18 @@ struct server_slot {
         return task->type == other_slot.task->type && are_lora_equal(lora, other_slot.lora);
     }
 
-    bool has_budget(const common_params & global_params) {
+    int32_t prediction_limit(const common_params & global_params) const {
         GGML_ASSERT(task);
+        return task->params.n_predict == -1 ? global_params.n_predict : task->params.n_predict;
+    }
 
-        if (task->params.n_predict == -1 && global_params.n_predict == -1) {
+    bool has_budget(const common_params & global_params) {
+        const int32_t limit = prediction_limit(global_params);
+        if (limit == -1) {
             return true; // limitless
         }
 
-        n_remaining = -1;
-
-        if (task->params.n_predict != -1) {
-            n_remaining = task->params.n_predict - n_decoded;
-        } else if (global_params.n_predict != -1) {
-            n_remaining = global_params.n_predict - n_decoded;
-        }
-
+        n_remaining = limit - n_decoded;
         return n_remaining > 0; // no budget
     }
 
@@ -2512,9 +2509,9 @@ private:
         if (result.text_to_send.find('\n') != std::string::npos) {
             slot.has_new_line = true;
 
-            if (slot.task->params.t_max_predict_ms > 0 &&
+            if (slot.stop == STOP_TYPE_NONE && slot.task->params.t_max_predict_ms > 0 &&
                     (ggml_time_us() - slot.t_start_generation > 1000.0f*slot.task->params.t_max_predict_ms)) {
-                slot.stop           = STOP_TYPE_LIMIT;
+                slot.stop           = STOP_TYPE_LIMIT_TIME;
                 slot.has_next_token = false;
 
                 SLT_DBG(slot, "stopped by time limit, n_decoded = %d, t_max_predict_ms = %d ms\n",
@@ -2541,7 +2538,7 @@ private:
         // its last token, not at its first
         if (!params_base.ctx_shift && slot.prompt.n_tokens() - n_later + 1 >= slot.n_ctx) {
             slot.truncated      = true;
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_decoded = %d, n_ctx = %d\n",
@@ -2550,11 +2547,13 @@ private:
 
         // check the limits
         if (slot.n_decoded > 0 && slot.has_next_token && !slot.has_budget(params_base)) {
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_TOKEN;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped by limit, n_decoded = %d, n_predict = %d\n", slot.n_decoded, slot.task->params.n_predict);
         }
+
+        const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
 
         if (slot.has_new_line) {
             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
@@ -2569,11 +2568,13 @@ private:
                     }
 
                     if (pos < slot.generated_text.size() && n_indent < slot.task->params.n_indent) {
-                        slot.stop           = STOP_TYPE_LIMIT;
+                        // Still trim the line if the token or context limit stopped generation.
+                        if (!hit_token_or_context_limit) {
+                            slot.stop = STOP_TYPE_LIMIT_INDENTATION;
+                            SLT_DBG(slot, "stopped by indentation limit, n_decoded = %d, n_indent = %d\n", slot.n_decoded, n_indent);
+                        }
                         slot.has_next_token = false;
                         slot.generated_text.erase(pos, std::string::npos);
-
-                        SLT_DBG(slot, "stopped by indentation limit, n_decoded = %d, n_indent = %d\n", slot.n_decoded, n_indent);
                     }
                 }
 
@@ -2778,6 +2779,9 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+        if (res->res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+            res->generation_params.n_predict = slot.prediction_limit(params_base);
+        }
 
         queue_results.send(std::move(res));
     }
@@ -4898,7 +4902,14 @@ private:
                         }
                     }
 
-                    if ((checkpoint_after_decode || slot.prompt.n_tokens() == persist_at) && n_tokens_cur > 0 && !has_mtmd) {
+                    // checkpoint_decoded_prompt() names the states it saves inside these rows by their token count,
+                    // which the memory takes as the positions before them (llama_state_seq_get_data_at), and a slot
+                    // resumes from one at that count. Media decoded in this pass ahead of the rows is part of each
+                    // such state like the text before it, but the count names the state only while every media chunk
+                    // of the prompt takes as many positions as tokens (an M-RoPE image takes fewer).
+                    const bool media_in_step = !has_mtmd || slot.prompt.tokens.pos_next() == slot.prompt.n_tokens();
+                    if ((checkpoint_after_decode || slot.prompt.n_tokens() == persist_at) && n_tokens_cur > 0 &&
+                            media_in_step) {
                         slot.prompt_batch.n0      = slot.prompt.n_tokens() - n_tokens_cur;
                         slot.prompt_batch.n1      = slot.prompt.n_tokens();
                         slot.prompt_batch.row_end = batch.n_tokens;

@@ -1,7 +1,8 @@
 // A prompt graph is held to run on the GPU the ops the decode graph runs there, matched by name. ggml names a node the
 // model left unnamed by its position, so two graphs of one model give one such name to two different ops: a prompt's
 // last, short ubatch of DeepSeek-V4.1 had its engram row gather, which runs on the CPU, at the position of a node the
-// decode graph ran on the GPU, and the prompt failed. Only the names the model gives count.
+// decode graph ran on the GPU, and the prompt failed. Only the names the model gives count, and only for nodes that
+// compute something: a view of an input is where the input is.
 
 #include "ggml.h"
 #include "llama-node-name.h"
@@ -15,7 +16,7 @@ static bool require(bool ok, const char * what) {
 }
 
 int main() {
-    ggml_init_params params{ ggml_tensor_overhead() * 32 + ggml_graph_overhead() * 2, nullptr, true };
+    ggml_init_params params{ ggml_tensor_overhead() * 48 + ggml_graph_overhead() * 2, nullptr, true };
     ggml_context * ctx = ggml_init(params);
     ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
     ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
@@ -48,6 +49,24 @@ int main() {
     ok = require(llama_node_name_is_given("node_norm-1") && llama_node_name_is_given("leaf_count"),
         "a model name that starts like ggml's is the model's") && ok;
     ok = require(!llama_node_name_is_given("") && !llama_node_name_is_given(nullptr), "no name is not the model's") && ok;
+
+    // an image's cells, embeddings from the host: the model names the input as it names decode's row gather, and reshapes
+    // it. Only the gather is work, whichever views it goes through.
+    ggml_tensor * table = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 16);
+    ggml_tensor * cells = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 8);
+    ggml_tensor * gather = ggml_get_rows(ctx, table, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8));
+    for (ggml_tensor * input : { cells, gather }) {
+        ggml_set_input(input);
+        ggml_set_name(input, "model.input_embed");
+        ggml_tensor * reshaped = ggml_reshape_3d(ctx, input, 4, 1, 8);
+        ok = require(std::strcmp(reshaped->name, "model.input_embed (reshaped)") == 0 && llama_node_name_is_given(reshaped->name),
+            "an image's cells and decode's tokens enter the model under one name") && ok;
+        for (const ggml_tensor * node : { input, reshaped, ggml_permute(ctx, reshaped, 0, 2, 1, 3), ggml_transpose(ctx, input) }) {
+            ok = require(llama_node_computes(node) == (input == gather), "only a view of an op is work of its graph") && ok;
+        }
+    }
+    ok = require(llama_node_computes(ggml_view_1d(ctx, ggml_scale_inplace(ctx, w, 3.0f), 4, 0)),
+        "a view of an op that writes into a weight is work too") && ok;
 
     ggml_free(ctx);
     if (ok) { std::printf("node_name: ok\n"); }

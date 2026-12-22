@@ -157,17 +157,20 @@ def poster_rows(titles, poster):
 
 def group(rows, copy):
     result = {name: [] for name in SECTIONS}
-    matched = {p["number"] for p in rows if p["title"] and p["zh"]}
-    used = set()
+    topics = {p["number"]: p["topic"] for p in rows if p["title"] and p["zh"]}
     for section in SECTIONS:
         for item in copy.get(section, []):
-            # Never attribute a shared claim to only part of the original group.
-            if matched.issuperset(item["prs"]):
-                result[section].append(item)
-                used.update(item["prs"])
-    for p in rows:
-        if p["number"] not in used:
-            result["highlights"].append({"prs": [p["number"]], "en": p["en"]})
+            # A shared claim needs every source PR. The lead PR determines its topic.
+            if all(n in topics for n in item["prs"]):
+                result[section].append(dict(item, topic=topics[item["prs"][0]]))
+
+    # With a valid selection the poster and Full Changelog carry the complete list.
+    # With no usable highlights, retain individual entries outside Performance.
+    if not result["highlights"]:
+        measured = {n for item in result["performance"] for n in item["prs"]}
+        for p in rows:
+            if p["number"] not in measured:
+                result["highlights"].append({"prs": [p["number"]], "en": p["en"], "topic": p["topic"]})
     return result
 
 
@@ -198,6 +201,11 @@ def split_notes(raw):
     return entries(lines), curated, extra, install.strip(), contributors, (marker + footer).strip()
 
 
+def bullet(item, base):
+    refs = ", ".join(f"[#{n}]({base}/pull/{n})" for n in item["prs"])
+    return f"- {md_text(item['en']).rstrip('.')} ({refs})"
+
+
 def markdown(groups, base, curated, extra, install, authors, comparison):
     parts = []
     for name in SECTIONS:
@@ -205,17 +213,18 @@ def markdown(groups, base, curated, extra, install, authors, comparison):
         editorial = "\n".join(curated[name]).strip()
         if editorial:
             parts.append(editorial)
-        bullets = []
-        for item in groups[name]:
-            refs = ", ".join(f"[#{n}]({base}/pull/{n})" for n in item["prs"])
-            bullets.append(f"- {md_text(item['en']).rstrip('.')} ({refs})")
-        if bullets:
-            parts.append("\n".join(bullets))
+        if name == "highlights" and groups[name]:
+            for topic, (_, label) in TOPICS.items():
+                bullets = [bullet(item, base) for item in groups[name] if item["topic"] == topic]
+                if bullets:
+                    parts.extend(["### " + label, "\n".join(bullets)])
+        elif groups[name]:
+            parts.append("\n".join(bullet(item, base) for item in groups[name]))
         elif not editorial:
             if name == "performance":
                 parts.append("No benchmark figures reported.")
             elif not extra:
-                parts.append("No listed pull requests.")
+                parts.append("No additional highlights." if groups["performance"] else "No listed pull requests.")
         if name == "highlights" and extra:
             parts.append(extra)
     parts.extend(["## Contributors", ", ".join(authors) or "Thank you to everyone who contributed."])

@@ -24,6 +24,9 @@ export default defineConfig({
 	},
 
 	esbuild: {
+		// Keep tabs and newlines in Markdown parser constants escaped in the
+		// checked-in bundle instead of emitting trailing whitespace.
+		supported: { 'template-literal': false },
 		lineLimit: 500,
 		minifyIdentifiers: false
 	},

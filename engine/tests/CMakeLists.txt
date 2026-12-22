@@ -132,7 +132,9 @@ add_test(NAME qwen4_tokenizer COMMAND test-qwen4-tokenizer)
 set_property(TEST qwen4_tokenizer PROPERTY LABELS unit)
 inferssd_ci_test(test-qwen4-tokenizer qwen4_tokenizer)
 
-add_executable(test-nemochonk-support test-nemochonk-support.cpp test-nemochonk-support-vision.cpp ../tools/mtmd/mtmd-image.cpp)
+# test-mtmd-image-limits.cpp checks the image token limits of the glm5v, deepseek4v, deepseek41v and inkling2v preprocessors
+add_executable(test-nemochonk-support test-nemochonk-support.cpp test-nemochonk-support-vision.cpp test-mtmd-image-limits.cpp
+               ../tools/mtmd/mtmd-image.cpp)
 target_include_directories(test-nemochonk-support PRIVATE ../tools/mtmd)
 target_link_libraries(test-nemochonk-support PRIVATE llama llama-common ggml-base)
 add_test(NAME nemochonk_support COMMAND test-nemochonk-support)
@@ -214,6 +216,20 @@ add_test(NAME ssd_query_hub_plan_companion_generic COMMAND test-ssd-backend-free
     [=[{"files":["standalone-Q8_0.gguf"],"quant":"Q8_0","filename":"","auto_projector":false,"role":"draft"}]=])
 add_test(NAME ssd_query_hub_plan_companion_rejects_adapter COMMAND test-ssd-backend-free-query --ssd-hub-plan
     [=[{"files":["Lora-Model-Q8_0.gguf"],"quant":"Q8_0","filename":"","auto_projector":false,"role":"draft"}]=])
+# --ssd-hub-options: every set of main weights a listing holds, the tag that selects it and its projector, and
+# every draft-role set
+add_test(NAME ssd_query_hub_options COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["README.md","Q4_0/Model-Q4_0-00002-of-00002.gguf","Q4_0/Model-Q4_0-00001-of-00002.gguf","Model-Q8_0.gguf","Q2_K/Model-Q2_K-00001-of-00002.gguf","mtp-Model-Q4_0.gguf","MTP/dflash-Model-Q8_0-00002-of-00002.gguf","MTP/dflash-Model-Q8_0-00001-of-00002.gguf","eagle3-Model-00001-of-00002.gguf","engram-Model-Q8_0.gguf","Model-imatrix.gguf","mmproj-Model-F16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_quant COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Model-UD-Q4_K_XL.gguf","Model-Q4_K_XL.gguf","a/Model-Q8_0.gguf","b/Model-Q8_0.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_single COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Model-UD-Q4_K_XL-00001-of-00002.gguf","Model-UD-Q4_K_XL-00002-of-00002.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_none COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["README.md","mmproj-F16.gguf","mtp-Model-Q4_0.gguf","Model-Q4_0-00001-of-00002.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_tag_syntax COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Model-Q4_K_M+LoRA.gguf","Model-Q8_0.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_partial_projector COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Good-Q8_0.gguf","vision/Model-Q8_0.gguf","vision/mmproj-Model-F16-00001-of-00002.gguf","mtp-Good-Q8_0.gguf"]}]=])
 add_test(NAME ssd_query_version COMMAND test-ssd-backend-free-query --version)
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore PROPERTIES PASS_REGULAR_EXPRESSION "InferSSD settings v1")
 set_tests_properties(ssd_query_model_facts PROPERTIES PASS_REGULAR_EXPRESSION "absent[.]gguf: ")
@@ -223,11 +239,27 @@ set_tests_properties(ssd_query_hub_plan_quant_boundary PROPERTIES PASS_REGULAR_E
 set_tests_properties(ssd_query_hub_plan_rejects_adapter PROPERTIES PASS_REGULAR_EXPRESSION "no F16 GGUF files")
 set_tests_properties(ssd_query_hub_plan_companion_generic PROPERTIES PASS_REGULAR_EXPRESSION "\"model\":\\[\"standalone-Q8_0[.]gguf\"\\]")
 set_tests_properties(ssd_query_hub_plan_companion_rejects_adapter PROPERTIES PASS_REGULAR_EXPRESSION "no Q8_0 GGUF files")
+set_tests_properties(ssd_query_hub_options PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Q4_0","model":\["Q4_0/Model-Q4_0-00001-of-00002\.gguf","Q4_0/Model-Q4_0-00002-of-00002\.gguf"\],"projector":\["mmproj-Model-F16\.gguf"\]},{"quant":"Q8_0","model":\["Model-Q8_0\.gguf"\],"projector":\["mmproj-Model-F16\.gguf"\]}\],"drafts":\[{"files":\["mtp-Model-Q4_0\.gguf"\]},{"files":\["MTP/dflash-Model-Q8_0-00001-of-00002\.gguf","MTP/dflash-Model-Q8_0-00002-of-00002\.gguf"\]}\]}]=])
+set_tests_properties(ssd_query_hub_options_quant PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"UD-Q4_K_XL","model":\["Model-UD-Q4_K_XL\.gguf"\],"projector":\[\]},{"quant":"Model-Q4_K_XL","model":\["Model-Q4_K_XL\.gguf"\],"projector":\[\]},{"quant":"","model":\["a/Model-Q8_0\.gguf"\],"projector":\[\]},{"quant":"","model":\["b/Model-Q8_0\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_single PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Q4_K_XL","model":\["Model-UD-Q4_K_XL-00001-of-00002\.gguf","Model-UD-Q4_K_XL-00002-of-00002\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_none PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[\],"drafts":\[{"files":\["mtp-Model-Q4_0\.gguf"\]}\]}]=])
+# a tag `-hf REPO:TAG` cannot take is left empty: that set is selected by its first file
+set_tests_properties(ssd_query_hub_options_tag_syntax PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"","model":\["Model-Q4_K_M\+LoRA\.gguf"\],"projector":\[\]},{"quant":"Q8_0","model":\["Model-Q8_0\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
+# a projector split with a shard missing leaves its option without a projector, and every other result standing
+set_tests_properties(ssd_query_hub_options_partial_projector PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Good-Q8_0","model":\["Good-Q8_0\.gguf"\],"projector":\[\]},{"quant":"Model-Q8_0","model":\["vision/Model-Q8_0\.gguf"\],"projector":\[\]}\],"drafts":\[{"files":\["mtp-Good-Q8_0\.gguf"\]}\]}]=])
 set_tests_properties(ssd_query_version PROPERTIES PASS_REGULAR_EXPRESSION "built with ")
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
     ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_hub_plan_quant_boundary
     ssd_query_hub_plan_rejects_adapter ssd_query_hub_plan_companion_generic
-    ssd_query_hub_plan_companion_rejects_adapter ssd_query_version PROPERTIES
+    ssd_query_hub_plan_companion_rejects_adapter ssd_query_hub_options ssd_query_hub_options_quant
+    ssd_query_hub_options_single ssd_query_hub_options_none ssd_query_hub_options_tag_syntax
+    ssd_query_hub_options_partial_projector ssd_query_version PROPERTIES
     FAIL_REGULAR_EXPRESSION "attempted to load;unexpected backend")
 # with other arguments, the same options reach the parser, which loads the backends first
 add_test(NAME ssd_query_option_value COMMAND test-ssd-backend-free-query --expect-backend --model --ssd-schema)
@@ -237,7 +269,9 @@ inferssd_ci_test(test-ssd-backend-free-query
     ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
     ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_hub_plan_quant_boundary
     ssd_query_hub_plan_rejects_adapter ssd_query_hub_plan_companion_generic
-    ssd_query_hub_plan_companion_rejects_adapter ssd_query_version
+    ssd_query_hub_plan_companion_rejects_adapter ssd_query_hub_options ssd_query_hub_options_quant
+    ssd_query_hub_options_single ssd_query_hub_options_none ssd_query_hub_options_tag_syntax
+    ssd_query_hub_options_partial_projector ssd_query_version
     ssd_query_option_value ssd_query_mixed_args ssd_query_facts_mixed)
 
 add_executable(test-moe-common-dynamic-tier ssd/test-moe-common-dynamic-tier.cpp)
@@ -693,6 +727,7 @@ if (TARGET ggml-ssd-host)
     target_include_directories(test-ssd-cache-lease PRIVATE ../ggml/src)
     target_link_libraries(test-ssd-cache-lease PRIVATE ggml-ssd-host ggml-base Threads::Threads)
     add_test(NAME test-ssd-cache-lease COMMAND test-ssd-cache-lease)
+    set_property(TEST test-ssd-cache-lease PROPERTY RUN_SERIAL TRUE)
     inferssd_ci_test(test-ssd-cache-lease test-ssd-cache-lease)
 endif()
 
@@ -876,6 +911,13 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_cpu_sink_rows_d1 COMMAND test-ssd-cpu-sink --rows-tests --threads 2 --ring-experts 1
         --fixture read_fixed=1 --fixture profile=0)
     set_tests_properties(ssd_cpu_sink_rows ssd_cpu_sink_rows_d1 PROPERTIES TIMEOUT 180)
+    # The experts of a decode step in the RAM cache's slots, for a device that maps them: whole in the slots named, and
+    # the cache as the CPU's runs leave it.
+    add_test(NAME ssd_cpu_sink_slots COMMAND test-ssd-cpu-sink --slots-tests --threads 4 --ring-experts 8
+        --fixture read_fixed=0 --fixture profile=0)
+    add_test(NAME ssd_cpu_sink_slots_d1 COMMAND test-ssd-cpu-sink --slots-tests --threads 2 --ring-experts 1
+        --fixture read_fixed=0 --fixture profile=0)
+    set_tests_properties(ssd_cpu_sink_slots ssd_cpu_sink_slots_d1 PROPERTIES TIMEOUT 180)
     # Muse Spark's experts with their post norm (Q8_0; BF16, also from native payload ranges and the RAM cache) in
     # decode and grouped prefill, against the MoE graph Muse builds, bit for bit.
     add_test(NAME ssd_cpu_sink_muse_q8_0 COMMAND test-ssd-cpu-sink --muse-q8-test --threads 2)
@@ -1081,6 +1123,16 @@ if (TARGET ssd-vram-tier-gpu OR GGML_CUDA)
     target_include_directories(test-cuda-memory-reserve PRIVATE ../ggml/src)
     add_test(NAME cuda_memory_reserve COMMAND test-cuda-memory-reserve)
     set_tests_properties(cuda_memory_reserve PROPERTIES LABELS "gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+
+    add_executable(test-cuda-mul-mat-batch ssd/test-cuda-mul-mat-batch.cpp)
+    if (TARGET ssd-vram-tier-gpu)
+        target_link_libraries(test-cuda-mul-mat-batch PRIVATE ggml ssd-vram-tier-gpu)
+    else()
+        target_link_libraries(test-cuda-mul-mat-batch PRIVATE ggml ggml-cuda)
+    endif()
+    target_include_directories(test-cuda-mul-mat-batch PRIVATE ../ggml/src)
+    add_test(NAME cuda_mul_mat_batch COMMAND test-cuda-mul-mat-batch)
+    set_tests_properties(cuda_mul_mat_batch PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
 endif()
 
 # Regression test for large MUL_MAT_ID batches exceeding per-block shared memory in ggml-cuda/mmid.cu.
@@ -1212,11 +1264,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-reasoning-budget.cpp)
     inferssd_ci_test(test-reasoning-budget test-reasoning-budget)
     llama_build_and_test(test-grammar-parser.cpp)
+    inferssd_ci_test(test-grammar-parser test-grammar-parser)
     llama_build_and_test(test-grammar-integration.cpp)
+    inferssd_ci_test(test-grammar-integration test-grammar-integration)
     llama_build_and_test(test-llama-grammar.cpp)
     llama_build_and_test(test-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
+    inferssd_ci_test(test-chat test-chat)
     llama_build_and_test(ssd/test-server-control-token-delivery.cpp ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
     target_include_directories(test-server-control-token-delivery PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     target_link_libraries(test-server-control-token-delivery PRIVATE server-context)
@@ -1233,7 +1288,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-app-versions PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-app-versions PRIVATE server-context)
     inferssd_ci_test(test-server-app-versions test-server-app-versions)
-    llama_build_and_test(ssd/test-server-prompt-cache-conversation.cpp)
+    llama_build_and_test(ssd/test-server-prompt-cache-conversation.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-server-prompt-cache-conversation PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prompt-cache-conversation PRIVATE server-context)
     inferssd_ci_test(test-server-prompt-cache-conversation test-server-prompt-cache-conversation)
@@ -1390,6 +1445,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (LLAMA_SSD_STORE)
         target_compile_definitions(test-llama-archs PRIVATE LLAMA_SSD_STORE=1)
     endif()
+    # Decode's experts in the RAM cache's slots, for a GPU that maps them: needs a Mac's own GPU, so it is not a CTest
+    # test. Run it there with test-llama-archs --ssd-slots -s 42.
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)
     # a recurrent state kept inside a ubatch, on the CPU alone

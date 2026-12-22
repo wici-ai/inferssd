@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 
 namespace ssd { namespace gpu {
 
@@ -10,6 +11,13 @@ namespace ssd { namespace gpu {
 [[nodiscard]] inline size_t device_pages(size_t bytes) noexcept {
     constexpr size_t page = size_t{2} << 20;
     return (bytes + page - 1) & ~(page - 1);
+}
+
+// Exact shortfall when admitting `size` bytes against `available` bytes while preserving `reserve`.
+// Returns 0 iff `available >= reserve && size <= available - reserve`.
+[[nodiscard]] inline size_t reserve_admission_deficit(size_t size, size_t available, size_t reserve) noexcept {
+    const size_t target = size > SIZE_MAX - reserve ? SIZE_MAX : size + reserve;
+    return target > available ? target - available : 0;
 }
 
 // Keeps a VRAM reserve on a discrete GPU against what this process holds. The card's free memory cannot say whose
@@ -48,5 +56,26 @@ class reserve_budget {
   private:
     std::atomic<size_t> held_{0}, reachable_{0};
 };
+
+// Compute live admission headroom (bytes allocatable above the effective reserve, or overage
+// below it) matching ggml_cuda_reserve_memory on both discrete and unified-memory CUDA devices.
+inline void cuda_admission_headroom(
+        bool                   unified,
+        const reserve_budget & budget,
+        size_t                 raw_free,
+        size_t                 dynamic_reserve,
+        size_t                 context_reserve,
+        size_t *               out_free,
+        size_t *               out_overage) noexcept {
+    const size_t reserve   = std::max(dynamic_reserve, context_reserve);
+    const size_t available = unified ? raw_free : budget.free_bytes(raw_free, context_reserve);
+    if (available >= reserve) {
+        *out_free    = available - reserve;
+        *out_overage = 0;
+    } else {
+        *out_free    = 0;
+        *out_overage = reserve - available;
+    }
+}
 
 }} // namespace ssd::gpu

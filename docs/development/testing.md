@@ -76,12 +76,15 @@ environments. A run from `main` publishes the images to GHCR and records their d
 the jobs fall back to the pinned upstream images and install the same packages during CI.
 
 Besides the tests that [need unavailable hardware, a downloaded model or external network access](#where-a-test-goes),
-`ci` leaves out the store fixtures under `engine/tests/ssd/fixtures/c0-store` that link the test-only legacy runtime
-and the bundled llama.cpp tests other than `test-reasoning-budget`, `test-jinja`, `test-chat-auto-parser`, and the `test-kv-cache-grow-*` cases,
-which cover InferSSD changes. Where a hosted
-runner cannot run a test, CMake says so next to it: `graph_lane` counts only on macOS, the one runner with a
-GPU for the lane, and `test-kv-cache-grow-*`, `ssd_cpu_sink_cache_load` and `ssd_cpu_sink_work_reclaim` do not
-count on macOS.
+`ci` leaves out the store fixtures under `engine/tests/ssd/fixtures/c0-store` that link the test-only legacy runtime.
+The bundled llama.cpp tests selected for InferSSD coverage include `test-reasoning-budget`, `test-jinja`,
+`test-chat-auto-parser`, `test-grammar-parser`, `test-grammar-integration` and the `test-kv-cache-grow-*` cases.
+The full `test-chat` suite runs on Linux and macOS and checks bundled templates against the Claude Code and
+Codex CLI traces. Windows shared builds omit this target.
+
+CMake documents platform restrictions next to the tests. For example, `graph_lane` counts only on macOS,
+the one runner with a GPU for the lane. The `test-kv-cache-grow-*`, `ssd_cpu_sink_cache_load` and
+`ssd_cpu_sink_work_reclaim` cases do not count on macOS.
 
 The `unit` CTest label contains only model-free tests that require neither a GPU
 nor cgroup setup. Build the targets before running `ctest -L unit`; a missing
@@ -265,9 +268,6 @@ Q4_K/Q5_K/Q8_0 CPU `MUL_MAT_ID` cases. This is a compilation and synthetic
 correctness gate. The separate target-device gate still needs matched model token
 sequences and memory/performance measurements; no model result follows from
 hosted CI.
-
-The unfiltered `test-chat` suite is outside the supported Muse rendering gate.
-It is not declared passing or silently allowlisted.
 
 ## Windows
 

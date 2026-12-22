@@ -2001,6 +2001,46 @@ static void try_take_free_never_reclaims_decode_entry() {
     }
 }
 
+// Pending discards marked `returning` by one client remain physically resident until actually discarded:
+// they are tracked per-client for observability only and must never credit another client's admission or
+// bypass hard limits.
+static void returning_not_credited_to_admission() {
+    files f;
+    f.limit = 28 * GiB;
+    f.current = 27 * GiB + 512 * MiB;
+    f.available = 64 * GiB;
+    auto owner = std::make_shared<process_arbiter>(f.reader());
+    auto a = checked(owner->make_client());
+    auto b = checked(owner->make_client());
+    checked(a->configure(config(true)));
+    checked(b->configure(config(true)));
+
+    checked(a->set_returning(GiB));
+    require(checked(a->state()).returning == GiB && checked(b->state()).returning == 0,
+        "returning_not_credited: per-client observability mismatch");
+
+    // Actual usage is 27.5 GiB against a 28 GiB limit with 512 MiB reserve: 0 envelope surplus, 512 MiB to hard limit.
+    const auto mb = checked(b->measure(0, true));
+    require(mb.cgroup == room_ok && mb.cgroup_surplus == 0 && mb.limits == room_ok,
+        "returning_not_credited: peer measure inflated envelope surplus with returning bytes");
+
+    // A 1 GiB allocation would put actual use at 28.5 GiB > 28 GiB limit and must be refused for both peers and self.
+    auto b_over = b->take(GiB, 0, requester::outside, true, allocation_class::external);
+    require(!b_over && b_over.code == ssd::status::resource && b_over.value.observation().limits_shortage == 512 * MiB,
+        "returning_not_credited: peer exceeded hard limit using pending discard credit");
+    auto a_over = a->take(GiB, 0, requester::outside, true, allocation_class::external);
+    require(!a_over && a_over.code == ssd::status::resource && a_over.value.observation().limits_shortage == 512 * MiB,
+        "returning_not_credited: owner exceeded hard limit using pending discard credit");
+
+    // Even a cache admission smaller than returning (256 MiB) must be refused while actual envelope surplus is 0.
+    auto b_cache = b->take(256 * MiB, 0, requester::ram_cache, true, allocation_class::tracked);
+    require(!b_cache && b_cache.code == ssd::status::resource && b_cache.value.observation().cgroup_shortage == 256 * MiB,
+        "returning_not_credited: peer cache grew into pending discard credit");
+
+    checked(a->set_returning(0));
+    require(checked(a->state()).returning == 0, "returning_not_credited: clearing returning failed");
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -2013,6 +2053,7 @@ int main() {
         ple_warmer_discrete_margin_and_atomic_watermarks();
         file_reserve_cap_and_decay(); tier_cache_budget_cap_and_prefill_headroom();
         try_take_free_never_reclaims_decode_entry();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, and tier_cache headroom passed\n";
+        returning_not_credited_to_admission();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, tier_cache headroom, and pending-discard isolation passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

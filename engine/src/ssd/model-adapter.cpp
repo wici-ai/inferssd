@@ -31,6 +31,21 @@ bool has_nonuniform_ff_exp(const llama_hparams & hparams, uint32_t first_layer, 
     return false;
 }
 
+bool has_nonuniform_ff_exp_ergo(const llama_hparams & hparams) noexcept {
+    const uint32_t limit = std::min<uint32_t>(hparams.n_layer_all(), uint32_t(hparams.n_ff_exp_ergo.size()));
+    uint32_t expected = 0;
+    for (uint32_t il = hparams.n_layer_dense_lead; il < limit; ++il) {
+        const uint32_t ff = hparams.n_ff_exp_ergo[il];
+        if (ff == 0) { continue; }
+        if (expected == 0) {
+            expected = ff;
+        } else if (ff != expected) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool has_nonuniform_ff(const llama_hparams & hparams) noexcept {
     const uint32_t limit = std::min<uint32_t>(hparams.n_layer_all(), uint32_t(hparams.n_ff_arr.size()));
     uint32_t expected = 0;
@@ -65,6 +80,9 @@ expert_requirements describe_experts(
         llm_arch architecture, const llama_hparams & hparams, int layer) noexcept {
     switch (architecture) {
         case LLM_ARCH_ERGO:
+            if (has_nonuniform_ff_exp_ergo(hparams)) {
+                return {};
+            }
             return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, true};
         case LLM_ARCH_NEMOTRON_H_MOE:
             return {expert_quantization::executor_checked, expert_activation::relu_sqr, 0.0f, false, false};

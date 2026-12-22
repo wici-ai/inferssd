@@ -89,19 +89,34 @@ struct llama_kv_spill_budget {
     std::function<void(int32_t spilled_delta)> synchronize;
 };
 
+// Runtime working-set headroom reserved during prefill on unified/shared-memory GPUs
+// (command buffers, residency sets, and in-flight host-memory imports; shared between
+// llama_context::reserve_compute_graph() and proactive soft Q8_0 KV quotas).
+inline uint64_t llama_shared_gpu_runtime_headroom(uint64_t dev_total_bytes) {
+    return dev_total_bytes > 0 ? std::min<uint64_t>(512ULL << 20, dev_total_bytes / 16) : 0;
+}
+
 // Proactive F16 -> Q8_0 soft ceiling for a KV memory pool of `hard_limit` bytes shared with
 // elastic weight/expert caches having total demand `elastic_demand` and currently held bytes
-// `elastic_held`. Reserves min(elastic_demand, 75% of hard_limit), or `elastic_held` when
-// larger (e.g. tight full-fit homed expert/dense layers), so dynamic Q8_0 compresses KV in-place
-// before uncompressed F16 KV cannibalizes hot experts. Returns SIZE_MAX when no elastic weights
-// compete (exact hard-limit behavior). Monotonically non-increasing in demand and held bytes.
-inline size_t llama_kv_soft_q8_limit(size_t hard_limit, size_t elastic_demand, size_t elastic_held) {
-    if (hard_limit == SIZE_MAX || (elastic_demand == 0 && elastic_held == 0)) {
+// `elastic_held`, plus `prefill_headroom` bytes reserved for prefill runtime/compute overhead
+// not already deducted from `hard_limit`. Reserves `prefill_headroom` first, then reserves
+// min(elastic_demand, 75% of remaining), or `elastic_held` when larger (e.g. tight full-fit
+// homed expert/dense layers), so dynamic Q8_0 compresses KV in-place before uncompressed F16 KV
+// cannibalizes hot experts or starves prefill compute. Returns SIZE_MAX when no elastic weights
+// or prefill headroom compete (exact hard-limit behavior). Monotonically non-increasing in
+// demand, held, and prefill_headroom bytes.
+inline size_t llama_kv_soft_q8_limit(
+        size_t hard_limit,
+        size_t elastic_demand,
+        size_t elastic_held,
+        size_t prefill_headroom = 0) {
+    if (hard_limit == SIZE_MAX || (elastic_demand == 0 && elastic_held == 0 && prefill_headroom == 0)) {
         return SIZE_MAX;
     }
-    const size_t demand_protect = std::min(elastic_demand, (hard_limit / 4) * 3);
-    const size_t protect        = std::min(hard_limit, std::max(demand_protect, elastic_held));
-    return hard_limit - protect;
+    const size_t usable         = hard_limit > prefill_headroom ? hard_limit - prefill_headroom : 0;
+    const size_t demand_protect = std::min(elastic_demand, (usable / 4) * 3);
+    const size_t protect        = std::min(usable, std::max(demand_protect, elastic_held));
+    return usable - protect;
 }
 
 // Pure policy gate deciding whether Tier-3 SSD-backed KV layers may stay resident in the OS page
@@ -473,8 +488,23 @@ struct llama_memory_i {
     // Whether at least one resident GPU F16 layer can currently compress in-place to Q8_0 (+Hadamard).
     virtual bool has_compressible_device_f16_layers() const { return false; }
 
+    // Total net releasable device bytes (under each buffer's backing commitment rounding rules)
+    // from compressing currently resident GPU F16 KV layers in-place to RESIDENT Q8_0 (+Hadamard).
+    // When `dev` is non-null, restricts sum to `dev`.
+    virtual size_t reclaimable_device_f16_bytes(ggml_backend_dev_t dev = nullptr) const { (void) dev; return 0; }
+
     // Compress one resident GPU F16 KV layer in-place to RESIDENT Q8_0 (+Hadamard) without spilling off-device.
-    virtual bool compress_one_device_f16_layer() { return false; }
+    // When `dev` is non-null, restricts selection to layers whose home device is `dev`.
+    // When `out_freed_bytes` is non-null, only selects resident layers whose replacement can stay resident
+    // under strict admission and whose pool has net positive release, writing the exact signed net device
+    // bytes released (including newly allocated rotation storage on the affected pool).
+    virtual bool compress_one_device_f16_layer(
+            ggml_backend_dev_t dev = nullptr,
+            int64_t * out_freed_bytes = nullptr) {
+        (void) dev;
+        if (out_freed_bytes) { *out_freed_bytes = 0; }
+        return false;
+    }
 
     // Spill one resident GPU KV layer to Host RAM or SSD to free device VRAM for compute/staging reservation.
     virtual bool spill_one_device_layer() { return false; }

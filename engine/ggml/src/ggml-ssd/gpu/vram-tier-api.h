@@ -1,4 +1,7 @@
 #pragma once
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include "../store/expert-layout.h"
@@ -298,13 +301,26 @@ struct ssd_vram_deferred_api {
                    int capacity, int * count, char * error, size_t error_size);
     int (*wait)(void * context, char * error, size_t error_size);
 };
+enum ssd_reserve_failure_cause {
+    SSD_RESERVE_FAIL_NONE     = 0,
+    SSD_RESERVE_FAIL_RESOURCE = 1, // confirmed memory / budget / VRAM / host envelope pressure
+    SSD_RESERVE_FAIL_OTHER    = 2, // I/O, unreadable limit, invalid arguments, driver or hard-cap error
+};
+
+struct ssd_reserve_failure {
+    enum ssd_reserve_failure_cause cause;
+    bool     has_deficit;   // true iff deficit_bytes is a confirmed full deficit (including reserved headroom)
+    uint64_t deficit_bytes; // full deficit on the constrained pool when has_deficit is true
+    bool     host_pool;     // true when failure is on host/shared DRAM envelope rather than private device VRAM
+};
+
 // Optional lifecycle extension, separate from the compute/transport ABIs.
 // begin(decode=false) performs the proactive request-boundary shrink and arms
 // allocator recovery. phase_complete(false) disarms after a successful prefill
 // reserve; phase_complete(true) runs only after the decode graph is reserved
 // and grows best-effort into currently free device memory.
 struct ssd_vram_elastic_api {
-    uint32_t version, size;   // 8 (the pass's working memory with the prompt graph)
+    uint32_t version, size;   // 9 (pass reservation failure cause and full deficit)
     int (*phase_complete)(void * context, int decode, char * error, size_t error_size);
     // Reserve the actual grouped-prefill accumulator before starting streamed I/O.
     int (*reserve_accumulate)(void * context, int tokens, char * error, size_t error_size);
@@ -327,6 +343,9 @@ struct ssd_vram_elastic_api {
     // graph, so the prompt takes a smaller ubatch instead of a pass that cannot get its memory. Memory a pass can do
     // without (it runs on the CPU then) is not taken here.
     int (*reserve_pass)(void * context, int tokens, char * error, size_t error_size);
+    // Structured cause and full deficit (including reserved headroom) of the most recent reserve_pass() call.
+    // Sets cause = SSD_RESERVE_FAIL_NONE when the last reserve_pass() succeeded.
+    void (*last_pass_failure)(void * context, struct ssd_reserve_failure * out);
 };
 // Optional decode extension: the GPU computes experts that sit in host memory (a RAM cache slot or a ring
 // buffer). How depends on the device, and costs2 says which:

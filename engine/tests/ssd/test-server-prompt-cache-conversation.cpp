@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -388,6 +389,174 @@ static void test_chat_request_reports_the_opening() {
     require(prefix(one_turn_system, "context_prefix_chars") ==
             "<|im_start|>system\nBe brief.\nAnswer in English.\nThe folder is /work.<|im_end|>\n",
             "the context prefix of a merged system turn ends with the turn");
+}
+
+// Qwen3.5 to Qwen3.8 templates render the system messages only with a user message after them (they raise "No user
+// query found" otherwise), so the system messages rendered on their own give no shared prefix. It runs to where the
+// first user message's text starts instead: the same for every conversation of the setup, its first message whatever
+// it is, and for every turn of one; the opening still ends after the first user message.
+static void test_template_that_needs_a_user_message() {
+    const auto read_file = [](const std::string & path) {
+        std::ifstream in(path, std::ios::binary);
+        require(in.good(), "cannot read " + path + " (the test runs from the engine folder)");
+        std::stringstream text;
+        text << in.rdbuf();
+        return text.str();
+    };
+    const auto ends_with = [](const std::string & text, const std::string & end) {
+        return text.size() >= end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0;
+    };
+    const json tools = json::parse(R"([
+        {"type": "function", "function": {"name": "read_file", "description": "Read a file in the chat's folder.",
+         "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+        {"type": "function", "function": {"name": "list_files", "description": "List the files in the chat's folder.",
+         "parameters": {"type": "object", "properties": {}}}}])");
+    const std::string note = "You are a model running on this computer through an app.\n\n"
+                             "Your notes:\n- The person keeps scenes in metres.\n";
+    const json system = {{"role", "system"}, {"content", note}};
+    const json first  = {{"role", "user"}, {"content", "What is two plus two?"}};
+
+    // unsloth's Flash Next template renders the system message on its own: its shared prefix still ends there
+    for (const auto & [path, needs_user] : std::vector<std::pair<std::string, bool>>{
+             {"models/templates/Qwen-Qwen3.8-Flash-Next.jinja", true},
+             {"models/templates/bartowski-Qwen3.8-Flash-Next.jinja", true},
+             {"models/templates/Qwen3.5-4B.jinja", true},
+             {"models/templates/unsloth-Qwen3.8-Flash-Next.jinja", false}}) {
+        server_chat_params opt{};
+        opt.use_jinja          = true;
+        opt.prefill_assistant  = true;
+        opt.reasoning_format   = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.force_pure_content = true;
+        opt.tmpls              = common_chat_templates_init(/* model= */ nullptr, read_file(path));
+        opt.reasoning          = common_chat_templates_reasoning(opt.tmpls.get());
+        const bool levels = path.find("Flash-Next") != std::string::npos; // it writes the effort into the system turn
+
+        // why there is a case at all: the system message does not render on its own
+        bool raised = false;
+        try {
+            common_chat_templates_inputs alone;
+            alone.use_jinja             = true;
+            alone.add_generation_prompt = false;
+            common_chat_msg msg;
+            msg.role    = "system";
+            msg.content = note;
+            alone.messages.push_back(msg);
+            common_chat_templates_apply(opt.tmpls.get(), alone);
+        } catch (const std::exception &) {
+            raised = true;
+        }
+        require(raised == needs_user, path + (needs_user ? ": the system message renders on its own, so this case tests nothing"
+                                                         : ": the system message no longer renders on its own"));
+        // where the shared prefix ends: where the user's text starts, or after the system turn as before
+        const std::string end = needs_user ? "<|im_start|>user\n" : "<|im_end|>\n";
+        const std::string user_start = needs_user ? "" : "<|im_start|>user\n";
+
+        const auto parse = [&](const json & messages, const json & with_tools, const json & extra) {
+            json body = {{"messages", messages}};
+            if (!with_tools.is_null()) {
+                body["tools"] = with_tools;
+            }
+            for (const auto & [key, value] : extra.items()) {
+                body[key] = value;
+            }
+            std::vector<raw_buffer> files;
+            return oaicompat_chat_params_parse(body, opt, files);
+        };
+        const auto prefix = [](const json & params, const char * key) {
+            return params.at("prompt").get<std::string>().substr(0, json_value(params, key, (size_t) 0));
+        };
+        const json low = {{"reasoning_effort", "low"}};
+
+        const json one = parse(json::array({system, first}), tools, low);
+        const std::string shared = prefix(one, "shared_prefix_chars");
+        require(!shared.empty(), path + ": no shared prefix");
+        require(ends_with(shared, end), path + ": the shared prefix does not end where it should:\n" + shared);
+        require(shared.find("The person keeps scenes in metres.") != std::string::npos &&
+                shared.find("list_files") != std::string::npos,
+                path + ": the shared prefix does not hold the system message and the tools:\n" + shared);
+        const std::string words = user_start + "What is two plus two?";
+        require(one.at("prompt").get<std::string>().compare(shared.size(), words.size(), words) == 0,
+                path + ": the prompt does not go on with the user's message after the shared prefix");
+        require(prefix(one, "conversation_prefix_chars") == shared + words + "<|im_end|>\n",
+                path + ": the opening does not end after the first user message");
+
+        // another conversation of the same setup, one whose text starts with the stand-in's character, one in parts
+        for (const json & other : {json{{"role", "user"}, {"content", "Please list my files."}},
+                                   json{{"role", "user"}, {"content", "-x marks the spot"}},
+                                   json{{"role", "user"}, {"content", json::array({{{"type", "text"}, {"text", "What is"}},
+                                                                                   {{"type", "text"}, {"text", " three?"}}})}}}) {
+            require(prefix(parse(json::array({system, other}), tools, low), "shared_prefix_chars") == shared,
+                    path + ": another conversation of the same setup has another shared prefix: " + other.dump());
+        }
+
+        // a later turn of the conversation
+        const json later = parse(json::array({system, first,
+                                              {{"role", "assistant"}, {"content", "Four."}},
+                                              {{"role", "user"}, {"content", "And three plus three?"}}}), tools, low);
+        require(prefix(later, "shared_prefix_chars") == shared, path + ": a later turn has another shared prefix");
+        require(prefix(later, "conversation_prefix_chars") == shared + words + "<|im_end|>\n",
+                path + ": a later turn has another opening");
+
+        // thinking off: a shared prefix of its own (the effort's line is not there), ending the same way
+        const json off = parse(json::array({system, first}), tools,
+                               json{{"chat_template_kwargs", {{"enable_thinking", false}}}});
+        const std::string shared_off = prefix(off, "shared_prefix_chars");
+        require(ends_with(shared_off, end) && !levels == (shared_off == shared),
+                path + ": thinking off has no shared prefix of its own:\n" + shared_off);
+
+        // without tools
+        const std::string no_tools = prefix(parse(json::array({system, first}), json(), low), "shared_prefix_chars");
+        require(ends_with(no_tools, end) && no_tools.find("list_files") == std::string::npos &&
+                no_tools.find("The person keeps scenes in metres.") != std::string::npos,
+                path + ": a request without tools has no shared prefix:\n" + no_tools);
+
+        // no system message: none, as before
+        const json no_system = parse(json::array({first}), tools, low);
+        require(!no_system.contains("shared_prefix_chars") && !no_system.contains("conversation_prefix_chars"),
+                path + ": a chat without a system message reports a shared prefix");
+
+        // leading/trailing whitespace (including form feed and vertical tab, matching Jinja strip())
+        // and multi-part system text that render the same share the same prefix
+        const json hi = {{"role", "user"}, {"content", "hi"}};
+        const json dash_hi = {{"role", "user"}, {"content", "-hi"}};
+        const json plain_sys = {{"role", "system"}, {"content", "Be concise."}};
+        const std::string shared_plain = prefix(parse(json::array({plain_sys, hi}), tools, low), "shared_prefix_chars");
+        require(!shared_plain.empty() && ends_with(shared_plain, end),
+                path + ": plain system text lost the shared prefix");
+        for (const std::string & padded : {" Be concise. ", "Be concise.\f", "\vBe concise.\f"}) {
+            const json padded_sys = {{"role", "system"}, {"content", padded}};
+            const std::string shared_padded = prefix(parse(json::array({padded_sys, hi}), tools, low), "shared_prefix_chars");
+            require(shared_padded == shared_plain,
+                    path + ": leading/trailing whitespace in system text lost the shared prefix");
+        }
+        for (const std::string & ws_dash : {"\f-", "\v-"}) {
+            const json ws_dash_user = {{"role", "user"}, {"content", ws_dash}};
+            require(prefix(parse(json::array({plain_sys, ws_dash_user}), tools, low), "shared_prefix_chars") == shared_plain,
+                    path + ": leading whitespace before '-' in user text changed the shared prefix");
+        }
+
+        const json parts_sys = {{"role", "system"},
+                                {"content", json::array({{{"type", "text"}, {"text", "Be concise."}},
+                                                         {{"type", "text"}, {"text", "Use plain text."}}})}};
+        const json parts_parsed = parse(json::array({parts_sys, hi}), tools, low);
+        const std::string shared_parts = prefix(parts_parsed, "shared_prefix_chars");
+        require(!shared_parts.empty() && ends_with(shared_parts, end) &&
+                shared_parts.find("Use plain text.") != std::string::npos,
+                path + ": multi-part system text lost the shared prefix:\n" + shared_parts);
+        const bool joined_with_nl = parts_parsed.at("prompt").get<std::string>().find("Be concise.\nUse plain text.") != std::string::npos;
+        const json equiv_sys = {{"role", "system"}, {"content", joined_with_nl ? "Be concise.\nUse plain text." : "Be concise.Use plain text."}};
+        require(prefix(parse(json::array({equiv_sys, hi}), tools, low), "shared_prefix_chars") == shared_parts,
+                path + ": equivalent single-string and multi-part system messages have different shared prefixes");
+
+        // a system message equal to the probe's stand-in character must not be shadowed by the synthetic user message
+        for (const std::string & marker : {"-", "+"}) {
+            const json marker_sys = {{"role", "system"}, {"content", marker}};
+            const std::string shared_a = prefix(parse(json::array({marker_sys, hi}), tools, low), "shared_prefix_chars");
+            const std::string shared_b = prefix(parse(json::array({marker_sys, dash_hi}), tools, low), "shared_prefix_chars");
+            require(!shared_a.empty() && ends_with(shared_a, end) && shared_a == shared_b,
+                    path + ": system text '" + marker + "' lost or changed its shared prefix across user messages");
+        }
+    }
 }
 
 // The environment block Claude Code and the Claude desktop app send as a system message after the user's first
@@ -1557,6 +1726,7 @@ int main() {
         test_disk_cache();
         test_partial_eviction();
         test_chat_request_reports_the_opening();
+        test_template_that_needs_a_user_message();
         test_claude_environment_opens_the_conversation();
         test_claude_environment_of_two_users();
         test_claude_tool_reference_results();

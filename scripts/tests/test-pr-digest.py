@@ -79,6 +79,39 @@ class DigestTests(unittest.TestCase):
         for page in (text, poster):
             self.assertEqual(sorted(re.findall(r"/pull/(\d+)", page)), ["7", "8", "9"])
 
+    def test_selected_highlights_follow_the_poster_topics_without_changing_the_poster(self):
+        topics = ["engine", "model", "ssd", "project", "engine"]
+        poster = {str(n): {"title": TITLE, "zh": digest.TOPICS[topic][0], "topic": topic}
+                  for n, topic in enumerate(topics, 1)}
+        raw = changes(*[(n, TITLE) for n in poster])
+        self.render(raw, {"poster": poster})
+        before = (self.out / "index.html").read_bytes()
+        selected = [{"prs": ["1"], "en": "First engine change"},
+                    {"prs": ["2", "3"], "en": "Load models from SSD"},
+                    {"prs": ["5"], "en": "Second engine change"}]
+        text = self.render(raw, {"poster": poster, "highlights": selected})
+        highlights, rest = text.split("## Performance")
+        self.assertEqual(re.findall(r"^### (.*)$", highlights, re.M),
+                         ["Models & file formats", "Inference & long context"])
+        self.assertEqual(re.findall(r"/pull/(\d+)", highlights), ["2", "3", "1", "5"])
+        self.assertNotIn("### ", rest)
+        self.assertIn("**Full Changelog**", rest)
+        self.assertEqual(before, (self.out / "index.html").read_bytes())
+        self.assertIn(b"/pull/4", before)
+
+    def test_stale_highlights_do_not_add_an_unrelated_topic(self):
+        poster = {"1": {"title": TITLE, "zh": digest.TOPICS["engine"][0]},
+                  "2": {"title": "docs: old guide", "zh": digest.TOPICS["project"][0]}}
+        selected = [{"prs": ["1"], "en": "Improve inference"}, {"prs": ["2"], "en": "Old claim"}]
+        raw = changes((1, TITLE), (2, "docs: new guide"))
+        text = self.render(raw, {"poster": poster, "highlights": selected})
+        self.assertNotIn("Old claim", text)
+        self.assertNotIn("Project & community", text)
+        # If the entire selection is stale the fallback lists the actual changes.
+        text = self.render(raw, {"poster": poster, "highlights": selected[1:]})
+        self.assertIn("### Project & community\n\n- docs: new guide", text)
+        self.assertNotIn("Old claim", text)
+
     def test_preserve_release_sections_and_credits(self):
         raw = changes((1, TITLE), (2, TITLE)).replace("**Full", "* an unfamiliar entry\n\n**Full")
         text = self.render(raw)

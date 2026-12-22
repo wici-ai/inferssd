@@ -54,7 +54,9 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
     )
     launch.add_argument("--repo", type=Path, help="optional development checkout adapter")
     launch.add_argument("--resources", type=Path, help="inferssd-engine 1 deployment descriptor")
-    launch.add_argument("--template", type=Path, help="explicit chat template, overrides resources")
+    launch.add_argument(
+        "--template", type=Path, help="a chat template file to use in place of the GGUF's"
+    )
     launch.add_argument("--model", type=Path, required=True)
     launch.add_argument(
         "--ple",
@@ -65,6 +67,13 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
         metavar="FNAME,...",
         help="extra GGUF shards of the model, as the server takes them: comma separated, "
         "repeatable (a per-layer embedding table kept apart from the model, say)",
+    )
+    launch.add_argument(
+        "-mm",
+        "--mmproj",
+        type=Path,
+        metavar="PATH",
+        help="multimodal projector GGUF for image or audio input",
     )
     launch.add_argument(
         "--draft-model",
@@ -219,6 +228,7 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
         split_mode=args.split_mode,
         tensor_split=args.tensor_split,
         draft_model=args.draft_model,
+        mmproj=str(args.mmproj.resolve()) if args.mmproj else None,
     )
 
 

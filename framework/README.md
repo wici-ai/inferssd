@@ -18,6 +18,7 @@ builds the native engine. `-m FILE` uses local weights without the Hub dependenc
 | `inferssd cli` | Tested Hugging Face repository or local GGUF | Streaming terminal chat; owned server stops on exit |
 | `inferssd serve` | Tested Hugging Face repository or local GGUF | OpenAI-compatible API with automatic resource policy |
 | `inferssd profile` | This machine, optional model paths and the native probes | Machine characteristics file and a summary per section; see [machine profile](../docs/reference/machine-profile.md) |
+| `inferssd model-options` | The file names of a folder or a Hugging Face repository, as JSON | Each model they hold, with its files, the tag that selects it and its vision projector, and their draft-role files; see [models in a file listing](../docs/reference/model-options.md) |
 
 ## Settings and launch choices
 
@@ -54,8 +55,9 @@ choices left out because they contradicted them. The server keeps one context
 checkpoint (`--ctx-checkpoints 1`) unless you set `--ctx-checkpoints` or
 `LLAMA_ARG_CTX_CHECKPOINTS`.
 
-The model profile (chat template and model settings) follows the GGUF's
-`general.architecture`. The `dsv` profile also sets
+The model profile (model settings) follows the GGUF's
+`general.architecture`, and every model uses the chat template in its
+GGUF. The `dsv` profile also sets
 DeepSeek-V4.1's own sampling defaults (`--temp 1.0 --top-p 0.95 --top-k 0
 --min-p 0`), which a request's own values or your extra server arguments
 replace.
@@ -66,7 +68,7 @@ The prompt cache lives on disk, one directory per model under
 limit). A chat that starts with a system message keeps one state there: a
 newer state replaces the earlier ones of the same conversation, the ones
 with the same system messages, tools and user messages up to the first
-reply. With the `dsv` profile the DeepSeek-V4.1
+reply. With the `dsv` profile DeepSeek-V4.1's
 template keeps earlier turns' thinking (`drop_thinking` false), so a
 conversation's history renders as the server cached it.
 
@@ -219,7 +221,7 @@ excluded from formatting/lint rewrites.
 
 `serve` and `cli` use the engine the installer set up. `--resources FILE` points
 them at the descriptor of a source build instead. The descriptor identifies the
-executable, per-profile templates, optional native probes, and supported
+executable, optional native probes, and supported
 configuration/telemetry contract. Paths resolve relative to the descriptor, never
 the current directory. See the [deployment guide](../docs/reference/engine-resources.md).
 

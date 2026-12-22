@@ -14,14 +14,13 @@ from inferssd.launch.resources import (
 )
 
 
-def descriptor(tmp_path, spec, profile="muse"):
+def descriptor(tmp_path, spec):
     path = tmp_path / "engine.json"
     path.write_text(
         json.dumps(
             {
                 "schema": "inferssd-engine 1",
                 "binary": "repo/bin/server",
-                "templates": {profile: "repo/engine/models/templates/muse-spark.jinja"},
                 "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
                 "probes": {"io": "bin/inferssd-ioreplay"},
                 "revision": "fixture",
@@ -45,7 +44,7 @@ def test_deployed_resources_do_not_need_checkout(tmp_path, monkeypatch, platform
     )
     assert result.code == 0
     assert result.argv[0] == spec.binary
-    assert result.argv[result.argv.index("--chat-template-file") + 1] == resources.template("muse")
+    assert "--chat-template-file" not in result.argv  # the model's own template, from its GGUF
     assert all("unrelated-cwd" not in argument for argument in result.argv)
 
 
@@ -77,19 +76,6 @@ def test_incompatible_capabilities_refuse_before_preparation(tmp_path, capabilit
     with pytest.raises(ValueError):
         read_resources(path)
     assert not list(out.iterdir())
-
-
-def test_descriptor_without_a_profile_template_launches_with_the_gguf_template(tmp_path):
-    inputs, spec, _, adapter, out = setup(tmp_path)
-    resources = read_resources(descriptor(tmp_path, spec))
-    result = resolve(
-        replace(inputs, repo="", profile="qwen4exp"),
-        replace(spec, binary=None, resources=resources),
-        adapter,
-        out,
-    )
-    assert result.code == 0 and result.argv[0] == spec.binary
-    assert "--chat-template-file" not in result.argv
 
 
 def test_windows_descriptor_binds_only_a_windows_launch(tmp_path):
@@ -165,7 +151,6 @@ def test_descriptor_carries_the_build_it_was_made_from(tmp_path):
     base = {
         "schema": "inferssd-engine 1",
         "binary": "repo/bin/server",
-        "templates": {"muse": "repo/engine/models/templates/muse-spark.jinja"},
         "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
         "revision": "fixture",
     }
@@ -207,7 +192,6 @@ def test_descriptor_optional_libraries_and_io_library_path(tmp_path):
     base = {
         "schema": "inferssd-engine 1",
         "binary": "bin/inferssd-server",
-        "templates": {"muse": "templates/muse.jinja"},
         "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1},
         "revision": "fixture",
     }
@@ -250,7 +234,7 @@ def test_descriptor_optional_libraries_and_io_library_path(tmp_path):
         io_library_path(
             "linux",
             None,
-            EngineResources("/missing", ()),
+            EngineResources("/missing"),
             "/repo",
             lambda p: p == repo_lib,
         )

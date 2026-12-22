@@ -107,6 +107,28 @@ bool normalize_qwen4_reasoning_effort(std::string & source) {
     return true;
 }
 
+bool is_deepseek_v41_template(const std::string & src) {
+    return src.find("<｜DSML｜ calls>") != std::string::npos;
+}
+
+void deepseek_v41_media(const std::vector<common_chat_msg> & msgs, json & messages) {
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto & parts = msgs[i].content_parts;
+        if (std::none_of(parts.begin(), parts.end(), [](const common_chat_msg_content_part & part) {
+                return part.type == "media_marker";
+            })) {
+            continue;
+        }
+        json blocks = json::array();
+        for (const auto & part : parts) {
+            if (part.type == "text" || part.type == "media_marker") {
+                blocks.push_back({ { "type", "text" }, { "text", part.text } });
+            }
+        }
+        messages.at(i)["content"] = std::move(blocks);
+    }
+}
+
 // DeepSeek DSML tool calls. V3.2 writes <｜DSML｜function_calls>, <｜DSML｜invoke and <｜DSML｜parameter; V4.1 (v41)
 // names the block " calls" and puts a space before every tag name: <｜DSML｜ calls>, <｜DSML｜ invoke, <｜DSML｜ parameter.
 common_chat_params deepseek(const common_chat_template &    tmpl,
@@ -529,6 +551,98 @@ common_chat_params inkling(const common_chat_template &          tmpl,
     }
 
     return data;
+}
+
+std::optional<common_chat_params> inkling_media(const common_chat_templates_inputs & inputs,
+        const std::function<common_chat_params(const common_chat_templates_inputs &)> & apply) {
+    common_chat_templates_inputs text_inputs = inputs;
+    std::vector<std::string> markers;
+    for (auto & msg : text_inputs.messages) {
+        for (auto & part : msg.content_parts) {
+            if (part.type == "media_marker") {
+                if (std::find(markers.begin(), markers.end(), part.text) == markers.end()) {
+                    markers.push_back(part.text);
+                }
+                part.type = "text";
+            }
+        }
+    }
+    if (markers.empty()) {
+        return std::nullopt;
+    }
+
+    common_chat_params data = apply(text_inputs);
+
+    const std::string TEXT = "<|content_text|>";
+    const std::string END  = "<|end_message|>";
+    auto & prompt = data.prompt;
+    auto & spans  = data.prompt_input_spans;
+    const auto overlaps_input = [&](size_t begin, size_t end) {
+        return std::any_of(spans.begin(), spans.end(), [&](const llama_tokenize_input_span & span) {
+            return size_t(span.offset) < end && size_t(span.offset) + size_t(span.length) > begin;
+        });
+    };
+    const auto inside_input = [&](size_t begin, size_t end) {
+        return std::any_of(spans.begin(), spans.end(), [&](const llama_tokenize_input_span & span) {
+            return size_t(span.offset) <= begin && size_t(span.offset) + size_t(span.length) >= end;
+        });
+    };
+    // a block that holds only a marker: <|content_text|>, then the marker from a message, then <|end_message|>
+    std::vector<size_t> removed;
+    for (size_t pos = prompt.find(TEXT); pos != std::string::npos; pos = prompt.find(TEXT, pos + TEXT.size())) {
+        const size_t begin = pos + TEXT.size();
+        for (const auto & marker : markers) {
+            const size_t end = begin + marker.size();
+            if (prompt.compare(begin, marker.size(), marker) == 0 && prompt.compare(end, END.size(), END) == 0 &&
+                    inside_input(begin, end) && !overlaps_input(pos, begin) && !overlaps_input(end, end + END.size())) {
+                removed.push_back(pos);
+                break;
+            }
+        }
+    }
+    if (removed.empty()) {
+        return data;
+    }
+    std::string out;
+    out.reserve(prompt.size() - removed.size() * TEXT.size());
+    size_t copied = 0;
+    for (size_t pos : removed) {
+        out.append(prompt, copied, pos - copied);
+        copied = pos + TEXT.size();
+    }
+    out.append(prompt, copied, std::string::npos);
+    for (auto & span : spans) {
+        const size_t n_before = std::upper_bound(removed.begin(), removed.end(), size_t(span.offset)) - removed.begin();
+        span.offset -= int32_t(n_before * TEXT.size());
+    }
+    prompt = std::move(out);
+    return data;
+}
+
+void cli_media_parts(const common_chat_templates * tmpls, std::vector<common_chat_msg> & msgs,
+        const std::string & marker) {
+    const std::string src = common_chat_templates_source(tmpls);
+    if (marker.empty() || !(is_inkling_template(src) || is_deepseek_v41_template(src))) {
+        return;
+    }
+    for (auto & msg : msgs) {
+        if (msg.content.find(marker) == std::string::npos) {
+            continue;
+        }
+        const std::string content = std::move(msg.content);
+        msg.content.clear();
+        size_t begin = 0;
+        for (size_t pos = content.find(marker); pos != std::string::npos; pos = content.find(marker, begin)) {
+            if (pos > begin) {
+                msg.content_parts.push_back({ "text", content.substr(begin, pos - begin) });
+            }
+            msg.content_parts.push_back({ "media_marker", marker });
+            begin = pos + marker.size();
+        }
+        if (begin < content.size()) {
+            msg.content_parts.push_back({ "text", content.substr(begin) });
+        }
+    }
 }
 
 }} // namespace inferssd::chat

@@ -81,13 +81,10 @@ def _fake_engine(root: Path):
     plat = "darwin" if sys.platform == "darwin" else ("windows" if sys.platform == "win32" else "linux")
     fixture_name = {"darwin": "macos-m5.json", "windows": "windows-x64-igpu.json",
                     "linux": "linux-x86-rtx5090.json"}[plat]
-    templates = bench.ROOT / "engine" / "models" / "templates"
     resources = root / "engine-resources.json"
     resources.write_text(json.dumps({
         "schema": "inferssd-engine 1", "binary": sys.executable, "revision": "deadbeef",
         "capabilities": {"settings": "inferssd-settings 1", "telemetry": 1, "platform": plat, "gpu_backends": []},
-        "templates": {"dsv": str(templates / "deepseek-ai-DeepSeek-V4.1.jinja"),
-                      "muse": str(templates / "muse-spark.jinja")},
         "probes": {},
     }), encoding="utf-8")
     model = root / "dummy.gguf"
@@ -479,8 +476,6 @@ class RunTests(unittest.TestCase):
             b_doc = json.loads(b_res.read_text(encoding="utf-8"))
             c_doc = json.loads(c_res.read_text(encoding="utf-8"))
             self.assertNotEqual(b_doc["revision"], c_doc["revision"])
-            self.assertIn("base-repo", b_doc["templates"]["dsv"])
-            self.assertIn("cand-repo", c_doc["templates"]["dsv"])
 
             (b_build / "CMakeCache.txt").write_text(
                 f"CMAKE_HOME_DIRECTORY:INTERNAL={b_build.parent / 'engine'}\nGGML_CUDA:BOOL=OFF\n", encoding="utf-8")
@@ -488,7 +483,6 @@ class RunTests(unittest.TestCase):
             self.assertIsNone(direct_err)
             direct_doc = json.loads(direct_res.read_text(encoding="utf-8"))
             self.assertEqual(direct_doc["revision"], b_doc["revision"])
-            self.assertEqual(direct_doc["templates"], b_doc["templates"])
 
             exp_res, exp_err = bench.prepare_side_resources(c_build, c_fw, root / "out-explicit",
                                                             explicit_resources=b_res)
@@ -500,7 +494,6 @@ class RunTests(unittest.TestCase):
             self.assertIsNone(fw_err)
             fw_doc = json.loads(fw_res.read_text(encoding="utf-8"))
             self.assertEqual(fw_doc["revision"], b_doc["revision"])
-            self.assertIn("base-repo", fw_doc["templates"]["dsv"])
 
     def test_an_installed_release_runs_with_the_python_beside_its_descriptor(self):
         for layout in ("python/python.exe", "python/bin/python3", "venv/bin/python"):

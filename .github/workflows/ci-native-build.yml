@@ -63,6 +63,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+      - name: Remove temporary bundle archive
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/linux-ci-bundle.tar"
 
   windows:
     if: inputs.platform == 'windows'
@@ -126,3 +130,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+      - name: Remove temporary bundle archive
+        if: always()
+        shell: pwsh
+        run: $bundle = Join-Path $env:RUNNER_TEMP 'windows-ci-bundle.zip'; if (Test-Path -LiteralPath $bundle) { Remove-Item -LiteralPath $bundle -Force -ErrorAction Stop }

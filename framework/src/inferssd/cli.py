@@ -1,4 +1,4 @@
-"""The inferssd command: serve, cli, profile and diffusion."""
+"""The inferssd command: serve, cli, model-options, profile and diffusion."""
 
 from __future__ import annotations
 

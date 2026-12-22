@@ -1018,6 +1018,33 @@ static size_t ggml_backend_metal_buffer_get_committed(ggml_backend_buffer_t buff
     return ggml_metal_buffer_is_growable(ctx) ? ggml_metal_buffer_get_committed(ctx) : ggml_backend_buffer_get_size(buffer);
 }
 
+// ggml_backend_buffer_get_commit_granularity: page commitment granularity of a growable buffer
+static size_t ggml_backend_metal_buffer_get_commit_granularity(ggml_backend_buffer_t buffer) {
+    if (!ggml_backend_buffer_is_metal(buffer)) {
+        return 1;
+    }
+    return ggml_metal_buffer_get_commit_granularity((ggml_metal_buffer_t)buffer->context);
+}
+
+static size_t ggml_backend_metal_buft_get_alloc_granularity(ggml_backend_buffer_type_t buft) {
+    (void) buft;
+    return size_t(1);
+}
+
+static bool ggml_backend_metal_dev_get_admission_headroom(
+        ggml_backend_dev_t dev,
+        size_t * out_free_bytes,
+        size_t * out_overage_bytes) {
+    if (!dev || !out_free_bytes || !out_overage_bytes) {
+        return false;
+    }
+    size_t free_bytes = 0, total_bytes = 0;
+    ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+    *out_free_bytes    = free_bytes;
+    *out_overage_bytes = 0;
+    return true;
+}
+
 struct ggml_metal_kv_copy_pool {
     static constexpr int kMaxHelpers = 7;
 
@@ -1301,6 +1328,15 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *)ggml_backend_metal_buffer_get_committed;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
+        return (void *)ggml_backend_metal_buffer_get_commit_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME) == 0) {
+        return (void *)ggml_backend_metal_buft_get_alloc_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
+        return (void *)ggml_backend_metal_dev_get_admission_headroom;
     }
     if (strcmp(name, "ggml_backend_ssd_dev_buffer_from_host_ptr") == 0) {
         return (void *)ggml_backend_metal_device_buffer_mapped_transient;

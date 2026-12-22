@@ -30,7 +30,12 @@
 
 namespace {
 void cuda_check(cudaError_t rc){if(rc!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(rc));}
-struct host_budget_refused : std::runtime_error { using std::runtime_error::runtime_error; };
+struct host_budget_refused : std::runtime_error {
+    bool     has_deficit   = false;
+    uint64_t deficit_bytes = 0;
+    host_budget_refused(const std::string & msg, bool has_def = false, uint64_t def = 0)
+        : std::runtime_error(msg), has_deficit(has_def), deficit_bytes(def) {}
+};
 using tier_options = ssd::gpu::testing::tier_options;
 // ggml's own device-memory query (MemAvailable on a unified-memory GPU, against what this process holds under a reserve
 // on a discrete one) and its run-time reserve. Looked up at run time like the OOM reclaimer: lifecycle tests link this
@@ -211,6 +216,7 @@ struct tier {
     // or in place from host memory), the accumulated rows come back once and are added at finish.
     const vram_group_compute_api * group_api=nullptr;void * group=nullptr;
     int group_rows=0,group_wanted_rows=0;
+    ssd_reserve_failure last_pass_fail = {};
     // The grouped engine's fixed device bytes as its last reservation measured them (vram_group_geometry): a release
     // frees them with the pass's buffers, and the same format reserves the same again. 0 before the first.
     size_t group_fixed_bytes=0;
@@ -949,7 +955,15 @@ struct tier {
         }
         auto reservation = host_client->take(0, bytes, who, false, ssd::host::allocation_class::tracked);
         if (!reservation) {
-            if (reservation.code == ssd::status::resource) { throw host_budget_refused(reservation.error); }
+            if (reservation.code == ssd::status::resource) {
+                const auto & obs = reservation.value.observation();
+                const uint64_t deficit = who == ssd::host::requester::pass
+                    ? std::max(obs.limits_shortage, obs.cgroup_shortage)
+                    : obs.limits_shortage;
+                const bool has_def = (obs.limits == ssd::host::room_pressure ||
+                    (who == ssd::host::requester::pass && obs.cgroup == ssd::host::room_pressure)) && deficit > 0;
+                throw host_budget_refused(reservation.error, has_def, has_def ? deficit : 0);
+            }
             throw std::runtime_error(reservation.error);
         }
         return std::move(reservation.value);
@@ -1385,6 +1399,7 @@ struct tier {
     // reserved at the pass's first layer instead, after the graph has taken what was free, they can find none left.
     // Held at exactly this size: a smaller ubatch tried after a larger one was refused gives the larger's rows back.
     void reserve_prefill_pass(int ntokens){
+        last_pass_fail={};
         if(ntokens<0)throw std::runtime_error("invalid grouped prefill pass reserve");
         if(ntokens==0){
             group_wanted_rows=0;
@@ -1430,13 +1445,28 @@ struct tier {
         // The pass buffers have an exact host+device price, the fixed scratch its last measured one; device memory
         // beyond them (kernels loaded on first use) remains covered by the process margin. On unified memory they are
         // a prompt pass's memory, as the CPU executor's workspace is (ssd::host::requester::pass).
-        auto ticket=take_unified(pass_known+(held?0:fixed),ssd::host::requester::pass);
+        ssd::host::allocation_ticket ticket;
+        try {
+            ticket=take_unified(pass_known+(held?0:fixed),ssd::host::requester::pass);
+        } catch (const host_budget_refused & e) {
+            last_pass_fail={SSD_RESERVE_FAIL_RESOURCE,e.has_deficit,e.deficit_bytes,true};
+            throw;
+        } catch (...) {
+            last_pass_fail={SSD_RESERVE_FAIL_OTHER,false,0,true};
+            throw;
+        }
         char error[512]={};
         bool armed=false;
         if(elastic_active){std::lock_guard<std::mutex> lock(lifecycle_mutex);armed=reclaimer_armed;reclaimer_armed=true;}
         const int rc=group_api->reserve(group,rows,rows*16,error,sizeof(error));
         if(elastic_active){std::lock_guard<std::mutex> lock(lifecycle_mutex);reclaimer_armed=armed;}
-        if(rc)throw std::runtime_error(error[0]?error:"grouped prefill engine reserve failed");
+        if(rc){
+            group_api->last_reserve_failure(group,&last_pass_fail);
+            if(last_pass_fail.cause==SSD_RESERVE_FAIL_NONE){
+                last_pass_fail={SSD_RESERVE_FAIL_OTHER,false,0,false};
+            }
+            throw std::runtime_error(error[0]?error:"grouped prefill engine reserve failed");
+        }
         publish_engine_held();
         ticket.commit();
         group_rows=rows;
@@ -2205,10 +2235,10 @@ struct tier {
             // The batched prefill engine, one for all the formats. Formats the CUDA backend's products do not serve keep
             // the CPU for their grouped prefill.
             group_api=ssd_vram_group_compute_get_api();
-            if(!group_api || group_api->version!=5 || group_api->size!=sizeof(*group_api) || !group_api->create ||
+            if(!group_api || group_api->version!=6 || group_api->size!=sizeof(*group_api) || !group_api->create ||
                     !group_api->reserve || !group_api->release || !group_api->begin_layer || !group_api->compute ||
                     !group_api->finish_layer || !group_api->input_rows || !group_api->geometry || !group_api->destroy ||
-                    !group_api->device_bytes || !group_api->host_bytes)
+                    !group_api->device_bytes || !group_api->host_bytes || !group_api->last_reserve_failure)
                 throw std::runtime_error("grouped VRAM engine ABI mismatch");
             std::vector<int32_t> ups,gates,downs;
             for(const auto & x:formats){ups.push_back(x.type[0]);gates.push_back(x.type[1]);downs.push_back(x.type[2]);}
@@ -3198,7 +3228,18 @@ int deferred_collect(void * p,int32_t wait_layer,ssd_vram_request * out,int32_t 
 int deferred_wait(void * p,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->wait_deferred();return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_phase_complete(void * p,int decode,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->phase_complete(decode!=0);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_reserve_accumulate(void * p,int tokens,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->reserve_prefill_engine(tokens);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
-int elastic_reserve_pass(void * p,int tokens,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->reserve_prefill_pass(tokens);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
+int elastic_reserve_pass(void * p,int tokens,char * e,size_t n){
+    auto * t=static_cast<tier *>(p);
+    try{t->reserve_prefill_pass(tokens);return 0;}
+    catch(const std::exception & x){
+        if(t && t->last_pass_fail.cause==SSD_RESERVE_FAIL_NONE){t->last_pass_fail={SSD_RESERVE_FAIL_OTHER,false,0,false};}
+        return fail(t,e,n,x);
+    }
+}
+void elastic_last_pass_failure(void * p,ssd_reserve_failure * out){
+    if(!out)return;
+    *out=p?static_cast<const tier *>(p)->last_pass_fail:ssd_reserve_failure{};
+}
 int elastic_reserve(void * p,char * e,size_t n){
     auto * t=static_cast<tier *>(p);try{t->reserve();return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_preload_slots(void * p,int * slots,char * e,size_t n){
@@ -3417,8 +3458,8 @@ extern "C" const ssd_vram_deferred_api * ssd_vram_deferred_get_api(){
     static const ssd_vram_deferred_api api={3,sizeof(ssd_vram_deferred_api),deferred_admit,deferred_collect,deferred_wait};return &api;
 }
 extern "C" const ssd_vram_elastic_api * ssd_vram_elastic_get_api(){
-    static const ssd_vram_elastic_api api={8,sizeof(ssd_vram_elastic_api),elastic_phase_complete,elastic_reserve_accumulate,elastic_reserve,
-        elastic_preload_slots,elastic_preload,elastic_reserve_pass};return &api;
+    static const ssd_vram_elastic_api api={9,sizeof(ssd_vram_elastic_api),elastic_phase_complete,elastic_reserve_accumulate,elastic_reserve,
+        elastic_preload_slots,elastic_preload,elastic_reserve_pass,elastic_last_pass_failure};return &api;
 }
 extern "C" const ssd_vram_format_api * ssd_vram_format_get_api(){
     static const ssd_vram_format_api api={5,sizeof(ssd_vram_format_api),format_prepare,format_launch,format_prepare_rows,

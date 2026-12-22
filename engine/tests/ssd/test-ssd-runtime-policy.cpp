@@ -252,6 +252,34 @@ static void lane_window_contract() {
         "first wide pass replaces cold-start narrow samples immediately");
 }
 
+// A long prompt's layers price the GPU work of the short prompts after it. An M3 Ultra's lane, which reads the experts where
+// the RAM cache holds them, has 14 ms of overhead a layer at 4,333 rows and 0.6 ms at 88: rows of one count do not tell the
+// part that is fixed, and the 14 ms taken as fixed kept the lane from every short prompt that followed.
+static void overhead_rows_contract() {
+    const lane_geometry in_place = {0, 0, true, true}, linked = {4096, 2048, true, false};
+    const lane_measurement measured = {2, 3, 4, 5, 1, 0, 0, 0, true, true};
+    prefill_learning s; s.window = 4; cost_lines prior, cost;
+    const auto layer = [&](int rows, double overhead_us) {
+        prefill_feedback f = {}; f.ntokens = rows; f.host.add(100, 1000); f.engine_overhead_us = overhead_us;
+        const auto fit = observe_prefill_lines(s, cost, prior, f);
+        observe_prefill_overhead(s, cost, fit.overhead, overhead_row_share(prior, in_place, 0));
+    };
+    const auto priced = [&](int rows) {
+        const auto t = make_table(cost, prior, decode_learning(), s, measured, in_place, rows, 0);
+        return t.overhead_fixed_us + rows * t.token_us;
+    };
+    check(priced(88) == 0, "no overhead is known before a layer measured it");
+    for (int i = 0; i < 2; ++i) { layer(4333, 14000); }
+    check(std::fabs(priced(4333) - 14000) < 1 && priced(88) < 600, "one long prompt's overhead goes by the row");
+    for (int i = 0; i < 2; ++i) { layer(88, 600); }
+    check(std::fabs(priced(4333) - 14000) < 1 && std::fabs(priced(88) - 600) < 1 && cost.gpu_overhead_fixed_us > 300,
+        "a second row count tells the fixed part");
+    check(overhead_row_share(prior, linked, 100) == overhead_row_prior(prior, linked, 100) &&
+        near(overhead_row_prior(prior, linked, 100), 0.6144), "behind a link a row's transfer is its prior");
+    prior.gpu_token_us = 2;
+    check(overhead_row_share(prior, in_place, 0) == 2, "a configured price is kept");
+}
+
 static void homing_margin_contract() {
     constexpr uint64_t MiB = 1ULL << 20;
     constexpr uint64_t GiB = 1ULL << 30;
@@ -474,8 +502,341 @@ static void cost_filter_contract() {
     }
 }
 
+static void mapped_decode_policy_contract() {
+    // 1. Calibration from paired adjacent-token gaps: prefers clean pairs, scales small formats by bytes,
+    // ignores stale pairs (diff > 4), and never lets dirty pairs overwrite a clean calibration.
+    {
+        mapped_decode_policy p;
+        std::vector<double> fmt_bytes = { 100.0, 150.0 };
+        std::vector<size_t> lyr_fmt(12, 0);
+        lyr_fmt[0] = 1; lyr_fmt[1] = 1; // only 2 layers of format 1 (< 3 => byte-scaled from format 0)
+        p.init(12, fmt_bytes, lyr_fmt);
+
+        // Token 1 (CPU-sink): layers 0..3 dirty (wiring active, slower gap), layers 4..11 clean.
+        for (size_t i = 0; i < 4; ++i) { p.observe_gap(i, false, 1, 1, 2500.0, false); }
+        for (size_t i = 4; i < 12; ++i) { p.observe_gap(i, false, 1, 1, 2000.0, true); }
+        check(!p.calibrate_mapped_out(1), "cannot calibrate before mapped gaps exist");
+
+        // Token 2 (mapped): true outside-sink delta is +350 us on format 0.
+        for (size_t i = 0; i < 12; ++i) { p.observe_gap(i, true, 1, 2, 2350.0, true); }
+        check(p.calibrate_mapped_out(2) && p.calibrated && p.calibrated_clean, "clean calibration succeeds");
+        check(near(p.global_mapped_out_us, 350.0) && near(p.format_mapped_out_us[0], 350.0),
+            "clean pairs ignore dirty wiring layers and recover exact 350 us delta");
+        check(near(p.format_mapped_out_us[1], 525.0),
+            "small format with < 3 pairs scales from global median by format bytes");
+
+        // Dirty pairs on a later token cannot overwrite an already-clean calibration.
+        for (size_t i = 0; i < 12; ++i) {
+            p.observe_gap(i, false, 1, 4, 3000.0, false);
+            p.observe_gap(i, true, 1, 5, 2200.0, true);
+        }
+        check(!p.calibrate_mapped_out(5) && near(p.global_mapped_out_us, 350.0),
+            "dirty pairs must not overwrite a clean calibration");
+
+        // Stale gap pairs (|t_mapped - t_sink| > 4) are ignored.
+        mapped_decode_policy stale;
+        stale.init(4, { 100.0 }, { 0, 0, 0, 0 });
+        for (size_t i = 0; i < 4; ++i) {
+            stale.observe_gap(i, false, 1, 1, 2000.0, true);
+            stale.observe_gap(i, true, 1, 10, 2400.0, true);
+        }
+        check(!stale.calibrate_mapped_out(10) && !stale.calibrated, "stale token pairs (>4 apart) must not calibrate");
+    }
+
+    // 2. Warm-probe lifecycle on an I/O-bound model: Token 1 cold CPU-sink (no gap), Token 2 warm mapped
+    // triggers 1-token warm CPU-sink probe, Token 3 calibrates exact mapped_out_us and keeps CPU-sink
+    // (any_mapped_active() drops to false), then warming cache switches back to mapped.
+    {
+        constexpr size_t N = 40;
+        mapped_decode_policy p;
+        p.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+
+        // Token 1 (cold CPU-sink, I/O-bound, no gap recorded): drive=4900, placed=4940, cpu_no_io=928.
+        // exposed ~240 us sits just above prior (~225 us) so Token 1 stays mapped until Token 2 warm probe.
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_layer(i, 1, 8, 8, false, 4940.0, 4900.0, 928.0, 40.0, 5140.0, 4900.0, true, false);
+        }
+        check(!p.decide(1, 1) && p.mapped_count(1) == N && !p.probe_active,
+            "Token 1 stays mapped and does not probe before warm mapped gaps");
+
+        // Token 2 (warm mapped, I/O-bound): records warm mapped_gap and resolve_ov=70.
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_gap(i, true, 1, 2, 2345.0, true);
+            p.observe_layer(i, 1, 8, 8, true, 4940.0, 4900.0, 928.0, 40.0, 4970.0, 4900.0, true, false);
+        }
+        check(p.decide(1, 2) && p.probe_active && p.mapped_count(1) == 0 && p.any_mapped_active(),
+            "Token 2 I/O-bound triggers warm CPU-sink probe while keeping device buffers wired");
+
+        // Token 3 (warm CPU-sink probe): records warm sink_gap=2000 => calibrated mapped_out=345 us.
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_gap(i, false, 1, 3, 2000.0, true);
+            p.observe_layer(i, 1, 8, 8, false, 4940.0, 4900.0, 928.0, 40.0, 5140.0, 4900.0, true, false);
+        }
+        check(!p.decide(1, 3) && p.calibrated && !p.probe_active && p.mapped_count(1) == 0 && !p.any_mapped_active(),
+            "Token 3 warm probe calibrates exact 345 us, stays on CPU-sink with zero extra switch, and frees buffers");
+        check(near(p.global_mapped_out_us, 345.0), "warm probe recovers exact 345 us mapped_out_us");
+
+        // Cache warms up (M = 0): drive=0, placed=928, fixed=40 => sink_exposed climbs above 415 + deadband.
+        bool returned_to_mapped = false;
+        for (uint64_t tok = 4; tok <= 12; ++tok) {
+            for (size_t i = 0; i < N; ++i) {
+                p.observe_layer(i, 1, 8, 8, false, 928.0, 0.0, 928.0, 40.0, 968.0, 0.0, false, false);
+            }
+            if (p.decide(1, tok)) { returned_to_mapped = true; break; }
+        }
+        check(returned_to_mapped && p.mapped_count(1) == N && p.any_mapped_active(),
+            "warmed cache returns all layers to mapped decode");
+    }
+
+    // 2b. Warm probe restores mapped decode immediately if the measured GPU cost turns out faster than CPU-sink.
+    {
+        constexpr size_t N = 20;
+        mapped_decode_policy p;
+        p.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_layer(i, 1, 8, 8, false, 4940.0, 4900.0, 928.0, 40.0, 5200.0, 4900.0, true, false);
+        }
+        check(!p.decide(1, 1), "token 1 stays mapped");
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_gap(i, true, 1, 2, 2040.0, true);
+            p.observe_layer(i, 1, 8, 8, true, 4940.0, 4900.0, 928.0, 40.0, 4920.0, 4900.0, true, false);
+        }
+        check(p.decide(1, 2) && p.probe_active, "enters warm probe");
+        // Warm probe measures mapped_out_us = 40 us => mapped_exposed = 60 us << sink_exposed = 300 us.
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_gap(i, false, 1, 3, 2000.0, true);
+            p.observe_layer(i, 1, 8, 8, false, 4940.0, 4900.0, 928.0, 40.0, 5200.0, 4900.0, true, false);
+        }
+        check(p.decide(1, 3) && p.calibrated && !p.probe_active && p.mapped_count(1) == N,
+            "warm probe immediately restores all layers to mapped when GPU beats CPU-sink");
+    }
+
+    // 3. Cache-friendly workload (M=0 and small misses where compute >> prior) never triggers warm probe and stays 100% mapped.
+    {
+        constexpr size_t N = 40;
+        mapped_decode_policy p;
+        p.init(N, { 1.7e6 }, std::vector<size_t>(N, 0));
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_layer(i, 1, 8, 8, false, 1440.0, 300.0, 1440.0, 40.0, 1480.0, 300.0, true, false);
+        }
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_gap(i, true, 1, 2, 1850.0, true);
+            p.observe_layer(i, 1, 8, 8, true, 1440.0, 0.0, 1440.0, 40.0, 20.0, 0.0, false, false);
+        }
+        check(!p.decide(1, 2) && !p.probe_active && p.mapped_count(1) == N,
+            "cache-friendly model stays 100% mapped without triggering warm probe");
+    }
+
+    // 4. Mixed layers: hit-heavy half stays mapped when its savings exceed switch_cost_us(), while a stray single
+    // hit-heavy layer whose savings fall below switch_cost_us() demotes with the model so device buffers are freed.
+    {
+        constexpr size_t N = 40;
+        mapped_decode_policy p;
+        p.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+        for (size_t i = 0; i < N; ++i) {
+            const bool io_bound = i >= 20;
+            p.observe_gap(i, false, 1, 1, 2000.0, true);
+            p.observe_layer(i, 1, 8, 8, false, io_bound ? 4940.0 : 928.0, io_bound ? 4900.0 : 0.0, 928.0, 40.0,
+                io_bound ? 5060.0 : 968.0, io_bound ? 4900.0 : 0.0, io_bound, false);
+        }
+        for (size_t i = 0; i < N; ++i) {
+            const bool io_bound = i >= 20;
+            p.observe_gap(i, true, 1, 2, 2345.0, true);
+            p.observe_layer(i, 1, 8, 8, true, io_bound ? 4940.0 : 928.0, io_bound ? 4900.0 : 0.0, 928.0, 40.0,
+                io_bound ? 4920.0 : 20.0, io_bound ? 4900.0 : 0.0, io_bound, false);
+        }
+        check(p.decide(1, 2) && p.mapped_count(1) == 20, "only I/O-bound half switches to CPU-sink");
+        for (size_t i = 0; i < 20; ++i) { check(p.prefer_mapped(i, 1) && p.layer_mapped_active(i), "hit-heavy layer stays mapped"); }
+        for (size_t i = 20; i < N; ++i) { check(!p.prefer_mapped(i, 1) && !p.layer_mapped_active(i), "I/O-bound layer switches to CPU-sink"); }
+
+        // 1 stray hit-heavy layer out of 40 (saves ~550 us < switch_cost_us = 2800 us) demotes with the model.
+        mapped_decode_policy stray;
+        stray.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+        for (size_t i = 0; i < N; ++i) {
+            const bool io_bound = i >= 1;
+            stray.observe_layer(i, 1, 8, 8, false, io_bound ? 4940.0 : 928.0, io_bound ? 4900.0 : 0.0, 928.0, 40.0,
+                io_bound ? 5140.0 : 968.0, io_bound ? 4900.0 : 0.0, io_bound, false);
+        }
+        for (size_t i = 0; i < N; ++i) {
+            const bool io_bound = i >= 1;
+            stray.observe_gap(i, true, 1, 2, 2345.0, true);
+            stray.observe_layer(i, 1, 8, 8, true, io_bound ? 4940.0 : 928.0, io_bound ? 4900.0 : 0.0, 928.0, 40.0,
+                io_bound ? 4970.0 : 70.0, io_bound ? 4900.0 : 0.0, io_bound, false);
+        }
+        check(stray.decide(1, 2) && stray.probe_active, "stray-layer I/O model enters warm probe");
+        for (size_t i = 0; i < N; ++i) {
+            const bool io_bound = i >= 1;
+            stray.observe_gap(i, false, 1, 3, 2000.0, true);
+            stray.observe_layer(i, 1, 8, 8, false, io_bound ? 4940.0 : 928.0, io_bound ? 4900.0 : 0.0, 928.0, 40.0,
+                io_bound ? 5140.0 : 968.0, io_bound ? 4900.0 : 0.0, io_bound, false);
+        }
+        stray.decide(1, 3);
+        check(stray.calibrated && !stray.probe_active && stray.mapped_count(1) == 0 && !stray.any_mapped_active(),
+            "stray single hit-heavy layer demotes with model so device buffers are freed");
+
+        // Even when calibrated mapped_exposed exceeds cpu_no_io on an I/O-bound model, io_overlapped still demotes cleanly.
+        mapped_decode_policy slow_gpu;
+        slow_gpu.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+        for (size_t i = 0; i < N; ++i) {
+            slow_gpu.observe_layer(i, 1, 8, 8, false, 4940.0, 4900.0, 928.0, 40.0, 5140.0, 4900.0, true, false);
+            slow_gpu.observe_gap(i, true, 1, 2, 2800.0, true);
+            slow_gpu.observe_layer(i, 1, 8, 8, true, 4940.0, 4900.0, 928.0, 40.0, 4960.0, 4900.0, true, false);
+        }
+        check(slow_gpu.decide(1, 2) && slow_gpu.probe_active, "slow_gpu enters probe");
+        for (size_t i = 0; i < N; ++i) {
+            slow_gpu.observe_gap(i, false, 1, 3, 2000.0, true);
+            slow_gpu.observe_layer(i, 1, 8, 8, false, 4940.0, 4900.0, 928.0, 40.0, 5140.0, 4900.0, true, false);
+        }
+        slow_gpu.decide(1, 3);
+        check(slow_gpu.calibrated && !slow_gpu.probe_active && slow_gpu.mapped_count(1) == 0,
+            "large mapped_out_us (> cpu_no_io) still demotes I/O-bound layers to CPU-sink");
+    }
+
+    // 5. Multi-row MTP decode (ntokens > 1) stays mapped independently of single-token I/O-bound switches.
+    {
+        constexpr size_t N = 24;
+        mapped_decode_policy p;
+        p.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_gap(i, false, 1, 1, 2000.0, true);
+            p.observe_layer(i, 1, 8, 8, false, 4940.0, 4900.0, 928.0, 40.0, 5060.0, 4900.0, true, false);
+            p.observe_gap(i, true, 1, 2, 2345.0, true);
+            p.observe_layer(i, 1, 8, 8, true, 4940.0, 4900.0, 928.0, 40.0, 4920.0, 4900.0, true, false);
+            // Multi-row verification (ntokens=8, 24 unique experts): compute (6000 us) dominates drive (1500 us).
+            p.observe_layer(i, 8, 8, 24, true, 6000.0, 1500.0, 6000.0, 40.0, 1520.0, 1500.0, true, false);
+        }
+        check(!p.decide(8, 2) && p.mapped_count(8) == N, "multi-row compute-bound stays mapped");
+        check(p.decide(1, 2) && p.mapped_count(1) == 0 && p.any_mapped_active(),
+            "single-token I/O-bound switches to CPU-sink while multi-row stays mapped");
+    }
+
+    // 6. Tiny synthetic fixtures (cpu_no_io <= mapped_exposed) stay mapped so slot correctness tests stay in slots.
+    {
+        constexpr size_t N = 4;
+        mapped_decode_policy p;
+        p.init(N, { 1e4 }, std::vector<size_t>(N, 0));
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_gap(i, false, 1, 1, 300.0, true);
+            p.observe_layer(i, 1, 2, 2, false, 20.0, 15.0, 10.0, 5.0, 25.0, 15.0, true, false);
+            p.observe_gap(i, true, 1, 2, 500.0, true);
+            p.observe_layer(i, 1, 2, 2, true, 20.0, 15.0, 10.0, 5.0, 20.0, 15.0, true, false);
+        }
+        for (uint64_t tok = 2; tok <= 20; ++tok) {
+            check(!p.decide(1, tok) && p.mapped_count(1) == N,
+                "tiny synthetic fixture (cpu_no_io < mapped_exposed) must stay mapped");
+        }
+    }
+
+    // 7. Derived switch_cost_us() and per-layer MAD deadband prevent switching on tiny borderline gains.
+    {
+        constexpr size_t N = 12;
+        mapped_decode_policy p;
+        p.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+        for (size_t i = 0; i < N; ++i) {
+            p.observe_gap(i, false, 1, 1, 2000.0, true);
+            // sink_exposed=330 vs mapped_exposed=365 (fixed=40 => switch_cost=480, deadband=20 => net 15/layer = 180/tok).
+            p.observe_layer(i, 1, 8, 8, false, 5200.0, 4900.0, 928.0, 40.0, 5230.0, 4900.0, true, false);
+            p.observe_gap(i, true, 1, 2, 2345.0, true);
+            p.observe_layer(i, 1, 8, 8, true, 5200.0, 4900.0, 928.0, 40.0, 4920.0, 4900.0, true, false);
+        }
+        check(near(p.switch_cost_us(), 480.0), "switch_cost_us derives from n_layers * dispatch_us");
+        check(!p.decide(1, 2) && p.mapped_count(1) == N,
+            "borderline 180 us/token gain does not trigger 480 us graph rebuild on token 2");
+        // Noisy layer widens its own MAD deadband automatically.
+        p.observe_layer(0, 1, 8, 8, true, 5400.0, 4900.0, 928.0, 40.0, 4920.0, 4900.0, true, false);
+        check(p.layer_deadband_us(p.modes[0].layers[0]) > 20.0,
+            "measured per-layer variability widens deadband above dispatch floor");
+    }
+
+    // 8. Deferred initial evaluation (derived from committed pages, slot capacity coverage, and decode
+    // sample presence), unbiased signed residual, multi-row transition without premature mapping
+    // activation, and warm-cache recovery in both modes without any single-row mapped gap.
+    {
+        constexpr size_t N = 16;
+        // (a) Only a partially cached model with committed pages can defer before its first decode sample.
+        mapped_decode_policy io_heavy;
+        io_heavy.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+        check(!io_heavy.should_defer_initial(0, 12, 16),
+            "fresh cache with zero committed pages must not defer");
+        check(!io_heavy.should_defer_initial(10ULL << 20, 128, 128),
+            "fully cached model (enabled_slots >= total_deferred_experts) must not defer");
+        check(io_heavy.should_defer_initial(32ULL << 30, 2000, 12096),
+            "partially cached model with committed pages and no decode samples yet must defer Token 1 wiring");
+
+        // I/O-bound Token 1 (zero residual: total == placed_time == 3120, drive == 3000 -> sink_exposed == 120 < prior 229.8).
+        io_heavy.defer_initial();
+        for (size_t i = 0; i < N; ++i) {
+            io_heavy.observe_layer(i, 1, 8, 8, false, 3120.0, 3000.0, 1150.0, 45.0, 3120.0, 3000.0, true, false);
+        }
+        check(!io_heavy.should_defer_initial(32ULL << 30, 2000, 12096),
+            "once decode layers have been observed, initial deferral is no longer needed");
+        check(near(io_heavy.sink_tail_io_us, 0.0), "zero residual keeps sink_tail_io_us at 0");
+        check(io_heavy.decide(1, 1, 32ULL << 30) && io_heavy.mapped_count(1) == 0 && !io_heavy.any_mapped_active(),
+            "deferred initial eval must demote I/O-hidden single-row workload before wiring 32 GiB");
+
+        // F11 regression: multi-row observation after single-row demotion must NOT activate mappings before
+        // decide(2, ...) prices the multi-row work (prior = 414.6 us > sink_exposed = 120 us).
+        for (size_t i = 0; i < N; ++i) {
+            io_heavy.observe_layer(i, 2, 8, 16, false, 3120.0, 3000.0, 2300.0, 45.0, 3120.0, 3000.0, true, false);
+        }
+        check(!io_heavy.any_mapped_active() && io_heavy.mapped_count(2) == 0,
+            "multi-row observation alone must not reactivate mappings after single-row demotion");
+        check(!io_heavy.decide(2, 2, 32ULL << 30) && io_heavy.mapped_count(2) == 0 && !io_heavy.any_mapped_active(),
+            "decide(2, ...) must price I/O-bound multi-row work and keep mappings off");
+
+        // Warm-cache recovery for multi-row WITHOUT injecting any single-row mapped gap.
+        bool multi_promoted = false;
+        for (uint64_t tok = 3; tok <= 30; ++tok) {
+            for (size_t i = 0; i < N; ++i) {
+                io_heavy.observe_layer(i, 2, 8, 16, false, 2300.0, 0.0, 2300.0, 45.0, 2345.0, 0.0, false, false);
+            }
+            if (io_heavy.decide(2, tok, 32ULL << 30)) { multi_promoted = true; break; }
+        }
+        check(multi_promoted && io_heavy.mapped_count(2) == N && io_heavy.any_mapped_active(),
+            "multi-row must amortize wiring cost and recover on warm cache without single-row mapped gaps");
+
+        // Warm-cache recovery for single-row as well, without injecting any single-row mapped gap.
+        bool single_promoted = false;
+        for (uint64_t tok = 31; tok <= 60; ++tok) {
+            for (size_t i = 0; i < N; ++i) {
+                io_heavy.observe_layer(i, 1, 8, 8, false, 1150.0, 0.0, 1150.0, 45.0, 1195.0, 0.0, false, false);
+            }
+            if (io_heavy.decide(1, tok, 32ULL << 30)) { single_promoted = true; break; }
+        }
+        check(single_promoted && io_heavy.mapped_count(1) == N,
+            "single-row must also recover on warm cache without prior single-row mapped gaps");
+
+        // (b) Unbiased signed residual does not drift upward on zero-mean +/-100 us noise,
+        // and a single warm token cannot pay for 32 GiB wiring.
+        mapped_decode_policy noisy;
+        noisy.init(N, { 15.4e6 }, std::vector<size_t>(N, 0));
+        noisy.defer_initial();
+        for (size_t i = 0; i < N; ++i) {
+            const double actual_total = (i % 2 == 0) ? 3220.0 : 3020.0;
+            noisy.observe_layer(i, 1, 8, 8, false, 3120.0, 3000.0, 1150.0, 45.0, actual_total, 3000.0, true, false);
+        }
+        check(std::fabs(noisy.sink_tail_io_us) < 60.0, "signed sink_tail_io_us must not drift upward on zero-mean noise");
+        check(noisy.decide(1, 1, 32ULL << 30) && noisy.mapped_count(1) == 0, "noisy I/O-bound demotes on Token 1");
+        for (size_t i = 0; i < N; ++i) {
+            noisy.observe_layer(i, 1, 8, 8, false, 600.0, 100.0, 1150.0, 45.0, 600.0, 100.0, true, false);
+        }
+        check(!noisy.decide(1, 2, 32ULL << 30) && noisy.mapped_count(1) == 0,
+            "single warm token must not trigger 32 GiB Metal wiring");
+
+        // (c) Cache-friendly model (1.7 MB/expert * 8 experts -> prior ~55 us, sink_exposed ~400 us).
+        mapped_decode_policy cached;
+        cached.init(N, { 1.7e6 }, std::vector<size_t>(N, 0));
+        cached.defer_initial();
+        for (size_t i = 0; i < N; ++i) {
+            cached.observe_layer(i, 1, 8, 8, false, 360.0, 0.0, 360.0, 35.0, 395.0, 0.0, false, false);
+        }
+        check(!cached.decide(1, 1, 15ULL << 30) && cached.mapped_count(1) == N && cached.any_mapped_active(),
+            "deferred initial eval must immediately keep cache-friendly workload mapped");
+    }
+}
+
 int main() {
     learning_contract(); prefetch_contract(); placement_contract(); calibration_contract(); lane_window_contract();
-    homing_margin_contract(); cost_filter_contract();
-    std::puts("RUNTIME_POLICY_PASS learning placement prefetch calibration homing_margin cost_filter");
+    overhead_rows_contract(); homing_margin_contract(); cost_filter_contract(); mapped_decode_policy_contract();
+    std::puts("RUNTIME_POLICY_PASS learning placement prefetch calibration homing_margin cost_filter mapped_decode");
 }

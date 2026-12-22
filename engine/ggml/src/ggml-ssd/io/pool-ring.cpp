@@ -3,6 +3,7 @@
 #include "../platform/file.h"
 #include <algorithm>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #if defined(__APPLE__)
@@ -137,7 +138,12 @@ private:
             if (stopping_) { return; }
             const detail::staged_read read = work_.pop();
             lock.unlock();
-            const completion entry{read.tag, read_all(read), 0};
+            completion entry{read.tag, read_all(read), 0};
+            if (read.source.skip && entry.res > 0 && size_t(entry.res) > read.source.skip) {
+                auto * target = static_cast<unsigned char *>(read.data);
+                std::memmove(target, target + read.source.skip, size_t(entry.res) - read.source.skip);
+                entry.shifted = true;
+            }
             bool wake_owner = false;
             {
                 std::lock_guard<std::mutex> done_lock(done_mutex_);

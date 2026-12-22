@@ -15,5 +15,5 @@ Verify integrity from this directory with `sha256sum -c SHA256SUMS` (or `shasum 
 
 | File | Client & endpoint | Captured turns |
 | --- | --- | --- |
-| `claude-code-multiturn.json` | Claude Code (`claude-cli/2.1.346`, `POST /v1/messages`) | `turn1_initial` (initial user prompt + 12 Claude Code tool schemas), `turn2_tool_result` (follow-up carrying a real `Read` result), `turn3_long` (continuation in the same session reading large `engine/` C++ source files) |
+| `claude-code-multiturn.json` | Claude Code (`claude-cli/2.1.346`, `POST /v1/messages`) | `turn1_initial` (initial user prompt + 12 Claude Code tool schemas), `turn2_tool_result` (follow-up carrying a real `Read` result), `turn3_long` (continuation in the same session reading large `engine/` C++ source files; its texts are the document of the `long_prompt` scenario) |
 | `codex-cli-multiturn.json` | Codex CLI (`codex_exec/0.177.4`, `POST /v1/responses`) | `turn1_initial` (initial user prompt + 8 Codex function/namespace tools), `turn2_tool_result` (follow-up carrying an `exec_command` output), `turn3_output_schema` (`codex exec --output-schema` request with `text.format` `json_schema`) |

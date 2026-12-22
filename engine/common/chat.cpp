@@ -2284,7 +2284,7 @@ static common_chat_specialized_kind common_chat_detect_specialized_template(
 
     // DeepSeek V4.1: the template names its DSML tags with a leading space, as its tool instructions show
     // (models/templates/deepseek-ai-DeepSeek-V4.1.jinja, the model's own template).
-    if (src.find("<｜DSML｜ calls>") != std::string::npos) {
+    if (inferssd::chat::is_deepseek_v41_template(src)) {
         return common_chat_specialized_kind::deepseek_v4_1;
     }
 
@@ -2369,8 +2369,20 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     const auto & tmpl =
         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
     const auto & src        = tmpl.source();
+    if (inferssd::chat::is_inkling_template(src)) {
+        // renders the media marker parts as text parts, so this call does not come back here
+        auto media = inferssd::chat::inkling_media(inputs, [tmpls](const common_chat_templates_inputs & text_inputs) {
+            return common_chat_templates_apply_jinja(tmpls, text_inputs);
+        });
+        if (media) {
+            return *media;
+        }
+    }
     const auto & caps       = tmpl.original_caps();
     params.messages         = render_message_to_json(inputs.messages, tmpl.original_caps());
+    if (inferssd::chat::is_deepseek_v41_template(src)) {
+        inferssd::chat::deepseek_v41_media(inputs.messages, params.messages);
+    }
     params.tool_choice      = inputs.tool_choice;
     params.reasoning_format = inputs.reasoning_format;
     params.enable_thinking  = inputs.enable_thinking;

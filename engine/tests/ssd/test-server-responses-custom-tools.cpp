@@ -4,7 +4,7 @@
 // (custom_tool_call, custom_tool_call_output) goes into the prompt as a call of that function does, and a call the
 // model writes comes out as a custom_tool_call item, its input streamed as text. Runs the server's own request and
 // output steps on a trimmed copy of the app's exec tool and on the repository's DeepSeek-V4.1 template; a vocabulary
-// is loaded alone, no model.
+// is loaded alone, no model. The output steps also report a reply that a generation limit cut off as incomplete.
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-task.h"
@@ -345,6 +345,107 @@ static void test_output(const llama_vocab * vocab) {
     }
 }
 
+// A reply that a generation limit cuts off (n_predict, which the request's max_output_tokens sets, the end of the
+// context, n_indent or t_max_predict_ms) is an incomplete response with the limit as its reason, and its last output
+// item, the one the limit cut, is incomplete; a reply that ends at the end of generation or at a stop word is
+// complete. The response repeats max_output_tokens. The JSON response and the final event of a stream say the same.
+static void test_termination() {
+    const std::vector<std::pair<stop_type, const char *>> stops = {
+        { STOP_TYPE_LIMIT_TOKEN, "max_output_tokens" },
+        { STOP_TYPE_LIMIT_CONTEXT, "context_limit" },
+        { STOP_TYPE_LIMIT_INDENTATION, "indentation_limit" },
+        { STOP_TYPE_LIMIT_TIME, "time_limit" },
+        { STOP_TYPE_EOS, nullptr },
+        { STOP_TYPE_WORD, nullptr },
+    };
+    for (const auto & [stop, reason] : stops) {
+        // the reply ends in reasoning, in text, or in a call of each kind after a whole call of the other kind
+        for (const std::string last : { "reasoning", "message", "function_call", "custom_tool_call" }) {
+            const std::string where = std::string(reason ? reason : "complete") + ", ending in " + last;
+            server_task_result_cmpl_final final{};
+            final.stop                            = stop;
+            final.n_decoded                       = 512;
+            final.n_prompt_tokens                 = 128;
+            final.generation_params.n_predict     = 512;
+            final.oaicompat_model                 = "gpt-6.2-sol";
+            final.oai_resp_custom_tools           = { "functions::exec" };
+            final.oaicompat_msg.role              = "assistant";
+            final.oaicompat_msg.reasoning_content = "Check the store.";
+            std::vector<std::string> types = { "reasoning" };
+            if (last != "reasoning") {
+                final.oaicompat_msg.content = R"({"component":"KV001","passed":true,"summary":)";
+                types.push_back("message");
+            }
+            if (last == "function_call") {
+                final.oaicompat_msg.tool_calls = { { "functions::exec", R"j({"input":"text(1)"})j", "1" },
+                                                   { "functions::wait", R"({"cell_id":)", "2" } };
+                types.push_back("custom_tool_call");
+                types.push_back("function_call");
+            } else if (last == "custom_tool_call") {
+                final.oaicompat_msg.tool_calls = { { "functions::wait", R"({"cell_id":"7"})", "1" },
+                                                   { "functions::exec", R"({"input":"te)", "2" } };
+                types.push_back("function_call");
+                types.push_back("custom_tool_call");
+            }
+
+            const json response = final.to_json_oaicompat_resp();
+            require(response.at("status") == (reason ? "incomplete" : "completed") &&
+                        response.at("incomplete_details") == (reason ? json{ { "reason", reason } } : json()) &&
+                        response.at("completed_at").is_null() == (reason != nullptr) &&
+                        response.at("max_output_tokens") == 512,
+                    where + ": the response must say how it ended: " + response.dump());
+
+            const json events = final.to_json_oaicompat_resp_stream();
+            const json & end = events.back();
+            size_t n_end = 0;
+            std::vector<json> done;
+            for (const json & event : events) {
+                require(event.at("event") == event.at("data").at("type"), where + ": an event names its type");
+                const std::string type = event.at("event");
+                n_end += type == "response.completed" || type == "response.incomplete" || type == "response.failed";
+                if (type == "response.output_item.done") {
+                    done.push_back(event.at("data").at("item"));
+                }
+            }
+            require(n_end == 1 && end.at("event") == (reason ? "response.incomplete" : "response.completed"),
+                    where + ": the stream must end in one event of how it ended: " + end.dump());
+            const json & streamed = end.at("data").at("response");
+            require(streamed.at("status") == response.at("status") &&
+                        streamed.at("incomplete_details") == response.at("incomplete_details") &&
+                        streamed.at("completed_at").is_null() == (reason != nullptr) &&
+                        streamed.at("max_output_tokens") == 512 && json(done) == streamed.at("output"),
+                    where + ": the final event must say what the response says: " + streamed.dump());
+
+            const json & output = response.at("output");
+            require(output.size() == types.size() && done.size() == types.size(),
+                    where + ": expected an item for the reasoning, the text and each call: " + output.dump());
+            for (size_t i = 0; i < types.size(); ++i) {
+                const char * status = reason && i + 1 == types.size() ? "incomplete" : "completed";
+                require(output[i].at("type") == types[i] && output[i].at("status") == status &&
+                            done[i].at("type") == types[i] && done[i].at("status") == status,
+                        where + ": item " + std::to_string(i) + " must be " + types[i] + ", " + status + ": " +
+                            output[i].dump() + " " + done[i].dump());
+            }
+
+            if (reason) {
+                const std::string sse = format_oai_resp_sse(events);
+                require(sse.find("event: response.incomplete\ndata: {\"type\":\"response.incomplete\"") !=
+                            std::string::npos, where + ": the final event on the wire");
+            }
+        }
+    }
+
+    // without a limit on output tokens the response has none to repeat
+    server_task_result_cmpl_final final{};
+    final.stop                  = STOP_TYPE_EOS;
+    final.oaicompat_msg.role    = "assistant";
+    final.oaicompat_msg.content = "Done.";
+    const json streamed = final.to_json_oaicompat_resp_stream().back().at("data").at("response");
+    require(final.to_json_oaicompat_resp().at("max_output_tokens").is_null() &&
+                streamed.at("max_output_tokens").is_null(),
+            "a response without a limit must repeat a null max_output_tokens");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s <vocabulary gguf>\n", argv[0]);
@@ -358,6 +459,7 @@ int main(int argc, char ** argv) {
         test_calls();
         test_input_prefixes();
         test_output(llama_model_get_vocab(vocab.model.get()));
+        test_termination();
         std::printf("responses custom tools: ok\n");
     } catch (const std::exception & e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

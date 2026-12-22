@@ -427,7 +427,7 @@ def test_typed_command_prepares_native_file_without_executing_or_recording_secre
     assert "never-persist" not in receipt.read_text()
     argv = json.loads(receipt.read_text())["argv"]
     assert "--ssd-prefetch-depth" in argv
-    pools = argv[argv.index("-t") : argv.index("--chat-template-file")]
+    pools = argv[argv.index("-t") : argv.index("-t") + 12]
     strict = ["--cpu-strict", "1", "--cpu-strict-batch", "1"]
     assert pools == ["-t", "4", "-tb", "3", "-C", "0x17", "-Cb", "0x17"] + strict
 
@@ -670,9 +670,6 @@ def test_deepseek_profile_materializes_model_policy_and_preserves_explicit_value
 ):
     inputs, spec, _, adapter, out = setup(tmp_path)
     inputs = replace(inputs, profile="dsv")
-    (Path(inputs.repo) / "engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja").write_text(
-        "template"
-    )
     if explicit:
         spec = replace(
             spec,
@@ -686,7 +683,7 @@ def test_deepseek_profile_materializes_model_policy_and_preserves_explicit_value
     # Earlier turns keep their thinking, so a history rendered again matches the cache.
     argv = list(result.argv)
     assert argv[argv.index("--chat-template-kwargs") + 1] == '{"drop_thinking": false}'
-    assert argv.index("--chat-template-kwargs") == argv.index("--chat-template-file") + 2
+    assert "--chat-template-file" not in argv  # the kwargs go to the template the GGUF carries
 
 
 @pytest.mark.parametrize("profile", ["qwen4exp", "qwen35moe"])
@@ -738,17 +735,12 @@ def qwen_like(arch="qwen4exp"):
 def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
     inputs, spec, host, adapter, out = setup(tmp_path)
     model = model_file(tmp_path / "model.gguf", host, *layout())
-    (Path(inputs.repo) / "engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja").write_text("t")
     result = resolve(replace(inputs, profile=""), replace(spec, model=model), adapter, out)
     assert json.loads(result.outputs[-1].text)["profile"] == profile
     argv = list(result.argv)
     assert argv[argv.index("--fit") + 1] == ("on" if profile == "kimi-k3" else "off")
     assert argv[argv.index("-ngl") + 1] == ("auto" if profile == "kimi-k3" else "99")
-    templates = {"dsv": "deepseek-ai-DeepSeek-V4.1.jinja", "muse": "muse-spark.jinja"}
-    if profile in templates:
-        assert argv[argv.index("--chat-template-file") + 1].endswith(templates[profile])
-    else:
-        assert "--chat-template-file" not in argv
+    assert "--chat-template-file" not in argv  # every profile renders with its GGUF's template
     # DeepSeek-V4.1's own generation config; the GGUF carries none.
     sampling = ["--temp", "1.0", "--top-p", "0.95", "--top-k", "0", "--min-p", "0"]
     if profile == "dsv":
@@ -783,7 +775,6 @@ def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_re
 def test_the_users_sampling_wins(tmp_path):
     inputs, spec, host, adapter, out = setup(tmp_path)
     model = model_file(tmp_path / "model.gguf", host, *deepseek_like())
-    (Path(inputs.repo) / "engine/models/templates/deepseek-ai-DeepSeek-V4.1.jinja").write_text("t")
     inputs = replace(inputs, profile="", extra=("--temp", "0.6", "--top-k=40"))
     argv = list(resolve(inputs, replace(spec, model=model), adapter, out).argv)
     assert argv[-3:] == ["--temp", "0.6", "--top-k=40"] and argv.count("--temp") == 1

@@ -34,6 +34,8 @@ extern "C" {
 
 #if defined(__linux__)
 #include <fcntl.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -103,6 +105,13 @@ void * server_state_map(size_t len) {
         return p;
     }
 #endif
+#elif defined(__APPLE__)
+    // its own mapping: malloc keeps a freed block this large, whose pages the process's footprint, by which the host
+    // ledger measures the room, then still counts
+    void * p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        throw std::bad_alloc();
+    }
 #else
     void * p = ::operator new(len);
 #endif
@@ -117,7 +126,7 @@ void * server_state_map(size_t len) {
 thread_local bool server_state_no_reuse = false;
 
 void server_state_unmap(void * p, size_t len) noexcept {
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
+#if (defined(__linux__) && defined(MADV_HUGEPAGE)) || defined(__APPLE__)
     munmap(p, len);
 #else
     (void) len;

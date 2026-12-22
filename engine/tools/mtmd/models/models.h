@@ -23,6 +23,11 @@ struct clip_graph_pixtral : clip_graph {
     ggml_cgraph * build() override;
 };
 
+struct clip_graph_deepseek4v : clip_graph {
+    clip_graph_deepseek4v(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    ggml_cgraph * build() override;
+};
+
 struct clip_graph_qwen2vl : clip_graph {
     clip_graph_qwen2vl(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
     ggml_cgraph * build() override;
@@ -170,4 +175,9 @@ struct clip_graph_kimik25 : clip_graph {
     ggml_cgraph * build() override;
 
     ggml_tensor * resize_position_embeddings_3d(uint32_t interpolation_mode);
+};
+
+struct clip_graph_inkling2v : clip_graph {
+    using clip_graph::clip_graph;
+    ggml_cgraph * build() override;
 };

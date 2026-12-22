@@ -165,5 +165,70 @@ class TaskNumberTests(unittest.TestCase):
                     self.assertEqual(self.findings(text, strict), (0, ""))
 
 
+class CoAuthorTrailerTests(unittest.TestCase):
+    # Blocked fixtures are split so that this file does not match its own patterns.
+    def findings(self, text, *, commit_message=True):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = scanner.inspect(text, "commit:fixture", True, commit_message=commit_message)
+        return result, output.getvalue()
+
+    def test_trailing_coauthor_identity_is_allowed_in_commit_messages(self):
+        handle = "contributor-Wi" + "Ci"
+        for trailer in (
+            f"Co-authored-by: {handle} <123456+{handle}@users.noreply.github.com>",
+            f"Co-authored-by: {handle} <dev@mail.wici.ai>",
+            f"Co-authored-by: {handle} <dev.name+tag@sub-domain.example.org>",
+            f"Signed-off-by: Alice <alice@example.com>\n"
+            f"Co-authored-by: {handle} <123456+{handle}@users.noreply.github.com>",
+        ):
+            for body in (
+                f"scripts: fix launcher\n\n{trailer}\n",
+                f"scripts: fix launcher\r\n\r\nDetails here.\r\n\r\n{trailer}\r\n",
+            ):
+                with self.subTest(body=body):
+                    self.assertEqual(self.findings(body), (0, ""))
+
+    def test_coauthor_trailer_does_not_bypass_non_commit_or_malformed_context(self):
+        handle = "contributor-Wi" + "Ci"
+        trailer = f"Co-authored-by: {handle} <123456+{handle}@users.noreply.github.com>"
+        # Non-commit scans (diff lines, PR text) still enforce the company-name rule.
+        self.assertEqual(self.findings(f"scripts: fix\n\n{trailer}\n", commit_message=False)[0], 1)
+        # Body prose, subject lines, middle paragraphs, prose-mixed blocks, and malformed trailers remain blocked.
+        for text in (
+            trailer,
+            f"\n\n{trailer}\n",
+            f"scripts: fix\u2028\u2028{trailer}\n",
+            f"scripts: fix\n\u00a0\n{trailer}\n",
+            f"scripts: fix\n\n{trailer}\n\nTrailing prose.\n",
+            f"scripts: fix\n\nProse line\n{trailer}\n",
+            ("scripts: fix\n\nMentions WI" + f"CI-InferSSD.\n\n{trailer}\n"),
+            f"scripts: fix\n\nCo-authored-by: {handle}\n",
+            f"scripts: fix\n\nCo-authored-by: <123456+{handle}@users.noreply.github.com>\n",
+            f"scripts: fix\n\nCo-authored-by: {handle} <a@b.com> extra\n",
+            f"scripts: fix\n\nCo-authored-by: {handle} <dev@example..com>\n",
+            f"scripts: fix\n\nCo-authored-by: {handle} <dev@example.com,>\n",
+            f"scripts: fix\n\nCo-authored-by: {handle} <dev..name@example.com>\n",
+            f"scripts: fix\n\nSigned-off-by: {handle} <dev@example.com>\n",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.findings(text)[0], 1)
+
+    def test_coauthor_trailer_still_enforces_other_public_scan_checks(self):
+        handle = "contributor-Wi" + "Ci"
+        for trailer, expected in (
+            ("Co-authored-by: /ho" + "me/alice <alice@example.com>", "personal path"),
+            (f"Co-authored-by: {handle} <alice" + "@internal>", "remote login identifier"),
+            (f"Co-authored-by: {handle} <alice" + "@host.local>", "remote login identifier"),
+            (f"Co-authored-by: {handle} <alice@192.168." + "1.5>", "private network address"),
+            ("Co-authored-by: HAN" + f"DOFF-2026 <1+{handle}@users.noreply.github.com>", "internal wording"),
+            ("Co-authored-by: Ta" + f"sk 12 <1+{handle}@users.noreply.github.com>", "internal wording"),
+            (f"Co-authored-by: \u4e2d\u6587 <1+{handle}@users.noreply.github.com>", "internal wording"),
+        ):
+            with self.subTest(trailer=trailer):
+                count, output = self.findings(f"scripts: fix\n\n{trailer}\n")
+                self.assertGreaterEqual(count, 1)
+                self.assertIn(expected, output)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 #include "ggml-vulkan.h"
+#include "vulkan-admission.h"
 #include "ggml-attn-sparse.h"
 #include "gpu/graph-lane.h"
 #include "vulkan-vram-tier.h"
@@ -3112,7 +3113,11 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
-static bool ggml_vk_device_local_heap_free(const vk_device & device, uint32_t heap_idx, size_t * free_bytes) {
+static bool ggml_vk_device_local_heap_budget(
+        const vk_device & device,
+        uint32_t heap_idx,
+        uint64_t * budget_bytes,
+        uint64_t * usage_bytes) {
     if (!device || device->uma ||
         device->idx >= vk_instance.device_supports_membudget.size() ||
         !vk_instance.device_supports_membudget[device->idx]) {
@@ -3133,9 +3138,8 @@ static bool ggml_vk_device_local_heap_free(const vk_device & device, uint32_t he
         return false;
     }
 
-    *free_bytes = budget_props.heapBudget[heap_idx] > budget_props.heapUsage[heap_idx]
-        ? static_cast<size_t>(budget_props.heapBudget[heap_idx] - budget_props.heapUsage[heap_idx])
-        : 0;
+    *budget_bytes = budget_props.heapBudget[heap_idx];
+    *usage_bytes  = budget_props.heapUsage[heap_idx];
     return true;
 }
 
@@ -3144,32 +3148,45 @@ static bool ggml_vk_device_local_heap_free(const vk_device & device, uint32_t he
 // DEVICE_LOCAL allocations with host system memory (GTT / shared GPU memory) instead of
 // returning VK_ERROR_OUT_OF_DEVICE_MEMORY, bypassing the reactive OOM reclaimer and
 // overcommitting host RAM. Reclaim elastic VRAM blocks proactively until the heap budget
-// covers need_bytes, and reject the DEVICE_LOCAL allocation when strict_budget is set and
-// budget remains insufficient so callers can fall back cleanly (e.g. prefill ubatch refit
-// or explicit sysmem fallback).
+// covers need_bytes (including any pre-existing heap overage), and reject the DEVICE_LOCAL
+// allocation when strict_budget is set and budget remains insufficient so callers can fall
+// back cleanly (e.g. prefill ubatch refit or explicit sysmem fallback).
+static thread_local ggml_backend_buffer_type_t             g_vk_last_alloc_fail_buft = nullptr;
+static thread_local struct ggml_backend_alloc_failure_info g_vk_last_alloc_fail_info = {};
+static thread_local bool                                   g_vk_admit_has_deficit    = false;
+static thread_local size_t                                 g_vk_admit_deficit_bytes  = 0;
+
 static bool ggml_vk_admit_device_local_alloc(
         const vk_device & device,
         uint32_t heap_idx,
         size_t need_bytes,
         bool strict_budget,
-        std::unique_lock<std::recursive_mutex> * device_lock = nullptr) {
-    size_t free_bytes = 0;
-    if (!ggml_vk_device_local_heap_free(device, heap_idx, &free_bytes)) {
+        std::unique_lock<std::recursive_mutex> * device_lock = nullptr,
+        size_t * out_deficit_bytes = nullptr) {
+    if (out_deficit_bytes) {
+        *out_deficit_bytes = 0;
+    }
+    uint64_t budget_bytes = 0;
+    uint64_t usage_bytes  = 0;
+    if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
         return true;
     }
-    if (free_bytes >= need_bytes) {
+    size_t deficit = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
+    if (deficit == 0) {
         return true;
     }
 
-    const size_t initial_free = free_bytes;
+    const size_t initial_deficit = deficit;
     size_t total_freed = 0;
-    while (free_bytes < need_bytes) {
-        const size_t prev_free = free_bytes;
+    while (deficit > 0) {
+        const uint64_t prev_budget = budget_bytes;
+        const uint64_t prev_usage  = usage_bytes;
         size_t freed = 0;
+        const size_t reclaim_req = ssd::gpu::vk_reclaim_request_bytes(budget_bytes, usage_bytes, need_bytes);
         if (device_lock) {
             device_lock->unlock();
         }
-        const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, need_bytes, &freed);
+        const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, reclaim_req, &freed);
         if (device_lock) {
             device_lock->lock();
         }
@@ -3177,25 +3194,30 @@ static bool ggml_vk_admit_device_local_alloc(
             break;
         }
         total_freed += freed;
-        GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (free was %.2f MiB)\n",
-                      device->idx, freed / 1048576.0, need_bytes / 1048576.0, prev_free / 1048576.0);
-        if (!ggml_vk_device_local_heap_free(device, heap_idx, &free_bytes)) {
+        GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (deficit was %.2f MiB)\n",
+                      device->idx, freed / 1048576.0, need_bytes / 1048576.0, deficit / 1048576.0);
+        if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
             return true;
         }
+        deficit = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
         // Guard against drivers whose VK_EXT_memory_budget usage lags behind vkFreeMemory:
-        // if reported free is unchanged despite freeing bytes, stop once reclaimed bytes cover
-        // the initial deficit and let vkAllocateMemory arbitrate.
-        if (free_bytes == prev_free && total_freed >= need_bytes - initial_free) {
+        // if reported budget/usage are unchanged despite freeing bytes, stop once reclaimed
+        // bytes cover the full initial deficit (including any overage) and let vkAllocateMemory arbitrate.
+        if (usage_bytes == prev_usage && budget_bytes == prev_budget && total_freed >= initial_deficit) {
             return true;
         }
     }
 
-    if (free_bytes >= need_bytes) {
+    if (deficit == 0) {
         return true;
     }
     if (strict_budget) {
-        GGML_LOG_WARN("ggml_vulkan: device %zu heap %u cannot admit %.2f MiB DEVICE_LOCAL allocation with %.2f MiB free budget\n",
-                      device->idx, heap_idx, need_bytes / 1048576.0, free_bytes / 1048576.0);
+        if (out_deficit_bytes) {
+            *out_deficit_bytes = deficit;
+        }
+        GGML_LOG_WARN("ggml_vulkan: device %zu heap %u cannot admit %.2f MiB DEVICE_LOCAL allocation (usage %.2f / budget %.2f MiB, deficit %.2f MiB)\n",
+                      device->idx, heap_idx, need_bytes / 1048576.0,
+                      usage_bytes / 1048576.0, budget_bytes / 1048576.0, deficit / 1048576.0);
         return false;
     }
     return true;
@@ -3303,6 +3325,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             bool done = false;
             std::exception_ptr last_err;
             uint32_t rejected_heap_mask = 0;
+            bool all_failed_measured = true;
+            bool any_measured_budget = false;
+            size_t min_budget_deficit = SIZE_MAX;
             for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
                 const auto & req_flags = *it;
 
@@ -3320,9 +3345,16 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                             last_err = std::make_exception_ptr(vk::OutOfDeviceMemoryError("Insufficient device-local memory budget"));
                             continue;
                         }
-                        if (!ggml_vk_admit_device_local_alloc(device, heap_idx, mem_req.size, strict_budget)) {
+                        size_t admit_deficit = 0;
+                        if (!ggml_vk_admit_device_local_alloc(device, heap_idx, mem_req.size, strict_budget, nullptr, &admit_deficit)) {
                             if (heap_idx < 32) {
                                 rejected_heap_mask |= (1u << heap_idx);
+                            }
+                            if (admit_deficit > 0) {
+                                any_measured_budget = true;
+                                min_budget_deficit = std::min(min_budget_deficit, admit_deficit);
+                            } else {
+                                all_failed_measured = false;
                             }
                             last_err = std::make_exception_ptr(vk::OutOfDeviceMemoryError("Insufficient device-local memory budget"));
                             continue;
@@ -3333,6 +3365,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                         done = true;
                         break;
                     } catch (const vk::SystemError& e) {
+                        all_failed_measured = false;
                         last_err = std::current_exception();
                     }
                 }
@@ -3352,6 +3385,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                                   device->idx, mem_req.size / 1048576.0, freed / 1048576.0);
                     continue;
                 }
+                g_vk_admit_has_deficit   = (any_measured_budget && all_failed_measured &&
+                                            min_budget_deficit > 0 && min_budget_deficit != SIZE_MAX);
+                g_vk_admit_deficit_bytes = g_vk_admit_has_deficit ? min_budget_deficit : 0;
                 device->device.destroyBuffer(buf->buffer);
                 std::rethrow_exception(last_err);
             }
@@ -16264,14 +16300,46 @@ static const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t 
     return ctx->name.c_str();
 }
 
+static bool ggml_backend_vk_buft_get_last_alloc_failure(
+        ggml_backend_buffer_type_t buft,
+        struct ggml_backend_alloc_failure_info * out) {
+    if (!buft || !out || g_vk_last_alloc_fail_buft != buft) {
+        return false;
+    }
+    *out = g_vk_last_alloc_fail_info;
+    return true;
+}
+
 static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
+    g_vk_last_alloc_fail_buft = nullptr;
+    g_vk_last_alloc_fail_info = {};
+    g_vk_admit_has_deficit    = false;
+    g_vk_admit_deficit_bytes  = 0;
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+
+    if (size > ctx->device->max_buffer_size) {
+        g_vk_last_alloc_fail_buft = buft;
+        g_vk_last_alloc_fail_info = { false, false, false, 0 };
+        return nullptr;
+    }
 
     vk_buffer dev_buffer = nullptr;
     try {
         dev_buffer = ggml_vk_create_buffer_device(ctx->device, size, /*strict_budget=*/true);
     } catch (const vk::SystemError& e) {
+        const int code = e.code().value();
+        if (g_vk_admit_has_deficit && g_vk_admit_deficit_bytes > 0) {
+            g_vk_last_alloc_fail_info = { true, false, true, g_vk_admit_deficit_bytes };
+        } else if (code == int(vk::Result::eErrorOutOfHostMemory)) {
+            g_vk_last_alloc_fail_info = { true, true, false, 0 };
+        } else if (code == int(vk::Result::eErrorOutOfDeviceMemory)) {
+            const bool no_mem_type = std::strstr(e.what(), "No suitable memory type") != nullptr;
+            g_vk_last_alloc_fail_info = { !no_mem_type, false, false, 0 };
+        } else {
+            g_vk_last_alloc_fail_info = { false, false, false, 0 };
+        }
+        g_vk_last_alloc_fail_buft = buft;
         return nullptr;
     }
 
@@ -16303,12 +16371,16 @@ static size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_typ
 }
 
 static ggml_backend_buffer_t ggml_backend_vk_buffer_type_growable_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    g_vk_last_alloc_fail_buft = nullptr;
+    g_vk_last_alloc_fail_info = {};
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
 
     vk_buffer dev_buffer = nullptr;
     try {
         dev_buffer = ggml_vk_create_buffer_growable(ctx->device, size);
     } catch (const vk::SystemError& e) {
+        g_vk_last_alloc_fail_buft = buft;
+        g_vk_last_alloc_fail_info = { false, false, false, 0 };
         GGML_LOG_ERROR("ggml_vulkan: growable buffer of %.2f MiB failed: %s\n", size/1048576.0, e.what());
         return nullptr;
     }
@@ -16365,6 +16437,8 @@ static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer
 
 static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     VK_LOG_MEMORY("ggml_backend_vk_host_buffer_type_alloc_buffer(" << size << ")");
+    g_vk_last_alloc_fail_buft = nullptr;
+    g_vk_last_alloc_fail_info = {};
 
     size += 32;  // Behave like the CPU buffer type
     vk_device device = ggml_vk_host_buft_device(buft);
@@ -16374,11 +16448,21 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     } catch (vk::SystemError& e) {
         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory (%s)\n", e.what());
         // fallback to cpu buffer
-        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        ggml_backend_buffer_t fallback = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        if (!fallback) {
+            g_vk_last_alloc_fail_buft = buft;
+            g_vk_last_alloc_fail_info = { true, true, false, 0 };
+        }
+        return fallback;
     }
     if (ptr == nullptr) {
         // fallback to cpu buffer
-        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        ggml_backend_buffer_t fallback = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        if (!fallback) {
+            g_vk_last_alloc_fail_buft = buft;
+            g_vk_last_alloc_fail_info = { true, true, false, 0 };
+        }
+        return fallback;
     }
 
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
@@ -19297,6 +19381,70 @@ static size_t ggml_backend_vk_buffer_get_committed(ggml_backend_buffer_t buffer)
     return ctx->dev_buffer->sparse ? ctx->dev_buffer->committed : ggml_backend_buffer_get_size(buffer);
 }
 
+// ggml_backend_buffer_get_commit_granularity: sparse block granularity of a growable buffer
+static size_t ggml_backend_vk_buffer_get_commit_granularity(ggml_backend_buffer_t buffer) {
+    ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    return (ctx->dev_buffer->sparse && ctx->dev_buffer->sparse_block > 0)
+        ? ctx->dev_buffer->sparse_block
+        : size_t(1);
+}
+
+static size_t ggml_backend_vk_buft_get_alloc_granularity(ggml_backend_buffer_type_t buft) {
+    (void) buft;
+    return size_t(1);
+}
+
+static bool ggml_backend_vk_dev_get_admission_headroom(
+        ggml_backend_dev_t dev,
+        size_t * out_free_bytes,
+        size_t * out_overage_bytes) {
+    if (!dev || !dev->context || !out_free_bytes || !out_overage_bytes) {
+        return false;
+    }
+    *out_free_bytes    = 0;
+    *out_overage_bytes = 0;
+    const auto * ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    const vk_device device = ggml_vk_get_device(ctx->device);
+    if (!device) {
+        return false;
+    }
+    if (device->uma || device->allow_sysmem_fallback) {
+        size_t free_bytes = 0, total_bytes = 0;
+        ggml_backend_vk_get_device_memory(static_cast<int>(ctx->device), &free_bytes, &total_bytes);
+        *out_free_bytes    = free_bytes;
+        *out_overage_bytes = 0;
+        return true;
+    }
+    if (device->idx >= vk_instance.device_supports_membudget.size() ||
+        !vk_instance.device_supports_membudget[device->idx]) {
+        return false;
+    }
+    vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+    vk::MemoryRequirements any_req = {};
+    any_req.memoryTypeBits = UINT32_MAX;
+    uint32_t heap_idx = UINT32_MAX;
+    for (const vk::MemoryPropertyFlags & flags : ggml_vk_device_memory_flags(device)) {
+        const auto mtypes = ggml_vk_find_memory_properties(&mem_props, &any_req, flags);
+        if (!mtypes.empty()) {
+            heap_idx = mem_props.memoryTypes[mtypes.front()].heapIndex;
+            break;
+        }
+    }
+    uint64_t budget_bytes = 0;
+    uint64_t usage_bytes  = 0;
+    if (heap_idx == UINT32_MAX || !ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
+        return false;
+    }
+    if (usage_bytes <= budget_bytes) {
+        *out_free_bytes    = static_cast<size_t>(std::min<uint64_t>(budget_bytes - usage_bytes, SIZE_MAX));
+        *out_overage_bytes = 0;
+    } else {
+        *out_free_bytes    = 0;
+        *out_overage_bytes = static_cast<size_t>(std::min<uint64_t>(usage_bytes - budget_bytes, SIZE_MAX));
+    }
+    return true;
+}
+
 static const ssd::gpu::provider_v1 * ggml_backend_vk_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return ssd::gpu::graph_lane_provider();
@@ -20367,6 +20515,18 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *) ggml_backend_vk_buffer_get_committed;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_buffer_get_commit_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_buft_get_alloc_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_dev_get_admission_headroom;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_buft_get_last_alloc_failure;
     }
     return nullptr;
 }

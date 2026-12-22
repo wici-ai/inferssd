@@ -168,6 +168,103 @@ struct img_tool {
         return {w_bar, h_bar};
     }
 
+    // size of an image smart-resized to whole align_size cells within [min_pixels, max_pixels] (0: no bound), for a
+    // preprocessor whose own sizing left the limits; when rounding to one bound crosses the other, it takes the grid
+    // within both that best keeps the aspect ratio
+    static clip_image_size calc_size_within_pixels(const clip_image_size & original_size, const int align_size,
+                                                   const int64_t min_pixels, const int64_t max_pixels) {
+        GGML_ASSERT(align_size > 0 && original_size.width > 0 && original_size.height > 0);
+        const int64_t patch_area = int64_t(align_size) * align_size;
+        const int64_t min_tok = min_pixels > 0 ? std::max<int64_t>(1, (min_pixels + patch_area - 1) / patch_area) : 1;
+        const int64_t max_tok = max_pixels > 0 ? std::max<int64_t>(1, max_pixels / patch_area) : 0;
+
+        auto fits_bounds = [min_tok, max_tok](int64_t gx, int64_t gy) {
+            const int64_t area = gx * gy;
+            return area >= min_tok && (max_tok == 0 || area <= max_tok);
+        };
+
+        auto round_grid = [align_size](double x) -> int64_t {
+            return std::max<int64_t>(1, static_cast<int64_t>(std::round(x / align_size)));
+        };
+        auto floor_grid = [align_size](double x, double eps) -> int64_t {
+            return std::max<int64_t>(1, static_cast<int64_t>(std::floor(x / align_size + eps)));
+        };
+        auto ceil_grid = [align_size](double x, double eps) -> int64_t {
+            return std::max<int64_t>(1, static_cast<int64_t>(std::ceil(x / align_size - eps)));
+        };
+
+        // Start from original aspect ratio (matching calc_size_preserved_ratio / smart_resize).
+        const double orig_w = double(original_size.width);
+        const double orig_h = double(original_size.height);
+        const double orig_pixels = orig_w * orig_h;
+        int64_t gx = round_grid(orig_w);
+        int64_t gy = round_grid(orig_h);
+
+        if (max_tok > 0 && gx * gy > max_tok) {
+            const double beta = std::sqrt(orig_pixels / double(max_tok * patch_area));
+            gx = floor_grid(orig_w / beta, 1e-9);
+            gy = floor_grid(orig_h / beta, 1e-9);
+            if (gx * gy > max_tok) {
+                gx = floor_grid(orig_w / beta, 0.0);
+                gy = floor_grid(orig_h / beta, 0.0);
+            }
+            if (gx * gy > max_tok) {
+                if (gy == 1) {
+                    gx = std::max<int64_t>(1, max_tok);
+                } else if (gx == 1) {
+                    gy = std::max<int64_t>(1, max_tok);
+                }
+            }
+        } else if (gx * gy < min_tok) {
+            const double beta = std::sqrt(double(min_tok * patch_area) / orig_pixels);
+            gx = ceil_grid(orig_w * beta, 1e-9);
+            gy = ceil_grid(orig_h * beta, 1e-9);
+            if (gx * gy < min_tok) {
+                gx = ceil_grid(orig_w * beta, 0.0);
+                gy = ceil_grid(orig_h * beta, 0.0);
+            }
+        }
+
+        // When both min and max bounds are active and single-sided rounding crosses the opposite bound,
+        // select the feasible aligned grid in [min_tok, max_tok] that best preserves the input aspect ratio.
+        if (max_tok > 0 && min_tok <= max_tok && !fits_bounds(gx, gy)) {
+            const bool wide = original_size.width >= original_size.height;
+            const double long_short_ratio = wide ? (orig_w / orig_h) : (orig_h / orig_w);
+            const double log_target_ratio = std::log(long_short_ratio);
+            const int64_t max_short = static_cast<int64_t>(std::sqrt(double(max_tok)));
+            double best_err = std::numeric_limits<double>::infinity();
+            int64_t best_area = -1;
+            int64_t best_a = 1;
+            int64_t best_b = max_tok;
+            for (int64_t a = 1; a <= max_short; ++a) {
+                const int64_t b_lo = std::max<int64_t>(a, (min_tok + a - 1) / a);
+                const int64_t b_hi = max_tok / a;
+                if (b_lo > b_hi) {
+                    continue;
+                }
+                const double ideal_b = double(a) * long_short_ratio;
+                const int64_t cand_b[2] = {
+                    std::clamp<int64_t>(static_cast<int64_t>(std::floor(ideal_b)), b_lo, b_hi),
+                    std::clamp<int64_t>(static_cast<int64_t>(std::ceil(ideal_b)),  b_lo, b_hi),
+                };
+                for (int64_t b : cand_b) {
+                    const double err = std::fabs(std::log(double(b) / double(a)) - log_target_ratio);
+                    const int64_t area = a * b;
+                    if (err + 1e-12 < best_err || (std::fabs(err - best_err) <= 1e-12 && area > best_area)) {
+                        best_err = err;
+                        best_area = area;
+                        best_a = a;
+                        best_b = b;
+                    }
+                }
+            }
+            gx = wide ? best_b : best_a;
+            gy = wide ? best_a : best_b;
+        }
+
+        return { static_cast<int>(gx * align_size), static_cast<int>(gy * align_size) };
+    }
+
     // draw src image into dst image at offset (offset_x, offset_y)
     static void composite(clip_image_u8 & dst, const clip_image_u8 & src, int offset_x, int offset_y) {
         for (int y = 0; y < src.ny; ++y) {
@@ -879,6 +976,97 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
 }
 
 //
+// mtmd_image_preprocessor_glm5v
+//
+
+// The canvas is ceil-aligned to patch_size*n_merge and fitted to the token budget.
+// Only rescaled to meet the budget and sits top-left, with black padding on the right and bottom
+clip_image_size mtmd_image_preprocessor_glm5v::get_canvas_size(const clip_hparams & hparams, const clip_image_size & img_size) {
+    GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
+
+    const int64_t factor  = hparams.patch_size * hparams.n_merge;
+    const int64_t min_px  = hparams.image_min_pixels; // single-frame pixel counts
+    const int64_t max_px  = hparams.image_max_pixels;
+    const int64_t height  = img_size.height;
+    const int64_t width   = img_size.width;
+
+    auto align = [factor](int64_t v) { return (v + factor - 1) / factor * factor; };
+
+    // aligned canvas within the budget
+    int64_t canvas_h = align(height);
+    int64_t canvas_w = align(width);
+
+    if (canvas_h * canvas_w < min_px) {
+        const double scale = std::sqrt((double) min_px / (double) (height * width));
+        canvas_h = align(std::max<int64_t>(1, (int64_t) std::ceil(height * scale)));
+        canvas_w = align(std::max<int64_t>(1, (int64_t) std::ceil(width  * scale)));
+    }
+
+    if (canvas_h * canvas_w > max_px) {
+        // largest content height whose aligned canvas fits the budget
+        int64_t lo = 1, hi = height;
+        int64_t best_h = factor, best_w = factor;
+        while (lo <= hi) {
+            const int64_t ch = (lo + hi) / 2;
+            const int64_t cw = std::max<int64_t>(1, width * ch / height);
+            const int64_t ah = align(ch);
+            const int64_t aw = align(cw);
+            if (ah * aw <= max_px) {
+                best_h = ah;
+                best_w = aw;
+                lo = ch + 1;
+            } else {
+                hi = ch - 1;
+            }
+        }
+        canvas_h = best_h;
+        canvas_w = best_w;
+    }
+
+    if (canvas_h * canvas_w < min_px || canvas_h * canvas_w > max_px) {
+        // the steps above can miss the minimum: the height search never goes above the original height, so an upscale
+        // that overshoots the maximum falls back below the minimum, and with close limits a downscale can skip past it
+        const clip_image_size within = img_tool::calc_size_within_pixels(img_size, (int) factor, min_px, max_px);
+        canvas_h = within.height;
+        canvas_w = within.width;
+    }
+    return {(int) canvas_w, (int) canvas_h};
+}
+
+bool mtmd_image_preprocessor_glm5v::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    const int64_t min_px  = hparams.image_min_pixels;
+    const int64_t height  = img.ny;
+    const int64_t width   = img.nx;
+
+    const clip_image_size canvas_size = get_canvas_size(hparams, {img.nx, img.ny});
+    const int64_t canvas_h = canvas_size.height;
+    const int64_t canvas_w = canvas_size.width;
+
+    // Scaled to fit the canvas, and never upscaled, unless below the min budget
+    double scale = std::min((double) canvas_h / height, (double) canvas_w / width);
+    if (height * width >= min_px) {
+        scale = std::min(1.0, scale);
+    }
+    const int content_h = (int) std::max<int64_t>(1, std::min<int64_t>(canvas_h, (int64_t) std::floor(height * scale)));
+    const int content_w = (int) std::max<int64_t>(1, std::min<int64_t>(canvas_w, (int64_t) std::floor(width  * scale)));
+
+    clip_image_u8 content;
+    img_tool::resize(img, content, clip_image_size{content_w, content_h}, hparams.image_resize_algo, false);
+
+    clip_image_u8 canvas;
+    canvas.nx = (int) canvas_w;
+    canvas.ny = (int) canvas_h;
+    canvas.buf.resize(3 * canvas.nx * canvas.ny);
+    img_tool::fill(canvas, {0, 0, 0});
+    img_tool::composite(canvas, content, 0, 0);
+
+    clip_image_f32_ptr img_f32(clip_image_f32_init());
+    img_u8_to_f32(canvas, *img_f32, hparams.image_mean, hparams.image_std);
+    output.entries.push_back(std::move(img_f32));
+    return true;
+}
+
+//
 // mtmd_image_preprocessor_longest_edge
 //
 
@@ -1001,94 +1189,7 @@ clip_image_size mtmd_image_preprocessor_longest_edge::get_target_size(
     const bool exceeds_max = max_pixels > 0 && target_pixels > max_pixels;
     const bool below_min   = min_pixels > 0 && target_pixels < min_pixels;
     if (exceeds_max || below_min) {
-        const int64_t min_tok = min_pixels > 0 ? std::max<int64_t>(1, (min_pixels + patch_area - 1) / patch_area) : 1;
-        const int64_t max_tok = max_pixels > 0 ? std::max<int64_t>(1, max_pixels / patch_area) : 0;
-
-        auto fits_bounds = [min_tok, max_tok](int64_t gx, int64_t gy) {
-            const int64_t area = gx * gy;
-            return area >= min_tok && (max_tok == 0 || area <= max_tok);
-        };
-
-        auto round_grid = [align_size](double x) -> int64_t {
-            return std::max<int64_t>(1, static_cast<int64_t>(std::round(x / align_size)));
-        };
-        auto floor_grid = [align_size](double x, double eps) -> int64_t {
-            return std::max<int64_t>(1, static_cast<int64_t>(std::floor(x / align_size + eps)));
-        };
-        auto ceil_grid = [align_size](double x, double eps) -> int64_t {
-            return std::max<int64_t>(1, static_cast<int64_t>(std::ceil(x / align_size - eps)));
-        };
-
-        // Start from original aspect ratio (matching calc_size_preserved_ratio / smart_resize).
-        const double orig_w = double(original_size.width);
-        const double orig_h = double(original_size.height);
-        const double orig_pixels = orig_w * orig_h;
-        int64_t gx = round_grid(orig_w);
-        int64_t gy = round_grid(orig_h);
-
-        if (max_tok > 0 && gx * gy > max_tok) {
-            const double beta = std::sqrt(orig_pixels / double(max_tok * patch_area));
-            gx = floor_grid(orig_w / beta, 1e-9);
-            gy = floor_grid(orig_h / beta, 1e-9);
-            if (gx * gy > max_tok) {
-                gx = floor_grid(orig_w / beta, 0.0);
-                gy = floor_grid(orig_h / beta, 0.0);
-            }
-            if (gx * gy > max_tok) {
-                if (gy == 1) {
-                    gx = std::max<int64_t>(1, max_tok);
-                } else if (gx == 1) {
-                    gy = std::max<int64_t>(1, max_tok);
-                }
-            }
-        } else if (gx * gy < min_tok) {
-            const double beta = std::sqrt(double(min_tok * patch_area) / orig_pixels);
-            gx = ceil_grid(orig_w * beta, 1e-9);
-            gy = ceil_grid(orig_h * beta, 1e-9);
-            if (gx * gy < min_tok) {
-                gx = ceil_grid(orig_w * beta, 0.0);
-                gy = ceil_grid(orig_h * beta, 0.0);
-            }
-        }
-
-        // When both min and max bounds are active and single-sided rounding crosses the opposite bound,
-        // select the feasible aligned grid in [min_tok, max_tok] that best preserves the input aspect ratio.
-        if (max_tok > 0 && min_tok <= max_tok && !fits_bounds(gx, gy)) {
-            const bool wide = original_size.width >= original_size.height;
-            const double long_short_ratio = wide ? (orig_w / orig_h) : (orig_h / orig_w);
-            const double log_target_ratio = std::log(long_short_ratio);
-            const int64_t max_short = static_cast<int64_t>(std::sqrt(double(max_tok)));
-            double best_err = std::numeric_limits<double>::infinity();
-            int64_t best_area = -1;
-            int64_t best_a = 1;
-            int64_t best_b = max_tok;
-            for (int64_t a = 1; a <= max_short; ++a) {
-                const int64_t b_lo = std::max<int64_t>(a, (min_tok + a - 1) / a);
-                const int64_t b_hi = max_tok / a;
-                if (b_lo > b_hi) {
-                    continue;
-                }
-                const double ideal_b = double(a) * long_short_ratio;
-                const int64_t cand_b[2] = {
-                    std::clamp<int64_t>(static_cast<int64_t>(std::floor(ideal_b)), b_lo, b_hi),
-                    std::clamp<int64_t>(static_cast<int64_t>(std::ceil(ideal_b)),  b_lo, b_hi),
-                };
-                for (int64_t b : cand_b) {
-                    const double err = std::fabs(std::log(double(b) / double(a)) - log_target_ratio);
-                    const int64_t area = a * b;
-                    if (err + 1e-12 < best_err || (std::fabs(err - best_err) <= 1e-12 && area > best_area)) {
-                        best_err = err;
-                        best_area = area;
-                        best_a = a;
-                        best_b = b;
-                    }
-                }
-            }
-            gx = wide ? best_b : best_a;
-            gy = wide ? best_a : best_b;
-        }
-
-        target = { static_cast<int>(gx * align_size), static_cast<int>(gy * align_size) };
+        target = img_tool::calc_size_within_pixels(original_size, align_size, min_pixels, max_pixels);
     }
 
     return target;
@@ -1284,6 +1385,263 @@ bool mtmd_image_preprocessor_internvl::preprocess(const clip_image_u8 & img, cli
         img_u8_to_f32(*imgs[i], *res, hparams.image_mean, hparams.image_std);
         output.entries.push_back(std::move(res));
     }
+    return true;
+}
+
+//
+// DeepSeek-V4-Flash-Vision (deepseek4v)
+//
+// port of load_image / safe_resize / solve_resize_ratio / grid_tokens from inference/image_processor.py
+// the resize solver picks the largest target size (multiple of patch_size) whose LLM token block fits max_n_token
+//
+
+// upstream img_tool::resize with PAD_NEAREST: aspect-preserving resize and centered padding, with sizes and offsets
+// rounded to the nearest integer for Pillow byte-parity; img_tool::resize in this tree only pads with ceil rounding
+static void dsv4_resize_pad_nearest(
+        const clip_image_u8 & src,
+        clip_image_u8 & dst,
+        const clip_image_size & target_resolution,
+        resize_algo algo,
+        std::array<uint8_t, 3> pad_color) {
+    if (target_resolution.width == src.nx && target_resolution.height == src.ny) {
+        // no resize needed, simple copy
+        dst = src;
+        return;
+    }
+
+    clip_image_u8 resized_image;
+    float scale_w = static_cast<float>(target_resolution.width) / src.nx;
+    float scale_h = static_cast<float>(target_resolution.height) / src.ny;
+    float scale = std::min(scale_w, scale_h);
+
+    // a strip that scales below half a pixel across keeps one pixel, the resize needs a size of at least 1
+    int new_width  = std::max(1, std::min(static_cast<int>(std::round(src.nx * scale)), target_resolution.width));
+    int new_height = std::max(1, std::min(static_cast<int>(std::round(src.ny * scale)), target_resolution.height));
+
+    img_tool::resize(src, resized_image, {new_width, new_height}, algo, false);
+
+    // fill dst with pad_color
+    dst.nx = target_resolution.width;
+    dst.ny = target_resolution.height;
+    dst.buf.resize(3 * (size_t) dst.nx * dst.ny);
+    img_tool::fill(dst, pad_color);
+
+    int offset_x = static_cast<int>(std::round((target_resolution.width  - new_width)  / 2.0f));
+    int offset_y = static_cast<int>(std::round((target_resolution.height - new_height) / 2.0f));
+    img_tool::composite(dst, resized_image, offset_x, offset_y);
+}
+
+// ref: grid_tokens()
+mtmd_image_preprocessor_deepseek4v::grid_info mtmd_image_preprocessor_deepseek4v::grid_tokens(int best_height, int best_width, int patch_size, int r) {
+    grid_info g;
+    g.n_llm_h = ((best_height / patch_size) + r - 1) / r;
+    g.n_llm_w = ((best_width  / patch_size) + r - 1) / r;
+    g.n_tokens = dsv4_get_block_layout(g.n_llm_w, g.n_llm_h, 0).n_out;
+    return g;
+}
+
+// ref: solve_resize_ratio()
+void mtmd_image_preprocessor_deepseek4v::solve_resize_ratio(int height, int width, int p, int r, int max_n_token,
+                                                            int & best_height, int & best_width) {
+    const double ratio   = (double) height / width;
+    const double max_w_f = std::sqrt((max_n_token - 2) / ratio + 0.25) - 0.5;
+    const double max_h_f = max_w_f * ratio;
+    if (max_w_f < 1.0) {
+        const int max_w = 1;
+        int max_h = (max_n_token - 2) / (max_w + 1);
+        if (max_h % 2 == 1) {
+            max_h -= 1;
+        }
+        best_width  = max_w * p * r;
+        best_height = max_h * p * r;
+    } else if (max_h_f < 2.0) {
+        const int max_h = 2;
+        // at least one column: a 1x2 grid (6 tokens) fits the smallest budget the loader allows, while with a floor
+        // of 2 columns (10 tokens) safe_resize lowers a budget below 10 until the solver returns a grid of no rows
+        const int max_w = std::max(((max_n_token - 2) / max_h) - 1, 1);
+        best_width  = max_w * p * r;
+        best_height = max_h * p * r;
+    } else {
+        const int max_w_i = (int) std::floor(max_w_f);
+        int max_h_i = (int) std::floor(max_h_f);
+        if (max_h_i % 2 == 1) {
+            max_h_i -= 1;
+        }
+        const double beta = std::min(
+            (double) max_w_i * p * r / width,
+            (double) max_h_i * p * r / height);
+        best_width  = (int) std::floor(width  * beta / p) * p;
+        best_height = (int) std::floor(height * beta / p) * p;
+    }
+}
+
+// ref: safe_resize()
+void mtmd_image_preprocessor_deepseek4v::safe_resize(int height, int width, int & best_height, int & best_width,
+                                                     int p, int r, int max_n_token) {
+    max_n_token -= dsv4_max_lead_pad; // reserve room for the position-dependent lead pads
+    grid_info g = grid_tokens(best_height, best_width, p, r);
+    int budget = max_n_token;
+    while (g.n_tokens > max_n_token) {
+        solve_resize_ratio(height, width, p, r, budget, best_height, best_width);
+        g = grid_tokens(best_height, best_width, p, r);
+        budget -= 1;
+    }
+}
+
+// ref: load_image()
+clip_image_size mtmd_image_preprocessor_deepseek4v::get_target_size(const clip_hparams & hparams, const clip_image_size & orig) {
+    const int p           = hparams.patch_size;
+    const int r           = hparams.n_merge;
+    const int max_n_token = hparams.dsv4_max_n_token;
+    const int max_wh      = hparams.dsv4_max_wh_ratio;
+
+    int width  = orig.width;
+    int height = orig.height;
+    if (max_wh > 0 && width > height * max_wh) {
+        width = height * max_wh;
+    }
+    if (hparams.image_min_pixels > 0 && width * height > 0
+            && width * height < hparams.image_min_pixels) {
+        const double up = std::sqrt((double) hparams.image_min_pixels / ((double) width * height));
+        width  = (int) (width  * up);
+        height = (int) (height * up);
+    }
+    int best_width  = CLIP_ALIGN(width,  p);
+    int best_height = CLIP_ALIGN(height, p);
+    safe_resize(height, width, best_height, best_width, p, r, max_n_token);
+    if (hparams.dsv4_min_n_token > 0 && grid_tokens(best_height, best_width, p, r).n_tokens < hparams.dsv4_min_n_token) {
+        // an explicit minimum bounds the final block too, which the solver can cut below it to meet the maximum
+        int n_llm_w = 0;
+        int n_llm_h = 0;
+        GGML_ASSERT(dsv_find_grid(PROJECTOR_TYPE_DEEPSEEK4V, (double) width / height, hparams.dsv4_min_n_token,
+                                  max_n_token, n_llm_w, n_llm_h));
+        best_width  = n_llm_w * p * r;
+        best_height = n_llm_h * p * r;
+    }
+    return {best_width, best_height};
+}
+
+bool mtmd_image_preprocessor_deepseek4v::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    const int max_wh = hparams.dsv4_max_wh_ratio;
+
+    const clip_image_size orig = {img.nx, img.ny};
+    const clip_image_size best = get_target_size(hparams, orig);
+    const int best_width  = best.width;
+    const int best_height = best.height;
+
+    clip_image_u8 resized;
+    if (max_wh > 0 && orig.width >= max_wh * orig.height) {
+        // extreme aspect ratio: plain stretch resize, no padding
+        img_tool::resize(img, resized, {best_width, best_height}, hparams.image_resize_algo, false);
+    } else {
+        // aspect-preserving resize + centered padding (PIL ImageOps.pad)
+        dsv4_resize_pad_nearest(img, resized, {best_width, best_height}, hparams.image_resize_algo,
+                                hparams.image_pad_color);
+    }
+
+    clip_image_f32_ptr img_f32(clip_image_f32_init());
+    img_u8_to_f32(resized, *img_f32, hparams.image_mean, hparams.image_std);
+    output.entries.push_back(std::move(img_f32));
+    return true;
+}
+
+//
+// DeepSeek-V4.1-Flash (deepseek41v)
+//
+// port of plan_image_grid / load_image from inference/image_processor.py (V4.1)
+// differs from deepseek4v: block = h * (w + 1) + 2 tokens, no even-row rounding, a single solve, no stretch path
+//
+
+void mtmd_image_preprocessor_deepseek41v::plan_grid(int width, int height, int p, int r, int max_n_token, int min_n_token,
+                                                    int min_pixels, int & best_width, int & best_height) {
+    auto n_tokens = [&](int bh, int bw) {
+        const int n_llm_h = ((bh / p) + r - 1) / r;
+        const int n_llm_w = ((bw / p) + r - 1) / r;
+        return n_llm_h * (n_llm_w + 1) + 2;
+    };
+    const double aspect = (double) width / height;
+    if (min_pixels > 0 && (int64_t) width * height > 0 && (int64_t) width * height < min_pixels) {
+        // python: ratio = (min_pixels / (w * h)) ** 0.5; int(w * ratio)
+        const double ratio = std::sqrt((double) min_pixels / ((double) width * (double) height));
+        width  = (int) (width  * ratio);
+        height = (int) (height * ratio);
+    }
+    best_width  = CLIP_ALIGN(width,  p);
+    best_height = CLIP_ALIGN(height, p);
+    if (n_tokens(best_height, best_width) > max_n_token) {
+        // solve_resize_ratio: largest aspect-preserving size whose token block fits
+        const double ratio   = (double) height / width;
+        const double max_w_f = std::sqrt((max_n_token - 2) / ratio + 0.25) - 0.5;
+        const double max_h_f = max_w_f * ratio;
+        const int cell = p * r;
+        if (max_w_f < 1.0) {
+            best_height = (max_n_token - 2) / 2 * cell;
+            best_width  = cell;
+        } else if (max_h_f < 1.0) {
+            best_height = cell;
+            best_width  = (max_n_token - 3) * cell;
+        } else {
+            const double beta = std::min(std::floor(max_w_f) * cell / width, std::floor(max_h_f) * cell / height);
+            best_height = (int) std::floor(height * beta / p) * p;
+            best_width  = (int) std::floor(width  * beta / p) * p;
+        }
+        GGML_ASSERT(n_tokens(best_height, best_width) <= max_n_token);
+    }
+    if (min_n_token > 0 && n_tokens(best_height, best_width) < min_n_token) {
+        // an explicit minimum bounds the final block too, which the solver can cut below it to meet the maximum
+        int n_llm_w = 0;
+        int n_llm_h = 0;
+        GGML_ASSERT(dsv_find_grid(PROJECTOR_TYPE_DEEPSEEK41V, aspect, min_n_token, max_n_token, n_llm_w, n_llm_h));
+        best_width  = n_llm_w * p * r;
+        best_height = n_llm_h * p * r;
+    }
+}
+
+bool mtmd_image_preprocessor_deepseek41v::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    const int p = hparams.patch_size;
+    const clip_image_size orig = {img.nx, img.ny};
+    int best_width = 0, best_height = 0;
+    plan_grid(orig.width, orig.height, p, hparams.n_merge, hparams.dsv4_max_n_token, hparams.dsv4_min_n_token,
+              hparams.image_min_pixels, best_width, best_height);
+
+    // PIL ImageOps.pad(color=127): ImageOps.contain then a centered paste; python round is half to even
+    auto round_half_even = [](double x) { return (int) std::nearbyint(x); };
+    int new_w = best_width;
+    int new_h = best_height;
+    const double im_ratio   = (double) orig.width / orig.height;
+    const double dest_ratio = (double) best_width / best_height;
+    if (im_ratio != dest_ratio) {
+        // a strip that scales below half a pixel across keeps one pixel, the resize needs a size of at least 1
+        if (im_ratio > dest_ratio) {
+            new_h = std::max(1, round_half_even((double) orig.height / orig.width * best_width));
+        } else {
+            new_w = std::max(1, round_half_even((double) orig.width / orig.height * best_height));
+        }
+    }
+    clip_image_u8 resized;
+    img_tool::resize(img, resized, {new_w, new_h}, hparams.image_resize_algo, false);
+
+    clip_image_u8 padded;
+    if (new_w == best_width && new_h == best_height) {
+        padded = std::move(resized);
+    } else {
+        padded.nx = best_width;
+        padded.ny = best_height;
+        padded.buf.resize(3 * (size_t) padded.nx * padded.ny);
+        img_tool::fill(padded, hparams.image_pad_color);
+        const int off_x = round_half_even((best_width  - new_w) * 0.5);
+        const int off_y = round_half_even((best_height - new_h) * 0.5);
+        img_tool::composite(padded, resized, off_x, off_y);
+    }
+
+    clip_image_f32_ptr img_f32(clip_image_f32_init());
+    img_u8_to_f32(padded, *img_f32, hparams.image_mean, hparams.image_std);
+
+    // load_image rounds the normalized input to bf16 (round to nearest even)
+    for (float & v : img_f32->buf) {
+        v = ggml_bf16_to_fp32(ggml_fp32_to_bf16(v));
+    }
+    output.entries.push_back(std::move(img_f32));
     return true;
 }
 
@@ -1634,5 +1992,60 @@ bool mtmd_image_preprocessor_youtuvl::preprocess(const clip_image_u8 & img, clip
     img_u8_to_f32(resized, *img_f32, hparams.image_mean, hparams.image_std);
     // Add to results
     output.entries.push_back(std::move(img_f32));
+    return true;
+}
+
+//
+// mtmd_image_preprocessor_inkling2v
+//
+
+clip_image_size mtmd_image_preprocessor_inkling2v::get_target_size(const clip_hparams & hparams, const clip_image_size & input) {
+    const int align = hparams.patch_size * hparams.n_merge;
+    clip_image_size size = input;
+    const bool too_large = hparams.image_max_pixels > 0 &&
+        int64_t(CLIP_ALIGN(size.width, align)) * CLIP_ALIGN(size.height, align) > hparams.image_max_pixels;
+    if (too_large) {
+        // the reference does not resize; this only bounds the number of image tokens
+        size = img_tool::calc_size_preserved_ratio(size, align, 0, hparams.image_max_pixels);
+    }
+    // the padded grid must meet both limits: an image below --image-min-tokens is upscaled, and a strip whose short
+    // edge the resize above raises to one cell can still be above the maximum
+    const int64_t grid_pixels = int64_t(CLIP_ALIGN(size.width, align)) * CLIP_ALIGN(size.height, align);
+    if ((hparams.image_min_pixels > 0 && grid_pixels < hparams.image_min_pixels) ||
+            (hparams.image_max_pixels > 0 && grid_pixels > hparams.image_max_pixels)) {
+        size = img_tool::calc_size_within_pixels(input, align, hparams.image_min_pixels, hparams.image_max_pixels);
+    }
+    return size;
+}
+
+bool mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & input, clip_image_f32_batch & output) {
+    const int align = hparams.patch_size * hparams.n_merge;
+    const clip_image_size size = get_target_size(hparams, {input.nx, input.ny});
+    const bool resize = size.width != input.nx || size.height != input.ny;
+    clip_image_u8 resized;
+    if (resize) {
+        img_tool::resize(input, resized, size, hparams.image_resize_algo, false);
+    }
+    const clip_image_u8 & img = resize ? resized : input;
+    const int width  = CLIP_ALIGN(size.width,  align);
+    const int height = CLIP_ALIGN(size.height, align);
+    clip_image_f32_ptr padded(clip_image_f32_init());
+    padded->nx = width;
+    padded->ny = height;
+    padded->buf.assign(size_t(width) * height * 3, -1.0f);
+    for (int y = 0; y < size.height; ++y) {
+        std::copy_n(img.buf.begin() + size_t(y) * size.width * 3, size_t(size.width) * 3, padded->buf.begin() + size_t(y) * width * 3);
+    }
+    // Match the reference's fused rescale and normalization, including negative padding.
+    float mean[3], std[3];
+    for (int c = 0; c < 3; ++c) {
+        mean[c] = hparams.image_mean[c] * 255.0f;
+        std[c] = hparams.image_std[c] * 255.0f;
+    }
+    for (size_t i = 0; i < padded->buf.size(); ++i) {
+        const int c = i % 3;
+        padded->buf[i] = (padded->buf[i] - mean[c]) / std[c];
+    }
+    output.entries.push_back(std::move(padded));
     return true;
 }

@@ -14,11 +14,20 @@ PATH = re.compile(r"(?<![\w$}])/(?:home|Users|var/tmp)/(?!infer(?:/|(?![\w-]|\.\
                   r"|(?<![\w$}])/root/")
 LOGIN = re.compile(r"(?<![\w./-])[A-Za-z_][A-Za-z0-9_.%+-]*@([A-Za-z_][A-Za-z0-9.-]*)")
 IP = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+INTERNAL_NOTE = re.compile(r"HANDOFF-20\d\d|MEMORY\.md|another session", re.IGNORECASE)
 # The company is written "WiCi AI", its GitHub owner "wici-ai/", its domain "wici.ai",
 # and its public repository bot account "wici-infer" (mentions and GitHub co-author trailers).
-INTERNAL = re.compile(
-    r"HANDOFF-20\d\d|MEMORY\.md|another session"
-    r"|\bwici\b(?! AI|-ai/|-infer(?![\w-]|\.\w)|\.ai(?![\w-]|\.\w))",
+COMPANY = re.compile(
+    r"\bwici\b(?! AI|-ai/|-infer(?![\w-]|\.\w)|\.ai(?![\w-]|\.\w))",
+    re.IGNORECASE,
+)
+TRAILER = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:[ \t]+\S")
+# Require nonempty dot-separated email components. Domain labels allow internal hyphens.
+EMAIL_ATOM = r"[\w!#$%&'*+/=?^`{|}~-]+"
+DOMAIN_LABEL = r"[^\W_]+(?:-+[^\W_]+)*"
+CO_AUTHOR = re.compile(
+    r"^Co-authored-by:[ \t]+[^\s<>][^<>\r\n]*?[ \t]+"
+    rf"<{EMAIL_ATOM}(?:\.{EMAIL_ATOM})*@{DOMAIN_LABEL}(?:\.{DOMAIN_LABEL})+>[ \t]*$",
     re.IGNORECASE,
 )
 TASK = re.compile(r"\btask[ -]?#?[0-9]+\b", re.IGNORECASE)
@@ -74,7 +83,27 @@ def added_line_text(filename, text):
     return "".join(parts)
 
 
-def inspect(text, location, strict=False):
+def without_coauthor_trailers(text):
+    """Drop trailing Git Co-authored-by identity lines from company-name prose checks."""
+    # Git delimits lines with LF. Unicode separators inside prose cannot start a trailer block.
+    lines = text.replace("\r\n", "\n").split("\n")
+    end = len(lines)
+    while end > 0 and not lines[end - 1].strip(" \t"):
+        end -= 1
+    start = end
+    while start > 0 and lines[start - 1].strip(" \t"):
+        start -= 1
+    # A Git trailer block follows at least a subject line and a blank separator line.
+    if start == 0 or not any(line.strip() for line in lines[:start]):
+        return text
+    block = lines[start:end]
+    if not block or not all(TRAILER.match(line) for line in block):
+        return text
+    kept = [line for line in block if not CO_AUTHOR.match(line)]
+    return "\n".join(lines[:start] + kept + lines[end:])
+
+
+def inspect(text, location, strict=False, *, commit_message=False):
     blocked = []
     if PATH.search(text):
         blocked.append("personal path")
@@ -89,7 +118,10 @@ def inspect(text, location, strict=False):
         if address.is_private and not address.is_loopback and not address.is_unspecified:
             blocked.append("private network address")
             break
-    internal = INTERNAL.search(text) or (COMMENT.search(text) and (TASK.search(text) or HAN.search(text)))
+    company_text = without_coauthor_trailers(text) if commit_message else text
+    internal = (INTERNAL_NOTE.search(text)
+                or COMPANY.search(company_text)
+                or (COMMENT.search(text) and (TASK.search(text) or HAN.search(text))))
     if strict and (internal or TASK.search(text) or HAN.search(text)):
         blocked.append("internal wording")
     for kind in blocked:
@@ -119,7 +151,8 @@ def main():
         commits = git("rev-list", *(args.revisions or ["--all"])).splitlines() if not args.text or args.revisions else []
         changes = []
         for commit in commits:
-            failures += inspect(git("show", "-s", "--format=%B", commit), f"commit:{commit[:12]}", True)
+            failures += inspect(git("show", "-s", "--format=%B", commit), f"commit:{commit[:12]}", True,
+                                commit_message=True)
             if commit != skipped:
                 changes.append((commit[:12], git("show", "--format=", "--no-ext-diff", "--unified=0", commit)))
     for revision, diff in changes:

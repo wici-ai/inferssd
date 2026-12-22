@@ -483,6 +483,7 @@ private:
     bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
     bool prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const;
     uint64_t prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const;
+    uint32_t prefill_target_ubatch_for(uint32_t prefill_tokens) const;
     bool fit_prefill_cells(uint32_t rows);
     bool fit_prefill_pass(uint32_t rows);
     uint32_t prefill_horizon_for(uint32_t end) const;
@@ -538,7 +539,21 @@ private:
     bool in_prefill_refit_probe = false;
     llama_prefill_refit_state cpu_prefill_refit;
     bool cpu_prefill_used_memo = false;
-    bool last_reserve_refused_cpu_fallback = false;
+    enum class reserve_failure_kind {
+        none,
+        placement, // backend placement / topology refusal (unplaceable op or decode-GPU op moved to CPU)
+        memory,    // memory/working-set/buffer allocation refusal
+        other,     // non-memory / I/O error (e.g. unreadable host memory limit)
+    };
+    struct reserve_failure_info {
+        reserve_failure_kind kind                    = reserve_failure_kind::none;
+        bool                 host_constrained        = false;
+        bool                 has_shortfall           = false;
+        bool                 kv_compression_feasible = false;
+        ggml_backend_dev_t   limiting_dev            = nullptr;
+        uint64_t             shortfall_bytes         = 0;
+    };
+    reserve_failure_info last_reserve_failure;
     using prefill_refit_failure = llama_prefill_refit_failure;
     prefill_refit_failure last_prefill_refit_failure;
     struct prefill_cost_memo {
@@ -556,6 +571,7 @@ private:
     bool cpu_prefill_output_sizing_enabled = false;
     uint32_t cpu_prefill_configured_ubatch = 0;
     uint32_t cpu_prefill_selected_ubatch = 0;
+    uint32_t cpu_prefill_quota_ubatch = 0;
     uint32_t cpu_prefill_buffer_ubatch = 0;
     uint32_t cpu_prefill_graph_granularity = 1;
     // The names of the decode graph's nodes the scheduler runs on a GPU, and nowhere else: a prompt's graph has to run

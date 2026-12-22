@@ -9,6 +9,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -188,10 +189,100 @@ static void test_arena() {
     arena_release(arena, bytes);
 }
 
+static void test_arena_populate_parallel() {
+    using namespace ssd::platform;
+
+    // Small thread counts skip probing altogether.
+    int calls = 0;
+    const auto count_only = [](int, void * raw) -> double {
+        ++(*static_cast<int *>(raw));
+        return 1.0;
+    };
+    require(arena_populate_select_threads(1, count_only, &calls) == 1 && calls == 0, "1 thread does not probe");
+    require(arena_populate_select_threads(4, count_only, &calls) == 4 && calls == 0, "4 threads do not probe");
+
+    struct curve_ctx {
+        std::vector<std::pair<int, double>> bw;
+        std::vector<int> probed;
+    };
+    const auto eval_curve = [](int w, void * raw) -> double {
+        auto & c = *static_cast<curve_ctx *>(raw);
+        c.probed.push_back(w);
+        for (const auto & [k, v] : c.bw) {
+            if (k == w) { return v; }
+        }
+        return 0.0;
+    };
+
+    // High-core contention curve (e.g. dual-die Apple Silicon): collapses at 32/16, peaks at 6.
+    {
+        curve_ctx c{ { {4, 58.0}, {6, 68.0}, {8, 46.0}, {16, 17.0}, {32, 11.0} }, {} };
+        require(arena_populate_select_threads(32, eval_curve, &c) == 6, "contention curve picks midpoint peak 6");
+        require(c.probed == std::vector<int>({32, 16, 8, 4, 6}), "contention curve descends and refines midpoint");
+    }
+
+    // Flat lock-saturated tail: 32 and 16 tie at low bandwidth, still descends to discover peak at 6.
+    {
+        curve_ctx c{ { {4, 58.0}, {6, 68.0}, {8, 46.0}, {16, 12.0}, {32, 12.0} }, {} };
+        require(arena_populate_select_threads(32, eval_curve, &c) == 6, "flat saturated tail picks midpoint peak 6");
+        require(c.probed == std::vector<int>({32, 16, 8, 4, 6}), "flat saturated tail does not stop at 16");
+    }
+
+    // Scaling curve (e.g. Apple M5 Max): fast-exits after a single half-width check at 9.
+    {
+        curve_ctx c{ { {4, 62.0}, {9, 72.0}, {18, 79.0} }, {} };
+        require(arena_populate_select_threads(18, eval_curve, &c) == 18, "scaling curve keeps all 18 threads");
+        require(c.probed == std::vector<int>({18, 9}), "scaling curve fast-exits after two probes");
+    }
+
+    // Shallow scaling curve: checks 4 when 18 vs 9 is within 2%, then keeps 18 without midpoint probes.
+    {
+        curve_ctx c{ { {4, 62.0}, {9, 77.0}, {18, 78.0} }, {} };
+        require(arena_populate_select_threads(18, eval_curve, &c) == 18, "shallow scaling curve keeps all 18 threads");
+        require(c.probed == std::vector<int>({18, 9, 4}), "shallow scaling curve checks 4 then keeps 18");
+    }
+
+    // Mid-range peak on 18 cores: descends to 9, drops at 4, refines both brackets (13 and 6).
+    {
+        curve_ctx c{ { {4, 62.0}, {6, 75.0}, {9, 86.0}, {13, 89.0}, {18, 60.0} }, {} };
+        require(arena_populate_select_threads(18, eval_curve, &c) == 13, "mid-range peak picks upper midpoint 13");
+        require(c.probed == std::vector<int>({18, 9, 4, 13, 6}), "mid-range peak refines brackets around 9");
+    }
+
+    // Mild contention on 14 cores (e.g. M4 Pro): peaks at midpoint 5.
+    {
+        curve_ctx c{ { {4, 77.0}, {5, 79.0}, {7, 76.0}, {14, 73.0} }, {} };
+        require(arena_populate_select_threads(14, eval_curve, &c) == 5, "mild contention picks midpoint 5");
+        require(c.probed == std::vector<int>({14, 7, 4, 5}), "mild contention descends and refines midpoint");
+    }
+
+    // Multi-span parallel populate makes every page resident across disjoint spans.
+    const size_t page = page_size();
+    const size_t slot = ((size_t(8) << 20) + page - 1) & ~(page - 1);
+    const uint64_t units[] = { 0, slot, 2 * slot, 3 * slot };
+    const size_t bytes = size_t(units[3]);
+    std::string why;
+    auto * arena = static_cast<uint8_t *>(arena_reserve(bytes, units, 3, &why));
+    require(arena != nullptr, why.c_str());
+    (void) arena_no_hugepage(arena, bytes);
+    require(arena_commit(arena, slot) && arena_commit(arena + 2 * slot, slot), "commit disjoint spans");
+    const arena_span spans[] = { { arena, slot }, { arena + 2 * slot, slot } };
+    size_t used = 0;
+    (void) arena_populate_parallel(spans, 2, 4, &used);
+    require(used >= 1 && used <= 4, "parallel populate reports used workers");
+#if !defined(_WIN32)
+    require(resident(arena, slot) == slot, "first span fully resident");
+    require(resident(arena + slot, slot) == 0, "uncommitted middle span untouched");
+    require(resident(arena + 2 * slot, slot) == slot, "second span fully resident");
+#endif
+    arena_release(arena, bytes);
+}
+
 int main() {
     try {
         test_aligned();
         test_arena();
+        test_arena_populate_parallel();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

@@ -54,6 +54,25 @@ bool arena_no_hugepage(void * p, size_t bytes);
 // when the kernel populated it in one call (Linux MADV_POPULATE_WRITE), false
 // when it was touched page by page; either way the range is resident.
 bool arena_populate(void * begin, size_t bytes);
+// Selects a worker count up to max_threads from measured first-touch throughput
+// (bytes/s returned by measure(workers, ctx)), descending from max_threads so
+// non-contended hardware exits after one half-width check, and probing midpoints
+// around any lower peak found under kernel VM contention.
+int arena_populate_select_threads(int max_threads, double (*measure)(int, void *), void * ctx);
+
+struct arena_span {
+    void * begin;
+    size_t bytes;
+};
+
+// Populates every committed span in spans using up to max_threads threads.
+// On macOS, when max_threads > 4 and the spans total at least 16 GiB, measures
+// first-touch scaling on the opening slices of the spans themselves and runs
+// the rest at the fastest measured concurrency. Smaller arenas and non-Apple
+// platforms run directly in one pass without probe or pool overhead. Writes
+// the worker count used for the bulk pass to *out_threads when non-null.
+// Returns true iff every slice was populated by a kernel bulk call.
+bool arena_populate_parallel(const arena_span * spans, size_t n_spans, int max_threads, size_t * out_threads = nullptr);
 // Aborts on failure: the arena handle would be corrupt.
 void arena_release(void * p, size_t bytes);
 

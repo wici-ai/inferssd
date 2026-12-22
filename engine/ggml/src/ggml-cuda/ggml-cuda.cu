@@ -176,7 +176,13 @@ static size_t ggml_cuda_free_under_reserve(int device, size_t free) {
 // reclaimer (or nothing left to give back), fail normally so the graph planner can try a smaller batch. One that will
 // give memory back at its next quiescent point lets the allocation into the reserve until then, never past the free
 // memory.
-static cudaError_t ggml_cuda_reserve_memory(int device, size_t size) {
+static cudaError_t ggml_cuda_reserve_memory(
+        int device,
+        size_t size,
+        struct ggml_backend_alloc_failure_info * failure = nullptr) {
+    if (failure) {
+        *failure = {};
+    }
     ggml_cuda_set_device(device);
     for (;;) {
         // Reload on every iteration so a dynamic reserve drop published by the OOM reclaimer
@@ -185,9 +191,18 @@ static cudaError_t ggml_cuda_reserve_memory(int device, size_t size) {
                                         g_cuda_context_reserves.maximum(device));
         size_t free = 0, total = 0;
         const cudaError_t status = ggml_cuda_memory_info(device, &free, &total);
-        if (status != cudaSuccess) { return status; }
+        if (status != cudaSuccess) {
+            if (failure) {
+                failure->is_memory_pressure = (status == cudaErrorMemoryAllocation);
+                failure->host_pool          = false;
+                failure->has_deficit        = false;
+                failure->deficit_bytes      = 0;
+            }
+            return status;
+        }
         const size_t available = ggml_cuda_free_under_reserve(device, free);
-        if (available >= reserve && size <= available - reserve) {
+        const size_t deficit = ssd::gpu::reserve_admission_deficit(size, available, reserve);
+        if (deficit == 0) {
             return cudaSuccess;
         }
         size_t freed = 0;
@@ -196,6 +211,12 @@ static cudaError_t ggml_cuda_reserve_memory(int device, size_t size) {
             return cudaSuccess;
         }
         if (reclaimed <= 0 || freed == 0) {
+            if (failure) {
+                failure->is_memory_pressure = true;
+                failure->host_pool          = false;
+                failure->has_deficit        = (reclaimed != GGML_CUDA_RECLAIM_LATER && deficit > 0);
+                failure->deficit_bytes      = failure->has_deficit ? deficit : 0;
+            }
             GGML_LOG_WARN("%s: device %d cannot allocate %.2f MiB with %.2f MiB free while preserving %.2f MiB%s\n",
                 __func__, device, size/1048576.0, free/1048576.0, reserve/1048576.0,
                 reserve && !ggml_cuda_memory_is_unified(device) ? " (vram.reserve_mib)" : "");
@@ -218,9 +239,16 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_admit_host_alloc(size_t size) {
     return !ggml_cuda_memory_is_unified(device) || ggml_cuda_reserve_memory(device, size) == cudaSuccess;
 }
 
-static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+static cudaError_t ggml_cuda_device_malloc(
+        void ** ptr,
+        size_t size,
+        int device,
+        struct ggml_backend_alloc_failure_info * failure = nullptr) {
+    if (failure) {
+        *failure = {};
+    }
     ggml_cuda_set_device(device);
-    cudaError_t err = ggml_cuda_reserve_memory(device, size);
+    cudaError_t err = ggml_cuda_reserve_memory(device, size, failure);
     if (err != cudaSuccess) {
         return err;
     }
@@ -250,6 +278,11 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
     }
     if (err == cudaSuccess) {
         g_cuda_reserve_budgets[device].hold(ssd::gpu::device_pages(size));
+    } else if (failure) {
+        failure->is_memory_pressure = (err == cudaErrorMemoryAllocation);
+        failure->host_pool          = false;
+        failure->has_deficit        = false;
+        failure->deficit_bytes      = 0;
     }
     return err;
 }
@@ -502,10 +535,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
     }
 
-    bool reserve(size_t size, bool hold) override {
+    bool reserve(size_t size, bool hold, struct ggml_backend_alloc_failure_info * failure = nullptr) override {
+        if (failure) { *failure = {}; }
         size = ggml_cuda_pool_alloc_size(size);
         if (arena_used != 0) {
-            return arena_size - arena_used >= size; // the reservation is in use and cannot move
+            if (arena_size - arena_used >= size) {
+                return true;
+            }
+            if (failure) { *failure = { false, false, false, 0 }; }
+            return false; // the reservation is in use and cannot move
         }
         if (arena && (arena_size == size || (hold && arena_size > size))) {
             return true;
@@ -521,7 +559,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         if (size == 0) {
             return true;
         }
-        const cudaError_t err = ggml_cuda_device_malloc(&arena, size, device);
+        const cudaError_t err = ggml_cuda_device_malloc(&arena, size, device, failure);
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
             arena = nullptr;
@@ -704,7 +742,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     // Maps `bytes` of new physical memory at the end of the pool. When the device is out of memory, a
     // registered OOM reclaimer (a cache that can shrink at a quiescent point) may give memory back and the
     // allocation is retried.
-    CUresult grow(size_t bytes) {
+    CUresult grow(size_t bytes, struct ggml_backend_alloc_failure_info * failure = nullptr) {
+        if (failure) { *failure = {}; }
         GGML_ASSERT(pool_size + bytes <= CUDA_POOL_VMM_MAX_SIZE);
 
         // allocate more physical memory
@@ -715,11 +754,21 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         CUmemGenericAllocationHandle handle;
         CUresult rc;
         for (;;) {
-            const cudaError_t reserve_err = ggml_cuda_reserve_memory(device, bytes);
-            rc = reserve_err == cudaSuccess ? cuMemCreate(&handle, bytes, &prop, 0) :
-                (reserve_err == cudaErrorMemoryAllocation ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_ERROR_UNKNOWN);
+            struct ggml_backend_alloc_failure_info iter_fail = {};
+            const cudaError_t reserve_err = ggml_cuda_reserve_memory(device, bytes, &iter_fail);
+            if (reserve_err == cudaSuccess) {
+                rc = cuMemCreate(&handle, bytes, &prop, 0);
+                if (rc != CUDA_SUCCESS) {
+                    iter_fail = { rc == CUDA_ERROR_OUT_OF_MEMORY, false, false, 0 };
+                }
+            } else {
+                rc = reserve_err == cudaErrorMemoryAllocation ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_ERROR_UNKNOWN;
+            }
             size_t freed = 0;
             if (rc != CUDA_ERROR_OUT_OF_MEMORY || ggml_cuda_oom_reclaimer_invoke(device, bytes, &freed) <= 0 || freed == 0) {
+                if (rc != CUDA_SUCCESS && failure) {
+                    *failure = iter_fail;
+                }
                 break;
             }
             GGML_LOG_WARN("%s: device %d pool growth of %.2f MiB OOM; reclaimer freed %.2f MiB, retrying\n",
@@ -769,7 +818,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         }
     }
 
-    bool reserve(size_t size, bool hold) override {
+    bool reserve(size_t size, bool hold, struct ggml_backend_alloc_failure_info * failure = nullptr) override {
+        if (failure) { *failure = {}; }
         reserved = true;
         // release what is not needed (held, nothing), then map what is missing: a mapping larger than the need goes as
         // a whole
@@ -781,9 +831,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             return true;
         }
         if (pool_size + bytes > CUDA_POOL_VMM_MAX_SIZE) {
+            if (failure) { *failure = { false, false, false, 0 }; }
             return false;
         }
-        const CUresult rc = grow(bytes);
+        const CUresult rc = grow(bytes, failure);
         if (rc == CUDA_ERROR_OUT_OF_MEMORY) {
             GGML_LOG_WARN("%s: device %d cannot reserve %.2f MiB more for its memory pool (%.2f MiB)\n",
                 __func__, device, bytes/1024.0/1024.0, pool_size/1024.0/1024.0);
@@ -1135,6 +1186,7 @@ struct ggml_cuda_growable_memory {
     ~ggml_cuda_growable_memory();
     void * data() const;
     size_t committed() const;
+    size_t commit_granularity() const;
     // maps or unmaps device memory so that the first `bytes` (rounded up to the mapping granularity) hold memory;
     // false when the device has no room for more
     bool set_committed(size_t bytes);
@@ -1533,16 +1585,51 @@ static cudaError_t ggml_cuda_alloc_reclaiming(int device, size_t size, Allocate 
     }
 }
 
+static thread_local bool                                   g_cuda_has_last_reclaiming_fail = false;
+static thread_local struct ggml_backend_alloc_failure_info g_cuda_last_reclaiming_fail     = {};
+
 // Device memory outside ggml's buffers (backend-functions.h): admitted against the reserve and retried after the OOM
 // reclaimer gives memory back, as a backend buffer's allocation is. The caller reports what it holds and frees it with
 // cudaFree.
 extern "C" cudaError_t ggml_cuda_malloc_reclaiming(void ** ptr, size_t size, int device) {
+    g_cuda_has_last_reclaiming_fail = false;
+    g_cuda_last_reclaiming_fail     = {};
     ggml_cuda_set_device(device);
     *ptr = nullptr;
-    return ggml_cuda_alloc_reclaiming(device, size, [&] {
-        const cudaError_t err = ggml_cuda_reserve_memory(device, size);
-        return err == cudaSuccess ? cudaMalloc(ptr, size) : err;
+    struct ggml_backend_alloc_failure_info fail = {};
+    const cudaError_t err = ggml_cuda_alloc_reclaiming(device, size, [&] {
+        fail = {};
+        const cudaError_t reserve_err = ggml_cuda_reserve_memory(device, size, &fail);
+        if (reserve_err != cudaSuccess) {
+            return reserve_err;
+        }
+        const cudaError_t malloc_err = cudaMalloc(ptr, size);
+        if (malloc_err != cudaSuccess) {
+            fail = { malloc_err == cudaErrorMemoryAllocation, false, false, 0 };
+        }
+        return malloc_err;
     });
+    if (err != cudaSuccess) {
+        if (!fail.is_memory_pressure && err == cudaErrorMemoryAllocation) {
+            fail = { true, false, false, 0 };
+        }
+        g_cuda_last_reclaiming_fail     = fail;
+        g_cuda_has_last_reclaiming_fail = true;
+    }
+    return err;
+}
+
+extern "C" bool ggml_cuda_malloc_reclaiming_last_failure(
+        bool * is_memory_pressure,
+        bool * has_deficit,
+        size_t * deficit_bytes) {
+    if (!g_cuda_has_last_reclaiming_fail) {
+        return false;
+    }
+    if (is_memory_pressure) { *is_memory_pressure = g_cuda_last_reclaiming_fail.is_memory_pressure; }
+    if (has_deficit)        { *has_deficit        = g_cuda_last_reclaiming_fail.has_deficit; }
+    if (deficit_bytes)      { *deficit_bytes      = g_cuda_last_reclaiming_fail.deficit_bytes; }
+    return true;
 }
 
 #if defined(GGML_USE_VMM)
@@ -1569,6 +1656,10 @@ void * ggml_cuda_growable_memory::data() const {
 
 size_t ggml_cuda_growable_memory::committed() const {
     return mapped;
+}
+
+size_t ggml_cuda_growable_memory::commit_granularity() const {
+    return granularity;
 }
 
 bool ggml_cuda_growable_memory::set_committed(size_t bytes) {
@@ -1624,10 +1715,26 @@ ggml_cuda_growable_memory::ggml_cuda_growable_memory(int device, size_t size) : 
 ggml_cuda_growable_memory::~ggml_cuda_growable_memory() {}
 void * ggml_cuda_growable_memory::data() const { return nullptr; }
 size_t ggml_cuda_growable_memory::committed() const { return 0; }
+size_t ggml_cuda_growable_memory::commit_granularity() const { return 0; }
 bool ggml_cuda_growable_memory::set_committed(size_t) { return false; }
 #endif
 
+static thread_local ggml_backend_buffer_type_t             g_cuda_last_alloc_fail_buft = nullptr;
+static thread_local struct ggml_backend_alloc_failure_info g_cuda_last_alloc_fail_info = {};
+
+static bool ggml_backend_cuda_buft_get_last_alloc_failure(
+        ggml_backend_buffer_type_t buft,
+        struct ggml_backend_alloc_failure_info * out) {
+    if (!buft || !out || g_cuda_last_alloc_fail_buft != buft) {
+        return false;
+    }
+    *out = g_cuda_last_alloc_fail_info;
+    return true;
+}
+
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    g_cuda_last_alloc_fail_buft = nullptr;
+    g_cuda_last_alloc_fail_info = {};
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
 
     ggml_cuda_set_device(buft_ctx->device);
@@ -1635,6 +1742,8 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     if (buft_ctx->growable) {
         auto memory = std::make_unique<ggml_cuda_growable_memory>(buft_ctx->device, size);
         if (!memory->data()) {
+            g_cuda_last_alloc_fail_buft = buft;
+            g_cuda_last_alloc_fail_info = { false, false, false, 0 };
             GGML_LOG_ERROR("%s: reserving %.2f MiB of addresses on device %d failed\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device);
             return nullptr;
         }
@@ -1645,9 +1754,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     }
 
     void * dev_ptr = nullptr;
-    const cudaError_t err = ggml_cuda_alloc_reclaiming(buft_ctx->device, size,
-        [&] { return ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device); });
+    struct ggml_backend_alloc_failure_info fail = {};
+    const cudaError_t err = ggml_cuda_alloc_reclaiming(buft_ctx->device, size, [&] {
+        fail = {};
+        return ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device, &fail);
+    });
     if (err != cudaSuccess) {
+        if (!fail.is_memory_pressure && err == cudaErrorMemoryAllocation) {
+            fail = { true, false, false, 0 };
+        }
+        g_cuda_last_alloc_fail_buft = buft;
+        g_cuda_last_alloc_fail_info = fail;
         GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
         return nullptr;
     }
@@ -2255,11 +2372,18 @@ static void * ggml_cuda_host_malloc(size_t size) {
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    g_cuda_last_alloc_fail_buft = nullptr;
+    g_cuda_last_alloc_fail_info = {};
     void * ptr = ggml_cuda_host_malloc(size);
 
     if (ptr == nullptr) {
         // fallback to cpu buffer
-        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        ggml_backend_buffer_t fallback = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        if (!fallback) {
+            g_cuda_last_alloc_fail_buft = buft;
+            g_cuda_last_alloc_fail_info = { true, true, false, 0 };
+        }
+        return fallback;
     }
 
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
@@ -2716,9 +2840,17 @@ static void ggml_cuda_op_mul_mat(
         if (ne00 % MATRIX_ROW_PADDING != 0 && ggml_is_quantized(src0->type) && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE && src0->view_src == nullptr) {
             GGML_ASSERT(ggml_is_contiguously_allocated(src0));
             GGML_ASSERT(!src0->view_src);
-            const size_t nbytes_data    = ggml_row_size(src0->type, (dev[id].row_high - dev[id].row_low)*ne00);
             const size_t nbytes_padding = ggml_row_size(src0->type, MATRIX_ROW_PADDING - ne00 % MATRIX_ROW_PADDING);
-            CUDA_CHECK(cudaMemsetAsync(dev[id].src0_dd + nbytes_data, 0, nbytes_padding, stream));
+            if (split) {
+                const size_t nbytes_data = ggml_row_size(src0->type, (dev[id].row_high - dev[id].row_low)*ne00);
+                CUDA_CHECK(cudaMemsetAsync(dev[id].src0_dd + nbytes_data, 0, nbytes_padding, stream));
+            } else if (src0_is_contiguous) {
+                const size_t nbytes_data = ggml_nbytes(src0);
+                const size_t size_alloc  = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
+                if (size_alloc > nbytes_data) {
+                    CUDA_CHECK(cudaMemsetAsync(dev[id].src0_dd + nbytes_data, 0, std::min(nbytes_padding, size_alloc - nbytes_data), stream));
+                }
+            }
         }
 
         if (src1_on_device && src1_is_contiguous) {
@@ -2899,25 +3031,26 @@ static void ggml_cuda_op_mul_mat(
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
         const void ** ptrs_src, void ** ptrs_dst,
-        int64_t ne12, int64_t ne13,
+        int64_t ne12,
         int64_t ne23,
         size_t  nb02, size_t  nb03,
         size_t  nb12, size_t  nb13,
         size_t  nbd2, size_t  nbd3,
         int64_t r2,   int64_t r3) {
-    const int64_t i13 = blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t i12 = blockIdx.y * blockDim.y + threadIdx.y;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
 
-    if (i13 >= ne13 || i12 >= ne12) {
+    if (idx >= ne23) {
         return;
     }
 
+    const int64_t i12 = idx % ne12;
+    const int64_t i13 = idx / ne12;
     const int64_t i03 = i13 / r3;
     const int64_t i02 = i12 / r2;
 
-    ptrs_src[0*ne23 + i12 + i13*ne12] = (const char *) src0_as_f16 + i02*nb02 + i03*nb03;
-    ptrs_src[1*ne23 + i12 + i13*ne12] = (const char *) src1_as_f16 + i12*nb12 + i13*nb13;
-    ptrs_dst[0*ne23 + i12 + i13*ne12] = (      char *)         dst + i12*nbd2 + i13*nbd3;
+    ptrs_src[0*ne23 + idx] = (const char *) src0_as_f16 + i02*nb02 + i03*nb03;
+    ptrs_src[1*ne23 + idx] = (const char *) src1_as_f16 + i12*nb12 + i13*nb13;
+    ptrs_dst[0*ne23 + idx] = (      char *)         dst + i12*nbd2 + i13*nbd3;
 }
 
 // Type traits for mapping ggml types to CUDA/cuBLAS types
@@ -3097,18 +3230,14 @@ static void ggml_cuda_mul_mat_batched_cublas_impl(ggml_backend_cuda_context & ct
 
         size_t src1_stride_size = sizeof(cuda_t);
 
-        const int threads_x = 16;
-        const int threads_y = 16;
-        dim3 block_dims(threads_x, threads_y);
-
-        dim3 grid_dims(
-            (ne13 + threads_x - 1) / threads_x,
-            (ne12 + threads_y - 1) / threads_y
-        );
+        // 1D grid avoids the 65535 gridDim.y cap while supporting any cuBLAS int batchCount.
+        const int64_t threads = 256;
+        const dim3 block_dims(threads, 1, 1);
+        const dim3 grid_dims((ne23 + threads - 1) / threads, 1, 1);
         k_compute_batched_ptrs<<<grid_dims, block_dims, 0, main_stream>>>(
                 src0_ptr, src1_ptr, dst_t,
                 ptrs_src.get(), ptrs_dst.get(),
-                ne12, ne13,
+                ne12,
                 ne23,
                 nb02, nb03,
                 (src1->type == src0_type) ? nb12 : s12*src1_stride_size,
@@ -3266,8 +3395,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
         return false;
     }
 
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    // we only support fusion for ncols_dst = 1, and mmvf maps ne12/ne13 directly to gridDim.y/z (max 65535)
+    if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] != 1 || src1->ne[2] > UINT16_MAX || src1->ne[3] > UINT16_MAX)) {
         return false;
     }
 
@@ -3300,8 +3429,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc <= GGML_CUDA_CC_PASCAL) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    // we only support fusion for ncols_dst = 1, and mmvq maps ne12/ne13 directly to gridDim.y/z (max 65535)
+    if (tensor->op == GGML_OP_MUL_MAT && (dst->ne[1] != 1 || src1->ne[2] > UINT16_MAX || src1->ne[3] > UINT16_MAX)) {
         return false;
     }
 
@@ -3426,21 +3555,29 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     bool use_batched_cublas_bf16 = src0->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc);
     bool use_batched_cublas_f32  = src0->type == GGML_TYPE_F32;
 
+    // Batched custom kernels map ne12/ne13 (or ne12*ne13 for non-stream-k MMQ) directly to gridDim.y/z,
+    // which are bounded by UINT16_MAX (65535) on CUDA/HIP. Larger broadcast batches fall through to
+    // batched cuBLAS/hipBLAS or sliced ggml_cuda_op_mul_mat.
+    const bool batch_fits_grid = src1->ne[2] <= UINT16_MAX && src1->ne[3] <= UINT16_MAX;
+    const bool mmq_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ||
+        GGML_CUDA_CC_IS_CDNA(cc);
+    const bool batch_fits_mmq = batch_fits_grid && (mmq_stream_k || src1->ne[2]*src1->ne[3] <= UINT16_MAX);
+
     if (!split && use_mul_mat_vec_f && ggml_cuda_should_use_mmvf_f16_cpu(src0, src1, dst)) {
         return GGML_CUDA_MUL_MAT_VEC_F16_CPU;
     } else if (!split && use_mul_mat_vec_f && ggml_cuda_should_use_mmvf_f32_cpu(src0, src1, dst)) {
         return GGML_CUDA_MUL_MAT_VEC_F32_CPU;
-    } else if (!split && use_mul_mat_vec_f) {
+    } else if (!split && batch_fits_grid && use_mul_mat_vec_f) {
         // the custom F16 vector kernel can be used over batched cuBLAS GEMM
         // but this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         return GGML_CUDA_MUL_MAT_VEC_F;
-    } else if (!split && use_mul_mat_f) {
+    } else if (!split && batch_fits_grid && use_mul_mat_f) {
         return GGML_CUDA_MUL_MAT_F;
     } else if (!split && use_mul_mat_vec_q && ggml_cuda_should_use_mmvq_q8k(src0, src1, dst)) {
         return GGML_CUDA_MUL_MAT_VEC_Q4K_Q8K;
-    } else if (!split && use_mul_mat_vec_q) {
+    } else if (!split && batch_fits_grid && use_mul_mat_vec_q) {
         return GGML_CUDA_MUL_MAT_VEC_Q;
-    } else if (!split && use_mul_mat_q) {
+    } else if (!split && batch_fits_mmq && use_mul_mat_q) {
         return GGML_CUDA_MUL_MAT_Q;
     } else if (!split && (use_batched_cublas_f16 || use_batched_cublas_bf16 || use_batched_cublas_f32)
         && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2]*src1->ne[3] > 1) {
@@ -3450,7 +3587,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         return GGML_CUDA_MUL_MAT_OP_VEC_F;
     } else if (use_mul_mat_vec_q) {
         return GGML_CUDA_MUL_MAT_OP_VEC_Q;
-    } else if (use_mul_mat_q) {
+    } else if (use_mul_mat_q && (split || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4))) {
         return GGML_CUDA_MUL_MAT_OP_Q;
     }
     return GGML_CUDA_MUL_MAT_OP_CUBLAS;
@@ -3596,6 +3733,9 @@ static size_t ggml_cuda_op_mul_mat_pool_size(
 static size_t ggml_cuda_mul_mat_pool_size(
         const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         bool * needs_cublas = nullptr) {
+    if (ggml_is_empty(dst) || ggml_is_empty(src0) || ggml_is_empty(src1)) {
+        return 0;
+    }
     const ggml_cuda_mul_mat_kernel kernel = ggml_cuda_mul_mat_select(ctx, src0, src1, dst);
     if (needs_cublas && (kernel == GGML_CUDA_MUL_MAT_OP_CUBLAS || kernel == GGML_CUDA_MUL_MAT_BATCHED_CUBLAS)) {
         *needs_cublas = true;
@@ -7220,6 +7360,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 // The most that computing `node` takes from the memory pool, worked out from the kernels the op would run.
 // The ops left out take no pool memory, or a few KiB for small reductions.
 static size_t ggml_cuda_op_pool_size(ggml_backend_cuda_context & ctx, ggml_tensor * node, bool & needs_cublas) {
+    if (ggml_is_empty(node)) {
+        return 0;
+    }
     switch (node->op) {
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_pool_size(ctx, node);
@@ -7246,6 +7389,8 @@ static size_t ggml_cuda_op_pool_size(ggml_backend_cuda_context & ctx, ggml_tenso
 // if that is not enough, the failure is reported to the scheduler.
 static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph * const * graphs, int n_graphs) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->has_last_reserve_failure = false;
+    cuda_ctx->last_reserve_failure     = {};
     ggml_cuda_set_device(cuda_ctx->device);
 
     // the ops release what they take from the pool when they return, while the bounded Q8_1
@@ -7287,7 +7432,10 @@ static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph 
     if (!pool_ready) {
         ggml_backend_cuda_synchronize(backend);
     }
-    if (!pool.reserve(size, cuda_ctx->pool_hold)) {
+    struct ggml_backend_alloc_failure_info pool_fail = {};
+    if (!pool.reserve(size, cuda_ctx->pool_hold, &pool_fail)) {
+        cuda_ctx->has_last_reserve_failure = true;
+        cuda_ctx->last_reserve_failure     = pool_fail;
         return false;
     }
     if (held != SIZE_MAX && pool.capacity() < held) {
@@ -7314,11 +7462,27 @@ static bool ggml_backend_cuda_graph_reserve(ggml_backend_t backend, ggml_cgraph 
         const auto status = cuda_ctx->ensure_cublas_handle(cuda_ctx->device);
         if (status != CUBLAS_STATUS_SUCCESS) {
             (void) cudaGetLastError();
+            cuda_ctx->has_last_reserve_failure = true;
+            cuda_ctx->last_reserve_failure     = { status == CUBLAS_STATUS_ALLOC_FAILED, false, false, 0 };
             GGML_LOG_ERROR("%s: cuBLAS handle reserve failed: %s\n", __func__, cublas_get_error_str(status));
             return false;
         }
         GGML_LOG_INFO("%s: device %d prepared cuBLAS handle for prefill\n", __func__, cuda_ctx->device);
     }
+    return true;
+}
+
+static bool ggml_backend_cuda_get_last_reserve_failure(
+        ggml_backend_t backend,
+        struct ggml_backend_alloc_failure_info * out) {
+    if (!backend || !out || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    const ggml_backend_cuda_context * cuda_ctx = (const ggml_backend_cuda_context *) backend->context;
+    if (!cuda_ctx || !cuda_ctx->has_last_reserve_failure) {
+        return false;
+    }
+    *out = cuda_ctx->last_reserve_failure;
     return true;
 }
 
@@ -8377,6 +8541,53 @@ static size_t ggml_backend_cuda_buffer_get_committed(ggml_backend_buffer_t buffe
     return ctx->growable ? ctx->growable->committed() : ggml_backend_buffer_get_size(buffer);
 }
 
+// ggml_backend_buffer_get_commit_granularity: VMM mapping granularity (or discrete device page size)
+static size_t ggml_backend_cuda_buffer_get_commit_granularity(ggml_backend_buffer_t buffer) {
+    if (!ggml_backend_buffer_is_cuda(buffer)) {
+        return 1;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ctx->growable) {
+        return ctx->growable->commit_granularity();
+    }
+    return ggml_cuda_memory_is_unified(ctx->device) ? size_t(1) : ssd::gpu::device_pages(1);
+}
+
+static size_t ggml_backend_cuda_buft_get_alloc_granularity(ggml_backend_buffer_type_t buft) {
+    if (!buft || !ggml_backend_buft_is_cuda(buft)) {
+        return 1;
+    }
+    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_type_context *>(buft->context);
+    return ggml_cuda_memory_is_unified(ctx->device) ? size_t(1) : ssd::gpu::device_pages(1);
+}
+
+static bool ggml_backend_cuda_dev_get_admission_headroom(
+        ggml_backend_dev_t dev,
+        size_t * out_free_bytes,
+        size_t * out_overage_bytes) {
+    if (!dev || !dev->context || !out_free_bytes || !out_overage_bytes) {
+        return false;
+    }
+    *out_free_bytes    = 0;
+    *out_overage_bytes = 0;
+    const int device = static_cast<const ggml_backend_cuda_device_context *>(dev->context)->device;
+    size_t free_bytes = 0, total_bytes = 0;
+    if (ggml_cuda_memory_info(device, &free_bytes, &total_bytes) != cudaSuccess) {
+        return false;
+    }
+    const size_t dynamic_reserve = g_cuda_dynamic_reserve[device].load(std::memory_order_relaxed);
+    const size_t context_reserve = g_cuda_context_reserves.maximum(device);
+    ssd::gpu::cuda_admission_headroom(
+        ggml_cuda_memory_is_unified(device),
+        g_cuda_reserve_budgets[device],
+        free_bytes,
+        dynamic_reserve,
+        context_reserve,
+        out_free_bytes,
+        out_overage_bytes);
+    return true;
+}
+
 struct ggml_cuda_kv_copy_pool {
     static constexpr int kMaxHelpers = 7; // + caller thread = up to 8 threads total
 
@@ -9184,8 +9395,37 @@ static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_ab
 #include "kv-gather.cuh"
 #endif
 
+static bool ggml_backend_cuda_dequantize_row(
+        ggml_backend_t backend, enum ggml_type src_type, const void * src,
+        enum ggml_type dst_type, void * dst, int64_t ne) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    if (dst_type == GGML_TYPE_F16) {
+        const to_fp16_cuda_t fn = ggml_get_to_fp16_cuda(src_type);
+        if (!fn) {
+            return false;
+        }
+        fn(src, (half *) dst, ne, stream);
+    } else if (dst_type == GGML_TYPE_F32) {
+        const to_fp32_cuda_t fn = ggml_get_to_fp32_cuda(src_type);
+        if (!fn) {
+            return false;
+        }
+        fn(src, (float *) dst, ne, stream);
+    } else {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_dequantize_row") == 0) {
+        return (void *)ggml_backend_cuda_dequantize_row;
+    }
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cuda_set_abort_callback;
     }
@@ -9220,6 +9460,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_buffer_get_committed") == 0) {
         return (void *)ggml_backend_cuda_buffer_get_committed;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFFER_GET_COMMIT_GRANULARITY_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_buffer_get_commit_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_ALLOC_GRANULARITY_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_buft_get_alloc_granularity;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_dev_get_admission_headroom;
     }
     if (strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
         return (void *)ggml_backend_cuda_device_shares_host_memory;
@@ -9265,6 +9514,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_pool_hold") == 0) {
         return (void *)ggml_backend_cuda_pool_hold;
+    }
+    if (strcmp(name, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_get_last_reserve_failure;
+    }
+    if (strcmp(name, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_buft_get_last_alloc_failure;
     }
 #ifdef USE_CUDA_GRAPH
     if (strcmp(name, "ggml_backend_graph_cache_begin_phase") == 0) {

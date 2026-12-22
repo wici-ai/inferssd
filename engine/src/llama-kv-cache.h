@@ -202,7 +202,8 @@ public:
     // a cache that grows (or would, sized with no_alloc) can spill layers as it grows past memory
     bool can_spill() const override { return get_can_grow(); }
     bool has_compressible_device_f16_layers() const override;
-    bool compress_one_device_f16_layer() override;
+    size_t reclaimable_device_f16_bytes(ggml_backend_dev_t dev = nullptr) const override;
+    bool compress_one_device_f16_layer(ggml_backend_dev_t dev = nullptr, int64_t * out_freed_bytes = nullptr) override;
     bool spill_one_device_layer() override;
     bool get_can_grow() const override;
     bool cells_short(uint32_t n_tokens) const override;
@@ -669,6 +670,14 @@ private:
     int64_t dynamic_nrot_v() const;
     size_t layer_q8_row_bytes(const kv_layer & layer) const;
     size_t layer_f16_row_bytes(const kv_layer & layer) const;
+    size_t store_q8_backing_bytes(
+            ggml_backend_buffer_type_t buft, int64_t ne0, uint32_t cells, bool realloc_backed, size_t gran) const;
+    size_t rot_store_backing_bytes(ggml_backend_buffer_type_t buft, int64_t nrot_k, int64_t nrot_v) const;
+    size_t rot_backing_bytes_for_pool(ggml_backend_dev_t dev, bool include_host_shared) const;
+    size_t pending_attn_rot_bytes_for_pool(ggml_backend_dev_t dev, bool include_host_shared) const;
+    size_t layer_shared_staging_bytes(const kv_layer & layer) const;
+    bool   layer_can_convert_resident(const kv_layer & layer, size_t adm_free, size_t adm_overage, size_t saved, size_t pending_rot) const;
+    size_t layer_releasable_f16_device_bytes(const kv_layer & layer) const;
     void ensure_attn_rot(bool want_k, bool want_v);
     void release_attn_rot();
     size_t layer_device_bytes(const kv_layer & layer, kv_tier tier, uint32_t cells) const;
