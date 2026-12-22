@@ -5097,7 +5097,7 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             }
         };
         int slots = 0, on_cpu = 0;
-        enum class run_status { ok, non_causal, load_refused, failed };
+        enum class run_status { ok, non_causal, not_deferred, failed };
         const auto run = [&](bool ssd, run_status & status) -> std::vector<float> {
             status = run_status::failed;
             llama_model_params mparams = llama_model_default_params();
@@ -5108,7 +5108,6 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             mparams.defer_experts = ssd;
             llama_model_ptr m(llama_model_load_from_file(path.c_str(), mparams));
             if (!m) {
-                status = ssd ? run_status::load_refused : run_status::failed;
                 return {};
             }
             if (!m->hparams.causal_attn) {
@@ -5118,15 +5117,20 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             }
             std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(nullptr, llama_ssd_options_free);
             if (ssd) {
-                // a model this small would go to the GPU's memory whole: no layer of it may
-                if (llama_expert_homes * homes = m->expert_homes()) {
-                    for (size_t il = 0; il < m->layers.size(); ++il) {
-                        if (m->layers[il].ffn_down_exps) {
-                            homes->add_tensor(int(il), nullptr, m->layers[il].ffn_down_exps);
-                        }
-                    }
-                    homes->finish();
+                llama_expert_homes * homes = m->expert_homes();
+                if (!homes) {
+                    // load_tensors() leaves expert_homes null when the architecture or fixture layout is not
+                    // supported for deferred SSD experts (e.g. unsupported activation or merged gate_up shape).
+                    status = run_status::not_deferred;
+                    return {};
                 }
+                // a model this small would go to the GPU's memory whole: no layer of it may
+                for (size_t il = 0; il < m->layers.size(); ++il) {
+                    if (m->layers[il].ffn_down_exps) {
+                        homes->add_tensor(int(il), nullptr, m->layers[il].ffn_down_exps);
+                    }
+                }
+                homes->finish();
                 const std::string files = nlohmann::json::array({ std::filesystem::absolute(path).string() }).dump();
                 const llama_ssd_override source = { "expert.source", files.c_str() };
                 char error[512] = {};
@@ -5186,8 +5190,9 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
         }
         write(/* idle */ false);
         const std::vector<float> expected = run(false, expected_status), got = run(true, got_status);
-        if (got_status == run_status::load_refused) {
-            // experts the SSD path does not serve: the model does not load with them deferred
+        if (idle_status == run_status::ok && expected_status == run_status::ok &&
+                got_status == run_status::not_deferred) {
+            // experts the SSD path does not serve: load_tensors() did not defer routed experts
             printf("%s: %s: experts not deferred\n", __func__, llm_arch_name(arch));
             continue;
         }

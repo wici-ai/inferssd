@@ -161,8 +161,9 @@ struct expert_cache {
     // all of their pages in, and changes its size in steps (resize_band), since each layer it changes is mapped again.
     // The mappings outlive a prompt that asks for none of their room. A slot given back while the device's graphs use
     // them (device_computes) is out of use at once; its pages, which the device holds anyway, go once no mapping holds
-    // them, and the ledger counts them as given back until then (returning). At any other time the device lets go of
-    // every mapping first (let_go), and the pages go at once.
+    // them, and the local reclaim loop subtracts those pending bytes (`returning_bytes`) so repeated pressure checks do
+    // not double-evict without crediting actual admissions or hard limits (the ledger records `returning` only for
+    // observability). At any other time the device lets go of every mapping first (let_go), and the pages go at once.
     bool one_range = false, device_computes = false;
     void (*let_go)(void *) = nullptr; // the device drops its mappings
     void * let_go_arg = nullptr;

@@ -18,6 +18,50 @@ static void lay_out(sink_cache & c, size_t stride, size_t role) {
     for (auto & l : c.layers) { l.stride = stride; std::fill(l.role_bytes, l.role_bytes + 3, role); }
     c.layout_slots();
 }
+#if defined(__linux__)
+// Deterministic cgroup/proc reader for Linux surplus/cap tests so concurrent memory changes or
+// kernel per-CPU charge batching cannot shift room readings between setup and reclaim.
+struct controlled_host {
+    uint64_t limit = 8ull << 30;
+    uint64_t base_used = 1ull << 30;
+    uint64_t available = 8ull << 30;
+    const uint64_t * committed = nullptr;
+    std::shared_ptr<ssd::host::process_arbiter> owner;
+    std::unique_ptr<ssd::host::context_client> client;
+    controlled_host() {
+        owner = std::make_shared<ssd::host::process_arbiter>([this](const std::string & path, std::string & out) -> bool {
+            if (path == "/proc/self/cgroup") { out = "0::/fixture\n"; return true; }
+            if (path == "/sys/fs/cgroup/fixture/memory.max") { out = std::to_string(limit) + "\n"; return true; }
+            if (path == "/sys/fs/cgroup/fixture/memory.current") {
+                const uint64_t used = base_used + (committed ? *committed : 0);
+                out = std::to_string(used) + "\n";
+                return true;
+            }
+            if (path == "/sys/fs/cgroup/fixture/memory.stat") {
+                out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                return true;
+            }
+            if (path == "/proc/meminfo") {
+                out = "MemAvailable: " + std::to_string(available / 1024) + " kB\n";
+                return true;
+            }
+            return false;
+        });
+        auto made = owner->make_client();
+        if (!made) { throw std::runtime_error(made.error); }
+        client = std::move(made.value);
+    }
+    void attach(ssd::host::expert_cache_options & opt) { opt.host = client.get(); }
+    void track(const sink_cache & c) { committed = &c.stats.committed_bytes; }
+    void untrack() { committed = nullptr; }
+};
+#else
+struct controlled_host {
+    void attach(ssd::host::expert_cache_options &) {}
+    void track(const sink_cache &) {}
+    void untrack() {}
+};
+#endif
 int main() {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
@@ -1090,11 +1134,14 @@ int main() {
     {
         // settle() must cap uncommitted enabled slots (e.g. from a fixed budget exceeding free RAM) to available
         // host headroom and take a ledger ticket rather than blindly populating every enabled slot.
+        controlled_host host;
         ssd::host::expert_cache_options opt = configuration;
         opt.cache_allocation = "uniform";
         opt.cache_keep = true;
         opt.cache_partial_reclaim = true;
+        host.attach(opt);
         sink_cache c(opt);
+        host.track(c);
         for (int lid = 0; lid < 2; ++lid) {
             sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
             c.layers.push_back(l);
@@ -1146,15 +1193,19 @@ int main() {
             }
         }
         c.release();
+        host.untrack();
     }
     {
         // F2 & F3: settle(false, ...) on a fully resident mapped cache must detect a new shortage and reclaim idle
         // slots without a prior shrink call, and repeated reclaim under the same shortage must not double-evict.
+        controlled_host host;
         ssd::host::expert_cache_options opt = configuration;
         opt.cache_allocation = "uniform";
         opt.cache_keep = true;
         opt.cache_partial_reclaim = true;
+        host.attach(opt);
         sink_cache c(opt);
+        host.track(c);
         for (int lid = 0; lid < 2; ++lid) {
             sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
             c.layers.push_back(l);
@@ -1197,16 +1248,20 @@ int main() {
             require(c.stats.committed_bytes == c.enabled_slots() * c.stride);
         }
         c.release();
+        host.untrack();
     }
     {
         // F4: an automatic room-sized cache with one_range that initially fails metadata admission (retaining nonzero
         // stride with zero capacity and no arena) must still clear that empty geometry in begin() and bootstrap once
         // headroom returns during the same decode.
+        controlled_host host;
         ssd::host::expert_cache_options opt = configuration;
         opt.cache_allocation = "uniform";
         opt.cache_keep = true;
         opt.cache_partial_reclaim = true;
+        host.attach(opt);
         sink_cache c(opt);
+        host.track(c);
         c.one_range = true;
         const int32_t prio[] = { 1, 2 };
         const uint64_t reads[] = { 4096, 4096, 4096, 4096, 4096, 4096 };
@@ -1239,6 +1294,7 @@ int main() {
             require(c.layers[0].device_slots > 0 && c.layers[1].device_slots > 0);
         }
         c.release();
+        host.untrack();
     }
     {
         // Regrowth cushion: empty caches (before == 0, e.g. after all-homed eviction) require only one slot
@@ -1299,7 +1355,11 @@ int main() {
             c.release();
         }
         {
-            sink_cache c(opt);
+            controlled_host host;
+            ssd::host::expert_cache_options cap_opt = opt;
+            host.attach(cap_opt);
+            sink_cache c(cap_opt);
+            host.track(c);
             setup_uniform_40(c);
             uint64_t surplus = 0;
             if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok &&
@@ -1312,6 +1372,7 @@ int main() {
                 require(c.enabled_slots() == 38);
             }
             c.release();
+            host.untrack();
         }
     }
     {
@@ -1375,7 +1436,11 @@ int main() {
             c.release();
         }
         {
-            sink_cache c(opt);
+            controlled_host host;
+            ssd::host::expert_cache_options cap_opt = opt;
+            host.attach(cap_opt);
+            sink_cache c(cap_opt);
+            host.track(c);
             setup_mixed_12(c);
             uint64_t surplus = 0;
             if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok &&
@@ -1389,6 +1454,7 @@ int main() {
                 require(c.stats.released_bytes == 10 * unit && c.stats.released_bytes <= cap);
             }
             c.release();
+            host.untrack();
         }
     }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d\n",checks); return 0;

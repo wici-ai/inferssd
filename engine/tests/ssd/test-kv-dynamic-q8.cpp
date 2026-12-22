@@ -3002,24 +3002,39 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
         llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
         llama_ssd_options_free);
     if (!require(bool(opts), "SSD options with expert source created")) { return false; }
+    bool ok = true;
+    {
 #if defined(__APPLE__)
-    // The fake GPUs set the admission boundaries. Keep the host ledger on the same 8 GiB
-    // fixture envelope as Linux CI so unrelated machine pressure cannot shrink the context
-    // before the test sets device pressure. The native ledger still charges this process.
-    llama_ssd_context fixture(*opts);
-    ssd::host::client_config host_config;
-    host_config.machine_room_bytes = 8ull << 30;
-    if (!require(bool(fixture.host->configure(host_config)), "configure the shared host fixture")) { return false; }
+        // The fake GPUs set the admission boundaries. Keep the host ledger on the same 8 GiB
+        // fixture envelope as Linux CI so unrelated machine pressure cannot shrink the context
+        // before the test sets device pressure. The native ledger still charges this process.
+        llama_ssd_context fixture(*opts);
+        ssd::host::client_config host_config;
+        host_config.machine_room_bytes = 8ull << 30;
+        if (!require(bool(fixture.host->configure(host_config)), "configure the shared host fixture")) { return false; }
 #endif
-    const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
-    const bool guard_ok = test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get());
-    const bool q8_before_refit_ok = test_prefill_q8_before_ubatch_refit(moe_path, opts.get());
-    const bool partial_shortfall_ok = test_partial_residency_short_prompt_shortfall(directory);
-    const bool ws_scratch_ok = test_workspace_and_scratch_shortfall_gating(moe_path, directory, opts.get());
-    const bool vk_vmm_ok = test_vulkan_admission_and_vmm_rounding(moe_path, directory, opts.get());
-    const bool headroom_ok = test_soft_q8_limit_preserves_prefill_headroom(moe_path, opts.get());
-    const bool slots_rebuild_ok = test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get());
-    return pass_kv && guard_ok && q8_before_refit_ok && partial_shortfall_ok && ws_scratch_ok && vk_vmm_ok && headroom_ok && slots_rebuild_ok;
+        const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
+        const bool guard_ok = test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get());
+        const bool q8_before_refit_ok = test_prefill_q8_before_ubatch_refit(moe_path, opts.get());
+        const bool partial_shortfall_ok = test_partial_residency_short_prompt_shortfall(directory);
+        const bool ws_scratch_ok = test_workspace_and_scratch_shortfall_gating(moe_path, directory, opts.get());
+        const bool vk_vmm_ok = test_vulkan_admission_and_vmm_rounding(moe_path, directory, opts.get());
+        const bool headroom_ok = test_soft_q8_limit_preserves_prefill_headroom(moe_path, opts.get());
+        ok = pass_kv && guard_ok && q8_before_refit_ok && partial_shortfall_ok && ws_scratch_ok && vk_vmm_ok && headroom_ok;
+    }
+    // Test 12 uses a unified SSD GPU provider (device_is_unified == true), so run it after the
+    // discrete host fixture above releases the shared process_arbiter domain.
+    {
+#if defined(__APPLE__)
+        llama_ssd_context unified_fixture(*opts);
+        ssd::host::client_config host_config;
+        host_config.unified = true;
+        host_config.machine_room_bytes = 8ull << 30;
+        if (!require(bool(unified_fixture.host->configure(host_config)), "configure the unified shared host fixture")) { return false; }
+#endif
+        ok = test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get()) && ok;
+    }
+    return ok;
 }
 
 // Test 9: Regression for report c45b7fc3 (Root Cause B):

@@ -725,6 +725,7 @@ if (TARGET ggml-ssd-host)
     target_include_directories(test-ssd-cache-lease PRIVATE ../ggml/src)
     target_link_libraries(test-ssd-cache-lease PRIVATE ggml-ssd-host ggml-base Threads::Threads)
     add_test(NAME test-ssd-cache-lease COMMAND test-ssd-cache-lease)
+    set_property(TEST test-ssd-cache-lease PROPERTY RUN_SERIAL TRUE)
     inferssd_ci_test(test-ssd-cache-lease test-ssd-cache-lease)
 endif()
 
