@@ -1069,6 +1069,25 @@ static void test_json_schema() {
     );
 
     test_schema(
+        "string w/ max length above the grammar's repetition limit",
+        // Schema: a 512 KiB bound, as a client tool's script parameter has; the bound is beyond what the grammar
+        // expands, so the string is unbounded, and the grammar still builds
+        R"""({
+            "type": "string",
+            "maxLength": 524288
+        })""",
+        // Passing strings
+        {
+            R"""("")""",
+            "\"" + std::string(3000, 'a') + "\"",
+        },
+        // Failing strings
+        {
+            R"""(foo)""",
+        }
+    );
+
+    test_schema(
         "boolean",
         // Schema
         R"""({
