@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify candidate InferSSD builds locally on the same device (A/B compare + E2E functional/long-prompt checks).
+"""Verify candidate InferSSD builds locally on the same device (A/B compare + end-to-end user scenarios).
 
 Unified pre-PR local verification matching InferSSD's engineering bar:
 - Phase 1 (`compare`, when `--base-build` is given): compares baseline vs. candidate back-to-back on fresh
@@ -7,28 +7,27 @@ Unified pre-PR local verification matching InferSSD's engineering bar:
   profile, each side measured by `scripts/bench/run.py` (fixed `prompt-512.txt` by default, stream/top-5-logprob
   validation), `numeric` (reproducible CPU-sink bitwise check) + `default` (user defaults, optional
   `--both-orders`), `native-events.jsonl` counters, per-layer phase timing, and `strategy.json` decision diffs.
-- Phase 2 (`e2e`, single owned candidate server): exercises single-slot (`-np 1`) runtime paths using two
-  versioned real client traces in `scripts/dev/traces/` (Claude Code `/v1/messages` and Codex CLI `/v1/responses`)
-  and a short live tool exchange:
-  1. `claude_code_trace`: real Claude Code multi-turn `/v1/messages` SSE streaming, 12 tool schemas, `system` +
-     `x-anthropic-billing-header`, multi-turn `tool_use`/`tool_result` prefix-cache reuse
-     (`cache_read_input_tokens > 0`), and `output_config.effort` (`low` / `high`) switching.
-  2. `codex_cli_trace`: real Codex CLI multi-turn `/v1/responses` SSE streaming, function/namespace tool schemas,
-     multi-turn `function_call`/`function_call_output` prefix-cache reuse (`cached_tokens > 0`), and real
-     `codex exec --output-schema` (`text.format` `json_schema` with regex shorthand escapes `\\d`, `\\s`).
-  3. `concurrent_cancel_and_cache`: concurrent real Claude Code (`/v1/messages`) and Codex CLI (`/v1/responses`)
-     traces — aborts the active Claude Code stream mid-generation while Codex is queued/in-flight, verifies clean
-     slot recovery and distinct stream IDs/token counts for Codex, then replays Claude Code turn 2 to confirm
-     its ~15K–16K prefix cache survived cancellation and protocol switching.
-  4. `long_prompt`: replays Claude Code `turn3_long` (real subsequent turn of the same conversation reading
-     large engine sources, ~60K–66K total tokens reusing ~16K cached prefix) using the launcher's default max
-     context (unless `--e2e-context` is explicitly passed), reports actual server `n_ctx` from `/props` (failing
-     explicitly with actual `n_ctx` and required token count if a small-memory device cannot fit the turn),
-     asserts uncached prefill tokens (`total_input - cached > 32,768`), and checks zero multi-token `ubatch<=1`
-     fallback in `ssd.prefill.graph`.
-  5. `chat_completions`: a Chat Completions client's tool round trip: lists the model, streams one tool call,
-     sends the call back with its result, and requires that request to reuse the first one as its prefix.
-  Optional `mtp_multiturn` (`--mtp` / `--draft-model`) and `vision_prefix` (`--mmproj`).
+- Phase 2 (`e2e`, single owned candidate server, `-np 1`): one scenario for each thing users do with a real
+  model, built from two versioned client traces in `scripts/dev/traces/` (Claude Code `/v1/messages` and Codex CLI
+  `/v1/responses`). Each checks what the engine does (what the parser makes of the output, token accounting, cache
+  reuse), never the wording of an answer, and leaves to native tests what they check without a model:
+  1. `claude_code_trace`, a coding agent's session: Claude Code's real first turn with 12 tools, then its
+     tool-result turn, which must reuse the first as its prefix (`cache_read_input_tokens` above the floor).
+  2. `codex_cli_trace`, a coding agent's session with structured output: Codex CLI's first turn, its
+     `function_call_output` turn reusing it (`cached_tokens` above the floor), and `codex exec --output-schema`
+     (`text.format` `json_schema` with the regex shorthand escapes `\\d`, `\\s`).
+  3. `concurrent_cancel_and_cache`, cancelling one session while another runs, then coming back: aborts a Claude
+     Code stream mid-generation while a Codex turn is queued, checks that Codex completes on its own stream, then
+     replays the Claude Code tool-result turn, whose ~15K-16K prefix must have survived the switch.
+  4. `long_document`, a long document pasted into a new conversation, then a follow-up (`/v1/chat/completions`):
+     every text of the Claude Code trace's `turn3_long` (60K-75K tokens, by tokenizer) with nothing cached, so the
+     whole document is prefilled at once (more than 32,768 uncached tokens, at most 1,024 cached), then a short
+     question that must reuse it. It reads the server's `n_ctx` from `/props` and fails naming it when the device
+     cannot hold the document; no multi-token prefill of the session may fall back to `ubatch<=1`.
+  5. `chat_completions`, a chat client calling a tool: lists the model, streams one forced tool call, sends the
+     call back with its result, and requires that request to reuse the first one as its prefix.
+  Optional: `vision_prefix` (`--mmproj`), an image in a chat (the same image again is reused, a changed image is
+  not, a text follow-up reuses the image turn); `mtp_multiturn` (`--mtp` / `--draft-model`).
 
 Use `--memory-gib N` to test a smaller memory budget. As in `scripts/bench/run.py`, every launch in both
 phases plans and runs within N GiB. The launcher rejects budgets above the machine's limit.
@@ -69,7 +68,8 @@ TRACES = {
 }
 # Minimum uncached tokens (total_input - cached) required for the long-turn prefill
 # (strictly > 32,768 across KV alloc, Metal 2 GiB, Vulkan 1 GiB, and CUDA 32K thresholds).
-LONG_PROMPT_MIN_UNCACHED_TOKENS = 32769
+LONG_DOCUMENT_MIN_TOKENS = 32769  # a long document is prefilled from nothing: more than 32K tokens at once
+LONG_DOCUMENT_MAX_CACHED = 1024  # a new conversation shares at most a template preamble with earlier ones
 
 # One measured run (a fresh owned server, one request, its evidence) and the request's client live in
 # scripts/bench, which both sides of a comparison and the E2E launch use.
@@ -1071,7 +1071,7 @@ def _prefix_cache_floor(prefix_tokens, *, minimal_template_tokens=0, ratio=0.8, 
 
 
 def _e2e_claude_code_trace(cfg):
-    """Replay Trace 1: real multi-turn Claude Code CLI /v1/messages request (tools, prefix cache, effort switch)."""
+    """Replay Trace 1: real multi-turn Claude Code CLI /v1/messages request (tools, prefix cache)."""
     base_url = cfg["base_url"]
     timeout = cfg["timeout"]
     n_out = cfg["e2e_output_tokens"]
@@ -1107,12 +1107,6 @@ def _e2e_claude_code_trace(cfg):
         min_cache_read_tokens=cc_prefix_floor,
     )
 
-    # Exercise output_config.effort="high" on the real Turn 2 trace.
-    t2_high = json.loads(json.dumps(t2_body))
-    t2_high["output_config"] = {"effort": "high"}
-    t2_high_events, _ = _http_post_sse_events(base_url, endpoint, t2_high, timeout, headers=headers)
-    _validate_anthropic_stream(t2_high_events, label="claude_code effort=high")
-
     return {
         "turn1_input_tokens": t1["total_input_tokens"],
         "turn2_input_tokens": t2["total_input_tokens"],
@@ -1121,7 +1115,7 @@ def _e2e_claude_code_trace(cfg):
         "turn2_stop_reason": t2["stop_reason"],
         "detail": (
             f"/v1/messages SSE ok (t1={t1['total_input_tokens']} tok, "
-            f"t2={t2['total_input_tokens']} tok, cached={t2['cache_read_input_tokens']}, effort=high ok)"
+            f"t2={t2['total_input_tokens']} tok, cached={t2['cache_read_input_tokens']})"
         ),
         "_claude_trace": {
             "endpoint": endpoint,
@@ -1759,67 +1753,86 @@ def _e2e_concurrent_cancel_and_cache(cfg, claude_trace=None, codex_trace=None):
     }
 
 
-def _e2e_long_prompt(cfg):
-    """Replay Claude Code turn3_long: real continuation reading large engine files,
-    asserting uncached prefill tokens (total - cached) > 32,768 and explicit actual n_ctx headroom."""
-    base_url = cfg["base_url"]
-    n_out = cfg["e2e_output_tokens"]
-    min_uncached = LONG_PROMPT_MIN_UNCACHED_TOKENS
-    req_timeout = max(cfg["timeout"], 1200)
+def _long_document(trace):
+    """Every text of the Claude Code trace's turn3_long (its instructions, its system prompt and the eight engine
+    sources it read), in order: a real document of 60K-75K tokens, depending on the tokenizer."""
+    body = _trace_turn(trace, "turn3_long")
+    texts = []
 
-    n_ctx = _check_server_n_ctx(base_url, min_uncached, n_out, min(req_timeout, 60), flag_hint="--e2e-context")
+    def add(content):
+        if isinstance(content, str):
+            texts.append(content)
+            return
+        for block in content or ():
+            if block.get("type") == "text":
+                texts.append(block["text"])
+            elif block.get("type") == "tool_result":
+                add(block.get("content"))
+
+    if isinstance(body.get("system"), (str, list)):
+        add(body["system"])
+    for message in body.get("messages") or ():
+        add(message.get("content"))
+    return "\n\n".join(t for t in texts if t)
+
+
+def _e2e_long_document(cfg):
+    """A long document pasted into a new conversation, then a short follow-up about it. The first request has no
+    prefix in the cache, so the whole document is prefilled at once (the prefill plans its batches from nothing);
+    the follow-up reuses it as its prefix. The answers are not checked."""
+    url = cfg["base_url"]
+    n_out = cfg["e2e_output_tokens"]
+    req_timeout = max(cfg["timeout"], 1200)
+    path = "/v1/chat/completions"
+    n_ctx = _check_server_n_ctx(url, LONG_DOCUMENT_MIN_TOKENS, n_out, min(req_timeout, 60), flag_hint="--e2e-context")
 
     trace = _load_cfg_trace(cfg, "claude_code")
-    headers = trace.get("headers") or {}
-    body = _trace_turn(trace, "turn3_long")
-    body["stream"] = True
-    body["temperature"] = 0
-    body["max_tokens"] = n_out
+    question = "Read the material below, then answer the question after it.\n\n" + _long_document(trace) + \
+        "\n\nQuestion: which source files does the material contain? Answer in one line."
+    body = BENCH.chat.chat_request(question, cfg["props"])
+    body.update(model=cfg["props"]["model_alias"], stream=False, temperature=0, max_tokens=n_out, cache_prompt=True)
 
-    counted = _count_anthropic_input_tokens(base_url, body, min(req_timeout, 60), headers=headers)
-    if counted is not None and n_ctx < counted + n_out:
-        raise ValueError(
-            f"server actual n_ctx={n_ctx} cannot hold turn3_long "
-            f"(needs {counted} prompt + {n_out} output = {counted + n_out} tokens); "
-            "pass --e2e-context if memory allows or test on a device/model with sufficient default context"
-        )
+    def ask():
+        try:
+            _, reply = _http_post_json(url, path, body, req_timeout)
+        except RuntimeError as exc:
+            if "exceed_context_size" in str(exc):
+                raise ValueError(f"server actual n_ctx={n_ctx} cannot hold the long document: {exc}; pass "
+                                 "--e2e-context if memory allows or test on a device/model with sufficient "
+                                 "default context") from exc
+            raise
+        _check_chat_usage(reply["usage"])
+        return reply
 
     t0 = time.monotonic()
-    events, _ = _http_post_sse_events(
-        base_url,
-        trace["endpoint"],
-        body,
-        req_timeout,
-        headers=headers,
-    )
+    first = ask()
     wall_s = round(time.monotonic() - t0, 2)
-    stream = _validate_anthropic_stream(
-        events,
-        label="long_prompt (claude_code turn3_long)",
-        min_uncached_input_tokens=min_uncached,
-    )
-    total_in = stream["total_input_tokens"]
-    cached = stream["cache_read_input_tokens"]
-    uncached = stream["input_tokens_uncached"]
-    if n_ctx < total_in + n_out:
-        raise ValueError(
-            f"server actual n_ctx={n_ctx} cannot hold turn3_long "
-            f"(needs {total_in} prompt + {n_out} output = {total_in + n_out} tokens); "
-            "pass --e2e-context if memory allows or test on a device/model with sufficient default context"
-        )
+    prompt = first["usage"]["prompt_tokens"]
+    cached = first["usage"]["prompt_tokens_details"]["cached_tokens"]
+    if prompt - cached < LONG_DOCUMENT_MIN_TOKENS:
+        raise ValueError(f"the long document prefilled {prompt - cached} uncached tokens "
+                         f"(< {LONG_DOCUMENT_MIN_TOKENS}): {prompt} prompt, {cached} cached")
+    if cached > LONG_DOCUMENT_MAX_CACHED:
+        raise ValueError(f"the long document reused {cached} cached tokens of {prompt}: it is not a new conversation")
+
+    body["messages"] = body["messages"] + [
+        {"role": "assistant", "content": _extract_chat_text(first)},
+        {"role": "user", "content": "Name one function the material defines."}]
+    follow_up = ask()
+    reused = follow_up["usage"]["prompt_tokens_details"]["cached_tokens"]
+    floor = _prefix_cache_floor(prompt, label="long_document follow-up")
+    if reused <= floor:
+        raise RuntimeError(f"the follow-up reused {reused} of the document's {prompt} tokens, "
+                           f"not more than the floor {floor}")
     return {
-        "trace_id": trace.get("id"),
-        "trace_turn": "turn3_long",
         "n_ctx": n_ctx,
-        "input_tokens": total_in,
+        "input_tokens": prompt,
         "cached_tokens": cached,
-        "uncached_tokens": uncached,
-        "output_tokens": stream["output_tokens"],
+        "uncached_tokens": prompt - cached,
+        "follow_up_cached_tokens": reused,
         "wall_s": wall_s,
-        "detail": (
-            f"turn3_long (/v1/messages): in={total_in} tok, cached={cached}, "
-            f"uncached={uncached} (>32768), n_ctx={n_ctx}, out={stream['output_tokens']} tok, wall={wall_s}s"
-        ),
+        "detail": (f"new conversation (/v1/chat/completions): in={prompt} tok, cached={cached}, n_ctx={n_ctx}, "
+                   f"wall={wall_s}s; follow-up reused {reused} tok"),
     }
 
 
@@ -2021,7 +2034,7 @@ def _e2e_vision_prefix(cfg):
 
 
 # The scenarios every Phase 2 run has, in the order they run; --mtp and --mmproj add theirs after them.
-E2E_SCENARIOS = ("claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_prompt",
+E2E_SCENARIOS = ("claude_code_trace", "codex_cli_trace", "concurrent_cancel_and_cache", "long_document",
                  "chat_completions")
 
 
@@ -2038,7 +2051,7 @@ def _run_e2e_session(cfg):
         "claude_code_trace": lambda: _e2e_claude_code_trace(cfg),
         "codex_cli_trace": lambda: _e2e_codex_cli_trace(cfg),
         "concurrent_cancel_and_cache": lambda: _e2e_concurrent_cancel_and_cache(cfg, cc_trace, cx_trace),
-        "long_prompt": lambda: _e2e_long_prompt(cfg),
+        "long_document": lambda: _e2e_long_document(cfg),
         "chat_completions": lambda: _e2e_chat_completions(cfg),
     }
     plan = [(name, core[name]) for name in E2E_SCENARIOS]
@@ -2167,7 +2180,7 @@ def run_e2e(*, build_dir, framework_src, model_path, machine_path, trace_paths,
     # Post-session anti-ubatch=1 silent-fallback check across all multi-token prefills.
     bad_ubatch = check_prefill_ubatch_fallback(e2e["prefill_graphs"])
     if bad_ubatch:
-        lp = e2e.get("scenarios", {}).get("long_prompt")
+        lp = e2e.get("scenarios", {}).get("long_document")
         if lp is not None and lp.get("status") == "pass":
             lp["status"] = "fail"
             lp["error"] = f"multi-token prefill silently fell back to ubatch<=1: {bad_ubatch[0]}"

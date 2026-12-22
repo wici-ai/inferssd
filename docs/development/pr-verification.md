@@ -73,7 +73,7 @@ Available InferSSD presets in [CMakePresets.json](../../CMakePresets.json): `lin
 iterating, and run the full `-L ci` suite before marking the PR ready. Confirm your new case appears in `-N -L ci`
 and executes without unexpected skips. See [Test gates](testing.md) for backend fixtures and resource prerequisites.
 
-## 3. Verify inference on the same device (A/B compare + E2E functional & long prompt)
+## 3. Verify inference on the same device (A/B compare + end-to-end user scenarios)
 
 Use the unified cross-platform verifier ([scripts/dev/verify-local.py](../../scripts/dev/verify-local.py)) before
 marking runtime, engine, server, model, or placement PRs ready for review. With both `--base-build` and
@@ -113,16 +113,19 @@ fast and low-noise:
 
 Starts one owned candidate server (with an isolated run-local prompt cache and the launcher's default maximum context
 for the model and device, optionally overridden via `--e2e-context`) and always runs, across Linux, macOS, and
-Windows, four scenarios that replay the real client traces in [scripts/dev/traces/](../../scripts/dev/traces/README.md)
-and one Chat Completions tool round trip. Exact rendered token counts depend on the model tokenizer and chat
-template.
+Windows, five scenarios, one for each thing users do with a real model: a coding agent's session, a coding agent's
+session with structured output, cancelling one session and coming back to another, a long document in a new
+conversation, and a chat client calling a tool. They are built from the real client traces in
+[scripts/dev/traces/](../../scripts/dev/traces/README.md). What a native test checks without a model is left to it:
+the effort settings of the three request formats, for example, are `test-server-reasoning-effort`'s. Exact rendered
+token counts depend on the model tokenizer and chat template.
 
 | Scenario | What it verifies |
 | --- | --- |
-| `claude_code_trace` | Replays [claude-code-multiturn.json](../../scripts/dev/traces/claude-code-multiturn.json) (`turn1_initial` ~15.5K tok, `turn2_tool_result` ~16.4K tok, and `output_config.effort="high"`) on `/v1/messages` with real Claude Code headers, billing/system blocks, 12 tool schemas, and multi-turn `Read` `tool_use`/`tool_result` asserting conversation prefix-cache reuse (`>80%` of turn 1 and above minimal template tokens) on turn 2. |
+| `claude_code_trace` | Replays [claude-code-multiturn.json](../../scripts/dev/traces/claude-code-multiturn.json) (`turn1_initial` ~15.5K tok and `turn2_tool_result` ~16.4K tok) on `/v1/messages` with real Claude Code headers, billing/system blocks, 12 tool schemas, and multi-turn `Read` `tool_use`/`tool_result` asserting conversation prefix-cache reuse (`>80%` of turn 1 and above minimal template tokens) on turn 2. |
 | `codex_cli_trace` | Replays [codex-cli-multiturn.json](../../scripts/dev/traces/codex-cli-multiturn.json) (`turn1_initial` ~14K tok, `turn2_tool_result` ~15K tok, and `turn3_output_schema` ~14K tok) on `/v1/responses` with real Codex CLI headers, 8 function/namespace tools, multi-turn `exec_command` `function_call`/`function_call_output` asserting prefix-cache reuse (`>80%` of turn 1) on turn 2, and a real `codex exec --output-schema` `text.format` `json_schema` turn verifying `response.created` ID binding and streamed `output_text` delta reconstruction against the completed JSON with regex escapes (`\d`, `\s`). |
 | `concurrent_cancel_and_cache` | Runs both real traces concurrently: aborts an active Claude Code `turn1_initial` (`/v1/messages`) stream mid-generation while Codex CLI `turn2_tool_result` (`/v1/responses`) is queued, verifies clean slot release and distinct stream ID/token accounting for Codex, then replays Claude Code `turn2_tool_result` to confirm its prefix cache survived cancellation and protocol switching. |
-| `long_prompt` | Replays Claude Code `turn3_long` (~60K–66K total tokens / ~44K–50K uncached over `turn2`, crossing 8K KV growth, 16K Metal 2 GiB, ~23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal boundaries), reads actual server `n_ctx` from `/props` (failing explicitly with actual `n_ctx` and required tokens if a small-memory device cannot fit the turn), and asserts `total_input - cached > 32,768` uncached prefill tokens. Post-session verification also fails if `ssd.prefill.graph` shows any multi-token `ubatch<=1` fallback. |
+| `long_document` | A long document pasted into a new conversation, then a follow-up: every text of Claude Code's `turn3_long` (~60K–75K tokens) in one `/v1/chat/completions` user message with nothing cached, so the whole document is prefilled at once and the prefill plans its batches from an empty cache (crossing 8K KV growth, 16K Metal 2 GiB, ~23K Vulkan 1 GiB, and 32,768 KV/CUDA/Vulkan/Metal boundaries). Reads actual server `n_ctx` from `/props`, failing explicitly with it if a small-memory device cannot hold the document, and asserts more than 32,768 uncached and at most 1,024 cached tokens on the first request; the short follow-up must reuse `>80%` of it. Post-session verification also fails if `ssd.prefill.graph` shows any multi-token `ubatch<=1` fallback. |
 | `chat_completions` | Finds the served model alias in `/v1/models` and streams one schema-forced tool call. Checks the first fragment's ID, type and name, the reconstructed arguments, `finish_reason` of `tool_calls`, usage and `[DONE]`. Replays the call with separate reasoning, if present, and the tool result. Both turns use the same tool settings because templates can render them before the user message. The trailing generation prompt can change, but `cached_tokens` must exceed 80% of the first prompt's token count. The reply's wording is unrestricted. |
 | `mtp_multiturn` (`--mtp` / `--draft-model`) | Two consecutive default-adaptive-draft turns verifying non-zero speculative drafting (`timings.draft_n > 0`, valid `draft_n_accepted`), drafter KV cleanup, and zero aborts. |
 | `vision_prefix` (`--mmproj`) | Asks one question about a 224×224 PNG that is red, red again, then blue, and continues the blue turn with text. The repeated request must reuse `>80%` of the image turn, the blue image must count fewer cached tokens than it, and the follow-up must reuse `>80%` of the turn it continues. What the model says of the images is not checked. |

@@ -23,7 +23,7 @@ Summary rates are formatted to three decimal places without changing their numer
 
 Keep the checkpoint revision, quantization, prompt, and template fixed. Use the repository's fixed prompts in [scripts/bench/prompts](../../scripts/bench/prompts/README.md) (`prompt-512.txt` by default for quick pre-PR checks; `prompt-4096.txt` for long-prefill checks and the 4K tier).
 
-- For same-device base vs. candidate PR verification and E2E functional/long-prompt checks, run [scripts/dev/verify-local.py](../../scripts/dev/verify-local.py) (see [Pre-PR verification guide](../development/pr-verification.md)).
+- For same-device base vs. candidate PR verification and end-to-end user scenarios, run [scripts/dev/verify-local.py](../../scripts/dev/verify-local.py) (see [Pre-PR verification guide](../development/pr-verification.md)).
 - To measure one machine and model with the 256-token protocol on Linux, macOS, or Windows, run [scripts/bench/run.py](../../scripts/bench/README.md).
 
 Record:
