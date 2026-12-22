@@ -2004,8 +2004,9 @@ def _e2e_vision_prefix(cfg):
     body.update(model=model, stream=False, temperature=0, max_tokens=cfg["e2e_output_tokens"], cache_prompt=True)
 
     def ask(rgb):
-        # 224x224 so that the turn has the size of a real image turn, not of a turn too small to keep a state for.
-        uri = _make_tiny_png_data_uri(224, 224, color=rgb)
+        # 448x448 so that the turn has the size of a real image turn, not of a turn too small to keep a state for:
+        # the server keeps no checkpoint of a prompt under 64 tokens, and Inkling-2 makes 36 of a 224x224 image.
+        uri = _make_tiny_png_data_uri(448, 448, color=rgb)
         body["messages"] = [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": uri}}, {"type": "text", "text": prompt}]}]
         _, reply = _http_post_json(url, path, body, timeout)
