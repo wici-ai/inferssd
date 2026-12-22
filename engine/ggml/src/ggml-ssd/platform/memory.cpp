@@ -509,23 +509,37 @@ bool arena_populate_parallel(const arena_span * spans, size_t n_spans, int max_t
 #endif
 
     // Direct single-pass path for Linux, Windows, and macOS arenas below the probe crossover:
-    // no worker-pool mutex or condition-variable handshakes.
+    // no worker pool, one start gate.
     std::atomic<bool> touched{false};
     if (max_workers == 1) {
         populate_slice(spans, n_spans, total_bytes, page, 0, 1, touched);
         if (out_threads) { *out_threads = 1; }
         return !touched.load(std::memory_order_relaxed);
     }
+    // No worker pages anything in until all of them exist: creating a thread maps its stack, which waits for the
+    // process's memory map lock, and on Linux a worker holds that lock for as long as it populates.
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool open = false;
     std::vector<std::thread> workers;
     workers.reserve(max_workers - 1);
     size_t started = 1;
     try {
         for (; started < max_workers; ++started) {
             workers.emplace_back([&, started]() {
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cv.wait(lock, [&] { return open; });
+                }
                 populate_slice(spans, n_spans, total_bytes, page, started, max_workers, touched);
             });
         }
     } catch (...) {}
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        open = true;
+    }
+    cv.notify_all();
     for (size_t w = started; w < max_workers; ++w) {
         populate_slice(spans, n_spans, total_bytes, page, w, max_workers, touched);
     }
