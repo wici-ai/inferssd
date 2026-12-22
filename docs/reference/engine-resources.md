@@ -56,8 +56,7 @@ and `vram.reserve_mib` settings against the build's backends (`CUDA`, `ROCm` or
 GPU lane on integrated Vulkan GPUs. Without the `gpu_backends` field,
 the launch reads the backends from the `CMakeCache.txt` of the build holding the
 server; when neither says, the launch strategy takes them to be those of the
-machine's GPUs. Every model uses the chat template in its GGUF, unless the
-launch names another file with `--template`. The optional `libraries` map
+machine's GPUs. Every model uses the chat template in its GGUF. The optional `libraries` map
 names shared libraries shipped beside the server, such as `io` for
 `libinferssd_io`. Missing selected resources or incompatible
 contract versions fail before engine startup. The descriptor is an operator's

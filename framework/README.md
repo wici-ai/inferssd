@@ -56,8 +56,8 @@ checkpoint (`--ctx-checkpoints 1`) unless you set `--ctx-checkpoints` or
 `LLAMA_ARG_CTX_CHECKPOINTS`.
 
 The model profile (model settings) follows the GGUF's
-`general.architecture`; every model uses the chat template in its GGUF
-unless `--template` names another file. The `dsv` profile also sets
+`general.architecture`, and every model uses the chat template in its
+GGUF. The `dsv` profile also sets
 DeepSeek-V4.1's own sampling defaults (`--temp 1.0 --top-p 0.95 --top-k 0
 --min-p 0`), which a request's own values or your extra server arguments
 replace.
