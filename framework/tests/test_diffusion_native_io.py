@@ -70,7 +70,8 @@ def test_engine_resources_libraries_and_io_library_path(tmp_path: Path) -> None:
     io_lib = bin_dir / shared_library(plat, "inferssd_io")
     io_lib.write_text("", encoding="utf-8")
 
-    # An older descriptor, without libraries and with the chat templates engines once named, stays valid.
+    # An older descriptor, without libraries and with the chat templates engines once named,
+    # stays valid.
     old_desc = tmp_path / "old-resources.json"
     old_desc.write_text(
         json.dumps(
