@@ -282,8 +282,18 @@ static int32_t decode_media_chunk(
 
     const bool use_non_causal = mtmd_decode_use_non_causal(ctx, chunk);
     if (use_non_causal) {
+        // the chunk's tokens attend to each other, so they are decoded together: one batch here, and one physical batch
+        // (ubatch) in llama_decode. Refuse a chunk that does not fit before the attention changes or the cache is written.
+        const int32_t n_ubatch = (int32_t) llama_n_ubatch(lctx);
+        if (n_tokens > n_batch || n_tokens > n_ubatch) {
+            LOG_ERR("%s: the %s has %d tokens and this model attends across all of them, so they must fit in one batch, "
+                    "but the batch size is %d and the physical batch size is %d: set -b and -ub to at least %d (or lower "
+                    "--image-max-tokens, where the projector takes it)\n", __func__, name, n_tokens, n_batch, n_ubatch,
+                    n_tokens);
+            return -1;
+        }
         llama_set_causal_attn(lctx, false);
-        // TODO @ngxson : need to make sure only one image is processed at a time, and n_ubatch must be enough to hold the image
+        // TODO @ngxson : need to make sure only one image is processed at a time
     }
 
     while (i_batch < n_img_batches) { // split into batches

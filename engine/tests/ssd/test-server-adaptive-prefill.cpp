@@ -1759,6 +1759,143 @@ int main(int argc, char ** argv) {
                         "image retry test: the image holds 4 cells and the other sequence none");
             }
         }
+
+        // 13. An image decoded with non-causal attention (deepseek4v) needs all of its tokens in one batch and one
+        //     physical batch. With a physical batch (-b 512 -ub 128) or a batch (-b 128 -ub 128) smaller than the image,
+        //     the helper refuses it before it writes the cache or turns causal attention off; a fitting batch decodes
+        //     it in one llama_decode. DeepSeek-V4.1 (deepseek41v) decodes causally, so its image may span batches.
+        {
+            const auto write_dsv4_mmproj = [&](const fs::path & path, const char * projector) {
+                constexpr int n_embd = 8, proj_dim = 32;
+                std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
+                std::unique_ptr<gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), gguf_free);
+                require(weights && g, "non-causal image test: alloc mmproj gguf");
+                gguf_set_val_str(g.get(), "general.architecture", "clip");
+                gguf_set_val_str(g.get(), "general.name", "tiny-mmproj");
+                gguf_set_val_bool(g.get(), "clip.has_vision_encoder", true);
+                gguf_set_val_str(g.get(), "clip.projector_type", projector);
+                gguf_set_val_u32(g.get(), "clip.vision.embedding_length", n_embd);
+                gguf_set_val_u32(g.get(), "clip.vision.feed_forward_length", n_embd);
+                gguf_set_val_u32(g.get(), "clip.vision.block_count", 0);
+                gguf_set_val_u32(g.get(), "clip.vision.projection_dim", proj_dim);
+                gguf_set_val_u32(g.get(), "clip.vision.attention.head_count", 1);
+                gguf_set_val_f32(g.get(), "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+                gguf_set_val_u32(g.get(), "clip.vision.image_size", 64);
+                gguf_set_val_u32(g.get(), "clip.vision.patch_size", 2);
+                gguf_set_val_u32(g.get(), "clip.vision.projector.scale_factor", 2);
+                gguf_set_val_u32(g.get(), "clip.vision.image_min_pixels", 16);
+                const float mean[3] = { 0.0f, 0.0f, 0.0f };
+                const float stdv[3] = { 1.0f, 1.0f, 1.0f };
+                gguf_set_arr_data(g.get(), "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean, 3);
+                gguf_set_arr_data(g.get(), "clip.vision.image_std", GGUF_TYPE_FLOAT32, stdv, 3);
+                const auto add = [&](const char * name, int64_t ne0, int64_t ne1) {
+                    ggml_tensor * t = ne1 ? ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, ne0, ne1)
+                                          : ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, ne0);
+                    ggml_set_name(t, name);
+                    std::memset(t->data, 0, ggml_nbytes(t));
+                    gguf_add_tensor(g.get(), t);
+                };
+                add("mm.1.weight", n_embd, proj_dim);
+                add("mm.1.bias", proj_dim, 0);
+                add("mm.2.weight", proj_dim, proj_dim);
+                add("mm.2.bias", proj_dim, 0);
+                add("v.image_newline", proj_dim, 0);
+                add("v.token_embd.img_start", proj_dim, 0);
+                add("v.token_embd.img_end", proj_dim, 0);
+                add("v.token_embd.img_pad", proj_dim, 0);
+                require(gguf_write_to_file(g.get(), path.string().c_str(), false), "non-causal image test: write mmproj gguf");
+            };
+            const fs::path dsv4_path  = work / "tiny-deepseek4v.gguf";
+            const fs::path dsv41_path = work / "tiny-deepseek41v.gguf";
+            write_dsv4_mmproj(dsv4_path,  "deepseek4v");
+            write_dsv4_mmproj(dsv41_path, "deepseek41v");
+
+            llama_model_params mp = llama_model_default_params();
+            mp.n_gpu_layers = 0;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> m(
+                llama_model_load_from_file(text_path.string().c_str(), mp), llama_model_free);
+            require(m != nullptr, "non-causal image test: load model");
+
+            struct image_result {
+                int32_t     ret      = -100;
+                int32_t     n_tokens = 0;
+                llama_pos   pos_max  = -100;
+                bool        causal   = false;
+                std::string log;
+            };
+            // a 52 x 52 image: a 13 x 13 grid of 2 x 2 patches of 2 x 2 pixels, about 200 tokens with either projector
+            const auto decode_image = [&](const fs::path & mmproj, uint32_t n_batch, uint32_t n_ubatch) {
+                image_result res;
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 512;
+                cp.n_batch = n_batch;
+                cp.n_ubatch = n_ubatch;
+                cp.n_seq_max = 1;
+                cp.n_threads = cp.n_threads_batch = 1;
+                std::unique_ptr<llama_context, decltype(&llama_free)> lctx(llama_init_from_model(m.get(), cp), llama_free);
+                require(lctx != nullptr && llama_n_ubatch(lctx.get()) == n_ubatch, "non-causal image test: create context");
+                mtmd_context_params mtp = mtmd_context_params_default();
+                mtp.use_gpu = false;
+                mtp.warmup = false;
+                std::unique_ptr<mtmd_context, decltype(&mtmd_free)> mc(
+                    mtmd_init_from_file(mmproj.string().c_str(), m.get(), mtp), mtmd_free);
+                require(mc != nullptr, "non-causal image test: load mmproj");
+
+                const std::vector<unsigned char> pixels(52 * 52 * 3, 200);
+                std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)> bitmap(
+                    mtmd_bitmap_init(52, 52, pixels.data()), mtmd_bitmap_free);
+                std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)> chunks(
+                    mtmd_input_chunks_init(), mtmd_input_chunks_free);
+                const mtmd_input_text text = { mtmd_default_marker(), false, true };
+                const mtmd_bitmap * bitmaps[] = { bitmap.get() };
+                require(mtmd_tokenize(mc.get(), chunks.get(), &text, bitmaps, 1) == 0, "non-causal image test: tokenize");
+                const mtmd_input_chunk * image_chunk = nullptr;
+                for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
+                    const auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
+                    if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                        image_chunk = chunk;
+                    }
+                }
+                require(image_chunk != nullptr, "non-causal image test: one image");
+                res.n_tokens = (int32_t) mtmd_input_chunk_get_n_tokens(image_chunk);
+
+                std::vector<float> embd((size_t) res.n_tokens * llama_model_n_embd_inp(m.get()), 0.01f);
+                mtmd_helper_log_set([](ggml_log_level, const char * text, void * data) {
+                    *static_cast<std::string *>(data) += text;
+                }, &res.log);
+                llama_pos new_n_past = 0;
+                res.ret = mtmd_helper_decode_image_chunk(mc.get(), lctx.get(), image_chunk, embd.data(), 0, 0,
+                        (int32_t) n_batch, &new_n_past);
+                mtmd_helper_log_set(nullptr, nullptr);
+                res.pos_max = llama_memory_seq_pos_max(llama_get_memory(lctx.get()), 0);
+                res.causal  = llama_get_causal_attn(lctx.get());
+                return res;
+            };
+
+            for (const auto [n_batch, n_ubatch] : { std::pair<uint32_t, uint32_t>{ 512, 128 }, { 128, 128 } }) {
+                const image_result r = decode_image(dsv4_path, n_batch, n_ubatch);
+                const std::string what = "non-causal image test (-b " + std::to_string(n_batch) + " -ub " +
+                    std::to_string(n_ubatch) + ", " + std::to_string(r.n_tokens) + " tokens): ";
+                require(r.n_tokens > 128 && r.n_tokens <= 256, what + "the image must be larger than the batch");
+                require(r.ret != 0, what + "the image must be refused: " + r.log);
+                require(r.pos_max == -1 && r.causal, what + "a refused image must leave the cache and causal attention as they were");
+                const std::string reason = "the batch size is " + std::to_string(n_batch) + " and the physical batch size is " +
+                    std::to_string(n_ubatch) + ": set -b and -ub to at least " + std::to_string(r.n_tokens);
+                require(r.log.find(reason) != std::string::npos, what + "the refusal must name both sizes: " + r.log);
+            }
+            {
+                const image_result r = decode_image(dsv4_path, 256, 256);
+                require(r.ret == 0 && r.pos_max == r.n_tokens - 1 && r.causal &&
+                        r.log.find("decoding image batch 1/1") != std::string::npos,
+                        "non-causal image test: a fitting image decodes in one batch: " + r.log);
+            }
+            {
+                const image_result r = decode_image(dsv41_path, 128, 128);
+                require(r.n_tokens > 128 && r.ret == 0 && r.pos_max == r.n_tokens - 1 && r.causal &&
+                        r.log.find("decoding image batch 2/2") != std::string::npos,
+                        "non-causal image test: a DeepSeek-V4.1 image decodes causally across batches: " + r.log);
+            }
+        }
     }
 
     return 0;
