@@ -5097,8 +5097,9 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             }
         };
         int slots = 0, on_cpu = 0;
-        bool causal = true;
-        const auto run = [&](bool ssd) -> std::vector<float> {
+        enum class run_status { ok, non_causal, load_refused, failed };
+        const auto run = [&](bool ssd, run_status & status) -> std::vector<float> {
+            status = run_status::failed;
             llama_model_params mparams = llama_model_default_params();
             mparams.progress_callback = silent_model_load_progress;
             ggml_backend_dev_t devices[] = { device, nullptr };
@@ -5106,8 +5107,13 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
             mparams.n_gpu_layers  = 999;
             mparams.defer_experts = ssd;
             llama_model_ptr m(llama_model_load_from_file(path.c_str(), mparams));
-            causal = !m || m->hparams.causal_attn; // a diffusion model decodes no token after another
-            if (!m || !causal) {
+            if (!m) {
+                status = ssd ? run_status::load_refused : run_status::failed;
+                return {};
+            }
+            if (!m->hparams.causal_attn) {
+                // a diffusion model decodes no token after another
+                status = run_status::non_causal;
                 return {};
             }
             std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> options(nullptr, llama_ssd_options_free);
@@ -5168,14 +5174,31 @@ static int test_ssd_slots(const llm_arch target_arch, const size_t seed, const g
                     throw std::runtime_error("failed to end a prompt");
                 }
             }
+            status = logits.empty() ? run_status::failed : run_status::ok;
             return logits;
         };
+        run_status idle_status = run_status::failed, expected_status = run_status::failed, got_status = run_status::failed;
         write(/* idle */ true);
-        const std::vector<float> idle = run(false);
+        const std::vector<float> idle = run(false, idle_status);
+        if (idle_status == run_status::non_causal) {
+            printf("%s: %s: non-causal architecture\n", __func__, llm_arch_name(arch));
+            continue;
+        }
         write(/* idle */ false);
-        const std::vector<float> expected = run(false), got = run(true);
-        if (expected.empty() || got.empty() || (slots == 0 && on_cpu == 0)) {
-            // experts the SSD path does not serve: the model does not load with them deferred, or keeps them itself
+        const std::vector<float> expected = run(false, expected_status), got = run(true, got_status);
+        if (got_status == run_status::load_refused) {
+            // experts the SSD path does not serve: the model does not load with them deferred
+            printf("%s: %s: experts not deferred\n", __func__, llm_arch_name(arch));
+            continue;
+        }
+        if (idle_status != run_status::ok || expected_status != run_status::ok || got_status != run_status::ok) {
+            printf("%s: %s: unexpected failure (idle=%d expected=%d ssd=%d) -> FAIL\n", __func__,
+                llm_arch_name(arch), int(idle_status), int(expected_status), int(got_status));
+            ++failures;
+            continue;
+        }
+        if (slots == 0 && on_cpu == 0) {
+            // model loaded and ran, but kept its experts itself without creating any SSD sink nodes
             printf("%s: %s: experts not deferred\n", __func__, llm_arch_name(arch));
             continue;
         }

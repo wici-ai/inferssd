@@ -116,11 +116,6 @@ struct process_arbiter::impl {
         }
         return total;
     }
-    uint64_t returning() const noexcept {
-        uint64_t total = 0;
-        for (const auto & pair : clients) { total = add(total, pair.second->returning); }
-        return total;
-    }
     // What the cgroup does not charge: the caches' and homed layers' device memory, on unified memory only.
     uint64_t held_device() const noexcept {
         uint64_t total = 0;
@@ -162,7 +157,6 @@ struct process_arbiter::impl {
         // mutates published holds or the owner's learning state.
         auto view = budget;
         view.prefill_pages = pages(excluding);
-        view.returning = returning();
 #if defined(__linux__)
         view.device_held = held_device(); // the native ledgers' envelopes charge device memory to the process
 #endif
@@ -378,7 +372,7 @@ result<void> context_client::set_returning(uint64_t bytes) noexcept {
         auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
         if (operation.error) { return {status::invalid, operation.error}; }
         std::lock_guard<std::mutex> lock(owner.mutex);
-        if (state_->returning != bytes) { state_->returning = bytes; owner.invalidate_peers(state_->id); }
+        state_->returning = bytes;
         return {};
     });
 }

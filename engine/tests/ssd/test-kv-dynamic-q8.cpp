@@ -398,6 +398,10 @@ struct fake_fit_gpu {
     bool   has_last_buft_alloc_fail  = false;
     ggml_backend_alloc_failure_info last_buft_alloc_fail = {};
     bool   enable_ssd_vram_provider   = false;
+    bool   enable_slot_mapping        = false;
+    size_t slot_map_charge_bytes      = 0;
+    int    slot_maps_created          = 0;
+    int    slot_maps_freed            = 0;
     int    ssd_device_ordinal         = -1;
     size_t pass_vram_required_bytes   = 0;
     size_t pass_vram_held_bytes       = 0;
@@ -732,13 +736,24 @@ struct fake_fit_gpu {
         };
         return &provider;
     }
+    static const ssd::gpu::provider_v1 * get_ssd_slot_provider_v1() {
+        static const ssd::gpu::provider_v1 provider = [] {
+            ssd::gpu::provider_v1 p = *get_ssd_provider_v1();
+            p.residency = nullptr;
+            p.device_is_unified = [](int) { return true; };
+            return p;
+        }();
+        return &provider;
+    }
     static const ssd::gpu::provider_v1 * get_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
         auto * self = dev ? from_dev(dev) : nullptr;
-        return (self && self->enable_ssd_vram_provider) ? get_ssd_provider_v1() : nullptr;
+        if (!self || !self->enable_ssd_vram_provider) { return nullptr; }
+        return self->enable_slot_mapping ? get_ssd_slot_provider_v1() : get_ssd_provider_v1();
     }
 
     std::mutex alloc_mtx;
     std::unordered_map<ggml_backend_buffer_t, size_t> regular_allocs;
+    std::unordered_map<ggml_backend_buffer_t, size_t> host_ptr_charges;
     std::unordered_map<ggml_backend_buffer_t, uint8_t *> aligned_raw_allocs;
     std::unordered_map<ggml_backend_buffer_t, size_t> growable_committed;
     std::unordered_map<ggml_backend_buffer_t, void (*)(ggml_backend_buffer_t)> orig_free_fn;
@@ -1042,12 +1057,62 @@ struct fake_fit_gpu {
         *free  = self->free_vram;
         *total = self->total_vram;
     }
+    static void host_ptr_free_buffer(ggml_backend_buffer_t buf) {
+        auto * self = buf && buf->buft && buf->buft->device ? from_dev(buf->buft->device) : nullptr;
+        if (!self) { return; }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        if (auto it = self->host_ptr_charges.find(buf); it != self->host_ptr_charges.end()) {
+            self->adjust_free_locked(it->second, 0);
+            self->host_ptr_charges.erase(it);
+        }
+        ++self->slot_maps_freed;
+    }
+    static ggml_backend_buffer_t dev_buffer_from_host_ptr(
+            ggml_backend_dev_t dev, void * ptr, size_t size, size_t /*max_tensor_size*/) {
+        auto * self = dev ? from_dev(dev) : nullptr;
+        if (!self || !self->enable_slot_mapping || !ptr || size == 0) {
+            return nullptr;
+        }
+        static const ggml_backend_buffer_i iface = {
+            /* .free_buffer   = */ host_ptr_free_buffer,
+            /* .get_base      = */ [](ggml_backend_buffer_t b) { return b->context; },
+            /* .init_tensor   = */ nullptr,
+            /* .memset_tensor = */ [](ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t offs, size_t sz) {
+                std::memset(static_cast<char *>(t->data) + offs, v, sz);
+            },
+            /* .set_tensor    = */ [](ggml_backend_buffer_t, ggml_tensor * t, const void * d, size_t offs, size_t sz) {
+                std::memcpy(static_cast<char *>(t->data) + offs, d, sz);
+            },
+            /* .get_tensor    = */ [](ggml_backend_buffer_t, const ggml_tensor * t, void * d, size_t offs, size_t sz) {
+                std::memcpy(d, static_cast<const char *>(t->data) + offs, sz);
+            },
+            /* .set_tensor_2d = */ nullptr,
+            /* .get_tensor_2d = */ nullptr,
+            /* .cpy_tensor    = */ [](ggml_backend_buffer_t, const ggml_tensor * s, ggml_tensor * d) {
+                std::memcpy(d->data, s->data, ggml_nbytes(s));
+                return true;
+            },
+            /* .clear         = */ [](ggml_backend_buffer_t b, uint8_t v) { std::memset(b->context, v, b->size); },
+            /* .reset         = */ nullptr,
+            /* .set_usage     = */ nullptr,
+        };
+        ggml_backend_buffer_t buf = ggml_backend_buffer_init(&self->buft, iface, ptr, size);
+        if (!buf) { return nullptr; }
+        std::lock_guard<std::mutex> lk(self->alloc_mtx);
+        const size_t charge = self->slot_map_charge_bytes > 0 ? self->slot_map_charge_bytes : size;
+        self->adjust_free_locked(0, charge);
+        self->host_ptr_charges[buf] = charge;
+        ++self->slot_maps_created;
+        return buf;
+    }
     static void dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
         *props = {};
         props->name        = dev_name(dev);
         props->description = dev_desc(dev);
         props->type        = dev_type(dev);
         dev_memory(dev, &props->memory_free, &props->memory_total);
+        auto * self = dev ? from_dev(dev) : nullptr;
+        props->caps.buffer_from_host_ptr = self && self->enable_slot_mapping;
     }
     static bool fake_graph_reserve(ggml_backend_t backend, ggml_cgraph * const * graphs, int n_graphs) {
         auto * self = backend && backend->device ? from_dev(backend->device) : nullptr;
@@ -1416,6 +1481,7 @@ struct fake_fit_gpu {
         device.iface.supports_buft   = dev_supports_buft;
         device.iface.supports_op     = dev_supports_op;
         device.iface.offload_op      = dev_offload_op;
+        device.iface.buffer_from_host_ptr = dev_buffer_from_host_ptr;
     }
 };
 
@@ -2816,6 +2882,7 @@ bool test_vulkan_admission_and_vmm_rounding(
         const std::filesystem::path & directory,
         const llama_ssd_options * opts);
 bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
 
 bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, uint32_t n_layer = 4) {
     constexpr uint32_t n_embd   = 256;
@@ -2951,7 +3018,8 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     const bool ws_scratch_ok = test_workspace_and_scratch_shortfall_gating(moe_path, directory, opts.get());
     const bool vk_vmm_ok = test_vulkan_admission_and_vmm_rounding(moe_path, directory, opts.get());
     const bool headroom_ok = test_soft_q8_limit_preserves_prefill_headroom(moe_path, opts.get());
-    return pass_kv && guard_ok && q8_before_refit_ok && partial_shortfall_ok && ws_scratch_ok && vk_vmm_ok && headroom_ok;
+    const bool slots_rebuild_ok = test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get());
+    return pass_kv && guard_ok && q8_before_refit_ok && partial_shortfall_ok && ws_scratch_ok && vk_vmm_ok && headroom_ok && slots_rebuild_ok;
 }
 
 // Test 9: Regression for report c45b7fc3 (Root Cause B):
@@ -5774,6 +5842,117 @@ bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path &
                      !kv->has_ssd_backing(),
                      "11b: 32 MiB F16 KV proactively compresses to RESIDENT Q8_0 once effective headroom is needed") && ok;
     }
+
+    return ok;
+}
+
+// Test 12 (F1): A decode graph built over mapped RAM-cache slots that fits GPU working set only after
+// reserve_compute_graph() calls release_host_imports() must invalidate and rebuild against the new slot
+// generation (CPU expert path) instead of allocating/executing tensors backed by freed slot buffers.
+bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts) {
+    bool ok = true;
+    constexpr size_t KiB = size_t(1) << 10;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    fake_fit_gpu igpu("FakeSlotsUnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+    igpu.enable_slot_mapping   = true;
+    igpu.slot_map_charge_bytes = 2 * MiB;
+    igpu.enable_ssd_provider(0);
+
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+    mp.devices       = devs;
+    mp.n_gpu_layers  = 999;
+    mp.defer_experts = true;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(moe_path.string().c_str(), mp), llama_model_free);
+    if (!require(bool(model), "12: loaded tiny moe model")) { return false; }
+
+    // Keep all routed layers off GPU homes so decode exercises the RAM-cache slot mapping path.
+    if (llama_expert_homes * homes = model->expert_homes()) {
+        for (size_t il = 0; il < model->layers.size(); ++il) {
+            if (model->layers[il].ffn_down_exps) {
+                homes->add_tensor(int(il), nullptr, model->layers[il].ffn_down_exps);
+            }
+        }
+        homes->finish();
+    }
+
+    struct eval_counts {
+        int resolve_ops  = 0;
+        int cpu_sink_ops = 0;
+    } counts;
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 8192;
+    cp.n_batch         = 64;
+    cp.n_ubatch        = 64;
+    cp.n_seq_max       = 1;
+    cp.type_k          = GGML_TYPE_F16;
+    cp.type_v          = GGML_TYPE_F16;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    cp.ssd_options     = opts;
+    cp.cb_eval         = [](ggml_tensor * t, bool ask, void * ud) {
+        auto & c = *static_cast<eval_counts *>(ud);
+        if (ask && t->op == GGML_OP_CUSTOM) {
+            if (t->type == GGML_TYPE_I32) { ++c.resolve_ops; }
+            else { ++c.cpu_sink_ops; }
+        }
+        return false;
+    };
+    cp.cb_eval_user_data = &counts;
+
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+        llama_init_from_model(model.get(), cp), llama_free);
+    if (!require(bool(ctx), "12: created SSD MoE context for mapped-slot rebuild test")) { return false; }
+
+    auto * mem = ctx->get_memory();
+    if (!require(mem != nullptr, "12: located KV memory")) { return false; }
+
+    auto run_tokens = [&](llama_pos p0, int32_t n_tok, bool all_logits = false) -> int {
+        llama_batch batch = llama_batch_init(n_tok, 0, 1);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            batch.token[i]     = (llama_token) ((p0 + i) % 32 + 1);
+            batch.pos[i]       = p0 + i;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = (all_logits || i + 1 == n_tok) ? 1 : 0;
+        }
+        batch.n_tokens = n_tok;
+        const int rc = llama_decode(ctx.get(), batch);
+        llama_batch_free(batch);
+        return rc;
+    };
+
+    // Prompt pass -> opens decode phase cleanly.
+    ok = require(llama_ssd_prefill_phase(ctx.get(), true, 4, 4), "12: begin prompt phase") && ok;
+    ok = require(run_tokens(0, 4) == 0, "12: prompt pass decoded") && ok;
+    ok = require(llama_ssd_prefill_phase(ctx.get(), false, 0, 0), "12: end prompt phase") && ok;
+
+    // Decode token 1 populates cache / starts async mapping; token 2 executes in mapped slots.
+    ok = require(run_tokens(4, 1) == 0, "12: decode token 1 succeeded") && ok;
+    counts = {};
+    ok = require(run_tokens(5, 1) == 0, "12: decode token 2 succeeded") && ok;
+    ok = require(counts.resolve_ops > 0 && counts.cpu_sink_ops == 0 &&
+                 igpu.slot_maps_created >= 4 && igpu.slot_maps_freed == 0,
+                 "12: decode token 2 ran in mapped RAM-cache slots") && ok;
+
+    // Commit 4096 tokens into KV with non-FA attention so n_kv outgrows the initial decode compute buffer
+    // (needs_realloc=true inside process_ubatch() -> reserve_compute_graph()), then tighten free_vram so the
+    // graph only fits after release_host_imports() drops the 4 mapped slot buffers (returning 8 MiB).
+    ok = require(apply_tokens(*mem, model->vocab, model->hparams.n_embd, 6, 4096),
+                 "12: committed KV tokens to trigger compute buffer realloc on 1-token decode") && ok;
+    {
+        std::lock_guard<std::mutex> lk(igpu.alloc_mtx);
+        igpu.free_vram = 32 * KiB;
+    }
+    counts = {};
+    ok = require(run_tokens(4102, 1) == 0,
+                 "12: decode graph rebuilt on CPU path and succeeded after releasing slot mappings") && ok;
+    ok = require(igpu.slot_maps_freed >= 4 && counts.resolve_ops == 0 && counts.cpu_sink_ops > 0,
+                 "12: release_host_imports dropped mappings and rebuilt graph without dangling slot tensors") && ok;
 
     return ok;
 }

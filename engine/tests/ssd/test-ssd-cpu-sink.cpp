@@ -6908,6 +6908,49 @@ static void slots_tests(fixture_inputs & inputs, int threads, int depth) {
     }
 #endif
 
+    // F5: trace records from resolve_rows must accurately report ram_resident_before on cold then warm lookups.
+    {
+        scoped_fixture_input trace_on(inputs, "trace", "1");
+        auto sink = make_sink(inputs, f, threads, depth);
+        serve(sink.get());
+        configure_cache(sink.get(), budget, { 1, 2 }, 6);
+        // Token 1 populates the arena on the CPU path so token 2 can map slots.
+        begin_cache(sink.get(), 56, 1);
+        ssd_cpu_sink_stats warm_stats = {};
+        run_rows_step(inputs, f, sink.get(), make_rows(1, 2, { 0, 1 }), rows_input(f, 1, 1), true, situ, warm_stats);
+        stderr_capture log;
+        begin_cache(sink.get(), 56, 2);
+        const auto slots = map(sink.get(), 6);
+        // Cold resolve of experts 10 and 11.
+        resolve(sink.get(), make_rows(1, 2, { 10, 11 }), slots[0], "slots_trace_cold");
+        // Warm resolve of the same experts 10 and 11 (now resident in RAM cache).
+        begin_cache(sink.get(), 56, 3);
+        const auto slots2 = map(sink.get(), 6);
+        resolve(sink.get(), make_rows(1, 2, { 10, 11 }), slots2[0], "slots_trace_warm");
+        std::istringstream lines(log.read());
+        std::string line;
+        std::vector<nlohmann::json> records;
+        const std::string tp = "[ssd_cpu_sink_trace] ";
+        while (std::getline(lines, line)) {
+            if (line.compare(0, tp.size(), tp) == 0) {
+                auto rec = nlohmann::json::parse(line.substr(tp.size()));
+                if (rec.at("event") == "layer") { records.push_back(std::move(rec)); }
+            }
+        }
+        require(records.size() == 2, "slots_trace: expected 2 trace layer records");
+        const auto expect_false = nlohmann::json::array({ false, false });
+        const auto expect_true  = nlohmann::json::array({ true, true });
+        require(records[0].at("selected_experts") == nlohmann::json::array({ 10, 11 }) &&
+                records[0].at("ram_resident_before") == expect_false &&
+                records[0].at("cache_hit") == expect_false,
+                "slots_trace: cold resolve reported wrong residency");
+        require(records[1].at("selected_experts") == nlohmann::json::array({ 10, 11 }) &&
+                records[1].at("ram_resident_before") == expect_true &&
+                records[1].at("cache_hit") == expect_true,
+                "slots_trace: warm resolve reported wrong residency");
+        std::printf("case=slots_trace status=PASS\n");
+    }
+
     // refusals: an expert the layer does not have, a layer the sink does not route
     {
         auto sink = make_sink(inputs, f, threads, depth);

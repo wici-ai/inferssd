@@ -4840,6 +4840,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             for (;;) {
                 const uint64_t homes_gen = expert_homes_generation();
                 const uint32_t mem_gen   = memory ? memory->get_generation() : 0u;
+                const uint64_t slot_gen  = cpu_sink_runtime ? cpu_sink_runtime->slot_generation() : 0u;
                 if (prompt_pass && cpu_sink_runtime && !decode_gpu_nodes_valid && !mtp_draft && memory) {
                     if (auto reserve_mctx = memory_init_reserve()) {
                         refresh_decode_gpu_nodes(cparams.n_seq_max, reserve_mctx.get());
@@ -4902,6 +4903,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 }
                 if (expert_homes_generation() != homes_gen) {
                     // Evicted held expert layers during reservation; rebuild so evicted layers route via cpu_sink.
+                    continue;
+                }
+                if (cpu_sink_runtime && cpu_sink_runtime->slot_generation() != slot_gen) {
+                    // Released mapped decode slot buffers during reservation; rebuild on the CPU expert path.
+                    clear_gf_cache();
                     continue;
                 }
                 break;
@@ -7153,7 +7159,18 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         uint64_t avail = free > keep ? free - keep : 0;
         if (total > 0 && bytes > avail) {
             if (cpu_sink_runtime->has_active_sink()) {
+                const uint64_t slot_gen_before = cpu_sink_runtime->slot_generation();
                 cpu_sink_runtime->release_host_imports();
+                if (cpu_sink_runtime->slot_generation() != slot_gen_before) {
+                    // Unmapping decode slot buffers invalidated the built graph's weight pointers
+                    // and cleared device_slots; abort reservation so callers rebuild against the
+                    // updated slot generation before allocating.
+                    host_note_memory_change();
+                    room_ticket.cancel();
+                    rollback_pass();
+                    ggml_backend_sched_reset(sched.get());
+                    return false;
+                }
                 ggml_backend_dev_memory(dev, &free, &total);
                 if (total > 0 && free > total) { free = 0; }
                 avail = free > keep ? free - keep : 0;
@@ -7476,6 +7493,7 @@ ggml_cgraph * llama_context::graph_reserve(
     for (;;) {
         const uint64_t homes_gen = expert_homes_generation();
         const uint32_t mem_gen   = memory ? memory->get_generation() : 0u;
+        const uint64_t slot_gen  = cpu_sink_runtime ? cpu_sink_runtime->slot_generation() : 0u;
         if (!split_only && n_tokens > n_seqs && !cpu_sink_decode_active &&
                 cpu_sink_runtime && !decode_gpu_nodes_valid && !mtp_draft) {
             refresh_decode_gpu_nodes(n_seqs, mctx);
@@ -7509,8 +7527,9 @@ ggml_cgraph * llama_context::graph_reserve(
             break;
         }
         if (expert_homes_generation() != homes_gen ||
-                (memory && memory->get_generation() != mem_gen)) {
-            // Evicted held expert layers or compressed KV layers during reservation; rebuild the graph.
+                (memory && memory->get_generation() != mem_gen) ||
+                (cpu_sink_runtime && cpu_sink_runtime->slot_generation() != slot_gen)) {
+            // Evicted held expert layers, compressed KV layers, or released mapped decode slots during reservation; rebuild the graph.
             ggml_backend_sched_reset(sched.get());
             continue;
         }

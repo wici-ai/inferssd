@@ -1148,6 +1148,99 @@ int main() {
         c.release();
     }
     {
+        // F2 & F3: settle(false, ...) on a fully resident mapped cache must detect a new shortage and reclaim idle
+        // slots without a prior shrink call, and repeated reclaim under the same shortage must not double-evict.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        for (int lid = 0; lid < 2; ++lid) {
+            sink_cache::layer l; l.id = lid; l.begin = size_t(lid * 6); l.count = 6;
+            c.layers.push_back(l);
+        }
+        c.entries.resize(12);
+        const size_t role_sz = std::max<size_t>(c.page_size, 512 * 1024);
+        lay_out(c, 3 * role_sz, role_sz);
+        c.stats.budget_bytes = 12 * c.stride;
+        c.epoch = 1;
+        c.one_range = true;
+        require(!c.map_arena());
+        require(c.commit_slots(0, 12));
+        for (size_t i = 0; i < 12; ++i) {
+            auto & e = c.entries[i];
+            e.layer_index = i / 6; e.id = int32_t(i); e.enabled = e.resident = e.valid = true; e.last_touch = i + 1;
+            ssd::host::touch_pages(c.arena + c.offsets[i], size_t(c.stride), size_t(c.page_size));
+        }
+        c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 12 * c.stride;
+        c.begin(1, 1, true);
+        c.settle(true, 1);
+        require(c.layers[0].device_slots == 6 && c.layers[1].device_slots == 6);
+        uint64_t surplus = 0;
+        if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok && surplus != UINT64_MAX) {
+            // Create a shortage of ~2 slots while the cache is fully resident, then advance token and call settle(false, 1).
+            c.ledger.set_prefill_pages(surplus + 2 * c.stride);
+            c.begin(1, 2, true);
+            c.settle(false, 1);
+            const size_t enabled_after = c.enabled_slots();
+            const uint64_t returning_after = c.returning_bytes;
+            require(enabled_after < 12 && returning_after >= 2 * c.stride);
+            require(c.layers[0].device_slots + c.layers[1].device_slots == enabled_after);
+            // A second reclaim check under the exact same shortage while mapped must not double-evict.
+            require(c.reclaim_for_guard(0, "decode_headroom", true));
+            require(c.enabled_slots() == enabled_after && c.returning_bytes == returning_after);
+            // At the next token, the tail returning slots are discarded and returning_bytes returns to zero.
+            c.ledger.set_prefill_pages(0);
+            c.begin(1, 3, true);
+            c.settle(false, 1);
+            require(c.returning_bytes == 0 && c.ledger.state().returning == 0);
+            require(c.stats.committed_bytes == c.enabled_slots() * c.stride);
+        }
+        c.release();
+    }
+    {
+        // F4: an automatic room-sized cache with one_range that initially fails metadata admission (retaining nonzero
+        // stride with zero capacity and no arena) must still clear that empty geometry in begin() and bootstrap once
+        // headroom returns during the same decode.
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        sink_cache c(opt);
+        c.one_range = true;
+        const int32_t prio[] = { 1, 2 };
+        const uint64_t reads[] = { 4096, 4096, 4096, 4096, 4096, 4096 };
+        c.configure(sink_cache::auto_budget, prio, 2, 4, reads, 8, true);
+        uint64_t surplus = 0;
+        if (c.check_room(0, nullptr, &surplus, true) == sink_cache::room_ok && surplus != UINT64_MAX) {
+            c.begin(1, 1, true);
+            // Exhaust room so geometry() fails metadata admission and leaves stride != 0, entries empty, arena == nullptr.
+            c.ledger.set_prefill_pages(surplus + (16ull << 20));
+            sink_request req = {};
+            req.id = 0;
+            for (int role = 0; role < 3; ++role) {
+                req.role[role] = { fd, uint64_t(role) * 4096, 4096 };
+            }
+            std::vector<sink_request> batch = { req };
+            ssd_cpu_sink_stats cur = {};
+            c.prepare(batch, 1, cur);
+            require(c.stride != 0 && c.entries.empty() && !c.arena && c.stats.capacity_bytes == 0);
+            // Restore headroom during the same decode; begin() must run regrow() even with one_range when !arena.
+            c.ledger.set_prefill_pages(0);
+            c.begin(1, 2, true);
+            require(c.stride == 0);
+            batch = { req };
+            cur = {};
+            c.prepare(batch, 1, cur);
+            require(c.arena != nullptr && !c.entries.empty() && c.stats.capacity_bytes > 0 && batch[0].cache_admit >= 0);
+            c.admit(batch[0], cur);
+            c.begin(1, 3, true);
+            c.settle(true, 1);
+            require(c.layers[0].device_slots > 0 && c.layers[1].device_slots > 0);
+        }
+        c.release();
+    }
+    {
         // Regrowth cushion: empty caches (before == 0, e.g. after all-homed eviction) require only one slot
         // of cushion so they can bootstrap; populated caches also retain OS-level working-set headroom.
         const uint64_t os_headroom = ssd::platform::arena_regrow_headroom_bytes();

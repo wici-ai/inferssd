@@ -5264,19 +5264,7 @@ struct ssd_cpu_sink {
             up_bounds.back() = hidden; down_bounds.back() = latent;
         }
         if (use_cache) {
-            if (trace_enabled) {
-                // Observe immutable RAM residency before either tier changes
-                // its metadata. This does not touch or protect the entry.
-                for (auto & r : requests) {
-                    for (const auto & e : cache.entries) {
-                        if (e.valid && cache.layers[e.layer_index].id == trace_layer &&
-                                e.id == r.id && sink_cache::matches(e, r)) {
-                            r.trace_ram_resident_before = true;
-                            break;
-                        }
-                    }
-                }
-            }
+            snapshot_trace_ram_residency();
             // The tier may size itself in this call (its first decode layer) while the RAM cache has not mapped
             // its slots yet: tell it first what the cache will commit, which on unified memory is the same DRAM.
             if (vram.context && !cache.arena) { vram.set_host_demand(host_demand()); }
@@ -5367,6 +5355,21 @@ struct ssd_cpu_sink {
             }
             current.ready_scratch_bytes = expert_output.capacity() * sizeof(float) + expert_computed.capacity() +
                 staged_quant_hidden.capacity() + expert_stage.capacity() + expert_upload_started.capacity();
+        }
+    }
+
+    // Observe immutable RAM residency before either tier changes its metadata.
+    // This does not touch or protect the entry.
+    void snapshot_trace_ram_residency() {
+        if (!trace_enabled) { return; }
+        for (auto & r : requests) {
+            for (const auto & e : cache.entries) {
+                if (e.valid && cache.layers[e.layer_index].id == trace_layer &&
+                        e.id == r.id && sink_cache::matches(e, r)) {
+                    r.trace_ram_resident_before = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -5699,6 +5702,7 @@ struct ssd_cpu_sink {
         }
         if (requests.empty()) { throw std::runtime_error("CPU sink run without a routed expert"); }
         resize_scratch(expert_computed, requests.size());
+        snapshot_trace_ram_residency();
         prepare_rows_cache(layer, ntokens, true);
         const auto without = [&] {
             return std::any_of(requests.begin(), requests.end(), [](const sink_request & r) { return r.cache_hit < 0 && r.cache_admit < 0; });

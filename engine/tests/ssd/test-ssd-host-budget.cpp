@@ -174,6 +174,14 @@ static void explicit_budget() {
     require(!refused && refused.code == ssd::status::resource, "the tighter budget did not bind the RAM cache");
     auto past = loose->take(GiB);
     require(!past && past.code == ssd::status::resource, "the tighter budget did not limit what the run needs");
+    // Pending discards marked returning by one client remain physically resident until discarded and must not
+    // fund a peer's cache admission or bypass the hard limit.
+    require(bool(tight->set_returning(GiB)), "set_returning");
+    auto peer_cache = loose->take(512 * MiB, 0, requester::ram_cache, true, allocation_class::tracked);
+    require(!peer_cache && peer_cache.code == ssd::status::resource, "returning credited peer cache admission");
+    auto peer_limit = loose->take(GiB);
+    require(!peer_limit && peer_limit.code == ssd::status::resource, "returning bypassed hard limit");
+    require(bool(tight->set_returning(0)), "clear returning");
     require(!client(std::make_shared<process_arbiter>(), config)->configure(client_config{}), "budget change refused");
 }
 

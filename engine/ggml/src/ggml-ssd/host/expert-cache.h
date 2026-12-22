@@ -413,6 +413,7 @@ struct expert_cache {
         if (arena && before_release) { before_release(before_release_arg); }
         if (arena && before_unmap) { before_unmap(before_unmap_arg); }
         if (arena && let_go) { let_go(let_go_arg); }
+        device_computes = false;
         for (auto & l : layers) { l.device_slots = 0; }
         if (returning_bytes) { returning_bytes = 0; ledger.set_returning(0); }
         if (arena && before_discard) { before_discard(before_discard_arg, 0, entries.size()); }
@@ -585,7 +586,7 @@ struct expert_cache {
             // once when it is short. The cache follows it both ways at the token boundary.
             regrow_due = "decode"; regrow_quiet = true;
         }
-        if (!one_range && regrow_due) { regrow(std::exchange(regrow_due, nullptr), regrow_quiet); }
+        if ((!one_range || !arena) && regrow_due) { regrow(std::exchange(regrow_due, nullptr), regrow_quiet); }
         adopt = false;
         // A decode step may move past several positions (a verified draft's rows) or back to an earlier one (the rows
         // it rejected): the experts held do not depend on the position, so only another epoch releases them.
@@ -747,22 +748,26 @@ struct expert_cache {
     void unmap_slots() {
         const bool held = mapped();
         if (let_go) { let_go(let_go_arg); }
+        device_computes = false;
         for (auto & l : layers) { l.device_slots = 0; }
         discard_returning();
         if (held) { unmapped_at = ggml_time_us(); }
     }
     // A decode token begins, the GPU idle and no read on its way: the slots the device is to map for its graph. An
-    // in_place admission asks no ledger, so the token asks here, once: slots go back when the room is short and come back
-    // (the regrow begin left, which while the device maps some waits for a token that may `grow`) when it allows more. Then
-    // each layer's enabled slots are made one range and the pages that are not in yet paged in, as the device holds them
-    // all from its first use, from up to `threads` threads as at load. The caller makes the device map the layers whose
-    // slots changed; the pages that the mappings before held go at the next token.
+    // in_place admission asks no ledger, so the token measures and reclaims here, once: slots go back when the room is
+    // short and come back (the regrow begin left, which while the device maps some waits for a token that may `grow`)
+    // when it allows more. Then each layer's enabled slots are made one range and the pages that are not in yet paged
+    // in, as the device holds them all from its first use, from up to `threads` threads as at load. The caller makes
+    // the device map the layers whose slots changed; the pages that the mappings before held go at the next token.
     void settle(bool grow, int threads) {
         if (!one_range || !arena || allocation == global || !gives_room_back() || !page_slots()) { return; }
         device_computes = true;
         discard_returning();
-        (void) take_guard(0);
-        if (regrow_due && (grow || !mapped())) { regrow(std::exchange(regrow_due, nullptr), regrow_quiet); }
+        const uint64_t given_before = given_back();
+        (void) reclaim_for_guard(0, "decode_headroom", true);
+        if (regrow_due && (grow || !mapped()) && given_back() == given_before) {
+            regrow(std::exchange(regrow_due, nullptr), regrow_quiet);
+        }
         // Cap uncommitted enabled slots (for example, an explicit budget larger than free RAM or a drop in room since
         // geometry/regrow) to current free host headroom before compacting and populating them.
         const auto disable_uncommitted = [&](size_t idx) {
@@ -779,10 +784,8 @@ struct expert_cache {
         }
         if (has_uncommitted) {
             uint64_t surplus = 0;
-            const room_state state = check_room(0, nullptr, &surplus, true);
-            uint64_t free_room = state == room_ok
-                ? (surplus == UINT64_MAX ? UINT64_MAX : (surplus > returning_bytes ? surplus - returning_bytes : 0))
-                : 0;
+            const room_state state = returning_bytes ? room_pressure : check_room(0, nullptr, &surplus, true);
+            uint64_t free_room = state == room_ok ? surplus : 0;
             if (free_room != UINT64_MAX) {
                 std::vector<size_t> cursor(layers.size(), 0);
                 for (size_t li = 0; li < layers.size(); ++li) { cursor[li] = layers[li].begin; }
@@ -1044,11 +1047,21 @@ struct expert_cache {
         uint64_t shortage = 0;
         // The device's driver holds the pages of mappings it has just dropped a while longer (most of them up to 50 ms on
         // an M3 Ultra), and those given back are free only then: a shortage right after is one if it outlasts that.
+        // Keep projected reclaim from slots already marked `returning` on this cache local to the reclaim loop so
+        // repeated pressure checks do not double-evict before the next settlement, without crediting those resident pages
+        // to actual admission or hard limits.
         const auto measure = [&] {
             room_state state = check_room(extra, &shortage, nullptr, full_boost);
             while (state == room_pressure && unmapped_at && ggml_time_us() - unmapped_at < 50000) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 state = check_room(extra, &shortage, nullptr, full_boost);
+            }
+            if (state == room_pressure && returning_bytes > 0) {
+                if (shortage <= returning_bytes) {
+                    shortage = 0;
+                    return room_ok;
+                }
+                shortage -= returning_bytes;
             }
             return state;
         };

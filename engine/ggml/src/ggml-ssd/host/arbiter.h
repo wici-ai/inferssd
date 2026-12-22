@@ -144,7 +144,8 @@ class context_client {
     // Unified memory: device memory held by elastic homed GPU expert layers on this context,
     // tracked independently from the executor's GPU tier so neither overwrites the other.
     [[nodiscard]] result<void> set_homes_device_held(uint64_t) noexcept;
-    // What this context's RAM cache gave back that its GPU still maps (ledger_terms::returning); 0 once it is gone.
+    // Observability only: bytes of this context's RAM cache marked for deferred discard while still mapped on the GPU.
+    // Never credited toward admission or hard limits until the pages are actually discarded; 0 once they are gone.
     [[nodiscard]] result<void> set_returning(uint64_t) noexcept;
     // Lowest-priority warm file page-cache tier (e.g. background PLE warming), tracked on both
     // unified and discrete hosts. Not deducted from fits()/surplus() so it never blocks expert
