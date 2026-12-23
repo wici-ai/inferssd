@@ -698,10 +698,17 @@ private:
     void maybe_release_ssd_backing();
     void reset_ssd_prefaulted() const noexcept;
     void prefault_ssd_active_pages() const noexcept;
+    bool append_ssd_store_cell_ranges(size_t offset, size_t slot_bytes, size_t row_bytes,
+                                      uint32_t cell_begin, uint32_t cell_end,
+                                      std::vector<ssd::kv_backing::byte_range> & ranges) const noexcept;
+    bool append_ssd_layer_cell_ranges(const kv_layer & layer, ggml_type type_k, ggml_type type_v,
+                                      uint32_t cell_begin, uint32_t cell_end,
+                                      std::vector<ssd::kv_backing::byte_range> & ranges) const noexcept;
     bool reserve_ssd_layer_cells(const kv_layer & layer, ggml_type type_k, ggml_type type_v,
                                  uint32_t cell_begin, uint32_t cell_end) const noexcept;
-    void zero_ssd_range(size_t offset, size_t bytes, size_t slot_bytes) const noexcept;
-    void write_store_to_ssd(const kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes,
+    bool reserve_all_ssd_layers_cells(uint32_t cell_begin, uint32_t cell_end) const noexcept;
+    bool zero_ssd_range(size_t offset, size_t bytes, size_t slot_bytes) const noexcept;
+    bool write_store_to_ssd(const kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes,
                             uint32_t copy_cells, bool quantize, int64_t nrot) const;
     void read_ssd_to_store(const kv_store & ssd_store, size_t ssd_offset, size_t ssd_slot_bytes,
                            kv_store & dst_store, uint32_t copy_cells, bool quantize, int64_t nrot) const;
@@ -713,7 +720,7 @@ private:
     };
     // Compresses eligible RESIDENT F16 layers in-place to RESIDENT Q8_0 (+Hadamard),
     // freeing old F16 buffers before allocating smaller Q8_0 buffers to avoid OOM spikes.
-    bool compress_layers_to_q8(const std::vector<size_t> & idxs, bool restoring);
+    bool compress_layers_to_q8(const std::vector<size_t> & idxs, bool restoring, uint32_t plan_cells = 0);
     // Restores dynamically compressed Q8_0 layers back to original F16 when cache is empty.
     void restore_dynamic_q8_layers(bool zero_data);
     // Moves the requested layers to their target tiers, preserving min(n_old, n_target) cells.

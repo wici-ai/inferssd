@@ -77,12 +77,16 @@ each occurrence reads host memory. Prefill, CPU attention, quantized caches and
 SSD-backed layers use their existing paths.
 
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
-cache and one sequence, context fitting admits a larger logical window when the SSD
-has room for the cache and the original devices can stage the active layers. The
-cache starts resident. As it grows past what VRAM and host RAM hold, only the overflow
-layers move to private temporary storage while the remaining layers stay resident in
-memory, staging spilled attention inputs back to their existing devices. Existing
-backends that cannot grow their cache keep their normal fitted context.
+cache — either a single sequence or a unified multi-sequence cache (`kv_unified`) —
+context fitting admits a larger logical window when the SSD has room for the cache and
+the original devices can stage the active layers. The cache starts resident. As it grows
+past what VRAM and host RAM hold, only the overflow layers move to private temporary
+storage while the remaining layers stay resident in memory, staging spilled attention
+inputs back to their existing devices. Multi-sequence unified caches use sparse
+on-demand SSD backing so disk space is consumed as cells are reserved and written rather
+than upfront for the full logical window; non-unified multi-sequence caches and existing
+backends that cannot grow their cache keep their normal fitted context. (The separate
+single-sequence limit for SSD CPU experts still applies.)
 
 ```sh
 inferssd serve -m /path/to/model.gguf --set 'kv.spill_directory=["/path/to/kv-ssd"]'

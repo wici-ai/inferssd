@@ -1541,6 +1541,9 @@ bool llama_kv_cache::ensure_ssd_backing(size_t initial_active_bytes) {
     try {
         const bool allow_sparse = n_seq_max > 1 && n_stream == 1;
         created = std::make_shared<ssd::kv_backing>(std::filesystem::u8path(spill_budget->spill_directory), ssd_total_bytes, allow_sparse);
+        if (spill_budget && spill_budget->ssd_sparse_avail_space) {
+            created->set_sparse_avail_space_query(spill_budget->ssd_sparse_avail_space);
+        }
         // Require one initial flush_all_dirty() per backing lifetime before the first scheduler
         // pass with already_flushed=true (covers any pre-scheduler raw mmap writes) without
         // forcing full-backing flushes whenever sched_reserve rebuilds the scheduler.
@@ -1671,62 +1674,114 @@ void llama_kv_cache::prefault_ssd_active_pages() const noexcept {
     }
 }
 
+bool llama_kv_cache::append_ssd_store_cell_ranges(
+        size_t offset, size_t slot_bytes, size_t row_bytes,
+        uint32_t cell_begin, uint32_t cell_end,
+        std::vector<ssd::kv_backing::byte_range> & ranges) const noexcept {
+    if (slot_bytes == 0 || row_bytes == 0 || cell_end <= cell_begin) {
+        return true;
+    }
+    const uint32_t streams = std::max<uint32_t>(1u, n_stream);
+    const size_t stream_stride = row_bytes * size_t(size_max);
+    const size_t start_rel     = row_bytes * size_t(cell_begin);
+    const size_t end_rel       = row_bytes * size_t(cell_end);
+    try {
+        for (uint32_t s = 0; s < streams; ++s) {
+            const size_t s_off = size_t(s) * stream_stride;
+            if (s_off + end_rel > slot_bytes) {
+                return false;
+            }
+            ranges.push_back({ offset + s_off + start_rel, end_rel - start_rel });
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+bool llama_kv_cache::append_ssd_layer_cell_ranges(
+        const kv_layer & layer, ggml_type type_k, ggml_type type_v,
+        uint32_t cell_begin, uint32_t cell_end,
+        std::vector<ssd::kv_backing::byte_range> & ranges) const noexcept {
+    if (cell_end <= cell_begin) {
+        return true;
+    }
+    if (layer.k_store.buf && layer.ssd_k_slot_bytes > 0) {
+        if (!append_ssd_store_cell_ranges(
+                layer.ssd_k_offset, layer.ssd_k_slot_bytes,
+                ggml_row_size(type_k, layer.k_store.ne0), cell_begin, cell_end, ranges)) {
+            return false;
+        }
+    }
+    if (layer.v_store.buf && layer.ssd_v_slot_bytes > 0) {
+        if (!append_ssd_store_cell_ranges(
+                layer.ssd_v_offset, layer.ssd_v_slot_bytes,
+                ggml_row_size(type_v, layer.v_store.ne0), cell_begin, cell_end, ranges)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llama_kv_cache::reserve_ssd_layer_cells(
         const kv_layer & layer, ggml_type type_k, ggml_type type_v,
         uint32_t cell_begin, uint32_t cell_end) const noexcept {
     if (!spill || !spill->is_sparse() || cell_end <= cell_begin) {
         return true;
     }
-    const uint32_t streams = std::max<uint32_t>(1u, n_stream);
-    auto reserve_store = [&](const kv_store & store, ggml_type type, size_t offset, size_t slot_bytes) -> bool {
-        if (!store.buf || slot_bytes == 0) {
-            return true;
-        }
-        const size_t row           = ggml_row_size(type, store.ne0);
-        const size_t stream_stride = row * size_t(size_max);
-        const size_t start_rel     = row * size_t(cell_begin);
-        const size_t end_rel       = row * size_t(cell_end);
-        for (uint32_t s = 0; s < streams; ++s) {
-            const size_t s_off = size_t(s) * stream_stride;
-            if (s_off + end_rel > slot_bytes) {
-                return false;
-            }
-            if (!spill->reserve_range(offset + s_off + start_rel, end_rel - start_rel)) {
-                return false;
-            }
-        }
-        return true;
-    };
-    return reserve_store(layer.k_store, type_k, layer.ssd_k_offset, layer.ssd_k_slot_bytes) &&
-           reserve_store(layer.v_store, type_v, layer.ssd_v_offset, layer.ssd_v_slot_bytes);
+    std::vector<ssd::kv_backing::byte_range> ranges;
+    if (!append_ssd_layer_cell_ranges(layer, type_k, type_v, cell_begin, cell_end, ranges)) {
+        return false;
+    }
+    return ranges.empty() || spill->reserve_ranges(ranges.data(), ranges.size());
 }
 
-void llama_kv_cache::zero_ssd_range(size_t offset, size_t bytes, size_t slot_bytes) const noexcept {
+bool llama_kv_cache::reserve_all_ssd_layers_cells(uint32_t cell_begin, uint32_t cell_end) const noexcept {
+    if (!spill || !spill->is_sparse() || cell_end <= cell_begin) {
+        return true;
+    }
+    std::vector<ssd::kv_backing::byte_range> ranges;
+    for (const auto & layer : layers) {
+        if (layer.tier != kv_tier::SSD) {
+            continue;
+        }
+        if (!append_ssd_layer_cell_ranges(layer, layer.k_store.type, layer.v_store.type, cell_begin, cell_end, ranges)) {
+            return false;
+        }
+    }
+    return ranges.empty() || spill->reserve_ranges(ranges.data(), ranges.size());
+}
+
+bool llama_kv_cache::zero_ssd_range(size_t offset, size_t bytes, size_t slot_bytes) const noexcept {
     if (!spill) {
-        return;
+        return false;
     }
     if (bytes > 0) {
         if (!spill->zero_direct(offset, bytes)) {
             if (!spill->reserve_range(offset, bytes)) {
                 LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for zero_ssd_range (%zu bytes at %zu)\n",
                         __func__, bytes, offset);
-                return;
+                return false;
             }
             std::memset(static_cast<char *>(spill->data()) + offset, 0, bytes);
             spill->evict_pages(offset, slot_bytes, /*dirty=*/true);
-            return;
+            return true;
         }
     }
     if (slot_bytes > bytes) {
         spill->evict_pages(offset + bytes, slot_bytes - bytes, /*dirty=*/false);
     }
+    return true;
 }
 
-void llama_kv_cache::write_store_to_ssd(
+bool llama_kv_cache::write_store_to_ssd(
         const kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes,
         uint32_t copy_cells, bool quantize, int64_t nrot) const {
-    if (!store.buf || !spill) {
-        return;
+    if (!store.buf) {
+        return true;
+    }
+    if (!spill) {
+        return false;
     }
     auto * base = static_cast<char *>(spill->data());
     const size_t align = spill->page_alignment();
@@ -1739,7 +1794,7 @@ void llama_kv_cache::write_store_to_ssd(
             if (!spill->reserve_range(ssd_offset, dst_bytes)) {
                 LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for cached write (%zu bytes at %zu)\n",
                         __func__, dst_bytes, ssd_offset);
-                return;
+                return false;
             }
             if (quantize) {
                 const size_t f16_row = ggml_row_size(store.type, store.ne0);
@@ -1757,7 +1812,7 @@ void llama_kv_cache::write_store_to_ssd(
                 ggml_backend_tensor_get(store.t, base + ssd_offset, 0, dst_bytes);
             }
             spill->mark_mmap_dirty();
-            return;
+            return true;
         }
         if (quantize) {
             const size_t f16_row = ggml_row_size(store.type, store.ne0);
@@ -1799,7 +1854,10 @@ void llama_kv_cache::write_store_to_ssd(
                         if (!spill->reserve_range(dst_off, q8_bytes)) {
                             LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for Q8_0 write fallback (%zu bytes at %zu)\n",
                                     __func__, q8_bytes, dst_off);
-                            break;
+                            if (src_is_same_ssd) {
+                                spill->finalize_dirty_evict();
+                            }
+                            return false;
                         }
                         std::memcpy(base + dst_off, q8_buf.ptr, q8_bytes);
                         spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
@@ -1808,7 +1866,10 @@ void llama_kv_cache::write_store_to_ssd(
                     if (!spill->reserve_range(dst_off, q8_bytes)) {
                         LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for Q8_0 mapped write (%zu bytes at %zu)\n",
                                 __func__, q8_bytes, dst_off);
-                        break;
+                        if (src_is_same_ssd) {
+                            spill->finalize_dirty_evict();
+                        }
+                        return false;
                     }
                     convert_f16_to_hadamard_q8(tmp_f16.data(), base + dst_off, rows_now, store.ne0, nrot);
                     spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
@@ -1828,10 +1889,10 @@ void llama_kv_cache::write_store_to_ssd(
                     if (!spill->reserve_range(ssd_offset, total_bytes)) {
                         LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for host write fallback (%zu bytes at %zu)\n",
                                 __func__, total_bytes, ssd_offset);
-                    } else {
-                        std::memcpy(base + ssd_offset, store.t->data, total_bytes);
-                        spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
+                        return false;
                     }
+                    std::memcpy(base + ssd_offset, store.t->data, total_bytes);
+                    spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                 }
             } else {
                 const uint32_t max_rows = aligned_chunk_rows(copy_cells, row, align, k_chunk_target);
@@ -1848,7 +1909,7 @@ void llama_kv_cache::write_store_to_ssd(
                             if (!spill->reserve_range(ssd_offset + byte_off, nbytes)) {
                                 LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for device write fallback (%zu bytes at %zu)\n",
                                         __func__, nbytes, ssd_offset + byte_off);
-                                break;
+                                return false;
                             }
                             std::memcpy(base + ssd_offset + byte_off, chunk.ptr, nbytes);
                             spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
@@ -1859,10 +1920,10 @@ void llama_kv_cache::write_store_to_ssd(
                     if (!spill->reserve_range(ssd_offset, total_bytes)) {
                         LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for mapped device copy (%zu bytes at %zu)\n",
                                 __func__, total_bytes, ssd_offset);
-                    } else {
-                        ggml_backend_tensor_get(store.t, base + ssd_offset, 0, total_bytes);
-                        spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
+                        return false;
                     }
+                    ggml_backend_tensor_get(store.t, base + ssd_offset, 0, total_bytes);
+                    spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                 }
             }
         }
@@ -1870,6 +1931,7 @@ void llama_kv_cache::write_store_to_ssd(
     if (!spill->is_page_cache_allowed()) {
         spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/false);
     }
+    return true;
 }
 
 void llama_kv_cache::read_ssd_to_store(
@@ -2763,7 +2825,7 @@ uint32_t llama_kv_cache::max_context_cells() const {
     return limit;
 }
 
-bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, bool restoring) {
+bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, bool restoring, uint32_t plan_cells) {
     if (!spill_budget || !can_dynamic_q8() || idxs.empty()) {
         return false;
     }
@@ -2909,45 +2971,70 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
             const size_t k_ssd_bytes = k_row_q8 * size_t(size_max) * size_t(n_stream);
             const size_t v_ssd_bytes = v_row_q8 * size_t(size_max) * size_t(n_stream);
             GGML_ASSERT(k_ssd_bytes <= layer.ssd_k_size && v_ssd_bytes <= layer.ssd_v_size);
-            const uint32_t ssd_reserve_cells = (n_grow == 0) ? size_max : std::max(get_size(), layer_cells);
-            const bool sparse_ok = !spill->is_sparse() ||
-                (spill->reserve_range(layer.ssd_k_offset, k_row_q8 * size_t(ssd_reserve_cells) * size_t(n_stream)) &&
-                 spill->reserve_range(layer.ssd_v_offset, v_row_q8 * size_t(ssd_reserve_cells) * size_t(n_stream)));
+            auto reserve_q8_ssd_cells = [&](uint32_t cells) -> bool {
+                if (!spill->is_sparse() || cells == 0) {
+                    return true;
+                }
+                std::vector<ssd::kv_backing::byte_range> ranges;
+                if (!append_ssd_store_cell_ranges(layer.ssd_k_offset, layer.ssd_k_slot_bytes, k_row_q8, 0, cells, ranges) ||
+                    !append_ssd_store_cell_ranges(layer.ssd_v_offset, layer.ssd_v_slot_bytes, v_row_q8, 0, cells, ranges)) {
+                    return false;
+                }
+                return ranges.empty() || spill->reserve_ranges(ranges.data(), ranges.size());
+            };
+            const uint32_t min_live_cells    = (n_grow == 0) ? size_max : std::max(get_size(), layer_cells);
+            const uint32_t ssd_reserve_cells = (n_grow == 0) ? size_max : std::max(min_live_cells, plan_cells);
+            bool sparse_ok = reserve_q8_ssd_cells(ssd_reserve_cells);
+            if (!sparse_ok && ssd_reserve_cells > min_live_cells) {
+                // Preserve live rows on SSD even when the unpublished growth tail cannot fit;
+                // grow_cells validates the full [0, n) SSD set before publishing new cells.
+                sparse_ok = reserve_q8_ssd_cells(min_live_cells);
+            }
             ggml_backend_buffer_ptr ssd_k_buf(sparse_ok ? ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_k_offset, k_ssd_bytes) : nullptr);
             ggml_backend_buffer_ptr ssd_v_buf(sparse_ok ? ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_v_offset, v_ssd_bytes) : nullptr);
             if (ssd_k_buf && ssd_v_buf) {
                 ggml_backend_buffer_set_usage(ssd_k_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
                 ggml_backend_buffer_set_usage(ssd_v_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+                bool ssd_copy_ok = true;
                 if (layer_cells > 0) {
-                    if (!spill->write_direct(layer.ssd_k_offset, host_k_q8.data(), host_k_q8.size())) {
-                        std::memcpy(base + layer.ssd_k_offset, host_k_q8.data(), host_k_q8.size());
-                        spill->evict_pages(layer.ssd_k_offset, layer.ssd_k_slot_bytes, /*dirty=*/true);
-                    }
-                    if (!spill->write_direct(layer.ssd_v_offset, host_v_q8.data(), host_v_q8.size())) {
-                        std::memcpy(base + layer.ssd_v_offset, host_v_q8.data(), host_v_q8.size());
-                        spill->evict_pages(layer.ssd_v_offset, layer.ssd_v_slot_bytes, /*dirty=*/true);
-                    }
+                    auto write_q8_ssd = [&](size_t off, size_t slot_bytes, const std::vector<uint8_t> & src) -> bool {
+                        if (spill->write_direct(off, src.data(), src.size())) {
+                            return true;
+                        }
+                        if (!spill->reserve_range(off, src.size())) {
+                            LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for Q8_0 fallback (%zu bytes at %zu)\n",
+                                    __func__, src.size(), off);
+                            return false;
+                        }
+                        std::memcpy(base + off, src.data(), src.size());
+                        spill->evict_pages(off, slot_bytes, /*dirty=*/true);
+                        return true;
+                    };
+                    ssd_copy_ok = write_q8_ssd(layer.ssd_k_offset, layer.ssd_k_slot_bytes, host_k_q8) &&
+                                  write_q8_ssd(layer.ssd_v_offset, layer.ssd_v_slot_bytes, host_v_q8);
                 }
-                spill->evict_pages(layer.ssd_k_offset, layer.ssd_k_slot_bytes, /*dirty=*/false);
-                spill->evict_pages(layer.ssd_v_offset, layer.ssd_v_slot_bytes, /*dirty=*/false);
-                layer.k_store.buft = k_home_buft;
-                layer.k_store.ne0  = k_ne0;
-                layer.k_store.name = k_name;
-                layer.v_store.buft = v_home_buft;
-                layer.v_store.ne0  = v_ne0;
-                layer.v_store.name = v_name;
-                rebuild_store_ssd(layer.k_store, GGML_TYPE_Q8_0, base + layer.ssd_k_offset, ssd_k_buf);
-                rebuild_store_ssd(layer.v_store, GGML_TYPE_Q8_0, base + layer.ssd_v_offset, ssd_v_buf);
-                rebind_layer_views(layer);
-                budget_account_row_bytes(layer, kv_tier::RESIDENT, layer_cells, old_row_bytes,
-                                         kv_tier::SSD, 0, new_row_bytes);
-                layer.tier        = kv_tier::SSD;
-                layer.n_committed = 0;
-                layer.quantized   = true;
-                layer.row_bytes   = new_row_bytes;
-                ++fallback_spilled_delta;
-                ++n_converted;
-                placed_fallback = true;
+                if (ssd_copy_ok) {
+                    spill->evict_pages(layer.ssd_k_offset, layer.ssd_k_slot_bytes, /*dirty=*/false);
+                    spill->evict_pages(layer.ssd_v_offset, layer.ssd_v_slot_bytes, /*dirty=*/false);
+                    layer.k_store.buft = k_home_buft;
+                    layer.k_store.ne0  = k_ne0;
+                    layer.k_store.name = k_name;
+                    layer.v_store.buft = v_home_buft;
+                    layer.v_store.ne0  = v_ne0;
+                    layer.v_store.name = v_name;
+                    rebuild_store_ssd(layer.k_store, GGML_TYPE_Q8_0, base + layer.ssd_k_offset, ssd_k_buf);
+                    rebuild_store_ssd(layer.v_store, GGML_TYPE_Q8_0, base + layer.ssd_v_offset, ssd_v_buf);
+                    rebind_layer_views(layer);
+                    budget_account_row_bytes(layer, kv_tier::RESIDENT, layer_cells, old_row_bytes,
+                                             kv_tier::SSD, 0, new_row_bytes);
+                    layer.tier        = kv_tier::SSD;
+                    layer.n_committed = 0;
+                    layer.quantized   = true;
+                    layer.row_bytes   = new_row_bytes;
+                    ++fallback_spilled_delta;
+                    ++n_converted;
+                    placed_fallback = true;
+                }
             }
         }
         if (!placed_fallback) {
@@ -3573,23 +3660,25 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
         return false;
     }
 
-    int32_t spilled_delta = 0;
+    int32_t expected_spilled_delta = 0;
     for (const auto & entry : prepared) {
         const bool was_spilled = layers[entry.idx].tier != kv_tier::RESIDENT;
         const bool now_spilled = entry.target != kv_tier::RESIDENT;
         if (!was_spilled && now_spilled) {
-            ++spilled_delta;
+            ++expected_spilled_delta;
         } else if (was_spilled && !now_spilled) {
-            --spilled_delta;
+            --expected_spilled_delta;
         }
     }
     if (spill_budget->synchronize) {
-        spill_budget->synchronize(spilled_delta);
+        spill_budget->synchronize(expected_spilled_delta);
     }
 
     const int64_t nrot_k = dynamic_nrot_k();
     const int64_t nrot_v = dynamic_nrot_v();
     bool any_quantized = false;
+    bool any_moved = false;
+    int32_t actual_spilled_delta = 0;
     std::vector<ssd::kv_backing::byte_range> prefault_write;
     std::vector<std::pair<size_t *, size_t>> prefault_updates;
 
@@ -3602,22 +3691,37 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
 
         if (entry.target == kv_tier::SSD) {
             auto * base = static_cast<char *>(spill->data());
+            const bool zeroed_in_place = entry.quantize && old_tier == kv_tier::SSD && max_stream_used() == 0;
+            auto copy_to_ssd = [&](const kv_store & store, size_t offset, size_t slot_bytes, int64_t nrot) -> bool {
+                if (!store.buf) {
+                    return true;
+                }
+                if (entry.quantize) {
+                    if (zeroed_in_place) {
+                        return zero_ssd_range(offset, ggml_row_size(GGML_TYPE_Q8_0, store.ne0) * copy_cells, slot_bytes);
+                    }
+                    return write_store_to_ssd(store, offset, slot_bytes, copy_cells, /*quantize=*/true, nrot);
+                }
+                return write_store_to_ssd(store, offset, slot_bytes, copy_cells, /*quantize=*/false, 0);
+            };
+            // Copy both K and V before mutating or releasing either original store so a failure on V
+            // leaves the live layer completely intact in its original tier.
+            const bool k_copied = copy_to_ssd(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes, nrot_k);
+            const bool v_copied = k_copied &&
+                                  copy_to_ssd(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes, nrot_v);
+            if (!v_copied) {
+                all_ok = false;
+                continue;
+            }
             bool rebuilt_ssd = false;
-            auto rebind_ssd = [&](kv_store & store, size_t offset, size_t slot_bytes,
-                                  ggml_backend_buffer_ptr & ssd_buf, int64_t nrot) {
+            auto commit_ssd = [&](kv_store & store, size_t offset, ggml_backend_buffer_ptr & ssd_buf) {
                 if (!store.buf) {
                     return;
                 }
                 if (entry.quantize) {
-                    if (old_tier == kv_tier::SSD && max_stream_used() == 0) {
-                        zero_ssd_range(offset, ggml_row_size(GGML_TYPE_Q8_0, store.ne0) * copy_cells, slot_bytes);
-                    } else {
-                        write_store_to_ssd(store, offset, slot_bytes, copy_cells, /*quantize=*/true, nrot);
-                    }
                     rebuild_store_ssd(store, GGML_TYPE_Q8_0, base + offset, ssd_buf);
                     return;
                 }
-                write_store_to_ssd(store, offset, slot_bytes, copy_cells, /*quantize=*/false, 0);
                 if (store.driver_pinned || store.realloc_backed || store.t->ne[1] != size_max) {
                     rebuild_store_ssd(store, store.type, base + offset, ssd_buf);
                     rebuilt_ssd = true;
@@ -3675,9 +3779,8 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                 }
                 prefault_updates.emplace_back(&prefaulted, stream_active);
             };
-            const bool zeroed_in_place = entry.quantize && old_tier == kv_tier::SSD && max_stream_used() == 0;
-            rebind_ssd(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes, entry.ssd_k_buf, nrot_k);
-            rebind_ssd(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes, entry.ssd_v_buf, nrot_v);
+            commit_ssd(layer.k_store, layer.ssd_k_offset, entry.ssd_k_buf);
+            commit_ssd(layer.v_store, layer.ssd_v_offset, entry.ssd_v_buf);
             queue_tail_prefault(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes, layer.ssd_k_prefaulted, zeroed_in_place);
             queue_tail_prefault(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes, layer.ssd_v_prefaulted, zeroed_in_place);
             if (entry.quantize || rebuilt_ssd) {
@@ -3692,6 +3795,10 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                                      kv_tier::SSD, 0, new_row_bytes);
             layer.tier = kv_tier::SSD;
             layer.n_committed = 0;
+            if (old_tier == kv_tier::RESIDENT) {
+                ++actual_spilled_delta;
+            }
+            any_moved = true;
         } else if (entry.target == kv_tier::HOST) {
             auto move_to_host = [&](kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes,
                                     kv_store & next, int64_t nrot) {
@@ -3741,6 +3848,10 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
             layer.n_committed = n_target;
             layer.ssd_k_prefaulted = 0;
             layer.ssd_v_prefaulted = 0;
+            if (old_tier == kv_tier::RESIDENT) {
+                ++actual_spilled_delta;
+            }
+            any_moved = true;
         } else {
             auto move_to_resident = [&](kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes, kv_store & next) {
                 if (!store.buf) {
@@ -3772,9 +3883,16 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
             layer.n_committed = n_target;
             layer.ssd_k_prefaulted = 0;
             layer.ssd_v_prefaulted = 0;
+            if (old_tier != kv_tier::RESIDENT) {
+                --actual_spilled_delta;
+            }
+            any_moved = true;
         }
     }
 
+    if (actual_spilled_delta != expected_spilled_delta && spill_budget->synchronize) {
+        spill_budget->synchronize(actual_spilled_delta - expected_spilled_delta);
+    }
     if (spill && spill->is_page_cache_allowed()) {
         if (!prefault_write.empty()) {
             spill->prefault_ranges(prefault_write.data(), prefault_write.size(), /*writable=*/true);
@@ -3788,7 +3906,9 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
     if (any_quantized) {
         ensure_attn_rot(/*want_k=*/true, /*want_v=*/true);
     }
-    ++generation;
+    if (any_moved) {
+        ++generation;
+    }
     maybe_release_ssd_backing();
     LLAMA_LOG_INFO("[ssd_kv_tier] cells=%u resident=%u host=%u ssd=%u q8=%u\n",
             n_target,
@@ -3796,7 +3916,7 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
             get_n_layers_in_tier(kv_tier::HOST),
             get_n_layers_in_tier(kv_tier::SSD),
             get_n_layers_quantized());
-    return all_ok;
+    return all_ok && any_moved;
 }
 
 void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool restoring) {
@@ -4124,7 +4244,7 @@ void llama_kv_cache::plan_and_apply_spills(uint32_t n_old, uint32_t n, bool rest
         (void) apply_layer_moves(ssd_moves, n_old, n, restoring, /*allow_ssd_fallback=*/true);
     }
     if (!q8_resident_idxs.empty()) {
-        (void) compress_layers_to_q8(q8_resident_idxs, restoring);
+        (void) compress_layers_to_q8(q8_resident_idxs, restoring, n);
     }
     if (!host_moves.empty()) {
         (void) apply_layer_moves(host_moves, n_old, n, restoring, /*allow_ssd_fallback=*/true);
@@ -4161,7 +4281,7 @@ bool llama_kv_cache::spill_one_reactive(uint32_t n_old, uint32_t n, bool restori
             : pick_victim([&](const kv_layer & l) {
                 return l.tier == kv_tier::RESIDENT && !l.quantized && (l.home_is_host || layer_is_shared(l));
             });
-        if (idx != SIZE_MAX && compress_layers_to_q8({idx}, restoring)) {
+        if (idx != SIZE_MAX && compress_layers_to_q8({idx}, restoring, n)) {
             return true;
         }
     }
@@ -4851,14 +4971,9 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
     }
 
     if (spill && spill->is_sparse() && n > n_old) {
-        for (const auto & layer : layers) {
-            if (layer.tier != kv_tier::SSD) {
-                continue;
-            }
-            if (!reserve_ssd_layer_cells(layer, layer.k_store.type, layer.v_store.type, n_old, n)) {
-                LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for %u -> %u cells\n", __func__, n_old, n);
-                return false;
-            }
+        if (!reserve_all_ssd_layers_cells(n_old, n)) {
+            LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for %u -> %u cells\n", __func__, n_old, n);
+            return false;
         }
     }
 
@@ -5103,6 +5218,16 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         LLAMA_LOG_ERROR("%s: no memory for %u cells of %u (%.1f MiB host, %.1f MiB device more; peak %.1f MiB host, %.1f MiB device)\n", __func__,
                 n, size_max, steady_host/1024.0/1024.0, steady_device/1024.0/1024.0,
                 peak_host/1024.0/1024.0, peak_device/1024.0/1024.0);
+        return false;
+    }
+
+    // Validate the final SSD layer set (including any layers reactively demoted during the
+    // allocation loop above) before publishing new cells or prefaulting mapped pages.
+    if (spill && spill->is_sparse() && !reserve_all_ssd_layers_cells(0, n)) {
+        if (any_rebound) {
+            ++generation;
+        }
+        LLAMA_LOG_ERROR("%s: cannot reserve final sparse SSD backing through %u cells\n", __func__, n);
         return false;
     }
 

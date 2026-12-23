@@ -244,6 +244,124 @@ struct kv_backing::impl {
     std::atomic<bool>         clean_for_direct_read{true};
     std::atomic<bool>         page_cache_allowed{false};
     std::mutex                mode_mtx;
+
+    // Coalesced page-aligned [begin, end) ranges already reserved or written in sparse mode.
+    std::mutex                             reserve_mtx;
+    std::vector<std::pair<size_t, size_t>> reserved_ranges;
+    size_t                                 reserved_total_bytes = 0;
+    std::function<bool(uint64_t & avail)>  sparse_avail_query;
+
+    void compute_uncovered_locked(
+            std::vector<std::pair<size_t, size_t>> & req,
+            std::vector<std::pair<size_t, size_t>> & uncovered,
+            size_t & delta_bytes) const {
+        uncovered.clear();
+        delta_bytes = 0;
+        if (req.empty()) {
+            return;
+        }
+        std::sort(req.begin(), req.end());
+        std::vector<std::pair<size_t, size_t>> merged;
+        merged.reserve(req.size());
+        for (const auto & iv : req) {
+            if (iv.second <= iv.first) {
+                continue;
+            }
+            if (!merged.empty() && iv.first <= merged.back().second) {
+                merged.back().second = std::max(merged.back().second, iv.second);
+            } else {
+                merged.push_back(iv);
+            }
+        }
+        size_t j = 0;
+        for (const auto & [a, b] : merged) {
+            while (j < reserved_ranges.size() && reserved_ranges[j].second <= a) {
+                ++j;
+            }
+            size_t cur = a;
+            size_t k   = j;
+            while (k < reserved_ranges.size() && reserved_ranges[k].first < b) {
+                if (reserved_ranges[k].first > cur) {
+                    const size_t seg_end = reserved_ranges[k].first;
+                    uncovered.emplace_back(cur, seg_end);
+                    delta_bytes += seg_end - cur;
+                }
+                cur = std::max(cur, reserved_ranges[k].second);
+                if (reserved_ranges[k].second <= b) {
+                    ++k;
+                } else {
+                    break;
+                }
+            }
+            if (cur < b) {
+                uncovered.emplace_back(cur, b);
+                delta_bytes += b - cur;
+            }
+            j = k;
+        }
+    }
+
+    void insert_reserved_locked(const std::vector<std::pair<size_t, size_t>> & added) {
+        if (added.empty()) {
+            return;
+        }
+        reserved_ranges.insert(reserved_ranges.end(), added.begin(), added.end());
+        std::sort(reserved_ranges.begin(), reserved_ranges.end());
+        size_t out   = 0;
+        size_t total = 0;
+        for (const auto & iv : reserved_ranges) {
+            if (iv.second <= iv.first) {
+                continue;
+            }
+            if (out > 0 && iv.first <= reserved_ranges[out - 1].second) {
+                if (iv.second > reserved_ranges[out - 1].second) {
+                    total += iv.second - reserved_ranges[out - 1].second;
+                    reserved_ranges[out - 1].second = iv.second;
+                }
+            } else {
+                reserved_ranges[out++] = iv;
+                total += iv.second - iv.first;
+            }
+        }
+        reserved_ranges.resize(out);
+        reserved_total_bytes = total;
+    }
+
+    bool query_avail_space_locked(uint64_t & avail) const noexcept {
+        if (sparse_avail_query) {
+            try {
+                return sparse_avail_query(avail);
+            } catch (...) {
+                return false;
+            }
+        }
+#ifdef _WIN32
+        std::error_code ec;
+        const auto sp = std::filesystem::space(directory, ec);
+        if (ec) {
+            return false;
+        }
+        avail = uint64_t(sp.available);
+        return true;
+#elif defined(__APPLE__)
+        if (file < 0) {
+            return false;
+        }
+        struct statvfs sv{};
+        if (fstatvfs(file, &sv) != 0 || sv.f_frsize == 0) {
+            return false;
+        }
+        const uint64_t bavail = uint64_t(sv.f_bavail);
+        const uint64_t frsize = uint64_t(sv.f_frsize);
+        avail = (bavail > std::numeric_limits<uint64_t>::max() / frsize)
+            ? std::numeric_limits<uint64_t>::max()
+            : bavail * frsize;
+        return true;
+#else
+        avail = std::numeric_limits<uint64_t>::max();
+        return true;
+#endif
+    }
     std::atomic<uint64_t>     stat_async_reads{0};
     std::atomic<uint64_t>     stat_ring_sync_reads{0};
     std::atomic<uint64_t>     stat_ring_bytes{0};
@@ -1239,69 +1357,149 @@ size_t kv_backing::allocated_bytes() const noexcept {
 #endif
 }
 
+void kv_backing::set_sparse_avail_space_query(std::function<bool(uint64_t & avail)> query) noexcept {
+    if (!pimpl) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
+    pimpl->sparse_avail_query = std::move(query);
+}
+
 bool kv_backing::reserve_range(size_t offset, size_t bytes) noexcept {
+    const byte_range r{ offset, bytes };
+    return reserve_ranges(&r, 1);
+}
+
+bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcept {
     if (!pimpl) {
         return false;
     }
-    if (offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
+    if (count > 0 && !ranges) {
         return false;
     }
-    if (bytes == 0 || !pimpl->sparse) {
-        return true;
+    const size_t align = page_alignment();
+    std::vector<std::pair<size_t, size_t>> req;
+    try {
+        req.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t offset = ranges[i].offset;
+            const size_t bytes  = ranges[i].bytes;
+            if (offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
+                return false;
+            }
+            if (bytes == 0 || !pimpl->sparse) {
+                continue;
+            }
+            const size_t aligned_off = align_down(offset, align);
+            const size_t end         = offset + bytes;
+            const size_t aligned_end = (end > pimpl->alloc_bytes - (align - 1))
+                ? pimpl->alloc_bytes
+                : align_up(end, align);
+            if (aligned_end > aligned_off) {
+                req.emplace_back(aligned_off, aligned_end);
+            }
+        }
+    } catch (...) {
+        return false;
     }
-    const size_t align       = page_alignment();
-    const size_t aligned_off = align_down(offset, align);
-    const size_t end         = offset + bytes;
-    const size_t aligned_end = (end > pimpl->alloc_bytes - (align - 1))
-        ? pimpl->alloc_bytes
-        : align_up(end, align);
-    const size_t aligned_len = aligned_end - aligned_off;
-    if (aligned_len == 0) {
+    if (!pimpl->sparse || req.empty()) {
         return true;
     }
 #ifdef _WIN32
     if (pimpl->file == INVALID_HANDLE_VALUE) {
         return false;
     }
-    std::error_code ec;
-    const auto sp = std::filesystem::space(pimpl->directory, ec);
-    return !ec && sp.available >= aligned_len;
-#elif defined(__linux__)
-    if (pimpl->file < 0) {
-        return false;
-    }
-    for (;;) {
-        if (fallocate(pimpl->file, 0, off_t(aligned_off), off_t(aligned_len)) == 0) {
-            return true;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno == EOPNOTSUPP || errno == ENOSYS) {
-            return posix_fallocate(pimpl->file, off_t(aligned_off), off_t(aligned_len)) == 0;
-        }
-        return false;
-    }
-#elif defined(__APPLE__)
-    if (pimpl->file < 0) {
-        return false;
-    }
-    struct statvfs sv{};
-    if (fstatvfs(pimpl->file, &sv) != 0 || sv.f_frsize == 0) {
-        return false;
-    }
-    const uint64_t bavail = uint64_t(sv.f_bavail);
-    const uint64_t frsize = uint64_t(sv.f_frsize);
-    const uint64_t avail  = (bavail > std::numeric_limits<uint64_t>::max() / frsize)
-        ? std::numeric_limits<uint64_t>::max()
-        : bavail * frsize;
-    return avail >= aligned_len;
 #else
     if (pimpl->file < 0) {
         return false;
     }
-    return posix_fallocate(pimpl->file, off_t(aligned_off), off_t(aligned_len)) == 0;
 #endif
+
+    std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
+    std::vector<std::pair<size_t, size_t>> uncovered;
+    size_t delta_bytes = 0;
+    try {
+        pimpl->compute_uncovered_locked(req, uncovered, delta_bytes);
+    } catch (...) {
+        return false;
+    }
+
+    const bool check_avail = bool(pimpl->sparse_avail_query)
+#if defined(_WIN32) || defined(__APPLE__)
+        || true
+#endif
+        ;
+    if (check_avail) {
+        uint64_t avail = 0;
+        if (!pimpl->query_avail_space_locked(avail)) {
+            return false;
+        }
+        const uint64_t allocated = uint64_t(allocated_bytes());
+        const uint64_t unmaterialized = (uint64_t(pimpl->reserved_total_bytes) > allocated)
+            ? (uint64_t(pimpl->reserved_total_bytes) - allocated)
+            : 0;
+        if (uint64_t(delta_bytes) > std::numeric_limits<uint64_t>::max() - unmaterialized ||
+            avail < unmaterialized + uint64_t(delta_bytes)) {
+            return false;
+        }
+    }
+
+    if (uncovered.empty()) {
+        return true;
+    }
+
+#if defined(__linux__)
+    std::vector<std::pair<size_t, size_t>> committed;
+    try {
+        committed.reserve(uncovered.size());
+    } catch (...) {
+        return false;
+    }
+    bool ok = true;
+    for (const auto & [u_off, u_end] : uncovered) {
+        const size_t u_len = u_end - u_off;
+        bool seg_ok = false;
+        for (;;) {
+            if (fallocate(pimpl->file, 0, off_t(u_off), off_t(u_len)) == 0) {
+                seg_ok = true;
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EOPNOTSUPP || errno == ENOSYS) {
+                seg_ok = (posix_fallocate(pimpl->file, off_t(u_off), off_t(u_len)) == 0);
+                break;
+            }
+            break;
+        }
+        if (!seg_ok) {
+            ok = false;
+            break;
+        }
+        committed.emplace_back(u_off, u_end);
+    }
+    if (!ok) {
+        for (const auto & [c_off, c_end] : committed) {
+            (void) fallocate(pimpl->file, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                             off_t(c_off), off_t(c_end - c_off));
+        }
+        return false;
+    }
+#elif !defined(_WIN32) && !defined(__APPLE__)
+    for (const auto & [u_off, u_end] : uncovered) {
+        if (posix_fallocate(pimpl->file, off_t(u_off), off_t(u_end - u_off)) != 0) {
+            return false;
+        }
+    }
+#endif
+
+    try {
+        pimpl->insert_reserved_locked(uncovered);
+    } catch (...) {
+        return false;
+    }
+    return true;
 }
 size_t kv_backing::page_alignment() const noexcept { return std::max(pimpl->page_size, pimpl->direct_align); }
 bool   kv_backing::is_direct_io() const noexcept {
@@ -1582,6 +1780,9 @@ bool kv_backing::write_direct(size_t offset, const void * src, size_t bytes, boo
     if (!src || offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
         return false;
     }
+    if (pimpl->sparse && !reserve_range(offset, bytes)) {
+        return false;
+    }
 
 #if !defined(_WIN32)
     const size_t page_start = align_down(offset, pimpl->page_size);
@@ -1704,6 +1905,9 @@ bool kv_backing::zero_direct(size_t offset, size_t bytes) noexcept {
         return true;
     }
     if (offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
+        return false;
+    }
+    if (pimpl->sparse && !reserve_range(offset, bytes)) {
         return false;
     }
 

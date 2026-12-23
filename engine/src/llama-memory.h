@@ -83,6 +83,10 @@ struct llama_kv_spill_budget {
     // spills start directly in cached mmap mode when host headroom already permits it.
     std::function<bool(uint64_t ssd_active_bytes)> should_enable_ssd_page_cache;
 
+    // Optional query reporting available bytes on the SSD spill volume (tests only; unset in
+    // production so kv_backing queries the OS / fallocate directly).
+    std::function<bool(uint64_t & avail)> ssd_sparse_avail_space;
+
     // Called before rebinding any layer's backing storage.
     // spilled_delta is the net change in off-home spilled layers (+k on RESIDENT->HOST/SSD,
     // 0 on HOST<->SSD, -k on HOST/SSD->RESIDENT).
