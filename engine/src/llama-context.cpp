@@ -2507,19 +2507,6 @@ bool llama_context::reclaim_device_homes(size_t bytes) {
     return false;
 }
 
-bool llama_context::prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const {
-    const llama_expert_homes * homes = model.expert_homes();
-    const size_t held_bytes = homes ? homes->held_bytes() : 0;
-    const uint32_t tokens = pass_tokens > 0 ? std::min(cparams.n_ubatch, pass_tokens) : cparams.n_ubatch;
-    return llama_prefill_refit_protects_homes(
-        prefill,
-        cpu_prefill_actual_shape_active,
-        cpu_prefill_reserve_pending,
-        cparams.causal_attn,
-        tokens,
-        held_bytes);
-}
-
 bool llama_context::prefill_refit_before_evict(bool prefill, uint32_t pass_tokens) const {
     const llama_expert_homes * ehomes = model.expert_homes();
     const llama_dense_homes  * dhomes = model.dense_homes();
@@ -2883,7 +2870,7 @@ void llama_context::sched_reserve() {
             }
             if (refit_before_evict) {
                 // Prefer shrinking an oversized prompt ubatch via prefill_refit() over evicting
-                // GPU-homed expert layers or spilling resident KV layers.
+                // homed expert or dense layers or spilling resident KV layers.
                 break;
             }
             llama_expert_homes * ehomes = model.expert_homes();

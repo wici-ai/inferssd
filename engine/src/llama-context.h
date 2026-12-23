@@ -58,8 +58,8 @@ struct llama_dense_stream_meter {
 // zero extra disk reads while bounding peak activation buffers on UMA and discrete GPUs.
 constexpr uint32_t LLAMA_PREFILL_RESIDENT_UBATCH_CAP = 2048;
 
-// Minimum prompt ubatch below which an oversized prompt reserve stops refusing in favor of
-// prefill_refit() and may evict tail homed expert layers to fit.
+// At or below this prompt ubatch size, reserve recovery may evict homed layers
+// or spill resident KV before trying a smaller ubatch.
 constexpr uint32_t LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512;
 
 // The ubatch of a request's prefill graph when a graph of the request's own size, target, does not fit (graphs sized
@@ -489,7 +489,6 @@ private:
     // needs memory, and re-promoted when memory frees again.
     void hold_expert_layers(bool reserve_after = true);
     bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
-    bool prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const;
     bool prefill_refit_before_evict(bool prefill, uint32_t pass_tokens) const;
     uint64_t prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const;
     uint32_t prefill_target_ubatch_for(uint32_t prefill_tokens) const;
