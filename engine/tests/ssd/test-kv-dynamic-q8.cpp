@@ -4760,6 +4760,94 @@ bool test_workspace_and_scratch_shortfall_gating(
         ok = run_ws_subcase("10i-2b", { SSD_RESERVE_FAIL_OTHER, false, 0, true }, false, 512, 0) && ok;
         // 10i-3: Recoverable workspace deficit (3 MiB <= 7.5 MiB reclaimable) preserves full 1024 batch.
         ok = run_ws_subcase("10i-3", { SSD_RESERVE_FAIL_RESOURCE, true, 3 * MiB, true }, true, 1024, 1) && ok;
+
+        // 10i-4: Zero homed expert layers (e.g. unified-memory GPU with held_expert_bytes == 0)
+        //        plus spill-capable resident KV layers: an oversized prompt workspace refusal
+        //        (ubatch = 1024 > 512) must refit ubatch to 512 directly instead of spilling
+        //        resident KV layers to SSD during reserve_with_recovery().
+        {
+            std::string spill_dir_escaped;
+            for (char c : directory.string()) {
+                if (c == '\\' || c == '"') { spill_dir_escaped.push_back('\\'); }
+                spill_dir_escaped.push_back(c);
+            }
+            const std::string spill_dir_json = "[\"" + spill_dir_escaped + "\"]";
+            const llama_ssd_override zero_home_ovs[] = {
+                { "expert.source",      expert_src.c_str() },
+                { "vram.budget",        "0" },
+                { "kv.spill_directory", spill_dir_json.c_str() },
+            };
+            char zerr[256] = {};
+            std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> zero_home_opts(
+                llama_ssd_options_create(nullptr, zero_home_ovs, 3, nullptr, zerr, sizeof(zerr)),
+                llama_ssd_options_free);
+            if (!require(bool(zero_home_opts), "10i-4: created zero-home SSD options with spill directory")) {
+                ok = false;
+            } else {
+                fake_fit_gpu igpu("FakeWorkspaceGPU_10i-4", GGML_BACKEND_DEVICE_TYPE_IGPU, 84 * MiB, 128 * MiB);
+                igpu.track_allocations = true;
+
+                llama_model_params mp = llama_model_default_params();
+                ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+                mp.devices       = devs;
+                mp.n_gpu_layers  = 999;
+                mp.defer_experts = true;
+                std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                    llama_model_load_from_file(partial_path.string().c_str(), mp), llama_model_free);
+                if (!require(bool(model), "10i-4: loaded partial-fit tiny moe model")) {
+                    ok = false;
+                } else {
+                    llama_context_params cp = llama_context_default_params();
+                    cp.n_ctx           = 0;
+                    cp.n_batch         = 1024;
+                    cp.n_ubatch        = 1024;
+                    cp.type_k          = GGML_TYPE_F16;
+                    cp.type_v          = GGML_TYPE_F16;
+                    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                    cp.n_threads       = 1;
+                    cp.n_threads_batch = 1;
+                    cp.ssd_options     = zero_home_opts.get();
+
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                        llama_init_from_model(model.get(), cp), llama_free);
+                    auto * kv = ctx ? get_kv(ctx.get()) : nullptr;
+                    const auto * ehomes = model->expert_homes();
+                    const size_t homes_before = ehomes ? ehomes->held_bytes() : 0;
+                    if (!require(ctx && kv && homes_before == 0 &&
+                                 llama_ssd_prefill_phase(ctx.get(), true, 1024, 1024) &&
+                                 kv->grow_cells(16384) && kv->get_size() >= 16384 &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                                 !kv->has_ssd_backing(),
+                                 "10i-4: prepared 0 homed expert layers with 2 resident spill-capable KV layers")) {
+                        ok = false;
+                    } else {
+                        take_room_status_guard::s_ws_min_tokens   = 512;
+                        take_room_status_guard::s_ws_fail         = { SSD_RESERVE_FAIL_RESOURCE, true, 96 * MiB, true };
+                        take_room_status_guard::s_ws_credit_ctx   = nullptr;
+                        take_room_status_guard::s_ws_credit_dev   = nullptr;
+                        take_room_status_guard::s_ws_reclaim_base = 0;
+                        take_room_status_guard::s_ws_intercepted  = 0;
+                        take_room_status_guard::s_ws_active       = true;
+
+                        std::vector<llama_token> tokens(1024, 1);
+                        llama_batch batch = llama_batch_get_one(tokens.data(), 1024);
+                        const int rc = llama_decode(ctx.get(), batch);
+                        llama_synchronize(ctx.get());
+                        take_room_status_guard::s_ws_active = false;
+
+                        ok = require(rc == 0 && llama_n_ubatch(ctx.get()) == 512 &&
+                                     llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 1023 &&
+                                     take_room_status_guard::s_ws_intercepted > 0,
+                                     "10i-4: refitted ubatch 1024 -> 512 cleanly when held_expert_bytes == 0") && ok;
+                        ok = require(kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                                     kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 0 &&
+                                     !kv->has_ssd_backing(),
+                                     "10i-4: zero resident KV layers spilled during refittable >512 workspace refusal") && ok;
+                    }
+                }
+            }
+        }
     }
 
     // 10j: Backend scratch refusal across two discrete GPUs (clean context per subcase).
