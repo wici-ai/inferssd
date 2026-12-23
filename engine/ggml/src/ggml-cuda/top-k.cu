@@ -269,10 +269,8 @@ static bool top_k_warp(const float * src, int * dst, const int64_t ncols, const 
     }
 }
 
-
-// Fast exact 1-kernel block Top-K for small k (k <= 32) over large rows (ncols > 1024),
-// such as vocabulary-wide DFlash2 selector top-k. Uses 0 pool bytes, is 100% CUDA-graph
-// capturable, and matches StableSortPairsDescending (value DESC, index ASC on ties).
+// One block per row for batched small-k selection on rows wider than the candidate buffer.
+// Order by descending value (NaNs last), then ascending index. All scratch is block-local.
 static __device__ __forceinline__ uint32_t topk_ld_streaming_u32(const uint32_t * ptr) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return *ptr;
@@ -356,8 +354,8 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
                 }
             };
 
-            // Coalesced stride-1024 streaming scan: adjacent token IDs map to distinct threads so
-            // clustered vocabulary logits never collide in one thread's top-2 and trigger fallback.
+            // Adjacent token IDs map to distinct threads. If a thread holds three
+            // of the top k values, the radix fallback recovers the omitted candidates.
             for (int64_t i = tid; i < ncols; i += NTHREADS) {
                 push_cand(topk_u32_to_ordered_u32(topk_ld_streaming_u32(row_u + i)), (int) i);
             }
