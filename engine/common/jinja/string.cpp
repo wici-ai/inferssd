@@ -114,7 +114,7 @@ string string::substr(size_t offset, size_t count) const {
     return result;
 }
 
-string string::append(const string & other) {
+string & string::append(const string & other) {
     for (const auto & part : other.parts) {
         parts.push_back(part);
     }

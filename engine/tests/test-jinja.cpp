@@ -35,6 +35,7 @@ static void test_array_methods(testing & t);
 static void test_object_methods(testing & t);
 static void test_hasher(testing & t);
 static void test_stats(testing & t);
+static void test_string_parts(testing & t);
 static void test_fuzzing(testing & t);
 
 static bool g_python_mode = false;
@@ -75,6 +76,7 @@ int main(int argc, char *argv[]) {
     if (!g_python_mode) {
         t.test("hasher", test_hasher);
         t.test("stats", test_stats);
+        t.test("string parts", test_string_parts);
         t.test("fuzzing", test_fuzzing);
     }
 
@@ -2307,6 +2309,62 @@ static void test_stats(testing & t) {
 
         t.assert_true("inner_key1[0] is used", val->at("nested")->at("inner_key1")->at(0)->stats.used);
         t.assert_true("inner_key2.a is used", val->at("nested")->at("inner_key2")->at("a")->stats.used);
+    });
+}
+
+static void test_string_parts(testing & t) {
+    static auto render = [](const std::string & tmpl, const json & vars) -> jinja::string {
+        jinja::lexer lexer;
+        auto lexer_res = lexer.tokenize(tmpl);
+
+        jinja::program ast = jinja::parse_from_tokens(lexer_res);
+
+        jinja::context ctx(tmpl);
+        jinja::global_from_json(ctx, vars, true);
+
+        jinja::runtime runtime(ctx);
+        return runtime.gather_string_parts(runtime.execute(ast))->as_string();
+    };
+
+    t.test("merge joins only the neighbours with the same type", [](testing & t) {
+        // "AB" comes from the input and merges, "-" comes from the template and must not
+        jinja::string res = render("{{ val.a }}{{ val.b }}-{{ val.c }}",
+                                   json{{"val", json{{"a", "A"}, {"b", "B"}, {"c", "C"}}}});
+
+        if (t.assert_true("3 parts after the merge", res.parts.size() == 3)) {
+            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input);
+            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input);
+            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input);
+        } else {
+            t.log("parts: " + std::to_string(res.parts.size()) + ", rendered: " + json(res.str()).dump());
+        }
+    });
+
+    t.test("merge takes linear time in the number of parts", [](testing & t) {
+        // A rendered prompt can hold one part per byte: tojson(ensure_ascii=True) gives each byte its own part.
+        // A merge that erases each joined part from the vector is quadratic: it made Reka-Edge take about 15 s
+        // for a Claude Code tool-result request, whose renders hold about 32K parts each. 2^20 parts merge in
+        // milliseconds; a quadratic merge would take about half an hour on a fast CPU, past any test timeout.
+        const size_t n_parts = size_t(1) << 20;
+        const size_t run     = 1024; // parts of the same type in a row
+        auto         val     = jinja::mk_val<jinja::value_string>();
+        std::string  expect;
+        val->val_str.parts.reserve(n_parts);
+        expect.reserve(n_parts);
+        for (size_t i = 0; i < n_parts; i++) {
+            const char c = static_cast<char>('a' + i % 26);
+            val->val_str.parts.push_back({ (i / run) % 2 == 1, std::string(1, c) });
+            expect += c;
+        }
+
+        jinja::string res = jinja::runtime::gather_string_parts(val)->as_string();
+
+        bool runs_ok = res.parts.size() == n_parts / run;
+        for (size_t i = 0; runs_ok && i < res.parts.size(); i++) {
+            runs_ok = res.parts[i].val.size() == run && res.parts[i].is_input == (i % 2 == 1);
+        }
+        t.assert_true("one part per run of the same type", runs_ok);
+        t.assert_true("the text is unchanged", res.str() == expect);
     });
 }
 

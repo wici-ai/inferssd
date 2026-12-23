@@ -5565,12 +5565,6 @@ static const known_trace_failure known_trace_failures[] = {
     { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Codex CLI", "conversation roles must alternate" },
 };
 
-// Templates left out of this test, with the reason, to be fixed: Reka-Edge takes about 15 s to render each trace on
-// a fast x86-64 CPU (most templates take under 0.3 s), which would add half a minute to every CI run.
-static const std::pair<const char *, const char *> slow_trace_templates[] = {
-    { "Reka-Edge.jinja", "renders each trace in about 15 s" },
-};
-
 static void test_bundled_templates_take_client_traces() {
     const auto turn_of = [](const std::string & file, const std::string & turn) {
         json trace = json::parse(read_file("../scripts/dev/traces/" + file));
@@ -5621,17 +5615,8 @@ static void test_bundled_templates_take_client_traces() {
 
     size_t with_tools = 0;
     size_t known      = 0;
-    for (const auto & [file, reason] : slow_trace_templates) {
-        if (std::find(paths.begin(), paths.end(), template_dir / file) == paths.end()) {
-            throw std::runtime_error(std::string(file) + " is in slow_trace_templates but not in models/templates");
-        }
-    }
     for (const auto & path : paths) {
         const std::string file = path.filename().string();
-        if (std::any_of(std::begin(slow_trace_templates), std::end(slow_trace_templates),
-                        [&](const auto & slow) { return file == slow.first; })) {
-            continue;
-        }
         server_chat_params opt{};
         opt.use_jinja         = true;
         opt.prefill_assistant = true;
@@ -5669,7 +5654,7 @@ static void test_bundled_templates_take_client_traces() {
         throw std::runtime_error("a pair in known_trace_failures names no template with tools in models/templates");
     }
     std::cout << "[chat] Checked " << with_tools << " templates against Claude Code and Codex CLI traces, "
-              << known << " known template/client failures, " << std::size(slow_trace_templates) << " left out as slow\n";
+              << known << " known template/client failures\n";
 }
 
 int main(int argc, char ** argv) {
