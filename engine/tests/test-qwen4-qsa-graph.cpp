@@ -107,6 +107,21 @@ struct gguf_builder {
         add_weight(name, dims, scale, offset, GGML_TYPE_F32);
     }
 
+    void add_f32_values(const std::string & name, std::initializer_list<int64_t> dims, const std::vector<float> & vals) {
+        int64_t ne[4] = { 1, 1, 1, 1 };
+        int n_dims = 0;
+        for (int64_t d : dims) {
+            ne[n_dims++] = d;
+        }
+        ggml_tensor * t = ggml_new_tensor(gctx, GGML_TYPE_F32, n_dims, ne);
+        ggml_set_name(t, name.c_str());
+        GGML_ASSERT((size_t) ggml_nelements(t) == vals.size());
+        storage.emplace_back(ggml_nbytes(t));
+        std::memcpy(storage.back().data(), vals.data(), ggml_nbytes(t));
+        t->data = storage.back().data();
+        gguf_add_tensor(ctx, t);
+    }
+
     bool write(const std::filesystem::path & path) {
         return gguf_write_to_file(ctx, path.string().c_str(), false);
     }
@@ -142,7 +157,8 @@ bool write_qwen4exp_qsa_gguf(
         uint32_t n_ctx_train,
         int32_t idx_dim,
         uint32_t idx_top_k,
-        ggml_type expert_type = GGML_TYPE_F32) {
+        ggml_type expert_type = GGML_TYPE_F32,
+        bool pack_hc_down_inject = false) {
     gguf_builder b;
     gguf_set_val_str(b.ctx, "general.architecture", "qwen4exp");
     gguf_set_val_str(b.ctx, "general.name", "tiny-qwen4exp-qsa");
@@ -196,14 +212,28 @@ bool write_qwen4exp_qsa_gguf(
 
     for (int il = 0; il < n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        b.add_f32(p + "hc_attn_norm.weight",   { hc_dim },             0.02f, 1.0f);
-        b.add_f32(p + "hc_attn_down.weight",   { hc_dim, kHcLowRank }, 0.08f);
-        b.add_f32(p + "hc_attn_up.weight",     { kHcLowRank, hc_dim }, 0.08f);
-        b.add_f32(p + "hc_attn_inject.weight", { hc_dim, kHcMult },    0.05f);
-        b.add_f32(p + "hc_ffn_norm.weight",    { hc_dim },             0.02f, 1.0f);
-        b.add_f32(p + "hc_ffn_down.weight",    { hc_dim, kHcLowRank }, 0.08f);
-        b.add_f32(p + "hc_ffn_up.weight",      { kHcLowRank, hc_dim }, 0.08f);
-        b.add_f32(p + "hc_ffn_inject.weight",  { hc_dim, kHcMult },    0.05f);
+        auto add_hc_module = [&](const char * kind) {
+            const std::string kp = p + "hc_" + kind + "_";
+            b.add_f32(kp + "norm.weight", { hc_dim }, 0.02f, 1.0f);
+            if (!pack_hc_down_inject) {
+                b.add_f32(kp + "down.weight",   { hc_dim, kHcLowRank }, 0.08f);
+                b.add_f32(kp + "up.weight",     { kHcLowRank, hc_dim }, 0.08f);
+                b.add_f32(kp + "inject.weight", { hc_dim, kHcMult },    0.05f);
+            } else {
+                std::vector<float> packed((size_t) hc_dim * (kHcLowRank + kHcMult));
+                const size_t n_down = (size_t) hc_dim * kHcLowRank;
+                for (size_t i = 0; i < n_down; ++i) {
+                    packed[i] = 0.08f * b.next_uniform();
+                }
+                b.add_f32(kp + "up.weight", { kHcLowRank, hc_dim }, 0.08f);
+                for (size_t i = 0; i < (size_t) hc_dim * kHcMult; ++i) {
+                    packed[n_down + i] = 0.05f * b.next_uniform();
+                }
+                b.add_f32_values(kp + "down_inject.weight", { hc_dim, kHcLowRank + kHcMult }, packed);
+            }
+        };
+        add_hc_module("attn");
+        add_hc_module("ffn");
 
         if ((il + 1) % 4 != 0) {
             b.add_f32(p + "attn_qkv.weight",   { kEmbd, conv_dim },    0.08f);
@@ -407,6 +437,102 @@ void test_prefix_mask_parity(const std::filesystem::path & path, int32_t n_gpu_l
     }
 
     llama_model_free(model);
+}
+
+struct hc_strided_probe {
+    size_t strided_scale_nodes = 0;
+};
+
+bool hc_strided_cb(ggml_tensor * t, bool ask, void * user_data) {
+    if (ask) {
+        if (t && t->op == GGML_OP_SCALE && t->src[0] && t->src[0]->op == GGML_OP_VIEW && !ggml_is_contiguous(t->src[0])) {
+            static_cast<hc_strided_probe *>(user_data)->strided_scale_nodes++;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool dev_supports_strided_scale(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return false;
+    }
+    alignas(GGML_MEM_ALIGN) char buf[8 * 1024];
+    ggml_init_params gp = { sizeof(buf), buf, true };
+    ggml_context * gctx = ggml_init(gp);
+    ggml_tensor * base = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, kHcLowRank + kHcMult, 8);
+    ggml_tensor * view = ggml_view_2d(gctx, base, kHcLowRank, 8, base->nb[1], 0);
+    ggml_tensor * sc   = ggml_scale(gctx, view, 0.25f);
+    const bool ok = ggml_backend_dev_supports_op(dev, sc);
+    ggml_free(gctx);
+    return ok;
+}
+
+void test_packed_hc_split_prompt(
+        const std::filesystem::path & unpacked_path,
+        const std::filesystem::path & packed_path,
+        int32_t n_gpu_layers,
+        const char * label) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = n_gpu_layers;
+    llama_model * m_unpacked = llama_model_load_from_file(unpacked_path.string().c_str(), mparams);
+    llama_model * m_packed   = llama_model_load_from_file(packed_path.string().c_str(),   mparams);
+    if (!m_unpacked || !m_packed) {
+        std::fprintf(stderr, "FAIL [%s packed-hc]: could not load models\n", label);
+        std::exit(1);
+    }
+
+    // 40-token prompt split across a 32-token ubatch and an 8-token tail ubatch, followed by a
+    // single-token decode to verify both split-prompt logits and post-prompt recurrent GDN state.
+    std::vector<llama_token> prompt(40);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = (llama_token) (1 + (i * 7 + 3) % (kVocab - 2));
+    }
+    const std::vector<llama_token> next_tok = { 5 };
+
+    hc_strided_probe probe;
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = 128;
+    cparams.n_batch         = 40;
+    cparams.n_ubatch        = 32;
+    cparams.n_seq_max       = 1;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    llama_context * ctx_unpacked = llama_init_from_model(m_unpacked, cparams);
+    cparams.cb_eval           = hc_strided_cb;
+    cparams.cb_eval_user_data = &probe;
+    llama_context * ctx_packed = llama_init_from_model(m_packed, cparams);
+    if (!ctx_unpacked || !ctx_packed) {
+        std::fprintf(stderr, "FAIL [%s packed-hc]: could not create contexts\n", label);
+        std::exit(1);
+    }
+
+    const auto logits_unpacked_p = decode_seq(ctx_unpacked, 0, prompt, 0, true);
+    const auto logits_packed_p   = decode_seq(ctx_packed,   0, prompt, 0, true);
+    const auto logits_unpacked_d = decode_seq(ctx_unpacked, 0, next_tok, (llama_pos) prompt.size(), true);
+    const auto logits_packed_d   = decode_seq(ctx_packed,   0, next_tok, (llama_pos) prompt.size(), true);
+
+    const bool expect_strided = dev_supports_strided_scale(m_packed->dev_layer(0));
+    if (expect_strided && probe.strided_scale_nodes < (size_t) m_packed->hparams.n_layer * 4) {
+        std::fprintf(stderr, "FAIL [%s packed-hc]: expected strided SCALE nodes >= %zu, got %zu\n",
+                label, (size_t) m_packed->hparams.n_layer * 4, probe.strided_scale_nodes);
+        std::exit(1);
+    }
+
+    const float diff_p = max_abs_diff(logits_unpacked_p, logits_packed_p);
+    const float diff_d = max_abs_diff(logits_unpacked_d, logits_packed_d);
+    const float tol = n_gpu_layers == 0 ? 1e-4f : 2e-3f;
+    std::printf("PASS [%s packed-hc split-prompt]: strided_scale_nodes=%zu, max_diff(prompt)=%.3e, max_diff(decode)=%.3e\n",
+            label, probe.strided_scale_nodes, diff_p, diff_d);
+    if (diff_p > tol || diff_d > tol || !std::isfinite(diff_p) || !std::isfinite(diff_d)) {
+        std::fprintf(stderr, "FAIL [%s packed-hc]: logit diff exceeded tol=%.3e\n", label, tol);
+        std::exit(1);
+    }
+
+    llama_free(ctx_packed);
+    llama_free(ctx_unpacked);
+    llama_model_free(m_packed);
+    llama_model_free(m_unpacked);
 }
 
 void test_long_context_graph_nodes(
@@ -862,11 +988,13 @@ int main(int argc, char ** argv) {
 
     const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "inferssd-test-qwen4-qsa-graph";
     std::filesystem::create_directories(tmp);
-    const auto small_path = tmp / "qwen4exp-4l-small.gguf";
-    const auto long4_path = tmp / "qwen4exp-4l-long.gguf";
-    const auto long40_path = tmp / "qwen4exp-40l-long.gguf";
+    const auto small_path        = tmp / "qwen4exp-4l-small.gguf";
+    const auto small_packed_path = tmp / "qwen4exp-4l-small-packed.gguf";
+    const auto long4_path        = tmp / "qwen4exp-4l-long.gguf";
+    const auto long40_path       = tmp / "qwen4exp-40l-long.gguf";
 
     if (!write_qwen4exp_qsa_gguf(small_path, 4, 256, 32, 8) ||
+        !write_qwen4exp_qsa_gguf(small_packed_path, 4, 256, 32, 8, GGML_TYPE_F32, /*pack_hc_down_inject=*/true) ||
         !write_qwen4exp_qsa_gguf(long4_path, 4, 1048576, 128, 2048) ||
         !write_qwen4exp_qsa_gguf(long40_path, 40, 1048576, 128, 2048)) {
         std::fprintf(stderr, "FAIL: could not write synthetic qwen4exp GGUF fixtures\n");
@@ -875,6 +1003,7 @@ int main(int argc, char ** argv) {
 
     test_tiled_select_op_parity(false, "cpu");
     test_prefix_mask_parity(small_path, 0, "cpu");
+    test_packed_hc_split_prompt(small_path, small_packed_path, 0, "cpu");
     test_long_context_graph_nodes(long4_path, 0, 1048576, { 1, 4, 17408, 128000, 178096, 262144, 1048576 }, true, true, "cpu-4l");
     test_long_context_graph_nodes(long40_path, 0, 180224, { 1, 4, 178096 }, true, true, "cpu-40l");
     // Exercise non-flash-attention tiled fallback sizing.
@@ -900,6 +1029,7 @@ int main(int argc, char ** argv) {
         }
         test_tiled_select_op_parity(true, "gpu");
         test_prefix_mask_parity(small_path, 99, "gpu");
+        test_packed_hc_split_prompt(small_path, small_packed_path, 99, "gpu");
         test_long_context_graph_nodes(long4_path, 99, 262144, { 1, 4, 17408, 65536, 128000, 178096, 262144 }, true, gpu_has_indexer, "gpu-4l");
         test_long_context_graph_nodes(long40_path, 99, 180224, { 1, 4, 178096 }, true, gpu_has_indexer, "gpu-40l");
         test_long_context_graph_nodes(long4_path, 99, 1048576, { 1048576 }, true, false, "gpu-4l-1m");
