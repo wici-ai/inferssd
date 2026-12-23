@@ -1,6 +1,6 @@
 // GPU regression test for strict-F32 CUDA/HIP Gated Delta Net rollback replay kernel.
 // Verifies 0-ULP bitwise parity against forward ggml_gated_delta_net across S_v={64,128},
-// k_step={0,1,2,3,5,7}, conv rolling buffer replay, tiny plane copies, two-backend stream
+// k_step=0..7, conv rolling buffer replay, tiny plane copies, two-backend stream
 // isolation (including CUDA graph reuse), consecutive async overlap tracking (cell 1 -> cell 0),
 // whole-buffer clear fencing, and invalid-parameter / duplicate-cell / tiny-stride rejection.
 
@@ -380,14 +380,6 @@ void test_two_backends_graph_reuse(ggml_backend_dev_t dev, ggml_gdn_replay_fn re
         (void) forward_gdn_state_gpu(backend_b, S_v, H_v, H_k, 1, b_s, b_k, b_v, b_g, b_b);
     }
 
-    // Update t_src_s with new values, launch A's cached graph, then immediately replay on A (sync=0).
-    for (float & x : h_s0) { x = rng.uniform(-0.5f, 0.5f); }
-    ggml_backend_tensor_set(t_src_s, h_s0.data(), 0, h_s0.size() * sizeof(float));
-    std::vector<float> poison(state_elems, -999.0f);
-    ggml_backend_tensor_set(t_s_live, poison.data(), 0, poison.size() * sizeof(float));
-
-    GGML_ASSERT(ggml_backend_graph_compute_async(backend_a, gf) == GGML_STATUS_SUCCESS);
-
     const int32_t cell = 0, k_step = 3;
     float *       p_live[1] = { (float *) t_s_live->data };
     const float * p_prev[1] = { (const float *) t_s_prev->data };
@@ -399,8 +391,18 @@ void test_two_backends_graph_reuse(ggml_backend_dev_t dev, ggml_gdn_replay_fn re
     rp.h_cell_ids = &cell; rp.h_k_steps = &k_step;
     rp.n_rs_seq = n_rs_seq; rp.S_v = S_v; rp.H_v = H_v; rp.H_k = H_k;
     rp.h_s_live = p_live; rp.h_s_prev = p_prev; rp.h_kv_buf = p_kv; rp.h_gb_buf = p_gb;
-    rp.sync = 0;
 
+    // Allocate descriptors before the measured launch. First-use allocation can
+    // synchronize the device and hide a missing producer dependency.
+    rp.sync = 1;
+    GGML_ASSERT(replay_fn(backend_a, &rp));
+    for (float & x : h_s0) { x = rng.uniform(-0.5f, 0.5f); }
+    ggml_backend_tensor_set(t_src_s, h_s0.data(), 0, h_s0.size() * sizeof(float));
+    std::vector<float> poison(state_elems, -999.0f);
+    ggml_backend_tensor_set(t_s_live, poison.data(), 0, poison.size() * sizeof(float));
+
+    rp.sync = 0;
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend_a, gf) == GGML_STATUS_SUCCESS);
     GGML_ASSERT(replay_fn(backend_a, &rp));
 
     std::vector<float> got_s(state_elems);
@@ -443,10 +445,11 @@ void test_async_multi_overlap_and_clear(ggml_backend_t backend, ggml_gdn_replay_
     ggml_context * ctx = ggml_init(params);
     GGML_ASSERT(ctx != nullptr);
 
-    ggml_tensor * t_s_live = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, n_cells);
     ggml_tensor * t_s_prev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, n_cells);
     ggml_tensor * t_kv     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) kv_dim, n_rs_seq, n_cells);
     ggml_tensor * t_gb     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) gb_dim, n_rs_seq, n_cells);
+    // Keep live cell 1 beyond the entire range touched by a cell 0 replay.
+    ggml_tensor * t_s_live = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, n_cells);
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
     GGML_ASSERT(buf != nullptr);
@@ -484,13 +487,13 @@ void test_async_multi_overlap_and_clear(ggml_backend_t backend, ggml_gdn_replay_
     rp.h_s_live = p_live; rp.h_s_prev = p_prev; rp.h_kv_buf = p_kv; rp.h_gb_buf = p_gb;
     rp.sync = 0;
 
+    std::vector<float> got_c1(state_elems);
     rp.h_cell_ids = &c1; rp.h_k_steps = &k1;
     GGML_ASSERT(replay_fn(backend, &rp));
     rp.h_cell_ids = &c0; rp.h_k_steps = &k0;
     GGML_ASSERT(replay_fn(backend, &rp));
 
     // Read ONLY cell 1 (offset = 65536) right away — must sync cell 1's replay!
-    std::vector<float> got_c1(state_elems);
     ggml_backend_tensor_get(t_s_live, got_c1.data(), state_bytes, state_bytes);
 
     std::vector<float> s1_init(h_prev.begin() + (ptrdiff_t) state_elems, h_prev.end());
@@ -505,6 +508,18 @@ void test_async_multi_overlap_and_clear(ggml_backend_t backend, ggml_gdn_replay_
     }
     const auto ref_c1 = forward_gdn_state_gpu(backend, S_v, H_v, H_k, k1, s1_init, k1_seq, v1_seq, g1_seq, b1_seq);
     assert_bitwise_equal(got_c1.data(), ref_c1.data(), state_elems, "f2_cell1_after_cell0");
+
+    // Wrap both descriptor slots without a host read, then overwrite a snapshot
+    // outside the live range while the last replay may still be reading it.
+    ggml_backend_tensor_set(t_s_live, poison.data(), 0, poison.size() * sizeof(float));
+    for (int iter = 0; iter < 3; ++iter) {
+        rp.h_cell_ids = iter == 2 ? &c1 : &c0;
+        rp.h_k_steps  = iter == 2 ? &k1 : &k0;
+        GGML_ASSERT(replay_fn(backend, &rp));
+    }
+    ggml_backend_tensor_memset(t_s_prev, 0, state_bytes, state_bytes);
+    ggml_backend_tensor_get(t_s_live, got_c1.data(), state_bytes, state_bytes);
+    assert_bitwise_equal(got_c1.data(), ref_c1.data(), state_elems, "snapshot_overwrite");
 
     // F3: async replay writing nonzero state followed immediately by ggml_backend_buffer_clear(buf, 0).
     for (int iter = 0; iter < 16; ++iter) {
@@ -623,7 +638,7 @@ int main() {
 
         // 3. S_v = 64, sync=1, no conv / no tiny tensors
         test_replay_case(backend, replay_fn,
-            64, 4, 2, 2, 3, 6, { 1, 2, 0 }, { 0, 2, 5 },
+            64, 4, 2, 2, 5, 6, { 1, 2, 0, 3, 4 }, { 0, 2, 5, 4, 6 },
             0, 0, false, 1, 0x3003ULL);
 
         // 4. F1: two backends on same device + cached CUDA graph reuse

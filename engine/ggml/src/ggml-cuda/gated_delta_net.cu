@@ -910,9 +910,6 @@ bool ggml_cuda_gdn_replay_layers(ggml_backend_cuda_context & ctx, const ggml_gdn
     // (including cached CUDA graph launches) are strictly ordered before replay reads.
     cudaStream_t stream = ctx.stream();
 
-    // Order against any prior cross-stream replay on this device before touching live state.
-    ggml_cuda_gdn_replay_wait_stream(device, stream);
-
     const int slot = st.ring_idx;
     st.ring_idx ^= 1;
     // Fence descriptor reuse through the completion of the last kernel reading d_args[slot].
@@ -920,6 +917,10 @@ bool ggml_cuda_gdn_replay_layers(ggml_backend_cuda_context & ctx, const ggml_gdn
         CUDA_CHECK(cudaEventSynchronize(st.done_ev[slot]));
         st.slot_in_flight[slot] = false;
     }
+
+    // Prune the completed slot before re-recording its event, so a new submission
+    // cannot keep the old range alive. Order against other streams at the same time.
+    ggml_cuda_gdn_replay_wait_stream(device, stream);
 
     gdn_replay_dev_args & h_args = *st.h_args[slot];
     for (int i = 0; i < p->n_seqs_replay; ++i) {
@@ -1004,10 +1005,22 @@ bool ggml_cuda_gdn_replay_layers(ggml_backend_cuda_context & ctx, const ggml_gdn
         if (a < lo) { lo = a; }
         if (a + nb > hi) { hi = a + nb; }
     };
+    // Buffer writes and clears on the per-thread stream must also wait for replay
+    // reads, even when the snapshots and token buffers are separate from live state.
+    const size_t token_bytes = n_cells * (size_t) p->n_rs_seq * sizeof(float);
     for (int l = 0; l < p->n_layers; ++l) {
         track(p->h_s_live[l], s_bytes);
+        track(p->h_s_prev[l], s_bytes);
+        if (max_k_step > 0) {
+            track(p->h_kv_buf[l], token_bytes * ((size_t) p->H_k + p->H_v) * p->S_v);
+            track(p->h_gb_buf[l], token_bytes * 2 * p->H_v);
+        }
         if (do_conv) {
             track(p->h_r_live[l], r_bytes);
+            track(p->h_r_prev[l], r_bytes);
+            if (max_k_step > 0) {
+                track(p->h_rx_buf[l], token_bytes * p->conv_channels);
+            }
         }
     }
     for (int t = 0; t < p->n_tiny_tensors; ++t) {

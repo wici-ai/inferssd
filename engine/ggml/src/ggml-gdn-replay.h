@@ -12,8 +12,10 @@
 // plus optional tiny non-GDN rollback plane copies.
 //
 // Bound to the owning ggml_backend_t so kernels launch on that backend's compute stream.
-// Per-context descriptor buffers and events are allocated lazily via the backend's reclaiming
-// allocator and released when the backend is freed.
+// Host arrays are copied during submission. With sync == 0, keep device storage alive
+// until the backend finishes the replay. Nonzero sync waits for completion before returning.
+// Each backend lazily owns two descriptor slots (reclaimable allocation path for device
+// memory, pinned host staging, one completion event per slot) until backend teardown.
 #define GGML_GDN_REPLAY_PROC       "ggml_backend_cuda_gdn_replay_v1"
 #define GGML_GDN_REPLAY_MAX_LAYERS 128
 #define GGML_GDN_REPLAY_MAX_SEQS   128
