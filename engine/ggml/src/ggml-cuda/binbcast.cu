@@ -218,10 +218,22 @@ static inline bool bin_bcast_ranges_disjoint(const void * a, const size_t a_byte
     return a1 <= b0 || b1 <= a0;
 }
 
+static inline bool bin_bcast_vec4_fits_device(const int device, const size_t working_bytes) {
+    if (device < 0) {
+        return true;
+    }
+    const auto & info = ggml_cuda_info().devices[device];
+    // On integrated/unified-memory GPUs, float4 wins while the working set stays comfortably
+    // L2-resident (<= half L2 capacity), whereas larger streaming tensors that spill L2 into
+    // unified DRAM are already memory-fabric saturated by the standard 128-thread path.
+    return !info.integrated || (info.l2_cache_size > 0 && working_bytes <= (size_t) info.l2_cache_size / 2);
+}
+
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
 static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
-                                  cudaStream_t stream, std::index_sequence<I...>) {
+                                  cudaStream_t stream, std::index_sequence<I...>, const int device = -1) {
+    GGML_UNUSED(device);
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if constexpr (sizeof...(I) == 1 &&
@@ -238,7 +250,8 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
                     const size_t nbytes = (size_t) n * sizeof(float);
                     const bool s0_ok = (dst_dd == src0_dd) || bin_bcast_ranges_disjoint(dst_dd, nbytes, src0_dd, nbytes);
                     const bool s1_ok = (dst_dd == src1_dd) || bin_bcast_ranges_disjoint(dst_dd, nbytes, src1_dd, nbytes);
-                    if (s0_ok && s1_ok) {
+                    const size_t working_bytes = (dst_dd == src0_dd || dst_dd == src1_dd) ? 2 * nbytes : 3 * nbytes;
+                    if (s0_ok && s1_ok && bin_bcast_vec4_fits_device(device, working_bytes)) {
                         const int64_t n4 = n >> 2;
                         const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
                         k_bin_bcast_cont_vec4<bin_op><<<grid, kBlock, 0, stream>>>(
@@ -260,10 +273,12 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
                     const size_t s1_bytes  = (size_t) ncols4 * sizeof(float4);
                     const bool s0_ok = (dst_dd == src0_dd) || bin_bcast_ranges_disjoint(dst_dd, dst_bytes, src0_dd, dst_bytes);
                     const bool s1_ok = bin_bcast_ranges_disjoint(dst_dd, dst_bytes, src1_dd, s1_bytes);
-                    if (s0_ok && s1_ok) {
-                        // Direct 2D mapping eliminates per-element fastdiv/modulo arithmetic and keeps
-                        // full 256-thread CTAs by packing rows into blockDim.y whenever ncols4 < 256
-                        // (for ncols4 >= 32 or exact divisors of 256 so every warp stays coalesced).
+                    const size_t working_bytes = 2 * dst_bytes + s1_bytes;
+                    if (s0_ok && s1_ok && bin_bcast_vec4_fits_device(device, working_bytes)) {
+                        // Direct 2D mapping eliminates per-element fastdiv/modulo arithmetic and packs up to
+                        // kBlock (128) threads per CTA via blockDim.y whenever ncols4 < kBlock (partial blocks
+                        // are allowed for small nrows; requires ncols4 >= 32 or exact divisors of kBlock so warps
+                        // stay coalesced).
                         const bool use_2d_packed = (ncols4 >= 32) || ((kBlock % ncols4) == 0);
                         if (use_2d_packed) {
                             const unsigned int bx = (unsigned int) std::min<int64_t>(ncols4, kBlock);
@@ -495,9 +510,9 @@ struct bin_bcast_cuda {
     template<typename src0_t, typename src1_t, typename dst_t>
     void operator()(const struct ggml_tensor * src0, const struct ggml_tensor * src1, struct ggml_tensor * dst,
             const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
-            cudaStream_t stream) {
+            cudaStream_t stream, const int device = -1) {
         launch_bin_bcast_pack<bin_op, src0_t, src1_t, dst_t>(
-            src0, src1, dst, src0_dd, src1_dd, dst_dd, stream, std::make_index_sequence<n_fuse>{});
+            src0, src1, dst, src0_dd, src1_dd, dst_dd, stream, std::make_index_sequence<n_fuse>{}, device);
     }
 };
 
@@ -516,20 +531,20 @@ static void repeat_back_cuda(
 template<class op>
 static void ggml_cuda_op_bin_bcast(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-    const void * src0_dd, const void * src1_dd, void * dst_dd, cudaStream_t stream) {
+    const void * src0_dd, const void * src1_dd, void * dst_dd, cudaStream_t stream, const int device = -1) {
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
 
     if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-        op()(src0, src1, dst, (const float *)src0_dd, (const float *)src1_dd, (float *)dst_dd, stream);
+        op()(src0, src1, dst, (const float *)src0_dd, (const float *)src1_dd, (float *)dst_dd, stream, device);
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-        op()(src0, src1, dst, (const float *)src0_dd, (const half *)src1_dd, (float *)dst_dd, stream);
+        op()(src0, src1, dst, (const float *)src0_dd, (const half *)src1_dd, (float *)dst_dd, stream, device);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
-        op()(src0, src1, dst, (const half *) src0_dd, (const half *)src1_dd, (half *) dst_dd, stream);
+        op()(src0, src1, dst, (const half *) src0_dd, (const half *)src1_dd, (half *) dst_dd, stream, device);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
-        op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (half *) dst_dd, stream);
+        op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (half *) dst_dd, stream, device);
     } else if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-        op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (float *)dst_dd, stream);
+        op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (float *)dst_dd, stream, device);
     } else {
         fprintf(stderr, "%s: unsupported types: dst: %s, src0: %s, src1: %s\n", __func__,
             ggml_type_name(dst->type), ggml_type_name(src0->type), ggml_type_name(src1->type));
@@ -542,19 +557,19 @@ void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cuda_op_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_add>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_add>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream(), ctx.device);
 }
 
 void ggml_cuda_op_sub(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_sub>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_sub>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream(), ctx.device);
 }
 
 void ggml_cuda_op_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_mul>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_mul>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream(), ctx.device);
 }
 
 void ggml_cuda_op_div(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_div>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_div>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream(), ctx.device);
 }
 
 template <float (*op)(const float, const float), int n_fuse>
