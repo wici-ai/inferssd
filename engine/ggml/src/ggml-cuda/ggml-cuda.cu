@@ -1245,6 +1245,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
     ggml_backend_cuda_buffer_check(ctx, (char *) tensor->data + offset, size);
+    ggml_cuda_gdn_replay_sync_if_overlaps(ctx->device, (char *) tensor->data + offset, size);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1254,6 +1255,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
     ggml_cuda_set_device(ctx->device);
     ggml_backend_cuda_buffer_check(ctx, (char *) tensor->data + offset, size);
+    ggml_cuda_gdn_replay_sync_if_overlaps(ctx->device, (char *) tensor->data + offset, size);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1263,6 +1265,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 
     ggml_cuda_set_device(ctx->device);
     ggml_backend_cuda_buffer_check(ctx, (const char *) tensor->data + offset, size);
+    ggml_cuda_gdn_replay_sync_if_overlaps(ctx->device, (const char *) tensor->data + offset, size);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1273,7 +1276,9 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
     if (n_copies) {
-        ggml_backend_cuda_buffer_check(ctx, (char *) tensor->data + offset, (n_copies - 1)*stride_tensor + size);
+        const size_t span = (n_copies - 1)*stride_tensor + size;
+        ggml_backend_cuda_buffer_check(ctx, (char *) tensor->data + offset, span);
+        ggml_cuda_gdn_replay_sync_if_overlaps(ctx->device, (char *) tensor->data + offset, span);
     }
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1286,7 +1291,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 
     ggml_cuda_set_device(ctx->device);
     if (n_copies) {
-        ggml_backend_cuda_buffer_check(ctx, (const char *) tensor->data + offset, (n_copies - 1)*stride_tensor + size);
+        const size_t span = (n_copies - 1)*stride_tensor + size;
+        ggml_backend_cuda_buffer_check(ctx, (const char *) tensor->data + offset, span);
+        ggml_cuda_gdn_replay_sync_if_overlaps(ctx->device, (const char *) tensor->data + offset, span);
     }
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -1299,6 +1306,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
         ggml_backend_cuda_buffer_check(src_ctx, src->data, ggml_nbytes(src));
         ggml_backend_cuda_buffer_check(dst_ctx, dst->data, ggml_nbytes(src));
+        ggml_cuda_gdn_replay_sync_if_overlaps(src_ctx->device, src->data, ggml_nbytes(src));
+        ggml_cuda_gdn_replay_sync_if_overlaps(dst_ctx->device, dst->data, ggml_nbytes(src));
         if (src_ctx->device == dst_ctx->device) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         } else {
@@ -4374,6 +4383,11 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
         cuda_ctx->ssd_services = nullptr;
     }
 #endif
+    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+        if (cuda_ctx->streams[cuda_ctx->device][s] != nullptr) {
+            ggml_cuda_gdn_replay_unregister_stream(cuda_ctx->device, cuda_ctx->streams[cuda_ctx->device][s]);
+        }
+    }
     delete cuda_ctx;
     delete backend;
 }
@@ -4635,6 +4649,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     cudaStream_t stream = cuda_ctx->stream();
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    ggml_cuda_gdn_replay_sync_stream(cuda_ctx->device, stream);
     cuda_ctx->on_stream_synchronized(stream);
 
     GGML_UNUSED(backend);
@@ -6276,6 +6291,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_ABORTED;
     }
 
+    ggml_cuda_gdn_replay_wait_stream(cuda_ctx->device, cuda_ctx->stream());
     cuda_ctx->graph_compute_calls++;
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -8601,6 +8617,12 @@ static const struct ggml_backend_kv_stream_i * ggml_backend_cuda_kv_stream_v1(vo
     return &api;
 }
 
+static bool ggml_backend_cuda_gdn_replay_v1(ggml_backend_dev_t dev, const void * params) {
+    if (!dev || !dev->context || !params) { return false; }
+    auto * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_gdn_replay_layers(dev_ctx->device, (const ggml_cuda_gdn_replay_params *) params);
+}
+
 static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     cuda_ctx->abort_callback      = abort_callback;
@@ -8644,6 +8666,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cuda_set_abort_callback;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gdn_replay_v1") == 0) {
+        return (void *)ggml_backend_cuda_gdn_replay_v1;
     }
     if (strcmp(name, GGML_BACKEND_STAGE_H2D_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_stage_h2d;
