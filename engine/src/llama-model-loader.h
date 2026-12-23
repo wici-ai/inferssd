@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -151,7 +152,7 @@ struct llama_model_loader {
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
             const int cmp = strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs));
-            return cmp != 0 ? cmp < 0 : lhs < rhs;
+            return cmp != 0 ? cmp < 0 : std::less<ggml_backend_buffer_type_t>{}(lhs, rhs);
         }
     };
 

@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <new>
@@ -51,7 +52,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
             const int cmp = strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs));
-            return cmp != 0 ? cmp < 0 : lhs < rhs;
+            return cmp != 0 ? cmp < 0 : std::less<ggml_backend_buffer_type_t>{}(lhs, rhs);
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
