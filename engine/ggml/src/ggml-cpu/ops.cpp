@@ -4917,9 +4917,9 @@ static void ggml_compute_forward_scale_f32(
 
     const ggml_tensor * src0 = dst->src[0];
 
-    const bool src0_strided_2d = !ggml_is_contiguous(src0) &&
-        src0->nb[0] == sizeof(float) && src0->ne[2] == 1 && src0->ne[3] == 1;
-    GGML_ASSERT(ggml_is_contiguous(src0) || (src0_strided_2d && dst->data != src0->data));
+    GGML_ASSERT(ggml_is_contiguous(src0) ||
+        (ggml_is_matrix(src0) && src0->nb[0] == sizeof(float) &&
+         src0->nb[1] % sizeof(float) == 0 && dst->data != src0->data));
     GGML_ASSERT(ggml_is_contiguous(dst));
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
 

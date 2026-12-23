@@ -78,9 +78,8 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
     memcpy(&bias,  (float *) dst->op_params + 1, sizeof(float));
 
-    if (!ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
-        src0->nb[0] == sizeof(float) && (src0->nb[1] % sizeof(float)) == 0 &&
-        src0->ne[2] == 1 && src0->ne[3] == 1) {
+    if (!ggml_is_contiguous(src0)) {
+        GGML_ASSERT(ggml_cuda_scale_input_layout(src0) && ggml_is_contiguous(dst));
         scale_f32_2d_cuda(src0_d, dst_d, scale, bias, src0->ne[0], src0->ne[1], (int64_t) (src0->nb[1] / sizeof(float)), stream);
         return;
     }

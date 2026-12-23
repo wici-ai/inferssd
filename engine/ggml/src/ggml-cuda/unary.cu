@@ -1,4 +1,5 @@
 #include "unary.cuh"
+#include "scale.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -1326,10 +1327,7 @@ void ggml_cuda_op_scale_unary(
     ggml_tensor * dst = post_scale_node ? post_scale_node : unary_node;
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-    const bool src0_2d_strided = !ggml_is_contiguous(src0) &&
-        src0->nb[0] == sizeof(float) && (src0->nb[1] % sizeof(float)) == 0 &&
-        src0->ne[2] == 1 && src0->ne[3] == 1;
-    GGML_ASSERT((ggml_is_contiguous(src0) || src0_2d_strided) && ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_cuda_scale_input_layout(src0) && ggml_is_contiguous(dst));
 
     const float pre_scale  = ggml_get_op_params_f32(scale_node, 0);
     const bool  has_post   = post_scale_node != nullptr;
@@ -1337,7 +1335,7 @@ void ggml_cuda_op_scale_unary(
     const int64_t k        = ggml_nelements(src0);
     cudaStream_t stream    = ctx.stream();
 
-    if (src0_2d_strided) {
+    if (!ggml_is_contiguous(src0)) {
         const int64_t sx1 = (int64_t) (src0->nb[1] / sizeof(float));
         switch (ggml_get_unary_op(unary_node)) {
             case GGML_UNARY_OP_SILU:
