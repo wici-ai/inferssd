@@ -9940,14 +9940,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // in-place tests
+    // Plain RMSNorm, including in-place execution and widths beyond the register cache.
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {256, 8, 2, 1}, false, 1e-6f, false));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2048, 8, 1, 1}, false, 1e-6f, false));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2048, 8, 1, 1}, false, 1e-6f, true));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {4096, 4, 1, 1}, false, 1e-6f, false));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {5120, 4, 1, 1}, false, 1e-6f, false));
 
-    for (uint32_t n : { 64, 1024, 1025 }) {
+    for (uint32_t n : { 64, 256, 1024, 1025, 2048, 4096 }) {
         test_cases.emplace_back(new test_rms_norm_scale({n, 4, 2, 1}, 1e-6f, 0.35f, 0.0f, false));
         test_cases.emplace_back(new test_rms_norm_scale({n, 4, 2, 1}, 1e-6f, -1.5f, 0.0f, true));
     }
     test_cases.emplace_back(new test_rms_norm_scale({64, 4, 2, 1}, 1e-6f, 0.5f, 0.25f, false));
+
+    // Exercise the second cached float4 in both fused multiply paths.
+    for (uint32_t n : { 2048, 4096 }) {
+        test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 2, 1}, 1e-6f, true));
+        test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {n, 2, 2, 1}));
+    }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 1.0f }) {
         for (uint32_t n : { 64, 1025 }) {
