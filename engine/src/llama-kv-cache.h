@@ -219,6 +219,9 @@ public:
     uint32_t get_n_layers_in_tier(kv_tier tier) const;
     bool     is_tensor_host_pinned(const ggml_tensor * t) const noexcept;
     bool     has_ssd_backing() const;
+    bool     ssd_backing_is_sparse() const;
+    size_t   ssd_backing_allocated_bytes() const;
+    size_t   ssd_backing_size_bytes() const;
     bool     ssd_backing_direct_io() const;
     bool     ssd_backing_nocache() const;
     bool     ssd_backing_page_cache_allowed() const;

@@ -174,6 +174,7 @@ struct kv_backing::impl {
     size_t direct_align  = 4096;
     bool   direct_io     = false;
     bool   nocache       = false;
+    bool   sparse        = false;
 
     std::mutex bounce_mutex;
     void * bounce_buf = nullptr;
@@ -1029,6 +1030,7 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes, bo
         DWORD sparse_ret = 0;
         if (DeviceIoControl(pimpl->file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &sparse_ret, nullptr)) {
             sparse_active = true;
+            pimpl->sparse = true;
             LLAMA_LOG_INFO("[ssd_kv_backing] using sparse on-demand SSD backing for %zu virtual bytes\n", pimpl->alloc_bytes);
         }
     }
@@ -1157,6 +1159,7 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes, bo
     } else {
         // Unified multi-sequence virtual KV backing: reserve sparse extents on demand via
         // ftruncate so physical SSD space is consumed only as KV cells are written.
+        pimpl->sparse = true;
         LLAMA_LOG_INFO("[ssd_kv_backing] using sparse on-demand SSD backing for %zu virtual bytes\n", pimpl->alloc_bytes);
     }
     // Extending a fresh POSIX file supplies zero bytes, including allocated but unwritten extents.
@@ -1201,6 +1204,36 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes, bo
 kv_backing::~kv_backing() = default;
 void * kv_backing::data() const noexcept { return pimpl->address; }
 size_t kv_backing::size() const noexcept { return pimpl->logical_bytes; }
+
+bool kv_backing::is_sparse() const noexcept {
+    return pimpl && pimpl->sparse;
+}
+
+size_t kv_backing::allocated_bytes() const noexcept {
+    if (!pimpl) {
+        return 0;
+    }
+#ifdef _WIN32
+    if (pimpl->file == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    FILE_STANDARD_INFO info{};
+    if (!GetFileInformationByHandleEx(pimpl->file, FileStandardInfo, &info, sizeof(info)) ||
+        info.AllocationSize.QuadPart < 0) {
+        return 0;
+    }
+    return size_t(info.AllocationSize.QuadPart);
+#else
+    if (pimpl->file < 0) {
+        return 0;
+    }
+    struct stat st{};
+    if (fstat(pimpl->file, &st) != 0 || st.st_blocks < 0) {
+        return 0;
+    }
+    return size_t(st.st_blocks) * 512u;
+#endif
+}
 size_t kv_backing::page_alignment() const noexcept { return std::max(pimpl->page_size, pimpl->direct_align); }
 bool   kv_backing::is_direct_io() const noexcept {
     return pimpl->direct_io && !pimpl->page_cache_allowed.load(std::memory_order_acquire);

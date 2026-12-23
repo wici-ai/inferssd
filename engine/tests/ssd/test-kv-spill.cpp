@@ -1561,17 +1561,31 @@ bool is_linux_ram_fs(const std::filesystem::path & dir) {
 }
 #endif
 
-// Test 11: ssd::kv_backing Direct I/O, mixed mmap + Direct I/O coherency, partial RMW, and mincore() eviction.
+// Test 11b: ssd::kv_backing sparse vs eager physical allocation, Direct I/O + mmap coherency, and hole reads.
 bool test_kv_backing_sparse_virtual(const std::filesystem::path & directory) {
     bool ok = true;
-    const size_t virt_bytes = size_t(256) << 20; // 256 MiB sparse virtual extent
-    const size_t chunk      = 65536;
-    const size_t far_off    = size_t(200) << 20;
-    const size_t mid_off    = size_t(100) << 20;
+    const size_t eager_bytes = size_t(16) << 20;  // 16 MiB eager control
+    const size_t virt_bytes  = size_t(256) << 20; // 256 MiB sparse virtual extent
+    const size_t chunk       = 65536;
+    const size_t far_off     = size_t(200) << 20;
+    const size_t mid_off     = size_t(100) << 20;
+
+    // Eager control: full physical allocation before any write.
+    {
+        ssd::kv_backing eager(directory, eager_bytes, /*allow_sparse=*/false);
+        ok = require(!eager.is_sparse(), "eager control: is_sparse() is false") && ok;
+        ok = require(eager.allocated_bytes() >= eager_bytes,
+                     "eager control: reserves full physical allocation upfront") && ok;
+    }
 
     ssd::kv_backing backing(directory, virt_bytes, /*allow_sparse=*/true);
     ok = require(backing.data() != nullptr && backing.size() == virt_bytes,
                  "sparse: backing created with exact virtual size") && ok;
+    const size_t alloc_before = backing.allocated_bytes();
+    if (backing.is_sparse()) {
+        ok = require(alloc_before < virt_bytes / 4,
+                     "sparse: initial physical allocation stays far below virtual size") && ok;
+    }
 
     std::vector<uint8_t> pat0(chunk), pat1(chunk), got(chunk);
     for (size_t i = 0; i < chunk; ++i) {
@@ -1581,6 +1595,14 @@ bool test_kv_backing_sparse_virtual(const std::filesystem::path & directory) {
 
     ok = require(backing.write_direct(0, pat0.data(), chunk), "sparse: write_direct at offset 0") && ok;
     ok = require(backing.write_direct(far_off, pat1.data(), chunk), "sparse: write_direct at far offset") && ok;
+
+    const size_t alloc_after = backing.allocated_bytes();
+    if (backing.is_sparse()) {
+        ok = require(alloc_after >= 2 * chunk && alloc_after < virt_bytes / 4,
+                     "sparse: physical allocation reflects only written extents") && ok;
+    }
+    std::printf("kv_backing_sparse: virt=%zu is_sparse=%d alloc_before=%zu alloc_after=%zu\n",
+                virt_bytes, backing.is_sparse() ? 1 : 0, alloc_before, alloc_after);
 
     ok = require(backing.read_direct(0, got.data(), chunk) && got == pat0, "sparse: read_direct offset 0 matches") && ok;
     ok = require(backing.read_direct(far_off, got.data(), chunk) && got == pat1, "sparse: read_direct far offset matches") && ok;
@@ -1604,6 +1626,80 @@ bool test_kv_backing_sparse_virtual(const std::filesystem::path & directory) {
     return ok;
 }
 
+// Test 11c: unified multi-sequence llama_kv_cache selects sparse SSD backing vs eager single-sequence control.
+bool test_kv_cache_unified_sparse_backing(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    const uint32_t large_size = 4096;
+    const uint32_t small_grow = 16;
+
+    auto make_budget = [&]() {
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = true;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->resident_cells  = small_grow;
+        budget->device_limit[&gpu.device]  = 16384;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0;
+        budget->synchronize = [](int32_t) {};
+        return budget;
+    };
+
+    // Single-sequence control: eager preallocation.
+    {
+        auto model = make_model();
+        llama_kv_cache kv_single(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            large_size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", small_grow, &gpu.device);
+        auto budget = make_budget();
+        ok = require(kv_single.set_kv_spill(budget), "11c single: budget accepted") && ok;
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128, nullptr, true });
+        if (ok) {
+            write_cells(ctx, kv_single, n_layer, 0, small_grow);
+            ok = require(kv_single.grow_cells(2 * small_grow) && kv_single.has_ssd_backing(),
+                         "11c single: spilled layers to SSD") && ok;
+            ok = require(!kv_single.ssd_backing_is_sparse(),
+                         "11c single: uses eager SSD backing") && ok;
+            ok = require(kv_single.ssd_backing_allocated_bytes() >= kv_single.ssd_backing_size_bytes(),
+                         "11c single: reserves full physical allocation") && ok;
+            std::printf("kv_cache_ssd_mode[single]: size=%zu sparse=%d alloc=%zu\n",
+                        kv_single.ssd_backing_size_bytes(), kv_single.ssd_backing_is_sparse() ? 1 : 0,
+                        kv_single.ssd_backing_allocated_bytes());
+        }
+        ggml_free(ctx);
+    }
+
+    // Unified two-sequence cache: sparse on-demand allocation.
+    {
+        auto model = make_model();
+        llama_kv_cache kv_multi(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            large_size, /*n_seq_max=*/2, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", small_grow, &gpu.device);
+        auto budget = make_budget();
+        ok = require(kv_multi.set_kv_spill(budget), "11c unified2: budget accepted") && ok;
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128, nullptr, true });
+        if (ok) {
+            write_cells(ctx, kv_multi, n_layer, 0, small_grow);
+            ok = require(kv_multi.grow_cells(2 * small_grow) && kv_multi.has_ssd_backing(),
+                         "11c unified2: spilled layers to SSD") && ok;
+            ok = require(check_values(ctx, kv_multi, n_layer, small_grow,
+                         "11c unified2: preserved initial spilled cells"), "11c unified2: data intact") && ok;
+#if !defined(_WIN32)
+            ok = require(kv_multi.ssd_backing_is_sparse(),
+                         "11c unified2: selects sparse SSD backing on POSIX") && ok;
+#endif
+            if (kv_multi.ssd_backing_is_sparse()) {
+                ok = require(kv_multi.ssd_backing_allocated_bytes() < kv_multi.ssd_backing_size_bytes() / 2,
+                             "11c unified2: physical allocation stays below half virtual backing size") && ok;
+            }
+            std::printf("kv_cache_ssd_mode[unified2]: size=%zu sparse=%d alloc=%zu\n",
+                        kv_multi.ssd_backing_size_bytes(), kv_multi.ssd_backing_is_sparse() ? 1 : 0,
+                        kv_multi.ssd_backing_allocated_bytes());
+        }
+        ggml_free(ctx);
+    }
+    return ok;
+}
+
+// Test 11: ssd::kv_backing Direct I/O, mixed mmap + Direct I/O coherency, partial RMW, and mincore() eviction.
 bool test_kv_backing_direct_io_and_coherency(const std::filesystem::path & directory, const char * tag) {
     bool ok = true;
     const size_t align = ssd::kv_backing::alignment();
@@ -4096,6 +4192,7 @@ int main() {
         ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
         ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;
         ok = test_kv_backing_sparse_virtual(directory) && ok;
+        ok = test_kv_cache_unified_sparse_backing(cpu, gpu, directory) && ok;
         ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;
         ok = test_kv_backing_async_read_ring_and_zero_direct(directory, "tempdir") && ok;
         ok = test_adaptive_kv_page_cache_policy() && ok;

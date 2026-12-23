@@ -2085,6 +2085,18 @@ bool llama_kv_cache::has_ssd_backing() const {
     return spill != nullptr;
 }
 
+bool llama_kv_cache::ssd_backing_is_sparse() const {
+    return spill && spill->is_sparse();
+}
+
+size_t llama_kv_cache::ssd_backing_allocated_bytes() const {
+    return spill ? spill->allocated_bytes() : 0;
+}
+
+size_t llama_kv_cache::ssd_backing_size_bytes() const {
+    return spill ? spill->size() : 0;
+}
+
 bool llama_kv_cache::ssd_backing_direct_io() const {
     return spill && spill->is_direct_io();
 }
