@@ -1368,17 +1368,19 @@ bool test_server_shared_paired_scheduling(
             return false;
         }
 
-        llama_tokens prompt_ngram;
-        prompt_ngram.reserve(69);
-        prompt_ngram.push_back(kMaskToken);
-        for (int32_t tok = 0; tok < kVocab; ++tok) { prompt_ngram.push_back(tok); }
-        prompt_ngram.push_back(1);
-        prompt_ngram.push_back(2);
-        prompt_ngram.push_back(3);
-        prompt_ngram.push_back(4);
-        const int n_pred_long = 240;
-        const server_completion ref_ng   = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_ngram, n_pred_long);
-        const server_completion ref_b_kv = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_b,     n_predict);
+        // Short repeating prompt A (16 tokens) finishes prefill in batch 1 and immediately enters
+        // sustained 4-token ngram_simple drafting; longer prompt B (96 tokens, > n_batch=32) still
+        // has 80 prompt tokens remaining when slot 0 starts drafting, making prompt admission under
+        // sustained ngram drafting completely deterministic with zero OS thread-timing dependence.
+        const llama_tokens prompt_ngram = { 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
+        llama_tokens prompt_b_long;
+        prompt_b_long.reserve(96);
+        for (int i = 0; i < 96; ++i) {
+            prompt_b_long.push_back((llama_token) (1 + ((i + 3) & 7)));
+        }
+        const int n_pred_long = 120;
+        const server_completion ref_ng   = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_ngram,  n_pred_long);
+        const server_completion ref_b_kv = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_b_long, n_predict);
         if (!ref_ng.ok || !ref_b_kv.ok || (int) ref_ng.tokens.size() != n_pred_long || (int) ref_b_kv.tokens.size() != n_predict) {
             std::fprintf(stderr, "[%s] F3 plain kv reference failed\n", label);
             return false;
@@ -1386,7 +1388,9 @@ bool test_server_shared_paired_scheduling(
 
         common_params ng = make_server_params(kv_tgt_path, ngl);
         ng.n_parallel = 2;
-        ng.n_ctx      = 1024;
+        ng.n_ctx      = 512;
+        ng.n_batch    = 32;
+        ng.n_ubatch   = 32;
         ng.cont_batching = true;
         ng.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
         ng.speculative.ngram_simple.size_n = 1;
@@ -1401,58 +1405,50 @@ bool test_server_shared_paired_scheduling(
         }
         std::atomic<int64_t> seq{0};
         streamed_completion sa, sb;
-        // Post task B directly from task A's first-token callback so OS thread-spawn latency cannot
-        // let the tiny synthetic model finish task A before task B even reaches the server queue.
-        auto reader_b = srv.server.get_response_reader();
-        server_task task_b(SERVER_TASK_TYPE_COMPLETION);
-        task_b.id = reader_b.get_new_id();
-        task_b.tokens = server_tokens(prompt_b, false);
-        task_b.params.n_predict = n_predict;
-        task_b.params.stream = true;
-        task_b.params.return_tokens = true;
-        task_b.params.sampling.temp = 0.0f;
-        task_b.params.sampling.ignore_eos = true;
-        task_b.params.speculative = ng.speculative;
-        std::atomic<bool> b_posted{false};
-        std::thread tb([&] {
-            while (!b_posted.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
+        auto post_stream_task = [&](const llama_tokens & prompt, int n_pred) {
+            auto reader = srv.server.get_response_reader();
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = reader.get_new_id();
+            task.tokens = server_tokens(prompt, false);
+            task.params.n_predict = n_pred;
+            task.params.stream = true;
+            task.params.return_tokens = true;
+            task.params.sampling.temp = 0.0f;
+            task.params.sampling.ignore_eos = true;
+            task.params.speculative = ng.speculative;
+            reader.post_task(std::move(task));
+            return reader;
+        };
+        auto drain_stream_task = [&](auto & reader, streamed_completion & out) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             while (true) {
-                auto res = reader_b.next([&] { return std::chrono::steady_clock::now() >= deadline; });
+                auto res = reader.next([&] { return std::chrono::steady_clock::now() >= deadline; });
                 if (!res || res->is_error()) {
                     return;
                 }
                 if (const auto * partial = dynamic_cast<const server_task_result_cmpl_partial *>(res.get())) {
                     for (llama_token tok : partial->tokens) {
-                        sb.tokens.push_back(tok);
-                        sb.emit_seq.push_back(seq.fetch_add(1, std::memory_order_relaxed));
+                        out.tokens.push_back(tok);
+                        out.emit_seq.push_back(seq.fetch_add(1, std::memory_order_relaxed));
                     }
                     continue;
                 }
                 if (const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(res.get())) {
-                    if (sb.tokens.empty() && !done->tokens.empty()) {
+                    if (out.tokens.empty() && !done->tokens.empty()) {
                         for (llama_token tok : done->tokens) {
-                            sb.tokens.push_back(tok);
-                            sb.emit_seq.push_back(seq.fetch_add(1, std::memory_order_relaxed));
+                            out.tokens.push_back(tok);
+                            out.emit_seq.push_back(seq.fetch_add(1, std::memory_order_relaxed));
                         }
                     }
-                    sb.ok = true;
+                    out.ok = true;
                     return;
                 }
             }
-        });
-        std::thread ta([&] {
-            sa = run_streamed_completion(srv.server, ng.speculative, prompt_ngram, n_pred_long, seq, [&] {
-                reader_b.post_task(std::move(task_b));
-                b_posted.store(true, std::memory_order_release);
-            });
-            if (!b_posted.load(std::memory_order_acquire)) {
-                reader_b.post_task(std::move(task_b));
-                b_posted.store(true, std::memory_order_release);
-            }
-        });
+        };
+        auto reader_a = post_stream_task(prompt_ngram,  n_pred_long);
+        auto reader_b = post_stream_task(prompt_b_long, n_predict);
+        std::thread ta([&] { drain_stream_task(reader_a, sa); });
+        std::thread tb([&] { drain_stream_task(reader_b, sb); });
         ta.join();
         tb.join();
 
