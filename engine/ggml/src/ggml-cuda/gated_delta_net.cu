@@ -265,7 +265,8 @@ gated_delta_net_cuda_128_4col(
             float attn_partial = 0.0f;
 #pragma unroll
             for (int r = 0; r < R; ++r) {
-                s_shard[c][r] = g_val * s_shard[c][r] + k_reg[r] * delta_col;
+                // Preserve the one-column kernel's FMA contraction so CUDA and HIP stay bitwise identical.
+                s_shard[c][r] = fmaf(g_val, s_shard[c][r], k_reg[r] * delta_col);
                 attn_partial += s_shard[c][r] * q_reg[r];
             }
             ap[c] = attn_partial;
