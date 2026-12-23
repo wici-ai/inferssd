@@ -5872,7 +5872,7 @@ bool test_vulkan_admission_and_vmm_rounding(
                          "10n-unit: 1030 MiB free commits both K & V above reserve while 34 MiB staging is live") && ok;
         }
 
-        // 10n-grow-shared (F2 shared-GPU growth without host_buft or SSD spill):
+        // 10n-grow-shared (shared-GPU growth without host or SSD spill):
         //   Mirrors production fit_context on a shared-GPU-only host (unified multi-sequence,
         //   n_seq_max=2, host_spill=false, host_buft=nullptr, device_shared=true, no SSD dir).
         //   A) At 1,025 MiB free vs 1,024 MiB reserve: grow_cells(32768) must refuse cleanly
@@ -6068,6 +6068,30 @@ bool test_vulkan_admission_and_vmm_rounding(
                 std::lock_guard<std::mutex> lk(ugpu_c.alloc_mtx);
                 ugpu_c.free_vram               = 984 * MiB;
                 ugpu_c.admission_reserve_bytes = 1024 * MiB;
+            }
+            // First refuse the second host store. K alone cannot preserve the layer.
+            // Use a local copy of the buffer type so the CPU backend stays unchanged.
+            {
+                struct host_limit {
+                    ggml_backend_buffer_type_t cpu;
+                    unsigned allocations;
+                } limit{llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)), 0};
+                ggml_backend_buffer_type limited = *limit.cpu;
+                limited.context = &limit;
+                limited.iface.alloc_buffer = [](ggml_backend_buffer_type_t buft, size_t bytes) -> ggml_backend_buffer_t {
+                    auto & state = *static_cast<host_limit *>(buft->context);
+                    return ++state.allocations == 1 ? ggml_backend_buft_alloc_buffer(state.cpu, bytes) : nullptr;
+                };
+                budget_c->host_buft = &limited;
+                const bool grew = kv_c->grow_cells(32768);
+                budget_c->host_buft = nullptr;
+                ok = require(!grew && limit.allocations == 2 && kv_c->get_size() == init_cells &&
+                             kv_c->get_n_layers_quantized() == 0 &&
+                             kv_c->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                             budget_c->device_used[&ugpu_c.device] == f16_total_bytes &&
+                             budget_c->host_used == f16_total_bytes && budget_c->total_spilled_layers == 0 &&
+                             verify_probe_rows(*kv_c, ugpu_c, 0.0f),
+                             "10n-grow-shared-C: host V refusal preserves both resident F16 stores for retry") && ok;
             }
             bool threw_c = false;
             bool grew_c  = true;

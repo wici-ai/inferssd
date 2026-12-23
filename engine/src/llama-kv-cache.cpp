@@ -2904,22 +2904,6 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
             }
         }
 
-        std::vector<ggml_fp16_t> orig_k_f16;
-        std::vector<ggml_fp16_t> orig_v_f16;
-        std::vector<uint8_t> host_k_q8(k_row_q8 * layer_cells);
-        if (layer_cells > 0) {
-            orig_k_f16.resize(size_t(k_ne0) * layer_cells);
-            ggml_backend_tensor_get(layer.k_store.t, orig_k_f16.data(), 0, orig_k_f16.size() * sizeof(ggml_fp16_t));
-            convert_f16_to_hadamard_q8(orig_k_f16.data(), host_k_q8.data(), layer_cells, k_ne0, nrot_k);
-        }
-
-        std::vector<uint8_t> host_v_q8(v_row_q8 * layer_cells);
-        if (layer_cells > 0) {
-            orig_v_f16.resize(size_t(v_ne0) * layer_cells);
-            ggml_backend_tensor_get(layer.v_store.t, orig_v_f16.data(), 0, orig_v_f16.size() * sizeof(ggml_fp16_t));
-            convert_f16_to_hadamard_q8(orig_v_f16.data(), host_v_q8.data(), layer_cells, v_ne0, nrot_v);
-        }
-
         const ggml_backend_buffer_type_t k_home_buft = layer.k_store.buft;
         const ggml_backend_buffer_type_t v_home_buft = layer.v_store.buft;
         const std::string k_name = layer.k_store.name;
@@ -2935,10 +2919,50 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
                                         layer_cells, /*zero_init=*/false);
         };
 
+        // With no spill tier on a shared GPU, use the growable host stores themselves as
+        // Q8 staging. Both must be usable before releasing F16, even when the device cannot
+        // report headroom. This keeps just one Q8 pair live during the device commit.
+        kv_store fb_host_k;
+        kv_store fb_host_v;
+        const bool stage_in_host = layer_is_shared(layer) && !can_ssd_spill();
+        if (stage_in_host) {
+            if (!spill_budget->host_buft) {
+                spill_budget->host_buft = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+            }
+            if (!make_q8_store(fb_host_k, k_home_buft, k_ne0, k_name, true) ||
+                !make_q8_store(fb_host_v, v_home_buft, v_ne0, v_name, true)) {
+                LLAMA_LOG_WARN("%s: cannot stage Q8_0 for layer %zu, keeping resident F16 intact\n", __func__, idx);
+                continue;
+            }
+        }
+
+        std::vector<ggml_fp16_t> orig_k_f16;
+        std::vector<ggml_fp16_t> orig_v_f16;
+        const size_t k_bytes = k_row_q8 * layer_cells;
+        const size_t v_bytes = v_row_q8 * layer_cells;
+        std::vector<uint8_t> host_k_q8(stage_in_host ? 0 : k_bytes);
+        std::vector<uint8_t> host_v_q8(stage_in_host ? 0 : v_bytes);
+        void * k_data = stage_in_host ? fb_host_k.t->data : host_k_q8.data();
+        void * v_data = stage_in_host ? fb_host_v.t->data : host_v_q8.data();
+        if (layer_cells > 0) {
+            orig_k_f16.resize(size_t(k_ne0) * layer_cells);
+            ggml_backend_tensor_get(layer.k_store.t, orig_k_f16.data(), 0, orig_k_f16.size() * sizeof(ggml_fp16_t));
+            convert_f16_to_hadamard_q8(orig_k_f16.data(), k_data, layer_cells, k_ne0, nrot_k);
+            if (stage_in_host) {
+                std::vector<ggml_fp16_t>().swap(orig_k_f16);
+            }
+            orig_v_f16.resize(size_t(v_ne0) * layer_cells);
+            ggml_backend_tensor_get(layer.v_store.t, orig_v_f16.data(), 0, orig_v_f16.size() * sizeof(ggml_fp16_t));
+            convert_f16_to_hadamard_q8(orig_v_f16.data(), v_data, layer_cells, v_ne0, nrot_v);
+            if (stage_in_host) {
+                std::vector<ggml_fp16_t>().swap(orig_v_f16);
+            }
+        }
+
         auto commit_resident_q8 = [&](kv_store & next_k, kv_store & next_v) {
             if (layer_cells > 0) {
-                ggml_backend_tensor_set(next_k.t, host_k_q8.data(), 0, host_k_q8.size());
-                ggml_backend_tensor_set(next_v.t, host_v_q8.data(), 0, host_v_q8.size());
+                ggml_backend_tensor_set(next_k.t, k_data, 0, k_bytes);
+                ggml_backend_tensor_set(next_v.t, v_data, 0, v_bytes);
             }
             layer.k_store = std::move(next_k);
             layer.v_store = std::move(next_v);
@@ -2976,13 +3000,9 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
         next_k = {};
         next_v = {};
 
-        // Step 2: Before releasing the live F16 device buffers, pre-secure a guaranteed fallback
-        // (HOST RAM or sparse/eager SSD, with both K and V reserved and written) so a subsequent
-        // device allocation failure can NEVER discard live KV state.
-        kv_store fb_host_k;
-        kv_store fb_host_v;
-        bool have_host_fb = false;
-        if (layer_can_host_spill(layer) && spill_budget->host_buft) {
+        // Step 2: Secure a host or SSD fallback before retrying the device allocation.
+        bool have_host_fb = stage_in_host;
+        if (!have_host_fb && layer_can_host_spill(layer) && spill_budget->host_buft) {
             const size_t host_req = new_row_bytes * layer_cells;
             const auto alloc_host = [&] {
                 if (!make_q8_store(fb_host_k, k_home_buft, k_ne0, k_name, true) ||
@@ -3061,10 +3081,6 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
             release_original_stores();
             if (make_q8_store(next_k, k_home_buft, k_ne0, k_name, false) &&
                 make_q8_store(next_v, v_home_buft, v_ne0, v_name, false)) {
-                fb_host_k = {};
-                fb_host_v = {};
-                fb_ssd_k_buf.reset();
-                fb_ssd_v_buf.reset();
                 commit_resident_q8(next_k, next_v);
                 continue;
             }
@@ -3072,7 +3088,7 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
             next_v = {};
 
             if (have_host_fb) {
-                if (layer_cells > 0) {
+                if (!stage_in_host && layer_cells > 0) {
                     std::memcpy(fb_host_k.t->data, host_k_q8.data(), host_k_q8.size());
                     std::memcpy(fb_host_v.t->data, host_v_q8.data(), host_v_q8.size());
                 }
@@ -3119,18 +3135,8 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
                            __func__, idx);
             continue;
         }
-        // Pure in-place VRAM compression (no spill tiers configured, e.g. tight unified GPU):
-        // drop orig_k_f16/orig_v_f16 only AFTER we no longer need them — actually keep them out
-        // of shared unified staging while trying device Q8_0, and fall back to F16 restore or
-        // emergency CPU HOST Q8_0 if physical commitment refuses so live KV is NEVER lost.
-        // Note: on shared/unified memory GPUs where device_shared is true, release orig_*_f16 first
-        // so host staging stays strictly bounded to Q8_0 (~53% of F16) during the commit check.
-        const bool is_shared_dev = spill_budget->device_shared.count(layer.home_dev) &&
-                                   spill_budget->device_shared.at(layer.home_dev);
-        if (is_shared_dev) {
-            std::vector<ggml_fp16_t>().swap(orig_k_f16);
-            std::vector<ggml_fp16_t>().swap(orig_v_f16);
-        }
+        // Shared GPU layers already have a host pair or took the SSD path above.
+        // For other layers keep the F16 snapshots available for restoration.
         release_original_stores();
         if (make_q8_store(next_k, k_home_buft, k_ne0, k_name, false) &&
             make_q8_store(next_v, v_home_buft, v_ne0, v_name, false)) {
@@ -3141,7 +3147,7 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
         next_v = {};
 
         // Try restoring resident F16 on device if we kept F16 snapshots.
-        if (!is_shared_dev) {
+        {
             kv_store rest_k;
             kv_store rest_v;
             if (alloc_resident_store(rest_k, layer, k_home_buft, GGML_TYPE_F16, k_ne0, k_name, layer_cells, false) &&
@@ -3159,9 +3165,7 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
             }
         }
 
-        // Emergency last-resort preservation: place the already-quantized Q8_0 tensors in host RAM
-        // (using host_buft, or a growable CPU buffer type when host spill was disabled on a
-        // shared-GPU-only configuration) so a device commit failure NEVER drops live KV or throws.
+        // If resident restoration also fails, try to preserve the Q8 pair in host RAM.
         if (!spill_budget->host_buft) {
             spill_budget->host_buft = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
         }
@@ -4741,9 +4745,9 @@ bool llama_kv_cache::layer_can_convert_resident(
         size_t           adm_overage,
         size_t           saved,
         size_t           pending_rot) const {
-    // Both replacement Q8_0 stores (next_k and next_v) are committed AFTER freeing the F16 pair
-    // while host_k_q8 + host_v_q8 remain live. On shared-DRAM devices (unified CUDA, Metal/Vulkan UMA),
-    // those staging vectors come out of the same admission pool, so peak headroom after committing both
+    // The in-place retry commits both Q8_0 stores after freeing the F16 pair while the staged
+    // Q8_0 data remains live. On shared-DRAM devices (unified CUDA, Metal/Vulkan UMA),
+    // staging comes out of the same admission pool, so peak headroom after committing both
     // replacements is (adm_free - adm_overage) + saved - staging >= 0. Once staging is freed, the first
     // conversion also allocates attention rotation storage (pending_rot), requiring
     // (adm_free - adm_overage) + saved - pending_rot >= 0 so rotation stays resident too.
