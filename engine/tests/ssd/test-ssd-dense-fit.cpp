@@ -1,7 +1,7 @@
 // Regression tests for pre-load Dense GPU placement via common_fit_params():
 // 1. A parsed server launch (with 4096-padded tensor_buft_overrides) on a non-streaming discrete
 //    GPU with ample host RAM and insufficient VRAM fits n_gpu_layers to actual free VRAM before
-//    load, keeps cparams.n_ctx == 0 for elastic SSD KV sizing, and initializes a live context.
+//    load, keeps cparams.n_ctx == 0 for automatic SSD KV sizing, and loads cleanly.
 // 2. Explicit --fit off leaves params.fit_params == false and user -ngl untouched.
 // 3. Explicit -ngl N is preserved (common_fit_params() refuses to overwrite user layer count).
 // 4. A single streaming GPU (llama_ssd_device_streams() == true) with ssd_homes=true keeps all
@@ -11,8 +11,11 @@
 //    GPU and preserves cparams.n_ctx == 0 even when n_ctx_train (131072) would overflow if static.
 // 6. Multi-sequence fixed KV (-np 2 --no-kv-unified -c 0) is NOT treated as elastic.
 // 7. A VRAM budget between 4,096-cell and 8,192-cell KV offloads layers so live context init
-//    (which commits llama_ssd_kv_initial_cells() = 8,192 cells up front) fits within VRAM.
+//    (which commits 8,192 initial grow cells up front) fits within VRAM.
 // 8. Larger --fit-ctx minima and smaller model n_ctx_train limits are both respected.
+// 9. Single-sequence -c 0 with -fa off (transposed V -> non-growable fixed KV up to 32,768 cells)
+//    offloads layers so live context initialization stays within the target VRAM budget while
+//    preserving cparams.n_ctx == 0.
 
 #include "arg.h"
 #include "common.h"
@@ -170,8 +173,9 @@ struct fake_fit_device {
 // Write an 8-layer dense LLaMA GGUF (~105 MiB total weights, ~13 MiB/layer) with configurable
 // trained context length. At F16 K/V (n_embd=512, 8 layers), KV is 16 KiB/cell:
 //   - 4,096 cells   =    64 MiB
-//   - 8,192 cells   =   128 MiB (llama_ssd_kv_initial_cells())
+//   - 8,192 cells   =   128 MiB (llama_kv_cache::n_grow_default)
 //   - 16,384 cells  =   256 MiB
+//   - 32,768 cells  =   512 MiB (fixed-cache fit_context() startup cap)
 //   - 131,072 cells = 2,048 MiB
 void write_dense_test_gguf(const fs::path & path, uint32_t n_layer = 8, uint32_t n_ctx_train = 131072) {
     constexpr int n_embd   = 512;
@@ -298,8 +302,6 @@ int main() {
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_dev_memory(cpu_dev, &cpu_free, &cpu_total);
     require(cpu_free > 256 * MiB, "expected ample host RAM for dense fit test");
-    require(llama_ssd_kv_initial_cells() == 8192,
-            "expected llama_ssd_kv_initial_cells() to match llama_kv_cache::n_grow_default (8192)");
 
     // Case 1: Parsed server launch on a non-streaming discrete GPU with ample host RAM and
     // insufficient VRAM (free = 1200 MiB with default 1024 MiB --fit-target => 176 MiB usable,
@@ -693,6 +695,77 @@ int main() {
                 "Case 8b: probe must clamp to n_ctx_train=4096 so all layers fit in 208 MiB (got ngl=" +
                 std::to_string(mparams.n_gpu_layers) + ")");
         require(cparams.n_ctx == 0, "Case 8b: elastic n_ctx == 0 must be preserved");
+    }
+
+    // Case 9 (F5): Single-sequence -c 0 with -fa off on the 1320 MiB (296 MiB usable) GPU.
+    // Disabling Flash Attention transposes V on this LLaMA model, making the KV cache fixed
+    // (non-growable): live fit_context() commits up to 32,768 cells up front (512 MiB for all 8
+    // layers, exceeding 296 MiB before weights). The fitter must detect !can_grow via the memory
+    // module, account for the 32,768-cell fixed startup allocation, offload layers while keeping
+    // cparams.n_ctx == 0, and produce a live context whose GPU breakdown stays within 296 MiB.
+    {
+        constexpr size_t margin_bytes = size_t(1024) * MiB;
+        constexpr size_t usable_bytes = size_t(296) * MiB;
+        fake_fit_device fa_off_gpu("FakeFixedSingleSeqGPU", margin_bytes + usable_bytes, 1536 * MiB, /*streams=*/false);
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "0",
+            "-fa", "off",
+            "-b", "32",
+            "-ub", "32",
+            "-np", "1",
+        });
+        params.devices = { &fa_off_gpu.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+        cparams.n_threads       = 1;
+        cparams.n_threads_batch = 1;
+
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 9: single-sequence -fa off fit must succeed");
+        require(mparams.n_gpu_layers > 0 && mparams.n_gpu_layers < int32_t(N_LAYER + 1),
+                "Case 9: fixed-KV (-fa off) single-sequence launch must offload layers (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+        require(cparams.n_ctx == 0,
+                "Case 9: caller's -c 0 must remain preserved for fixed-KV single-sequence launch");
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            common_model_load(params.model.get_paths(), mparams, params.model.mtp_path),
+            llama_model_free);
+        require(model != nullptr, "Case 9: fitted -fa off model must load cleanly");
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cparams), llama_free);
+        require(ctx != nullptr, "Case 9: live -fa off SSD context must initialize cleanly");
+        require(llama_n_ctx(ctx.get()) == 32768,
+                "Case 9: live fixed-KV context must commit 32,768 cells up front (got n_ctx=" +
+                std::to_string(llama_n_ctx(ctx.get())) + ")");
+
+        const auto breakdown = llama_get_memory_breakdown(ctx.get());
+        size_t gpu_total = 0;
+        for (const auto & [buft, mb] : breakdown) {
+            if (!ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == &fa_off_gpu.device) {
+                gpu_total += mb.total();
+            }
+        }
+        require(gpu_total > 0 && gpu_total <= usable_bytes,
+                "Case 9: live -fa off GPU footprint (" + std::to_string(gpu_total / MiB) +
+                " MiB) must stay within usable VRAM budget (" + std::to_string(usable_bytes / MiB) + " MiB)");
+
+        llama_token toks[4] = { 1, 2, 3, 4 };
+        llama_batch batch = llama_batch_get_one(toks, 4);
+        require(llama_decode(ctx.get(), batch) == 0, "Case 9: llama_decode must succeed on fitted -fa off context");
     }
 
     llama_backend_free();

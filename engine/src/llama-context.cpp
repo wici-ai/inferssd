@@ -1336,6 +1336,90 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
     return sizes;
 }
 
+// Maximum cells a fixed (non-growable) KV cache allocates up front under SSD automatic context sizing.
+static constexpr uint32_t kSsdKvFixedMaxCells = 32768;
+
+uint32_t llama_ssd_fit_probe_n_ctx(
+        const struct llama_model * model,
+        const struct llama_context_params * params,
+        uint32_t n_ctx_min,
+        bool * out_can_grow) {
+    if (out_can_grow) {
+        *out_can_grow = false;
+    }
+    if (!model || !params || model->hparams.vocab_only) {
+        return 0;
+    }
+    constexpr uint32_t step = llama_kv_cache::n_grow_default;
+    const uint32_t n_train = model->hparams.n_ctx_train;
+    const uint32_t intended_n_ctx = GGML_PAD(n_train > 0 ? n_train : 512u, 256u);
+
+    llama_memory_params params_mem = {
+        /*.type_k   =*/ params->type_k,
+        /*.type_v   =*/ params->type_v,
+        /*.swa_full =*/ params->swa_full,
+    };
+    llama_cparams cparams = {};
+    cparams.n_seq_max   = std::max<uint32_t>(1u, params->n_seq_max);
+    cparams.kv_unified  = params->kv_unified;
+    cparams.offload_kqv = params->offload_kqv;
+    cparams.causal_attn = (params->attention_type == LLAMA_ATTENTION_TYPE_UNSPECIFIED)
+        ? model->hparams.causal_attn
+        : (params->attention_type == LLAMA_ATTENTION_TYPE_CAUSAL);
+    cparams.flash_attn  = params->flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cparams.ctx_other   = params->ctx_other;
+    if (model->arch == LLM_ARCH_GEMMA4_ASSISTANT && cparams.ctx_other) {
+        cparams.flash_attn = cparams.ctx_other->get_cparams().flash_attn;
+    }
+    cparams.n_ctx     = intended_n_ctx;
+    cparams.n_ctx_seq = cparams.kv_unified
+        ? intended_n_ctx
+        : GGML_PAD(std::max<uint32_t>(1u, intended_n_ctx / cparams.n_seq_max), 256u);
+    cparams.n_batch   = cparams.causal_attn ? std::min(cparams.n_ctx, params->n_batch) : params->n_batch;
+    cparams.n_ubatch  = std::min(cparams.n_batch, params->n_ubatch == 0 ? params->n_batch : params->n_ubatch);
+
+    bool can_grow = false;
+    uint32_t backend_limit = UINT32_MAX;
+    try {
+        (void) llama_memory_size(*model, params_mem, cparams, intended_n_ctx,
+                                 &can_grow, nullptr, nullptr, &backend_limit);
+    } catch (const std::exception & error) {
+        LLAMA_LOG_WARN("%s: cannot probe memory module growth at n_ctx=%u: %s\n",
+                       __func__, intended_n_ctx, error.what());
+        can_grow = false;
+    }
+    if (out_can_grow) {
+        *out_can_grow = can_grow;
+    }
+
+    const uint32_t aligned_limit = backend_limit < UINT32_MAX
+        ? (backend_limit - backend_limit % 256u)
+        : UINT32_MAX;
+    if (n_train <= step) {
+        // llama_context::fit_context() returns 0 when n_train <= step, so live context
+        // allocates all trained cells up to the backend KV tensor limit.
+        return std::min(intended_n_ctx, aligned_limit);
+    }
+
+    const uint32_t max_train = std::min(n_train, backend_limit);
+    const uint32_t fit_limit = max_train >= step
+        ? (max_train - max_train % step)
+        : (max_train >= 256u ? (max_train - max_train % 256u) : max_train);
+    if (can_grow) {
+        const uint32_t min_req = (n_ctx_min > 0 && n_ctx_min != UINT32_MAX)
+            ? std::max(step, n_ctx_min)
+            : step;
+        const uint32_t target = std::max(min_req, cparams.n_ubatch);
+        return fit_limit > 0 ? std::min(target, fit_limit) : target;
+    }
+
+    // Fixed-allocation cache (e.g. transposed V with -fa off, or non-growable memory):
+    // live fit_context() allocates up to kSsdKvFixedMaxCells cells up front when n_ctx == 0.
+    return fit_limit > 0
+        ? std::min(fit_limit, kSsdKvFixedMaxCells)
+        : std::min(intended_n_ctx, kSsdKvFixedMaxCells);
+}
+
 uint32_t llama_context::fit_context(const llama_memory_params & params_mem, const std::string & spill_directory,
                                     std::shared_ptr<llama_kv_spill_budget> & spill_budget,
                                     bool fit_requested, bool * backend_limit_checked) const {
@@ -1434,7 +1518,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
     // A cache that cannot allocate its cells as they are used (e.g. a transposed V or composite meta device)
     // holds all of them from the start, taking memory the expert caches would use before any conversation needs it:
     // it holds no more than most conversations reach.
-    constexpr uint32_t n_allocated_at_once = 32768;
+    constexpr uint32_t n_allocated_at_once = kSsdKvFixedMaxCells;
     uint32_t n = can_grow ? fit_limit : std::min(fit_limit, n_allocated_at_once);
     if (n >= step) {
         while (n > step && !fits(n)) {

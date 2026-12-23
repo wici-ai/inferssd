@@ -97,7 +97,11 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 LLAMA_API ggml_backend_dev_t llama_model_get_device_output(const struct llama_model * model);
 LLAMA_API bool     llama_ssd_device_streams(ggml_backend_dev_t dev);
-LLAMA_API uint32_t llama_ssd_kv_initial_cells(void);
+LLAMA_API uint32_t llama_ssd_fit_probe_n_ctx(
+        const struct llama_model * model,
+        const struct llama_context_params * cparams,
+        uint32_t n_ctx_min,
+        bool * out_can_grow);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
