@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,6 +53,12 @@ struct mock_kv_stream_stats {
     std::atomic<size_t> patch_h2d_bytes{0};
 };
 
+struct mock_inflight_h2d {
+    uintptr_t begin = 0;
+    uintptr_t end   = 0;
+    uint64_t  ready_tok = 0;
+};
+
 struct mock_gpu_state {
     ggml_backend_reg         reg{};
     ggml_backend_device      device{};
@@ -60,7 +67,10 @@ struct mock_gpu_state {
     ggml_backend_t           cpu = nullptr;
     bool                     host_direct = false;
     bool                     add_copy_delay = false;
+    bool                     track_inflight_h2d = false;
     mock_kv_stream_stats     stats{};
+    std::mutex               inflight_mu;
+    std::vector<mock_inflight_h2d> inflight_h2d;
 };
 
 struct mock_kv_stream_ctx {
@@ -113,6 +123,11 @@ static bool mock_kv_copy_h2d(void * stream_ctx, struct ggml_tensor * dst, size_t
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     if (nbytes > 0) {
+        if (ctx->st->track_inflight_h2d) {
+            std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+            const uintptr_t b = reinterpret_cast<uintptr_t>(src);
+            ctx->st->inflight_h2d.push_back({ b, b + nbytes, 0 });
+        }
         std::memcpy(static_cast<char *>(dst->data) + dst_off, src, nbytes);
     }
     ctx->st->stats.copy_h2d_calls.fetch_add(1, std::memory_order_relaxed);
@@ -123,7 +138,16 @@ static bool mock_kv_copy_h2d(void * stream_ctx, struct ggml_tensor * dst, size_t
 static uint64_t mock_kv_record_ready(void * stream_ctx) {
     auto * ctx = static_cast<mock_kv_stream_ctx *>(stream_ctx);
     ctx->st->stats.record_ready_calls.fetch_add(1, std::memory_order_relaxed);
-    return ctx->next_rdy.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t tok = ctx->next_rdy.fetch_add(1, std::memory_order_relaxed);
+    if (ctx->st->track_inflight_h2d) {
+        std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+        for (auto & op : ctx->st->inflight_h2d) {
+            if (op.ready_tok == 0) {
+                op.ready_tok = tok;
+            }
+        }
+    }
+    return tok;
 }
 
 static bool mock_kv_wait_ready(void * stream_ctx, ggml_backend_t, uint64_t ready_token) {
@@ -138,6 +162,13 @@ static bool mock_kv_wait_host_read(void * stream_ctx, uint64_t ready_token) {
     auto * ctx = static_cast<mock_kv_stream_ctx *>(stream_ctx);
     if (ready_token != 0) {
         ctx->st->stats.wait_host_read_calls.fetch_add(1, std::memory_order_relaxed);
+        if (ctx->st->track_inflight_h2d) {
+            std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+            auto & v = ctx->st->inflight_h2d;
+            v.erase(std::remove_if(v.begin(), v.end(), [&](const mock_inflight_h2d & op) {
+                return op.ready_tok != 0 && op.ready_tok <= ready_token;
+            }), v.end());
+        }
     }
     return true;
 }
@@ -159,6 +190,10 @@ static bool mock_kv_patch_h2d(void * stream_ctx, ggml_backend_t,
 static void mock_kv_synchronize(void * stream_ctx) {
     auto * ctx = static_cast<mock_kv_stream_ctx *>(stream_ctx);
     ctx->st->stats.synchronize_calls.fetch_add(1, std::memory_order_relaxed);
+    if (ctx->st->track_inflight_h2d) {
+        std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+        ctx->st->inflight_h2d.clear();
+    }
 }
 
 static const struct ggml_backend_kv_stream_i * mock_kv_api_discrete(void) {
@@ -1209,6 +1244,180 @@ static bool test_prepare_size_includes_unbound_kv_ring() {
     return ok;
 }
 
+// Regression test: when a single spilled SSD KV group exceeds GGML_SCHED_KV_DIRECT_STAGE_MAX
+// (64 MiB) and falls back to 16 MiB chunked direct_stage streaming across multiple items
+// (e.g., K and V consumed by the same op), every item's final chunk must track its async
+// copy_h2d on the staging slot before the next item or next group can reuse that buffer.
+static bool test_chunked_direct_stage_sync_across_items() {
+    set_env_var("GGML_SCHED_KV_STREAM_SLOTS", "1");
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(cpu, 2);
+
+    mock_gpu_state gpu;
+    init_mock_gpu(gpu, cpu, /*host_direct=*/false, /*add_delay=*/false);
+    gpu.track_inflight_h2d = true;
+
+    // Two 36 MiB SSD-backed KV tensors (+ 4 extra rows for a distinct 4 KiB-shifted second group).
+    // Each ggml_add(k, v) op consumes 2 x 36 MiB = 72 MiB (> 64 MiB GGML_SCHED_KV_DIRECT_STAGE_MAX),
+    // forcing the 16 MiB chunked streaming loop across both items in the same group, while the
+    // second group forces reuse of both staging slots.
+    const int64_t ne0      = 256;          // 1 KiB per row
+    const int64_t view_ne1 = 36 * 1024;    // 36 MiB per view (3 chunks: 16 + 16 + 4 MiB)
+    const int64_t shift_r  = 4;            // 4 KiB shift for group 1
+    const int64_t ne1      = view_ne1 + shift_r;
+
+    ggml_init_params p_kv = { 64 * 1024, nullptr, true };
+    ggml_context * ctx_kv = ggml_init(p_kv);
+    ggml_tensor * k_base = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F32, ne0, ne1);
+    ggml_tensor * v_base = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F32, ne0, ne1);
+    ggml_backend_buffer_t buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv, ggml_backend_cpu_buffer_type());
+    ggml_backend_buffer_set_usage(buf_kv, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+    {
+        std::vector<float> kvals(static_cast<size_t>(ne0 * ne1));
+        std::vector<float> vvals(static_cast<size_t>(ne0 * ne1));
+        for (size_t j = 0; j < kvals.size(); ++j) {
+            kvals[j] = static_cast<float>(1000 + (j % 97)) * 0.001f;
+            vvals[j] = static_cast<float>(2000 + (j % 89)) * 0.001f;
+        }
+        ggml_backend_tensor_set(k_base, kvals.data(), 0, kvals.size() * sizeof(float));
+        ggml_backend_tensor_set(v_base, vvals.data(), 0, vvals.size() * sizeof(float));
+    }
+
+    struct reader_state {
+        mock_gpu_state * gpu = nullptr;
+        uintptr_t        base = 0;
+        uintptr_t        end  = 0;
+        std::atomic<int> read_calls{0};
+        std::atomic<int> overlap_violations{0};
+    } rstate{};
+    rstate.gpu  = &gpu;
+    rstate.base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf_kv));
+    rstate.end  = rstate.base + ggml_backend_buffer_get_size(buf_kv);
+
+    ggml_backend_kv_direct_reader reader{};
+    reader.ctx = &rstate;
+    reader.owns_range = [](void * ctx, const void * ptr, size_t nbytes) -> bool {
+        auto * st = static_cast<reader_state *>(ctx);
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        return nbytes > 0 && p >= st->base && p + nbytes <= st->end;
+    };
+    reader.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes, bool) -> bool {
+        auto * st = static_cast<reader_state *>(ctx);
+        st->read_calls.fetch_add(1, std::memory_order_relaxed);
+        const uintptr_t db = reinterpret_cast<uintptr_t>(dst);
+        const uintptr_t de = db + nbytes;
+        {
+            std::lock_guard<std::mutex> lock(st->gpu->inflight_mu);
+            for (const auto & op : st->gpu->inflight_h2d) {
+                if (db < op.end && op.begin < de) {
+                    st->overlap_violations.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+        std::memcpy(dst, src, nbytes);
+        return true;
+    };
+
+    ggml_init_params p_g = { 256 * 1024, nullptr, true };
+    ggml_context * ctx_g = ggml_init(p_g);
+    ggml_tensor * ids = ggml_new_tensor_1d(ctx_g, GGML_TYPE_I32, 2);
+    ggml_set_input(ids);
+
+    // Group 0: single GPU node consuming k0 + v0 (72 MiB > 64 MiB) -> 16 MiB chunked streaming.
+    ggml_tensor * k0   = ggml_view_2d(ctx_g, k_base, ne0, view_ne1, k_base->nb[1], 0);
+    ggml_tensor * v0   = ggml_view_2d(ctx_g, v_base, ne0, view_ne1, v_base->nb[1], 0);
+    ggml_tensor * sum0 = ggml_add(ctx_g, k0, v0);
+    ggml_tensor * r0   = ggml_get_rows(ctx_g, sum0, ids);
+
+    // Group 1: second GPU node consuming shifted k1 + v1 (72 MiB > 64 MiB) -> reuses both slots.
+    const size_t shift_bytes = static_cast<size_t>(shift_r) * k_base->nb[1];
+    ggml_tensor * k1   = ggml_view_2d(ctx_g, k_base, ne0, view_ne1, k_base->nb[1], shift_bytes);
+    ggml_tensor * v1   = ggml_view_2d(ctx_g, v_base, ne0, view_ne1, v_base->nb[1], shift_bytes);
+    ggml_tensor * sum1 = ggml_add(ctx_g, k1, v1);
+    ggml_tensor * r1   = ggml_get_rows(ctx_g, sum1, ids);
+
+    ggml_tensor * out = ggml_add(ctx_g, r0, r1);
+    ggml_set_output(out);
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx_g, 64, false);
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_t backends[2] = { &gpu.backend, cpu };
+    ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+    ggml_backend_sched_set_kv_direct_reader(sched, &reader);
+    ggml_backend_sched_set_tensor_backend(sched, sum0, &gpu.backend);
+    ggml_backend_sched_set_tensor_backend(sched, r0,   cpu);
+    ggml_backend_sched_set_tensor_backend(sched, sum1, &gpu.backend);
+    ggml_backend_sched_set_tensor_backend(sched, r1,   cpu);
+    ggml_backend_sched_set_tensor_backend(sched, out,  cpu);
+
+    bool ok = ggml_backend_sched_alloc_graph(sched, gf);
+    if (!ok) {
+        std::fprintf(stderr, "FAIL [chunked_stage_sync]: alloc_graph failed\n");
+    } else {
+        const int32_t row_ids[2] = { 17, int32_t(view_ne1 - 3) };
+        ggml_backend_tensor_set(ids, row_ids, 0, sizeof(row_ids));
+        if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "FAIL [chunked_stage_sync]: graph_compute failed\n");
+            ok = false;
+        } else {
+            std::vector<float> got(static_cast<size_t>(ne0 * 2));
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+            std::vector<float> want(got.size(), 0.0f);
+            for (int r = 0; r < 2; ++r) {
+                const size_t row0 = static_cast<size_t>(row_ids[r]) * static_cast<size_t>(ne0);
+                const size_t row1 = static_cast<size_t>(row_ids[r] + shift_r) * static_cast<size_t>(ne0);
+                for (int64_t c = 0; c < ne0; ++c) {
+                    const size_t i0 = row0 + static_cast<size_t>(c);
+                    const size_t i1 = row1 + static_cast<size_t>(c);
+                    const float g0 = static_cast<float>(1000 + (i0 % 97)) * 0.001f +
+                                     static_cast<float>(2000 + (i0 % 89)) * 0.001f;
+                    const float g1 = static_cast<float>(1000 + (i1 % 97)) * 0.001f +
+                                     static_cast<float>(2000 + (i1 % 89)) * 0.001f;
+                    want[static_cast<size_t>(r) * static_cast<size_t>(ne0) + static_cast<size_t>(c)] = g0 + g1;
+                }
+            }
+            if (!check_bitwise_equal(want, got, "chunked_stage_sync")) {
+                ok = false;
+            }
+            const int reads      = rstate.read_calls.load();
+            const int violations = rstate.overlap_violations.load();
+            const int waits      = gpu.stats.wait_host_read_calls.load();
+            if (reads < 12) {
+                std::fprintf(stderr, "FAIL [chunked_stage_sync]: expected >= 12 chunked reads, got %d\n", reads);
+                ok = false;
+            }
+            if (violations != 0) {
+                std::fprintf(stderr,
+                    "FAIL [chunked_stage_sync]: detected %d direct_stage overwrites while copy_h2d was still in flight\n",
+                    violations);
+                ok = false;
+            }
+            if (waits < 10) {
+                std::fprintf(stderr,
+                    "FAIL [chunked_stage_sync]: expected >= 10 wait_host_read calls (mid-chunk + slot reuse), got %d\n",
+                    waits);
+                ok = false;
+            }
+            if (ok) {
+                std::printf("PASS: chunked direct_stage sync across items (reads=%d waits=%d violations=%d)\n",
+                    reads, waits, violations);
+            }
+        }
+    }
+
+    ggml_backend_sched_set_kv_direct_reader(sched, nullptr);
+    ggml_backend_sched_free(sched);
+    ggml_free(ctx_g);
+    ggml_backend_buffer_free(buf_kv);
+    ggml_free(ctx_kv);
+    ggml_backend_free(cpu);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1220,6 +1429,7 @@ int main() {
     if (!test_multi_layer_set_rows_and_reuse(/*host_direct=*/true,  1, GGML_TYPE_Q8_0)) { return 1; }
     if (!test_adversarial_and_non_set_rows_writers()) { return 1; }
     if (!test_prepare_size_includes_unbound_kv_ring()) { return 1; }
+    if (!test_chunked_direct_stage_sync_across_items()) { return 1; }
     if (!test_real_gpu_hardware_kv_stream()) { return 1; }
     set_env_var("GGML_SCHED_KV_STREAM_SLOTS", nullptr);
     std::printf("PASS: test-sched-kv-stream\n");

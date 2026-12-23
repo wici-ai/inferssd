@@ -2867,7 +2867,6 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                         }
                     }
 
-                    int chunk_stage = -1;
                     for (size_t i = 0; i < n_items && ok; ++i) {
                         const auto & item = grp.items[i];
                         if (item_ready_in_gpu[i]) {
@@ -2889,7 +2888,6 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                             const size_t rb = item.direct_read_bytes;
                             const size_t want_bytes = std::min<size_t>(rb, GGML_SCHED_KV_DIRECT_CHUNK_BYTES);
                             if (cs >= 0 && ensure_stage_alloc(cs, want_bytes)) {
-                                chunk_stage = cs;
                                 void * cbuf = kv_b->direct_stage[cs].ptr;
                                 const uint8_t * src_base = static_cast<const uint8_t *>(item.input->data);
                                 size_t off = 0;
@@ -2909,11 +2907,32 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                                         ok = false;
                                         break;
                                     }
-                                    if (got && off + chunk < rb && kv_b->api->wait_host_read) {
-                                        const uint64_t mid_tok = kv_b->api->record_ready(kv_b->stream_ctx);
-                                        if (mid_tok == 0 || !kv_b->api->wait_host_read(kv_b->stream_ctx, mid_tok)) {
-                                            ok = false;
-                                            break;
+                                    if (got) {
+                                        if (off + chunk < rb) {
+                                            if (kv_b->api->wait_host_read) {
+                                                const uint64_t mid_tok = kv_b->api->record_ready(kv_b->stream_ctx);
+                                                if (mid_tok == 0 || !kv_b->api->wait_host_read(kv_b->stream_ctx, mid_tok)) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            } else {
+                                                kv_b->api->synchronize(kv_b->stream_ctx);
+                                            }
+                                        } else {
+                                            // Track the final chunk's async DMA on `cs` before the next item
+                                            // in this group calls pick_free_stage(), so another item either
+                                            // ping-pongs to a free slot or waits for this host read to finish.
+                                            if (kv_b->api->wait_host_read) {
+                                                const uint64_t item_tok = kv_b->api->record_ready(kv_b->stream_ctx);
+                                                if (item_tok == 0) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                                kv_b->direct_stage[cs].pending_ready_token = item_tok;
+                                            } else {
+                                                kv_b->api->synchronize(kv_b->stream_ctx);
+                                            }
+                                            next_stage_hint = (cs + 1) % active_max_slots;
                                         }
                                     }
                                     off += chunk;
@@ -2936,15 +2955,10 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                             if (used_stage >= 0 && issued_stage_copy) {
                                 kv_b->direct_stage[used_stage].pending_ready_token = ready_tok;
                             }
-                            if (chunk_stage >= 0) {
-                                kv_b->direct_stage[chunk_stage].pending_ready_token = ready_tok;
-                            }
                         }
                     }
                     if (used_stage >= 0) {
                         next_stage_hint = (used_stage + 1) % active_max_slots;
-                    } else if (chunk_stage >= 0) {
-                        next_stage_hint = (chunk_stage + 1) % active_max_slots;
                     }
                 }
 
