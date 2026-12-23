@@ -180,7 +180,7 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options, const st
     services.gpu_reserve_bytes = static_cast<size_t>(*reserve_mib) * mib;
 }
 
-void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode) {
+void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode, bool dense_streaming) {
     const auto dev = ggml_backend_get_device(backend);
     // The host ledger reads the video memory of the discrete GPUs the context allocates on, not of every one in the
     // machine (gpu_set). An integrated GPU's memory is host memory, which the ledger reads as such.
@@ -190,6 +190,10 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         const auto used = host->use_gpu(props.device_id);
         if (!used) { throw std::runtime_error(used.error); }
     }
+    // Without routed experts and without single-GPU dense weight streaming (for example a resident
+    // multi-GPU dense layer or row split), no GPU SSD transport is attached; per-device memory
+    // accounting above already registered each discrete GPU with the host ledger.
+    if (!sources.resolve && !dense_streaming) { return; }
     const auto registry = ggml_backend_dev_backend_reg(dev);
     const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
         ggml_backend_reg_get_proc_address(registry, "ggml_backend_ssd_dev_provider_v1"));

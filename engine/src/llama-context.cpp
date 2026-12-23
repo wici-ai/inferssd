@@ -441,13 +441,26 @@ llama_context::llama_context(
         }
 
         if (ssd_runtime) {
-            for (const auto & backend : backends) { ssd_runtime->attach_backend(backend.get(), model.split_mode()); }
-            // A model without routed experts streams the layers it keeps in host memory to the GPU; one with them
-            // keeps the scheduler's own rule for any weight there, as before.
-            ssd_runtime->stream.set_streaming(model.hparams.n_expert == 0);
+            size_t n_gpu_backends = 0;
+            for (const auto & backend : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+                if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    ++n_gpu_backends;
+                }
+            }
+            const llama_dense_homes * homes = model.dense_homes();
+            // A single-GPU model without routed experts streams host-resident matrices to that GPU
+            // (via llama_dense_homes or host-resident weights). Multi-GPU dense splits keep resident
+            // weights across cards without single-GPU weight streaming, while still registering every
+            // discrete GPU with the host ledger.
+            const bool dense_streaming = model.hparams.n_expert == 0 &&
+                (n_gpu_backends <= 1 || (homes != nullptr && !homes->empty()));
+            for (const auto & backend : backends) {
+                ssd_runtime->attach_backend(backend.get(), model.split_mode(), dense_streaming);
+            }
+            ssd_runtime->stream.set_streaming(dense_streaming);
             // the model files its homed layers are mapped from: a streamed layer without a pinned copy is read from
             // the drive, around the page cache
-            const llama_dense_homes * homes = model.dense_homes();
             if (homes && ssd_runtime->services.gpu_transport && !homes->files().empty()) {
                 std::vector<ssd::gpu::stream_file> files;
                 for (const auto & file : homes->files()) {

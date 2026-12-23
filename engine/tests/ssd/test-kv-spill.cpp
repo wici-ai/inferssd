@@ -4028,21 +4028,92 @@ bool test_ssd_kv_cached_prefault_and_direct_init(ggml_backend_t cpu, fake_gpu_gr
 }
 
 // Test 15: Multi-GPU dense layer/row split with ssd_homes=true must safely disable single-GPU
-// home_layer_matrices instead of throwing from llama_dense_homes::add().
-static bool test_multi_gpu_dense_homes_guard() {
+// home_layer_matrices, construct an SSD context across two transport-capable GPUs without throwing,
+// and complete llama_decode().
+static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & directory) {
     bool ok = true;
     constexpr size_t MiB = size_t(1) << 20;
 
-    // Minimal streaming GPU provider so llama_ssd_device_streams() returns true on the fake GPUs,
-    // exercising the actual home_layer_matrices -> llama_dense_homes::add() path.
+    // Transport-capable streaming fake GPU matching provider_v1 (v2) + transport_v2 (v3) so both
+    // llama_ssd_device_streams() and llama_ssd_context::attach_backend() execute their real paths.
     struct streaming_fake_gpu : fake_fit_gpu {
+        int ordinal = 0;
+
+        struct dummy_transport_state {
+            std::vector<ssd::gpu::stream_item> items;
+        };
+        static void * transport_create(const ssd::runtime_services *, int, char *, size_t) noexcept {
+            return new (std::nothrow) dummy_transport_state();
+        }
+        static void transport_quiesce(void *) noexcept {}
+        static void transport_destroy(void * ptr) noexcept {
+            delete static_cast<dummy_transport_state *>(ptr);
+        }
+        static bool transport_stream_plan(
+                void * ptr, const ssd::gpu::stream_item * items, size_t n, uint64_t, uint64_t, void *) noexcept {
+            auto * st = static_cast<dummy_transport_state *>(ptr);
+            st->items.assign(items, items + n);
+            return true;
+        }
+        static bool transport_stream_use(void * ptr, size_t idx, void *, bool * ahead) noexcept {
+            auto * st = static_cast<dummy_transport_state *>(ptr);
+            if (idx >= st->items.size()) {
+                return false;
+            }
+            const auto & item = st->items[idx];
+            if (item.device && item.host && item.bytes > 0) {
+                std::memcpy(item.device, item.host, item.bytes);
+            }
+            if (ahead) {
+                *ahead = false;
+            }
+            return true;
+        }
+        static bool transport_stream_release(void *, size_t, void *) noexcept { return true; }
+        static bool transport_stream_files(void *, const ssd::gpu::stream_file *, size_t) noexcept { return true; }
+
+        static bool provider_is_unified(int) { return false; }
+        static int provider_ordinal(ggml_backend_t b) {
+            if (!b || !b->device || !b->device->context) {
+                return -1;
+            }
+            return static_cast<streaming_fake_gpu *>(b->device->context)->ordinal;
+        }
+        static bool provider_attach_services(ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept {
+            return true;
+        }
+        static void * provider_stream(ggml_backend_t) { return nullptr; }
+
         static const ssd::gpu::provider_v1 * get_provider() {
-            static const ssd::gpu::transport_v2 dummy_transport = {};
+            static const ssd::gpu::transport_v2 dummy_transport = []() {
+                ssd::gpu::transport_v2 t = {};
+                t.version               = 3;
+                t.size                  = sizeof(t);
+                t.runtime_services_size = sizeof(ssd::runtime_services);
+                t.create                = transport_create;
+                t.quiesce               = transport_quiesce;
+                t.destroy               = transport_destroy;
+                t.stream_plan           = transport_stream_plan;
+                t.stream_use            = transport_stream_use;
+                t.stream_release        = transport_stream_release;
+                t.stream_files          = transport_stream_files;
+                return t;
+            }();
+            static const ssd_vram_tier_api dummy_api = {};
+            static const ssd_vram_prefill_api dummy_prefill = {};
+            static const ssd::gpu::settings_api dummy_settings = {};
             static const ssd::gpu::provider_v1 provider = []() {
                 ssd::gpu::provider_v1 p = {};
-                p.version   = 2;
-                p.size      = sizeof(p);
-                p.transport = &dummy_transport;
+                p.version           = 2;
+                p.size              = sizeof(p);
+                p.api               = &dummy_api;
+                p.prefill           = &dummy_prefill;
+                p.settings          = &dummy_settings;
+                p.transport         = &dummy_transport;
+                p.device_is_unified = provider_is_unified;
+                p.device_ordinal    = provider_ordinal;
+                p.attach_services   = provider_attach_services;
+                p.stream            = provider_stream;
                 return p;
             }();
             return &provider;
@@ -4050,30 +4121,47 @@ static bool test_multi_gpu_dense_homes_guard() {
         static const char * buft_name(ggml_backend_buffer_type_t b) {
             return static_cast<streaming_fake_gpu *>(b->device->context)->name.c_str();
         }
+        static const char * growable_buft_name(ggml_backend_buffer_type_t b) {
+            return static_cast<streaming_fake_gpu *>(b->device->context)->growable_name.c_str();
+        }
         static void * streaming_proc_address(ggml_backend_reg_t reg, const char * proc) {
             if (std::strcmp(proc, "ggml_backend_ssd_provider_v1") == 0) {
                 return reinterpret_cast<void *>(&get_provider);
             }
             return fake_fit_gpu::reg_get_proc_address(reg, proc);
         }
-        streaming_fake_gpu(std::string dev_name_in, size_t free_bytes, size_t total_bytes)
-            : fake_fit_gpu(std::move(dev_name_in), GGML_BACKEND_DEVICE_TYPE_GPU, free_bytes, total_bytes) {
-            buft.iface.get_name        = buft_name;
-            reg.iface.get_proc_address = streaming_proc_address;
+        std::string growable_name;
+        streaming_fake_gpu(std::string dev_name_in, int ordinal_in, size_t free_bytes, size_t total_bytes)
+            : fake_fit_gpu(std::move(dev_name_in), GGML_BACKEND_DEVICE_TYPE_GPU, free_bytes, total_bytes),
+              ordinal(ordinal_in),
+              growable_name(name + "_Growable") {
+            buft.iface.get_name          = buft_name;
+            growable_buft.iface.get_name = growable_buft_name;
+            reg.iface.get_proc_address   = streaming_proc_address;
         }
     };
 
-    streaming_fake_gpu dgpu0("FakeDenseStreamGPU0", 64 * MiB, 256 * MiB);
-    streaming_fake_gpu dgpu1("FakeDenseStreamGPU1", 64 * MiB, 256 * MiB);
+    streaming_fake_gpu dgpu0("FakeDenseStreamGPU0", 0, 64 * MiB, 256 * MiB);
+    streaming_fake_gpu dgpu1("FakeDenseStreamGPU1", 1, 64 * MiB, 256 * MiB);
     ok = require(llama_ssd_device_streams(&dgpu0.device) && llama_ssd_device_streams(&dgpu1.device),
                  "15: streaming fake GPUs advertise llama_ssd_device_streams() == true") && ok;
+
+    char err[256] = {};
+    std::string spill_json = "[\"" + directory.u8string() + "\"]";
+    llama_ssd_override ovs[] = {
+        { "kv.spill_directory", spill_json.c_str() },
+    };
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
+        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_free);
+    ok = require(opts != nullptr, "15: created dense SSD options") && ok;
 
     auto make_dense_gguf = []() {
         gguf_context_ptr gguf(gguf_init_empty());
         llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
         ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
         ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
-        ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(4096));
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(512));
         ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
         ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(4));
         ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
@@ -4084,7 +4172,31 @@ static bool test_multi_gpu_dense_homes_guard() {
         return gguf;
     };
 
-    // Control: single streaming GPU with ssd_homes=true MUST populate dense_homes.
+    auto run_ssd_decode = [&](llama_model * model, const char * tag) -> bool {
+        if (!model || !opts) {
+            return false;
+        }
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 256;
+        cp.n_batch         = 64;
+        cp.n_ubatch        = 64;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts.get();
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model, cp), llama_free);
+        const std::string ctx_msg = std::string(tag) + ": SSD context initialized cleanly";
+        if (!require(ctx != nullptr, ctx_msg.c_str())) {
+            return false;
+        }
+        llama_token toks[4] = { 1, 2, 3, 4 };
+        llama_batch batch = llama_batch_get_one(toks, 4);
+        const int rc = llama_decode(ctx.get(), batch);
+        const std::string dec_msg = std::string(tag) + ": llama_decode succeeded on SSD context";
+        return require(rc == 0, dec_msg.c_str());
+    };
+
+    // Control: single streaming GPU with ssd_homes=true MUST populate dense_homes and decode cleanly.
     {
         auto gguf = make_dense_gguf();
         llama_model_params mparams = llama_model_default_params();
@@ -4099,9 +4211,11 @@ static bool test_multi_gpu_dense_homes_guard() {
             llama_model_free);
         ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
                      "15a: single streaming GPU with ssd_homes=true populates dense_homes") && ok;
+        ok = run_ssd_decode(model.get(), "15a") && ok;
     }
 
-    // Layer split across two streaming GPUs: must disable single-GPU dense_homes instead of throwing.
+    // Layer split across two transport-capable GPUs: must disable single-GPU dense_homes,
+    // construct the SSD context without throwing on the second GPU, and complete llama_decode().
     {
         auto gguf = make_dense_gguf();
         llama_model_params mparams = llama_model_default_params();
@@ -4122,10 +4236,12 @@ static bool test_multi_gpu_dense_homes_guard() {
             const llama_dense_homes * dhomes = model->dense_homes();
             ok = require(dhomes == nullptr || dhomes->empty(),
                          "15b: single-GPU dense_homes safely disabled across multi-GPU layer split") && ok;
+            ok = run_ssd_decode(model.get(), "15b") && ok;
         }
     }
 
-    // Row split across two streaming GPUs: must also disable single-GPU dense_homes.
+    // Row split across two transport-capable GPUs: must also disable single-GPU dense_homes,
+    // construct the SSD context cleanly, and complete llama_decode().
     {
         auto gguf = make_dense_gguf();
         llama_model_params mparams = llama_model_default_params();
@@ -4146,6 +4262,7 @@ static bool test_multi_gpu_dense_homes_guard() {
             const llama_dense_homes * dhomes = model->dense_homes();
             ok = require(dhomes == nullptr || dhomes->empty(),
                          "15c: single-GPU dense_homes safely disabled across multi-GPU row split") && ok;
+            ok = run_ssd_decode(model.get(), "15c") && ok;
         }
     }
 
@@ -4178,7 +4295,7 @@ int main() {
         ok = test_shared_multi_cache_budget(cpu, gpu, directory) && ok;
         ok = test_hot_rows_growth(cpu, gpu) && ok;
         ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
-        ok = test_multi_gpu_dense_homes_guard() && ok;
+        ok = test_multi_gpu_dense_homes_guard(directory) && ok;
         ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
         ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;
         ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;

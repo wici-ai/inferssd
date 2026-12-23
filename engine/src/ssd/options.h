@@ -53,7 +53,7 @@ struct llama_ssd_context {
         std::unique_ptr<void, llama_ssd_source_delete> transport;
     };
     std::map<ggml_backend_dev_t, device_binding> additional_devices;
-    void attach_backend(ggml_backend_t backend, llama_split_mode mode);
+    void attach_backend(ggml_backend_t backend, llama_split_mode mode, bool dense_streaming = true);
     const ssd::runtime_services & services_for(ggml_backend_dev_t device) const;
     const ssd::runtime_services * bound_services_for(ggml_backend_dev_t device) const;
     ggml_backend_dev_t device_for(const ssd::runtime_services & target) const;

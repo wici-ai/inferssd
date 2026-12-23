@@ -95,3 +95,66 @@ def test_a_dense_model_keeps_its_batch_sizes_with_a_strategy(tmp_path):
     # The strategy ran (its server arguments are there) and kept the batch sizes.
     assert argv[-2:] == ["--ctx-checkpoints", "1"]
     assert argv[argv.index("-b") + 1] == argv[argv.index("-ub") + 1] == "512"
+
+
+@pytest.mark.parametrize(
+    ("driver_order", "expected_main_gpu"),
+    [
+        ("reversed", "0"),  # live driver order (B, A): roomier card B is ordinal 0
+        ("unavailable", "1"),  # cuda_uuids=None falls back to profile order (A, B): B is ordinal 1
+    ],
+)
+def test_dense_launch_queries_live_cuda_order(tmp_path, driver_order, expected_main_gpu):
+    inputs, spec, host, adapter, out = with_strategy(tmp_path)
+    machine = json.loads(host["machine_characteristics"])
+    card_a = machine["gpus"][0]["uuid"]
+    card_b = "GPU-00000000-0000-4000-8000-000000000017"
+    machine["gpus"].append({**machine["gpus"][0], "index": 1, "uuid": card_b})
+    host["machine_characteristics"] = json.dumps(machine)
+
+    observed_backends = []
+
+    def live_observe(query):
+        if query.name == "runtime_facts":
+            observed_backends.append(query.arguments)
+            facts = {
+                "cpus": list(range(61)),
+                "gpus": [
+                    {"uuid": card_a, "backend": "CUDA", "free_bytes": 512 << 20, "processes": 0},
+                    {"uuid": card_b, "backend": "CUDA", "free_bytes": 8 << 30, "processes": 0},
+                ],
+                "available_bytes": 64 << 30,
+            }
+            # Mirror live.py: only populate native cuda_uuids when CUDA was requested.
+            if driver_order == "reversed" and "CUDA" in query.arguments:
+                facts["cuda_uuids"] = [card_b, card_a]
+            host["runtime_facts"] = facts
+        return adapter(query)
+
+    result = resolved(inputs, spec, live_observe, out, "linux")
+    assert result.code == 0
+    assert ("CUDA",) in observed_backends
+    argv = list(result.argv)
+    assert argv[argv.index("--split-mode") + 1] == "none"
+    assert argv[argv.index("--main-gpu") + 1] == expected_main_gpu
+
+
+def test_dense_launch_omits_cuda_placement_when_driver_order_unreadable(tmp_path):
+    inputs, spec, host, adapter, out = with_strategy(tmp_path)
+    machine = json.loads(host["machine_characteristics"])
+    card_a = machine["gpus"][0]["uuid"]
+    card_b = "GPU-00000000-0000-4000-8000-000000000017"
+    machine["gpus"].append({**machine["gpus"][0], "index": 1, "uuid": card_b})
+    host["machine_characteristics"] = json.dumps(machine)
+    host["runtime_facts"] = {
+        "cpus": list(range(61)),
+        "gpus": [
+            {"uuid": card_a, "backend": "CUDA", "free_bytes": 512 << 20, "processes": 0},
+            {"uuid": card_b, "backend": "CUDA", "free_bytes": 8 << 30, "processes": 0},
+        ],
+        "available_bytes": 64 << 30,
+        "cuda_uuids": [],
+    }
+    result = resolved(inputs, spec, adapter, out, "linux")
+    assert result.code == 0
+    assert "--main-gpu" not in result.argv and "--split-mode" not in result.argv

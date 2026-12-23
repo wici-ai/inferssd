@@ -128,7 +128,7 @@ def plan(
     characteristics = loads(cast(str, text))
     model = model_facts()
     key = cast(Optional[str], s.value("model_drive_key", *paths))
-    backends = tier_backends(gpu_backends, characteristics) if model.experts is not None else []
+    backends = tier_backends(gpu_backends, characteristics)
     runtime = runtime_facts_from(s.value("runtime_facts", *backends))
     if runtime.cuda_uuids is None:
         # Legacy recordings kept memory readings and the unmasked native profile.
