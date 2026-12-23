@@ -1112,6 +1112,23 @@ bool test_fit_context_ssd_spill_under_system_pressure(const std::filesystem::pat
         }
     }
 
+    // 9e. A CPU-only context may spill KV for host pressure, but doing so cannot
+    // make room for a separate encoder's device allocation.
+    {
+        auto model = make_real_tiny_llama(nullptr, 4, n_train);
+        auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/false);
+        ok = require(model != nullptr && opts != nullptr, "9e: CPU model and SSD options created") && ok;
+        if (model && opts) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+            ok = require(ctx != nullptr, "9e: CPU context created with spill directory") && ok;
+            if (ctx) {
+                ok = require(!llama_ssd_reclaim_device_homes(ctx.get(), 1),
+                             "9e: device reclaim must leave host KV resident") && ok;
+            }
+        }
+    }
+
     return ok;
 }
 

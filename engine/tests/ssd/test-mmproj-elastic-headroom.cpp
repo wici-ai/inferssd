@@ -8,9 +8,11 @@
 // 4. common_init_from_params() invokes its before_context hook after llama_model load and before
 //    context creation (allowing mmproj to reduce reported free device memory before elastic
 //    homing/caching runs), and aborts context creation cleanly when the hook returns false.
-// 5. llama_ssd_reclaim_device_homes() returns false safely for null and non-homed contexts.
+// 5. llama_ssd_reclaim_device_homes() returns false safely for null and CPU-only contexts.
+// 6. Active device compute buffers can be reclaimed for encode, followed by decode or teardown.
 
 #include "common.h"
+#include "fit.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -545,7 +547,7 @@ int main() {
 
         common_params params;
         params.model.path   = text_path.string();
-        params.devices      = { &mock.device };
+        params.devices      = { &mock.device, nullptr };
         params.n_gpu_layers = 99;
         params.n_ctx        = 64;
         params.n_batch      = 32;
@@ -616,6 +618,13 @@ int main() {
                 "case 6: follow-up llama_decode after scheduler reclaim must succeed");
         llama_batch_free(next_batch);
 
+        // An encoder that still cannot fit can leave the context without another decode.
+        // Exercise the server's shutdown diagnostics and teardown with no scheduler.
+        require(llama_ssd_reclaim_device_homes(llama_init->context(), 1),
+                "case 6: follow-up decode must have restored device compute buffers");
+        require(!llama_ssd_reclaim_device_homes(llama_init->context(), 1),
+                "case 6: reclaim must stop once the device buffers are gone");
+        common_memory_breakdown_print(llama_init->context());
         mctx.reset();
     }
     require(mock.used_bytes.load() == 0, "case 6: all mock device bytes should be released after teardown");

@@ -1150,7 +1150,7 @@ llama_context::~llama_context() {
         if (sched) { synchronize(); }
         cpu_sink_runtime.reset();
     }
-    if (!model.hparams.no_alloc) {
+    if (sched && !model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
             ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -2525,7 +2525,11 @@ bool llama_context::reclaim_device_homes(size_t bytes) {
     if (give_dense_layers(want)) {
         return true;
     }
-    if (!in_reserve_compute_graph && memory && kv_spill_budget) {
+    // With an SSD spill directory, reactive spill can also move CPU-resident layers
+    // to disk. Stop retrying the encoder once no KV is held on a device.
+    if (!in_reserve_compute_graph && memory && kv_spill_budget &&
+            std::any_of(kv_spill_budget->device_used.begin(), kv_spill_budget->device_used.end(),
+                [](const auto & entry) { return entry.second > 0; })) {
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
         }
@@ -9019,6 +9023,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
             ret[buft].context += size;
         }
+    }
+    if (!sched) {
+        return ret;
     }
     if (model.hparams.no_alloc) {
         for (size_t i = 0; i < backends.size(); ++i) {
