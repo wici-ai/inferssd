@@ -677,7 +677,10 @@ def _resolve(
         built = s.value("engine_gpu_backends", binary)
         gpu_backends = None if built is None else tuple(cast(list[str], built))
     # K3 fits its non-expert weights before the SSD tier takes the remaining memory.
-    fit_layers = profile == "kimi-k3" and bool(gpu_backends)
+    # Dense models on GPU backends also delegate placement to pre-load common_fit_params():
+    # single streaming GPUs (CUDA/ROCm via llama_dense_homes) keep all layers eligible while
+    # non-streaming GPUs (Vulkan/Metal) fit layers to actual free device memory before load.
+    fit_layers = (profile == "kimi-k3" or not experts) and bool(gpu_backends)
     template = s.text("resolved_path", spec.template) if spec.template else None
     if template is not None and not s.value("is_file", template):
         raise ValueError("missing chat template: " + template)

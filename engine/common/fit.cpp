@@ -35,6 +35,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
         uint32_t & hp_ngl,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
+        bool & is_dense,
         ggml_log_level log_level, const std::string & mtp_path = {}) {
     struct user_data_t {
         struct {
@@ -139,8 +140,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data(
 
     hp_ngl         = llama_model_n_layer(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
+    const uint32_t raw_n_expert = llama_model_n_expert(model);
+    is_dense       = raw_n_expert == 0;
     // Routed experts have already been placed in CPU buffers for SSD execution.
-    hp_n_expert    = mparams_copy.defer_experts && cparams->ssd_options ? 0 : llama_model_n_expert(model);
+    hp_n_expert    = mparams_copy.defer_experts && cparams->ssd_options ? 0 : raw_n_expert;
 
     common_memory_breakdown_print(ctx);
 
@@ -166,12 +169,35 @@ static void common_params_fit_impl(
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
+    bool     is_dense = false;
+
+    // Under SSD execution with n_ctx == 0, the live context sizes and spills KV elastically rather
+    // than pre-allocating full n_ctx_train KV on GPU (note: `-c 0` sets n_ctx_min = UINT32_MAX in
+    // arg parsing). Probe working KV headroom at n_ctx_min (or default 4096 when UINT32_MAX) while
+    // preserving cparams->n_ctx == 0 for the real context.
+    constexpr uint32_t ssd_default_probe_ctx = 4096;
+    const bool ssd_elastic_ctx = cparams->ssd_options != nullptr && cparams->n_ctx == 0;
+    llama_context_params fit_cparams = *cparams;
+    if (ssd_elastic_ctx) {
+        const uint32_t probe_ctx = (n_ctx_min > 0 && n_ctx_min != UINT32_MAX)
+            ? n_ctx_min
+            : ssd_default_probe_ctx;
+        fit_cparams.n_ctx = std::max<uint32_t>(probe_ctx, fit_cparams.n_ubatch);
+    }
 
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_INF("%s: getting device memory data for initial parameters:\n", __func__);
-    const dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
+    const dmds_t dmds_full = common_get_device_memory_data(paths_model, mparams, &fit_cparams, devs, hp_ngl, hp_nct, hp_nex, is_dense, log_level, mtp_path);
     const size_t nd = devs.size(); // number of devices
+
+    // A single streaming GPU (CUDA/ROCm with SSD transport) elastically homes and streams dense
+    // layer matrices after graph reservation via llama_dense_homes; keep all layers eligible.
+    if (mparams->ssd_homes && is_dense && nd == 1 && llama_ssd_device_streams(devs[0])) {
+        LOG_INF("%s: %s streams dense layer matrices via llama_dense_homes, no changes needed\n",
+            __func__, ggml_backend_dev_name(devs[0]));
+        return;
+    }
 
     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
     margins.reserve(nd);
@@ -283,7 +309,10 @@ static void common_params_fit_impl(
                     "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                     __func__, -global_surplus/MiB);
             }
-            if (cparams->n_ctx == 0) {
+            if (ssd_elastic_ctx) {
+                LOG_INF("%s: keeping elastic SSD context (n_ctx = 0, probed at %" PRIu32 ") -> no context reduction\n",
+                    __func__, fit_cparams.n_ctx);
+            } else if (cparams->n_ctx == 0) {
                 if (hp_nct > n_ctx_min) {
                     int64_t sum_used_target = sum_free;
                     if (nd == 0) {
@@ -304,8 +333,9 @@ static void common_params_fit_impl(
                     }
 
                     int64_t sum_projected_used_min_ctx = 0;
-                    cparams->n_ctx = n_ctx_min;
-                    const dmds_t dmds_min_ctx = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
+                    fit_cparams.n_ctx = n_ctx_min;
+                    cparams->n_ctx    = n_ctx_min;
+                    const dmds_t dmds_min_ctx = common_get_device_memory_data(paths_model, mparams, &fit_cparams, devs, hp_ngl, hp_nct, hp_nex, is_dense, log_level, mtp_path);
                     if (nd == 0) {
                         sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
                     } else {
@@ -318,6 +348,7 @@ static void common_params_fit_impl(
                         cparams->n_ctx += (hp_nct - n_ctx_min) * (sum_used_target - sum_projected_used_min_ctx)
                             / (sum_projected_used - sum_projected_used_min_ctx);
                         cparams->n_ctx = std::max(cparams->n_ctx - cparams->n_ctx % 256, n_ctx_min); // round down context for CUDA backend
+                        fit_cparams.n_ctx = cparams->n_ctx;
 
                         const int64_t bytes_per_ctx = (sum_projected_used - sum_projected_used_min_ctx) / (hp_nct - n_ctx_min);
                         const int64_t memory_reduction = (hp_nct - cparams->n_ctx) * bytes_per_ctx;
@@ -484,7 +515,7 @@ static void common_params_fit_impl(
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
         const dmds_t dmd_nl = common_get_device_memory_data(
-            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
+            paths_model, &mparams_copy, &fit_cparams, devs, hp_ngl, hp_nct, hp_nex, is_dense, log_level, mtp_path);
 
         LOG_INF("%s: memory for test allocation by device:\n", func_name);
         for (size_t id = 0; id < nd; id++) {
@@ -512,7 +543,7 @@ static void common_params_fit_impl(
 
         LOG_INF("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         const dmds_t dmds_cpu_moe = common_get_device_memory_data(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level, mtp_path);
+            paths_model, mparams, &fit_cparams, devs, hp_ngl, hp_nct, hp_nex, is_dense, log_level, mtp_path);
 
         for (size_t id = 0; id < nd; id++) {
             global_surplus_cpu_moe += dmds_cpu_moe[id].free;
@@ -940,8 +971,9 @@ void common_fit_print(
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
+    bool     is_dense = false;
 
-    auto dmd = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+    auto dmd = common_get_device_memory_data(paths_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, is_dense, GGML_LOG_LEVEL_ERROR);
     GGML_ASSERT(dmd.size() == devs.size() + 1);
 
     for (size_t id = 0; id < devs.size(); id++) {

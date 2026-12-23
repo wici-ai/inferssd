@@ -44,16 +44,24 @@ def resolved(inputs, spec, adapter, out, platform, memory=8 << 30):
 
 @pytest.mark.parametrize(
     "platform,backends",
-    [("linux", ["CUDA"]), ("darwin", ["Metal"]), ("windows", ["Vulkan"]), ("windows", [])],
+    [
+        ("linux", ["CUDA"]),
+        ("linux", ["CUDA", "Vulkan"]),
+        ("darwin", ["Metal"]),
+        ("windows", ["Vulkan"]),
+        ("windows", []),
+    ],
 )
 def test_a_dense_model_takes_the_ssd_launch(tmp_path, platform, backends):
     inputs, spec, _, adapter, out = launch(tmp_path, platform, backends)
     result = resolved(inputs, spec, adapter, out, platform)
     assert result.code == 0
     argv = list(result.argv)
-    # The engine maps the model and puts its layers on the GPU; nothing locks or copies it.
+    # The engine maps the model and delegates GPU layer fitting to pre-load common_fit_params()
+    # whenever a GPU backend is built in; CPU-only builds keep --fit off -ngl 99.
     assert "--mmap" in argv and "--no-mmap" not in argv and "--mlock" not in argv
-    assert argv[argv.index("-ngl") + 1] == "99"
+    assert argv[argv.index("--fit") + 1] == ("on" if backends else "off")
+    assert argv[argv.index("-ngl") + 1] == ("auto" if backends else "99")
     # The engine fits the context to the memory it measures.
     assert argv[argv.index("-c") + 1] == "0"
     # A pass reads none of the model's weights: no prompt in one pass.

@@ -1655,6 +1655,10 @@ target_include_directories(test-mmproj-elastic-headroom PRIVATE ${PROJECT_SOURCE
 target_link_libraries(test-mmproj-elastic-headroom PRIVATE mtmd)
 inferssd_ci_test(test-mmproj-elastic-headroom test-mmproj-elastic-headroom)
 
+llama_build_and_test(ssd/test-ssd-dense-fit.cpp)
+target_include_directories(test-ssd-dense-fit PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+inferssd_ci_test(test-ssd-dense-fit test-ssd-dense-fit)
+
 llama_build_and_test(test-nemochonk-pixtral-loader.cpp)
 target_link_libraries(test-nemochonk-pixtral-loader PRIVATE mtmd)
 inferssd_ci_test(test-nemochonk-pixtral-loader test-nemochonk-pixtral-loader)
@@ -1705,6 +1709,7 @@ endif()
 # unit: model-free tests that require neither a GPU nor cgroup setup.
 # Keep this list explicit: other synthetic tests may still require Linux I/O facilities.
 foreach(unit_test ssd_prefill_cost test-reasoning-budget
+                  test-ssd-dense-fit
                   test-server-runtime-routing test-server-reasoning-effort
                   test-dsv41-engram
                   kv_cache_iswa_state_at kv_cache_ple_image)
