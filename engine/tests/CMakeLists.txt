@@ -1372,6 +1372,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         add_test(NAME kv_range_mask COMMAND test-kv-range-mask)
         inferssd_ci_test(test-kv-range-mask kv_range_mask)
 
+        add_executable(test-cuda-concat-dispatch test-cuda-concat-dispatch.cpp)
+        target_include_directories(test-cuda-concat-dispatch PRIVATE ../ggml/src/ggml-cuda ../ggml/include)
+        target_link_libraries(test-cuda-concat-dispatch PRIVATE ggml-base)
+        target_compile_features(test-cuda-concat-dispatch PRIVATE cxx_std_17)
+        add_test(NAME cuda_concat_dispatch COMMAND test-cuda-concat-dispatch)
+        inferssd_ci_test(test-cuda-concat-dispatch cuda_concat_dispatch)
+
         add_executable(test-fa-sparse-idx ssd/test-fa-sparse-idx.cpp)
         target_include_directories(test-fa-sparse-idx PRIVATE ../src ../ggml/src)
         target_link_libraries(test-fa-sparse-idx PRIVATE llama ggml-cpu)

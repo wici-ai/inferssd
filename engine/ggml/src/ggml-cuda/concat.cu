@@ -225,21 +225,21 @@ static __global__ void concat_dim0_f32_src1_trans_tiled(
         uint64_t nb10, uint64_t nb12, uint64_t nb13,
         uint64_t nb1,  uint64_t nb2,  uint64_t nb3,
         uint3 ne0_fd) {
-    // Each CTA handles 64 rows along dim 1 (i1_base..i1_base+63) for one (i2, i3) plane.
-    constexpr int TILE_I1 = 64;
-    const int i1_base = blockIdx.x * TILE_I1;
-    const int plane   = blockIdx.y;
-    const int i3      = plane / (int) ne2;
-    const int i2      = plane - i3 * (int) ne2;
+    // Each CTA handles CUDA_CONCAT_TILED_ROWS rows along dim 1 for one (i2, i3) plane.
+    constexpr uint32_t TILE_I1 = CUDA_CONCAT_TILED_ROWS;
+    const uint32_t i1_base = blockIdx.x * TILE_I1;
+    const uint32_t plane   = blockIdx.y;
+    const uint32_t i3      = plane / (uint32_t) ne2;
+    const uint32_t i2      = plane - i3 * (uint32_t) ne2;
 
     // Shared memory staging for transposed src1: [ne10_s1][TILE_I1 + 1] (max ne10_s1 <= 32)
     extern __shared__ float smem[];
-    const int stride_sm = TILE_I1 + 1;
+    const uint32_t stride_sm = TILE_I1 + 1u;
 
     const char * s1_plane = src1 + (uint64_t) i3 * nb13 + (uint64_t) i2 * nb12;
-    for (int t = threadIdx.y; t < (int) ne10_s1; t += blockDim.y) {
-        const int i1 = i1_base + threadIdx.x;
-        if (i1 < (int) ne1) {
+    for (uint32_t t = threadIdx.y; t < (uint32_t) ne10_s1; t += blockDim.y) {
+        const uint32_t i1 = i1_base + threadIdx.x;
+        if (i1 < (uint32_t) ne1) {
             const float * p = reinterpret_cast<const float *>(s1_plane + (uint64_t) t * nb10);
             smem[t * stride_sm + threadIdx.x] = p[i1];
         }
@@ -249,20 +249,22 @@ static __global__ void concat_dim0_f32_src1_trans_tiled(
     const char * s0_plane = src0 + (uint64_t) i3 * nb03 + (uint64_t) i2 * nb02;
     char * dst_plane      = reinterpret_cast<char *>(dst) + (uint64_t) i3 * nb3 + (uint64_t) i2 * nb2;
 
-    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    const int n_threads = blockDim.x * blockDim.y;
-    const int i1_count = min(TILE_I1, (int) ne1 - i1_base);
-    const int total = i1_count * (int) ne0;
+    const uint32_t tid       = threadIdx.y * blockDim.x + threadIdx.x;
+    const uint32_t n_threads = blockDim.x * blockDim.y;
+    const uint32_t i1_count  = min(TILE_I1, (uint32_t) ne1 - i1_base);
+    const uint32_t ne0_u     = (uint32_t) ne0;
+    const uint32_t ne00_u    = (uint32_t) ne00;
+    const uint32_t total     = i1_count * ne0_u;
 
-    for (int k = tid; k < total; k += n_threads) {
-        const int r  = (int) fastdiv((uint32_t) k, ne0_fd);
-        const int c  = k - r * (int) ne0;
-        const int i1 = i1_base + r;
+    for (uint32_t k = tid; k < total; k += n_threads) {
+        const uint32_t r  = fastdiv(k, ne0_fd);
+        const uint32_t c  = k - r * ne0_u;
+        const uint32_t i1 = i1_base + r;
         float val;
-        if (c < (int) ne00) {
+        if (c < ne00_u) {
             val = reinterpret_cast<const float *>(s0_plane + (uint64_t) i1 * nb01)[c];
         } else {
-            val = smem[(c - (int) ne00) * stride_sm + r];
+            val = smem[(c - ne00_u) * stride_sm + r];
         }
         reinterpret_cast<float *>(dst_plane + (uint64_t) i1 * nb1)[c] = val;
     }
@@ -316,20 +318,17 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             launch_contiguous(half{});
         }
     } else {
-        constexpr int TILE_I1 = 64;
-        if (dim == 0 && src0->type == GGML_TYPE_F32 &&
-            src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
-            src1->nb[1] == sizeof(float) && src1->nb[0] > sizeof(float) &&
-            src1->ne[0] > 0 && src1->ne[0] <= 32 &&
-            dst->ne[0] > 0 && dst->ne[0] <= INT_MAX / TILE_I1 &&
-            dst->ne[1] > 0 && dst->ne[1] <= INT_MAX &&
-            dst->ne[2] > 0 && dst->ne[2] <= INT_MAX &&
-            dst->ne[2] * dst->ne[3] <= 65535 &&
+        const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+        if (ggml_cuda_concat_tiled_eligible(
+                dim, src0->type,
+                src0->ne[0], src1->ne[0], dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                src0->nb[0], src1->nb[0], src1->nb[1], dst->nb[0], nsm) &&
             src0->ne[1] == dst->ne[1] && src0->ne[2] == dst->ne[2] && src0->ne[3] == dst->ne[3] &&
             src1->ne[1] == dst->ne[1] && src1->ne[2] == dst->ne[2] && src1->ne[3] == dst->ne[3]) {
-            const dim3 grid((unsigned) ((dst->ne[1] + TILE_I1 - 1) / TILE_I1), (unsigned) (dst->ne[2] * dst->ne[3]), 1);
-            const dim3 block(TILE_I1, 4, 1);
-            const size_t smem_bytes = (size_t) src1->ne[0] * (TILE_I1 + 1) * sizeof(float);
+            const dim3 grid((unsigned) ((dst->ne[1] + CUDA_CONCAT_TILED_ROWS - 1) / CUDA_CONCAT_TILED_ROWS),
+                            (unsigned) (dst->ne[2] * dst->ne[3]), 1);
+            const dim3 block(CUDA_CONCAT_TILED_ROWS, 4, 1);
+            const size_t smem_bytes = (size_t) src1->ne[0] * (CUDA_CONCAT_TILED_ROWS + 1) * sizeof(float);
             const uint3 ne0_fd = init_fastdiv_values((uint32_t) dst->ne[0]);
             concat_dim0_f32_src1_trans_tiled<<<grid, block, smem_bytes, stream>>>(
                 (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
@@ -344,8 +343,8 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const bool use_flat = dst->ne[0] <= WARP_SIZE || !fits_3d_grid;
         const int64_t total = dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
         const int num_blocks = (int) std::min<int64_t>((total + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535);
-        const bool use_fastdiv = use_flat && total <= UINT32_MAX &&
-            dst->ne[0] <= UINT32_MAX && dst->ne[1] <= UINT32_MAX && dst->ne[2] <= UINT32_MAX;
+        const bool use_fastdiv = use_flat &&
+            ggml_cuda_concat_flat_can_use_fastdiv(total, dst->ne[0], dst->ne[1], dst->ne[2]);
         const uint3 ne0_fd = use_fastdiv ? init_fastdiv_values((uint32_t) dst->ne[0]) : make_uint3(0, 0, 0);
         const uint3 ne1_fd = use_fastdiv ? init_fastdiv_values((uint32_t) dst->ne[1]) : make_uint3(0, 0, 0);
         const uint3 ne2_fd = use_fastdiv ? init_fastdiv_values((uint32_t) dst->ne[2]) : make_uint3(0, 0, 0);
