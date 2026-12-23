@@ -208,98 +208,68 @@ static __global__ void rms_norm_f32_vec4(
         add4 = reinterpret_cast<const float4 *>(add) + (int64_t) as * add_stride_sample4 + (int64_t) ac * add_stride_channel4 + (int64_t) ar * add_stride_row4;
     }
 
-    // Single-pass register-cached path when each thread holds <= 2 float4s.
-    if (ncols4 <= 2 * block_size) {
-        float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float tmp = 0.0f;
-        const bool has0 = tid < ncols4;
-        const bool has1 = (tid + block_size) < ncols4;
-        if (has0) {
-            v0 = x4[tid];
-            tmp += v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w;
-        }
-        if (has1) {
-            v1 = x4[tid + block_size];
-            tmp += v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
-        }
-
-        if constexpr (block_size == WARP_SIZE) {
-            tmp = warp_reduce_sum(tmp);
-        } else {
-            extern __shared__ float s_sum[];
-            tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
-        }
-
-        float scale = rsqrtf(tmp / float(ncols4 * 4) + eps);
-        if constexpr (do_scale) {
-            scale *= post_scale;
-        } else {
-            (void) post_scale;
-        }
-
-        if (has0) {
-            if constexpr (do_multiply && do_add) {
-                const float4 m0 = mul4[tid];
-                const float4 a0 = add4[tid];
-                dst4[tid] = make_float4(scale * v0.x * m0.x + a0.x, scale * v0.y * m0.y + a0.y, scale * v0.z * m0.z + a0.z, scale * v0.w * m0.w + a0.w);
-            } else if constexpr (do_multiply) {
-                const float4 m0 = mul4[tid];
-                dst4[tid] = make_float4(scale * v0.x * m0.x, scale * v0.y * m0.y, scale * v0.z * m0.z, scale * v0.w * m0.w);
-            } else {
-                dst4[tid] = make_float4(scale * v0.x, scale * v0.y, scale * v0.z, scale * v0.w);
-            }
-        }
-        if (has1) {
-            if constexpr (do_multiply && do_add) {
-                const float4 m1 = mul4[tid + block_size];
-                const float4 a1 = add4[tid + block_size];
-                dst4[tid + block_size] = make_float4(scale * v1.x * m1.x + a1.x, scale * v1.y * m1.y + a1.y, scale * v1.z * m1.z + a1.z, scale * v1.w * m1.w + a1.w);
-            } else if constexpr (do_multiply) {
-                const float4 m1 = mul4[tid + block_size];
-                dst4[tid + block_size] = make_float4(scale * v1.x * m1.x, scale * v1.y * m1.y, scale * v1.z * m1.z, scale * v1.w * m1.w);
-            } else {
-                dst4[tid + block_size] = make_float4(scale * v1.x, scale * v1.y, scale * v1.z, scale * v1.w);
-            }
-        }
-        return;
-    }
-
+    // Single-pass register-cached path: dispatch guarantees ncols4 <= 2 * block_size.
+    float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float tmp = 0.0f;
-    for (int col4 = tid; col4 < ncols4; col4 += block_size) {
-        const float4 v = x4[col4];
-        tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    const bool has0 = tid < ncols4;
+    const bool has1 = (tid + block_size) < ncols4;
+    if (has0) {
+        v0 = x4[tid];
+        tmp += v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w;
     }
+    if (has1) {
+        v1 = x4[tid + block_size];
+        tmp += v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+    }
+
     if constexpr (block_size == WARP_SIZE) {
         tmp = warp_reduce_sum(tmp);
     } else {
         extern __shared__ float s_sum[];
         tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
     }
+
     float scale = rsqrtf(tmp / float(ncols4 * 4) + eps);
     if constexpr (do_scale) {
         scale *= post_scale;
     } else {
         (void) post_scale;
     }
-    for (int col4 = tid; col4 < ncols4; col4 += block_size) {
-        const float4 v = x4[col4];
+
+    if (has0) {
         if constexpr (do_multiply && do_add) {
-            const float4 m = mul4[col4];
-            const float4 a = add4[col4];
-            dst4[col4] = make_float4(scale * v.x * m.x + a.x, scale * v.y * m.y + a.y, scale * v.z * m.z + a.z, scale * v.w * m.w + a.w);
+            const float4 m0 = mul4[tid];
+            const float4 a0 = add4[tid];
+            dst4[tid] = make_float4(scale * v0.x * m0.x + a0.x, scale * v0.y * m0.y + a0.y, scale * v0.z * m0.z + a0.z, scale * v0.w * m0.w + a0.w);
         } else if constexpr (do_multiply) {
-            const float4 m = mul4[col4];
-            dst4[col4] = make_float4(scale * v.x * m.x, scale * v.y * m.y, scale * v.z * m.z, scale * v.w * m.w);
+            const float4 m0 = mul4[tid];
+            dst4[tid] = make_float4(scale * v0.x * m0.x, scale * v0.y * m0.y, scale * v0.z * m0.z, scale * v0.w * m0.w);
         } else {
-            dst4[col4] = make_float4(scale * v.x, scale * v.y, scale * v.z, scale * v.w);
+            dst4[tid] = make_float4(scale * v0.x, scale * v0.y, scale * v0.z, scale * v0.w);
+        }
+    }
+    if (has1) {
+        if constexpr (do_multiply && do_add) {
+            const float4 m1 = mul4[tid + block_size];
+            const float4 a1 = add4[tid + block_size];
+            dst4[tid + block_size] = make_float4(scale * v1.x * m1.x + a1.x, scale * v1.y * m1.y + a1.y, scale * v1.z * m1.z + a1.z, scale * v1.w * m1.w + a1.w);
+        } else if constexpr (do_multiply) {
+            const float4 m1 = mul4[tid + block_size];
+            dst4[tid + block_size] = make_float4(scale * v1.x * m1.x, scale * v1.y * m1.y, scale * v1.z * m1.z, scale * v1.w * m1.w);
+        } else {
+            dst4[tid + block_size] = make_float4(scale * v1.x, scale * v1.y, scale * v1.z, scale * v1.w);
         }
     }
 }
 
+static constexpr int RMS_NORM_VEC4_MAX_BLOCK = 512;
+static constexpr int RMS_NORM_VEC4_MAX_COLS  = 2 * 4 * RMS_NORM_VEC4_MAX_BLOCK; // 4096 floats (2 float4s/thread)
+
 static inline bool rms_norm_vec4_aligned(
         const void * p, const int ncols, const int64_t sr, const int64_t sc, const int64_t ss) {
-    return ncols > 0 && (ncols & 3) == 0 && (((uintptr_t) p) & 15u) == 0 &&
+    return ncols > 0 && ncols <= RMS_NORM_VEC4_MAX_COLS && (ncols & 3) == 0 &&
+           (((uintptr_t) p) & 15u) == 0 &&
            (sr & 3) == 0 && (sc & 3) == 0 && (ss & 3) == 0;
 }
 
@@ -316,7 +286,7 @@ static void launch_rms_norm_f32_vec4(
     // Select the smallest block size whose single-pass 2-float4/thread register cache covers ncols4:
     //   WARP_SIZE threads:  <= 2*WARP_SIZE float4s (256 floats with 32 logical lanes), 0 smem
     //   256 threads:        <= 512 float4s (2048 floats)
-    //   512 threads:        > 512 float4s (single-pass up to 4096 floats, vectorized loop above)
+    //   512 threads:        <= 1024 float4s (4096 floats); wider rows stay on 1024-thread rms_norm_f32
     if (ncols4 <= 2 * WARP_SIZE) {
         rms_norm_f32_vec4<WARP_SIZE, do_multiply, do_scale, do_add><<<blocks_num, dim3(WARP_SIZE, 1, 1), 0, stream>>>(
             x, dst, ncols4, stride_row4, stride_channel4, stride_sample4, eps,
