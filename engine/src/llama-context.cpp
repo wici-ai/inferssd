@@ -8068,7 +8068,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         if (fail.valid) {
             last_prefill_refit_failure = fail;
             failed_pass_dev = fail.limiting_dev;
-            if (pass_tokens >= 256 && fail.limiting_dev != nullptr && fail.needed_bytes > 0) {
+            if (cpu_prefill_actual_shape_enabled && pass_tokens >= 256 &&
+                    fail.limiting_dev != nullptr && fail.needed_bytes > 0) {
                 prefill_memo.valid         = true;
                 prefill_memo.bytes_per_tok = double(fail.needed_bytes) / double(pass_tokens);
                 prefill_memo.sample_ubatch = pass_tokens;
@@ -8361,7 +8362,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     }
     // New host COMPUTE chunks have already been touched by the allocator.
     room_ticket.commit();
-    if (prefill && pass_tokens >= 256 && !device_required.empty()) {
+    if (cpu_prefill_actual_shape_enabled && prefill && pass_tokens >= 256 && !device_required.empty()) {
         prefill_cost_memo memo;
         double worst_ratio = 0.0;
         for (const auto & [d, req] : device_required) {
