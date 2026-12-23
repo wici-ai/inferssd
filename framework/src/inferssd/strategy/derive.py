@@ -770,7 +770,7 @@ def cuda_placement(
     fit_layers: bool,
 ) -> tuple[str, ...]:
     devices = tier_gpus(runtime, characteristics)
-    if model.experts is None or not devices or len(devices) < 2:
+    if not devices or len(devices) < 2:
         return ()
     order = cuda_device_order(characteristics) if runtime.cuda_uuids is None else runtime.cuda_uuids
     readings = {device.uuid: device for device in devices}
@@ -790,7 +790,10 @@ def cuda_placement(
     best = max(range(len(room)), key=room.__getitem__)
     # A resident model gains no cache capacity from crossing a device boundary.
     # Layer splitting requires discrete GPUs, each with room for its own buffers.
-    if not unified and room[best] < model.dense_bytes + model.experts.routed_bytes:
+    total_bytes = model.dense_bytes + (
+        model.experts.routed_bytes if model.experts is not None else 0
+    )
+    if not unified and room[best] < total_bytes:
         counts = _cuda_layer_counts(model.cuda_layer_bytes, room, reserve_mib << 20)
         if sum(count > 0 for count in counts) > 1:
             if fit_layers:

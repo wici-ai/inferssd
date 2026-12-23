@@ -21,6 +21,8 @@
 #include "llama-model-saver.h"
 #include "llama-ssd.h"
 #include "llama.h"
+#include "ggml-ssd/gpu/provider.h"
+#include "ssd/dense-homes.h"
 #include "ssd/kv-backing.h"
 
 #include "ggml.h"
@@ -4025,6 +4027,131 @@ bool test_ssd_kv_cached_prefault_and_direct_init(ggml_backend_t cpu, fake_gpu_gr
     return ok;
 }
 
+// Test 15: Multi-GPU dense layer/row split with ssd_homes=true must safely disable single-GPU
+// home_layer_matrices instead of throwing from llama_dense_homes::add().
+static bool test_multi_gpu_dense_homes_guard() {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // Minimal streaming GPU provider so llama_ssd_device_streams() returns true on the fake GPUs,
+    // exercising the actual home_layer_matrices -> llama_dense_homes::add() path.
+    struct streaming_fake_gpu : fake_fit_gpu {
+        static const ssd::gpu::provider_v1 * get_provider() {
+            static const ssd::gpu::transport_v2 dummy_transport = {};
+            static const ssd::gpu::provider_v1 provider = []() {
+                ssd::gpu::provider_v1 p = {};
+                p.version   = 2;
+                p.size      = sizeof(p);
+                p.transport = &dummy_transport;
+                return p;
+            }();
+            return &provider;
+        }
+        static const char * buft_name(ggml_backend_buffer_type_t b) {
+            return static_cast<streaming_fake_gpu *>(b->device->context)->name.c_str();
+        }
+        static void * streaming_proc_address(ggml_backend_reg_t reg, const char * proc) {
+            if (std::strcmp(proc, "ggml_backend_ssd_provider_v1") == 0) {
+                return reinterpret_cast<void *>(&get_provider);
+            }
+            return fake_fit_gpu::reg_get_proc_address(reg, proc);
+        }
+        streaming_fake_gpu(std::string dev_name_in, size_t free_bytes, size_t total_bytes)
+            : fake_fit_gpu(std::move(dev_name_in), GGML_BACKEND_DEVICE_TYPE_GPU, free_bytes, total_bytes) {
+            buft.iface.get_name        = buft_name;
+            reg.iface.get_proc_address = streaming_proc_address;
+        }
+    };
+
+    streaming_fake_gpu dgpu0("FakeDenseStreamGPU0", 64 * MiB, 256 * MiB);
+    streaming_fake_gpu dgpu1("FakeDenseStreamGPU1", 64 * MiB, 256 * MiB);
+    ok = require(llama_ssd_device_streams(&dgpu0.device) && llama_ssd_device_streams(&dgpu1.device),
+                 "15: streaming fake GPUs advertise llama_ssd_device_streams() == true") && ok;
+
+    auto make_dense_gguf = []() {
+        gguf_context_ptr gguf(gguf_init_empty());
+        llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(4096));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+        ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(4));
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+        return gguf;
+    };
+
+    // Control: single streaming GPU with ssd_homes=true MUST populate dense_homes.
+    {
+        auto gguf = make_dense_gguf();
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &dgpu0.device, nullptr };
+        mparams.devices      = devs;
+        mparams.split_mode   = LLAMA_SPLIT_MODE_NONE;
+        mparams.n_gpu_layers = 999;
+        mparams.ssd_homes    = true;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mparams),
+            llama_model_free);
+        ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                     "15a: single streaming GPU with ssd_homes=true populates dense_homes") && ok;
+    }
+
+    // Layer split across two streaming GPUs: must disable single-GPU dense_homes instead of throwing.
+    {
+        auto gguf = make_dense_gguf();
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+        const float splits[2] = { 0.5f, 0.5f };
+        mparams.devices      = devs;
+        mparams.tensor_split = splits;
+        mparams.split_mode   = LLAMA_SPLIT_MODE_LAYER;
+        mparams.n_gpu_layers = 999;
+        mparams.ssd_homes    = true;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mparams),
+            llama_model_free);
+        ok = require(model != nullptr,
+                     "15b: multi-GPU dense layer split loaded with ssd_homes=true without throwing") && ok;
+        if (model) {
+            const llama_dense_homes * dhomes = model->dense_homes();
+            ok = require(dhomes == nullptr || dhomes->empty(),
+                         "15b: single-GPU dense_homes safely disabled across multi-GPU layer split") && ok;
+        }
+    }
+
+    // Row split across two streaming GPUs: must also disable single-GPU dense_homes.
+    {
+        auto gguf = make_dense_gguf();
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+        const float splits[2] = { 0.5f, 0.5f };
+        mparams.devices      = devs;
+        mparams.tensor_split = splits;
+        mparams.split_mode   = LLAMA_SPLIT_MODE_ROW;
+        mparams.n_gpu_layers = 999;
+        mparams.ssd_homes    = true;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mparams),
+            llama_model_free);
+        ok = require(model != nullptr,
+                     "15c: multi-GPU dense row split loaded with ssd_homes=true without throwing") && ok;
+        if (model) {
+            const llama_dense_homes * dhomes = model->dense_homes();
+            ok = require(dhomes == nullptr || dhomes->empty(),
+                         "15c: single-GPU dense_homes safely disabled across multi-GPU row split") && ok;
+        }
+    }
+
+    return ok;
+}
+
 int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     if (!llama_kv_growable_buft(ggml_backend_get_device(cpu))) {
@@ -4051,6 +4178,7 @@ int main() {
         ok = test_shared_multi_cache_budget(cpu, gpu, directory) && ok;
         ok = test_hot_rows_growth(cpu, gpu) && ok;
         ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
+        ok = test_multi_gpu_dense_homes_guard() && ok;
         ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
         ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;
         ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;

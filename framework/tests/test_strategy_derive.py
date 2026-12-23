@@ -1020,6 +1020,40 @@ def test_a_dense_model_keeps_no_io_cpu_and_prices_no_expert(tmp_path):
     assert any("Q8_0" in note for note in s.notes if note.startswith("threads: decode"))
 
 
+def test_dense_model_selects_multi_gpu_cuda_placement(tmp_path):
+    c = machine(X86)
+    second = "GPU-00000000-0000-4000-8000-000000000017"
+    c["gpus"].append({**c["gpus"][0], "index": 1, "uuid": second})
+    tensors, kv = dense("gemma4", layers=2, width=4096, kind=F32)
+    model = facts_of(tensors, kv, path=str(tmp_path / "dense.gguf"))
+
+    # Fits on the roomier second card -> stay single-GPU on that card.
+    cards_fit = [GPUState(X86_GPU, 64 << 20, 0), GPUState(second, 8 << 30, 0)]
+    s_fit = derive(c, model, runtime(range(61), cards_fit), "linux", model_drive_key=drive(c))
+    assert s_fit.server_args == (*SERVER_ARGS, "--split-mode", "none", "--main-gpu", "1")
+
+    # Exceeds any single card but fits split across both discrete cards -> layer split.
+    layer0 = model.cuda_layer_bytes[0]
+    rest = sum(model.cuda_layer_bytes[1:])
+    cards_split = [
+        GPUState(X86_GPU, layer0 + (64 << 20), 0),
+        GPUState(second, rest + (64 << 20), 0),
+    ]
+    s_split = derive(c, model, runtime(range(61), cards_split), "linux", model_drive_key=drive(c))
+    assert s_split.server_args == (*SERVER_ARGS, "--split-mode", "layer", "--tensor-split", "1,2")
+
+    # Exceeds even the combined VRAM of both cards -> stay single-GPU on the roomiest card
+    # so llama_dense_homes can stream overflowing layers from host memory instead of OOMing.
+    cards_oversized = [
+        GPUState(X86_GPU, 64 << 20, 0),
+        GPUState(second, layer0 // 2, 0),
+    ]
+    s_over = derive(
+        c, model, runtime(range(61), cards_oversized), "linux", model_drive_key=drive(c)
+    )
+    assert s_over.server_args == (*SERVER_ARGS, "--split-mode", "none", "--main-gpu", "1")
+
+
 def test_bf16_uses_direct_measurements_and_avoids_f16_proxy(tmp_path):
     tensors, kv = moe(
         "qwen-bf16",

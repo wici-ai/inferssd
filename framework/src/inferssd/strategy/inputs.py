@@ -316,7 +316,7 @@ def facts_from_engine(model: Mapping[str, Any]) -> ModelFacts:
         dense_bytes=sum(t["bytes"] for t in dense),
         layer_format_bytes=_ranked(per_type),
         experts=found,
-        cuda_layer_bytes=_cuda_layer_bytes(model, dense) if found and has_block_layout else (),
+        cuda_layer_bytes=_cuda_layer_bytes(model, dense) if has_block_layout else (),
         draft_layers=model.get("draft_layers", 0),
         embedded_draft_layers=embedded_draft,
         draft_max_tokens=draft_max_tokens,

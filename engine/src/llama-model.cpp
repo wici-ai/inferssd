@@ -5461,6 +5461,29 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer);
 
+    // llama_dense_homes streams matrices for a single GPU. When repeating layers span multiple
+    // GPUs (e.g. explicit --split-mode layer or row split across cards), keep the explicit split
+    // directly instead of attempting single-GPU dense homing.
+    if (ml.home_layer_matrices) {
+        ggml_backend_dev_t homed_gpu = nullptr;
+        bool multi_gpu_dense = split_mode == LLAMA_SPLIT_MODE_ROW && devices.size() > 1;
+        for (int il = 0; !multi_gpu_dense && il < n_layer; ++il) {
+            ggml_backend_dev_t d = pimpl->dev_layer[il].dev;
+            if (!d || ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            if (!homed_gpu) {
+                homed_gpu = d;
+            } else if (homed_gpu != d) {
+                multi_gpu_dense = true;
+            }
+        }
+        if (multi_gpu_dense) {
+            LLAMA_LOG_INFO("%s: dense layer homing targets a single GPU; keeping multi-GPU layer placement\n", __func__);
+            ml.home_layer_matrices = false;
+        }
+    }
+
     bool defer_expert_mmap = ml.should_defer_expert_mmaps();
     LLAMA_LOG_INFO("%s: defer expert mmap probe: defer_experts=%d use_mmap=%d expert_ranges=%zu dense=%.2f GiB deferred=%.2f GiB active=%d\n",
             __func__,
