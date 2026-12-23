@@ -4471,12 +4471,13 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
             const int nty64   = (int) ((in.nrows_x + 63) / 64);
             const size_t fixup_cap_elems = (size_t) nsm * (size_t) get_mmq_x_max_host(cc) * (size_t) mmq_y;
 
-            // Select the 4-warp BM=64 split-K kernel only when 64-row tiles occupy at most half an
-            // SM wave (2 * nty64 <= nsm, i.e., standard MMQ_Y=128 tiles fill <= 25% of SMs so
-            // stream-K splits every 128-row tile across >= 4 CTAs). Larger M already saturates the
-            // SMs with 8-warp MMQ_Y=128 vectorized loads without 2x activation reloads or split-K
+            // Select the 4-warp BM=64 split-K kernel only when standard MMQ tiles occupy at most a
+            // quarter of an SM wave (4 * plan.nty <= nsm, so standard stream-K splits every
+            // MMQ_Y=128 tile across >= 4 CTAs). Larger M (including odd 64-row boundary tiles such
+            // as M=2624 on 82-SM GPUs where plan.nty=21 and 4*21 > 82) already saturates the SMs
+            // with 8-warp MMQ_Y=128 vectorized loads without 2x activation reloads or split-K
             // reduction overhead.
-            if (2 * nty64 <= nsm) {
+            if (4 * plan.nty <= nsm) {
                 const size_t smem = ggml_cuda_q8_fast::q8_0_fast_smem_bytes(64, mmq_x);
                 if (smem <= smpbo) {
                     const int mb_sm = ggml_cuda_q8_fast::q8_0_fast_bm64_max_blocks_per_sm<mmq_x>(id, smem);
