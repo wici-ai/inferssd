@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "llama.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -53,10 +54,10 @@ public:
     // the order the layers are held in, once every matrix is added
     void finish();
 
-    bool empty() const { return layers.empty(); }
-    ggml_backend_dev_t device() const { return dev; }
+    bool empty() const;
+    ggml_backend_dev_t device() const;
     // monotonic counter bumped whenever held or pinned tensor bindings change
-    uint64_t generation() const noexcept { return generation_; }
+    uint64_t generation() const noexcept { return generation_.load(std::memory_order_acquire); }
     // the bytes of the largest matrix, and of a copy of it at 16 bits
     size_t largest() const;
     size_t largest_f16() const;
@@ -176,7 +177,10 @@ public:
     size_t detach_consumer(uint64_t id);
     size_t consumer_count() const;
     bool is_publisher(uint64_t id) const;
-    void notify_publisher();
+    // Publishes the current held_unified_bytes() snapshot to the active live publisher, handing
+    // off from a detaching publisher to a live host-backed peer if needed. Returns true iff a
+    // live host-backed publisher handled publication.
+    bool notify_publisher();
     void begin_use();
     void end_use();
     void begin_mutate(uint64_t caller_id);
@@ -197,13 +201,18 @@ private:
         std::vector<matrix> matrices;
         size_t host_bytes = 0;
         ggml_backend_buffer_t copy = nullptr;   // the device copy while held
+        size_t copy_bytes = 0;
         ggml_backend_buffer_t pinned = nullptr; // the pinned host copy it streams from
+        size_t pinned_bytes = 0;
     };
+    // Strict leaf lock guarding `layers`, `order`, `n_held`, and `dev` for data-race-free
+    // snapshots from any thread (never held across buffer alloc/free or callbacks).
+    mutable std::mutex state_mutex_;
     ggml_backend_dev_t dev = nullptr;
     std::vector<layer> layers;     // by layer index
     std::vector<size_t> order;     // indices into layers, the order they are held in
     size_t n_held = 0;             // a prefix of order
-    uint64_t generation_ = 0;
+    std::atomic<uint64_t> generation_{ 0 };
     std::function<void(const void *, size_t)> drop_pages;
     std::vector<file> files_;
 
@@ -214,7 +223,7 @@ private:
         size_t inflight_cbs = 0;
         consumer_callbacks cb;
     };
-    // Strict lock order: mutating_ -> publish_mutex_ -> coord_mutex_ -> consumer publish lock.
+    // Strict lock order: mutating_ -> publish_mutex_ -> coord_mutex_ -> consumer publish lock -> state_mutex_.
     mutable std::mutex publish_mutex_;
     mutable std::mutex coord_mutex_;
     std::condition_variable coord_cv_;
@@ -227,7 +236,7 @@ private:
     uint64_t publisher_id_ = 0;
     std::vector<consumer_entry> consumers_;
 
-    size_t device_bytes(const layer & l) const;
-    size_t pin_bytes(const layer & l) const;
-    layer * next_to_pin();
+    size_t device_bytes_locked(const layer & l) const;
+    size_t pin_bytes_locked(const layer & l) const;
+    size_t next_to_pin_index_locked() const;
 };

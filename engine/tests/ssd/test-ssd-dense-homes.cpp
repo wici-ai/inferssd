@@ -974,6 +974,100 @@ static void test_dense_homes_consumer_coordination() {
         client_b->close();
     }
 
+    // 6b. Barrier test (F9 reverse order): B holds mutating_ and promotes layer 2 while publisher A
+    //     enters detach_consumer() and marks itself detaching before B calls notify_publisher() and
+    //     commits its tracked host ticket. notify_publisher() MUST hand off publication to live
+    //     host-backed peer B and publish held2 BEFORE commit() so third observer C never observes a
+    //     stale all_device_held + pending_bytes gap even while B still holds mutating_.
+    {
+        auto arbiter  = std::make_shared<ssd::host::process_arbiter>();
+        auto client_a = arbiter->make_client().value;
+        auto client_b = arbiter->make_client().value;
+        auto client_c = arbiter->make_client().value;
+        ssd::host::client_config cfg;
+        cfg.unified = true;
+        cfg.budget_bytes = 4ull << 30;
+        require(bool(client_a->configure(cfg)) && bool(client_b->configure(cfg)) && bool(client_c->configure(cfg)),
+                "F9 reverse: configured arbiter clients A, B, C");
+
+        const uint64_t cid_a = homes.attach_consumer({
+            []() {},
+            [&](uint64_t bytes) { (void) client_a->set_homes_device_held(bytes); },
+            /*can_publish=*/true,
+        });
+        const uint64_t cid_b = homes.attach_consumer({
+            []() {},
+            [&](uint64_t bytes) { (void) client_b->set_homes_device_held(bytes); },
+            /*can_publish=*/true,
+        });
+        require(homes.is_publisher(cid_a) && homes.consumer_count() == 2,
+                "F9 reverse: A starts as publisher with 2 live consumers");
+
+        const size_t one_layer = homes.next_bytes();
+        require(one_layer > 0, "F9 reverse: expected non-zero first layer size");
+        {
+            llama_dense_homes::scoped_mutate g(&homes, cid_a);
+            require(homes.hold(one_layer) == one_layer, "F9 reverse: A held first layer");
+            require(homes.notify_publisher(), "F9 reverse: A published first layer");
+        }
+        const uint64_t held1 = uint64_t(homes.held_unified_bytes());
+        require(held1 == one_layer && client_c->state().value.all_device_held == held1,
+                "F9 reverse: observer C sees held1 before reverse-order promotion");
+
+        // B acquires mutating_, promotes layer 2 with a tracked ticket, then A starts detaching
+        // BEFORE B notifies/commits. Wait deterministically until A is marked detaching.
+        std::thread detacher_a;
+        uint64_t held2 = 0;
+        {
+            const size_t next_sz = homes.next_bytes();
+            auto tkt = client_b->try_take_free(0, next_sz, ssd::host::requester::gpu_tier,
+                false, ssd::host::allocation_class::tracked);
+            require(bool(tkt), "F9 reverse: B reserved tracked ticket for layer 2");
+
+            llama_dense_homes::scoped_mutate g(&homes, cid_b);
+            const size_t more = homes.hold(SIZE_MAX);
+            held2 = uint64_t(homes.held_unified_bytes());
+            require(more > 0 && held2 > held1, "F9 reverse: B promoted second layer under mutating_");
+
+            detacher_a = std::thread([&]() {
+                (void) homes.detach_consumer(cid_a);
+                (void) client_a->set_homes_device_held(0);
+            });
+            // Deterministically wait until A has marked itself detaching and parked behind B's mutating_.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (homes.consumer_count() != 1) {
+                require(std::chrono::steady_clock::now() < deadline,
+                        "F9 reverse: timed out waiting for A to mark itself detaching");
+                std::this_thread::yield();
+            }
+
+            // Now B publishes and commits WHILE still holding mutating_ and while A is detaching!
+            require(homes.notify_publisher(),
+                    "F9 reverse: notify_publisher must hand off from detaching A to live peer B");
+            require(homes.is_publisher(cid_b),
+                    "F9 reverse: B must be promoted to active publisher before commit");
+            tkt.value.commit();
+
+            // Check observer C IMMEDIATELY after commit() while B STILL holds mutating_!
+            const auto st_mid = client_c->state();
+            require(bool(st_mid) && st_mid.value.all_device_held >= held2 && st_mid.value.pending_bytes == 0,
+                    "F9 reverse: observer C must see all_device_held >= held2 immediately after commit with 0 pending");
+        }
+        detacher_a.join();
+
+        const auto st_final = client_c->state();
+        require(bool(st_final) && st_final.value.all_device_held == held2 && st_final.value.pending_bytes == 0,
+                "F9 reverse: after A finishes detaching, all_device_held equals exact held2");
+
+        (void) homes.detach_consumer(cid_b);
+        (void) client_b->set_homes_device_held(0);
+        require(homes.held_unified_bytes() == 0 && client_c->state().value.all_device_held == 0,
+                "F9 reverse: final detach cleared unified copies and arbiter debit");
+        client_a->close();
+        client_b->close();
+        client_c->close();
+    }
+
     // 7. Barrier test (F13): Three-consumer concurrent-attach during plain consumer detach.
     //    Sole publisher A starts freeing unified copies under mutating_ (paused inside give_back's
     //    buffer free AFTER B's before_mutate has already completed, so B.inflight_cbs == 0). Plain
@@ -1034,7 +1128,16 @@ static void test_dense_homes_consumer_coordination() {
             (void) homes.detach_consumer(cid_b);
             b_detached.store(true, std::memory_order_release);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Deterministically wait until B has marked itself detaching (live count drops 1 -> 0)
+        // before attaching C so B cannot enter late and take the fast exit.
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (homes.consumer_count() != 0) {
+                require(std::chrono::steady_clock::now() < deadline,
+                        "F13: timed out waiting for B to enter detach_consumer");
+                std::this_thread::yield();
+            }
+        }
         require(!b_detached.load(std::memory_order_acquire),
                 "F13: plain consumer B must wait behind A's active mutating_");
 

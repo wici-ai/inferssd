@@ -84,7 +84,18 @@ void llama_dense_homes::finish() {
     }
 }
 
+bool llama_dense_homes::empty() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return layers.empty();
+}
+
+ggml_backend_dev_t llama_dense_homes::device() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return dev;
+}
+
 size_t llama_dense_homes::largest() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     size_t bytes = 0;
     for (const auto & l : layers) {
         for (const auto & m : l.matrices) {
@@ -95,6 +106,7 @@ size_t llama_dense_homes::largest() const {
 }
 
 size_t llama_dense_homes::largest_f16() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     size_t bytes = 0;
     for (const auto & l : layers) {
         for (const auto & m : l.matrices) {
@@ -105,6 +117,7 @@ size_t llama_dense_homes::largest_f16() const {
 }
 
 size_t llama_dense_homes::held_bytes() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     size_t bytes = 0;
     for (size_t i = 0; i < n_held; ++i) {
         bytes += layers[order[i]].host_bytes;
@@ -113,18 +126,20 @@ size_t llama_dense_homes::held_bytes() const {
 }
 
 size_t llama_dense_homes::held_unified_bytes() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     if (!dev || !ssd::gpu::shares_host_memory(dev)) {
         return 0;
     }
     size_t bytes = 0;
     for (size_t i = 0; i < n_held; ++i) {
         const layer & l = layers[order[i]];
-        bytes += l.copy ? ggml_backend_buffer_get_size(l.copy) : l.host_bytes;
+        bytes += l.copy_bytes ? l.copy_bytes : l.host_bytes;
     }
     return bytes;
 }
 
 size_t llama_dense_homes::streamed_bytes() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     size_t bytes = 0;
     for (size_t i = n_held; i < order.size(); ++i) {
         bytes += layers[order[i]].host_bytes;
@@ -133,14 +148,15 @@ size_t llama_dense_homes::streamed_bytes() const {
 }
 
 size_t llama_dense_homes::pinned_bytes() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     size_t bytes = 0;
     for (const auto & l : layers) {
-        bytes += l.pinned ? ggml_backend_buffer_get_size(l.pinned) : 0;
+        bytes += l.pinned_bytes;
     }
     return bytes;
 }
 
-size_t llama_dense_homes::pin_bytes(const layer & l) const {
+size_t llama_dense_homes::pin_bytes_locked(const layer & l) const {
     if (!dev || ssd::gpu::shares_host_memory(dev)) {
         return 0;
     }
@@ -156,28 +172,38 @@ size_t llama_dense_homes::pin_bytes(const layer & l) const {
     return bytes;
 }
 
-llama_dense_homes::layer * llama_dense_homes::next_to_pin() {
+size_t llama_dense_homes::next_to_pin_index_locked() const {
     if (!dev || ssd::gpu::shares_host_memory(dev)) {
-        return nullptr;
+        return SIZE_MAX;
     }
     for (size_t i = order.size(); i > n_held; --i) {
-        layer & l = layers[order[i - 1]];
-        if (!l.pinned) {
-            return &l;
+        const size_t idx = order[i - 1];
+        if (!layers[idx].pinned) {
+            return idx;
         }
     }
-    return nullptr;
+    return SIZE_MAX;
 }
 
 size_t llama_dense_homes::next_pin_bytes() const {
-    const layer * l = const_cast<llama_dense_homes *>(this)->next_to_pin();
-    return l ? pin_bytes(*l) : 0;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const size_t idx = next_to_pin_index_locked();
+    return idx != SIZE_MAX ? pin_bytes_locked(layers[idx]) : 0;
 }
 
 bool llama_dense_homes::pin_next() {
-    layer * l = next_to_pin();
-    ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-    const size_t bytes = l ? pin_bytes(*l) : 0;
+    size_t idx = SIZE_MAX;
+    size_t bytes = 0;
+    ggml_backend_buffer_type_t buft = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        idx = next_to_pin_index_locked();
+        if (idx == SIZE_MAX || !dev) {
+            return false;
+        }
+        buft = ggml_backend_dev_host_buffer_type(dev);
+        bytes = pin_bytes_locked(layers[idx]);
+    }
     if (!bytes || !buft) {
         return false;
     }
@@ -188,8 +214,10 @@ bool llama_dense_homes::pin_next() {
     ggml_backend_buffer_set_usage(pinned, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     const size_t align = ggml_backend_buft_get_alignment(buft);
     char * base = static_cast<char *>(ggml_backend_buffer_get_base(pinned));
+    const size_t pinned_sz = ggml_backend_buffer_get_size(pinned);
+    layer & l = layers[idx];
     size_t offset = 0;
-    for (auto & m : l->matrices) {
+    for (auto & m : l.matrices) {
         std::memcpy(base + offset, m.tensor->data, ggml_nbytes(m.tensor));
         m.tensor->buffer = pinned;
         m.tensor->data = base + offset;
@@ -198,37 +226,50 @@ bool llama_dense_homes::pin_next() {
             drop_pages(m.host_data, ggml_nbytes(m.tensor));
         }
     }
-    l->pinned = pinned;
-    ++generation_;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        l.pinned = pinned;
+        l.pinned_bytes = pinned_sz;
+    }
+    generation_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
 size_t llama_dense_homes::unpin(size_t bytes) {
     size_t freed = 0;
-    for (size_t i = n_held; i < order.size() && freed < bytes; ++i) {
-        layer & l = layers[order[i]];
-        if (!l.pinned) {
-            continue;
+    std::vector<ggml_backend_buffer_t> to_free;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (size_t i = n_held; i < order.size() && freed < bytes; ++i) {
+            layer & l = layers[order[i]];
+            if (!l.pinned) {
+                continue;
+            }
+            freed += l.pinned_bytes;
+            for (auto & m : l.matrices) {
+                m.tensor->buffer = m.host_buffer;
+                m.tensor->data = m.host_data;
+            }
+            to_free.push_back(l.pinned);
+            l.pinned = nullptr;
+            l.pinned_bytes = 0;
         }
-        freed += ggml_backend_buffer_get_size(l.pinned);
-        for (auto & m : l.matrices) {
-            m.tensor->buffer = m.host_buffer;
-            m.tensor->data = m.host_data;
-        }
-        ggml_backend_buffer_free(l.pinned);
-        l.pinned = nullptr;
+    }
+    for (ggml_backend_buffer_t b : to_free) {
+        ggml_backend_buffer_free(b);
     }
     if (freed > 0) {
-        ++generation_;
+        generation_.fetch_add(1, std::memory_order_release);
     }
     return freed;
 }
 
 size_t llama_dense_homes::next_bytes() const {
-    return n_held < order.size() ? device_bytes(layers[order[n_held]]) : 0;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return n_held < order.size() ? device_bytes_locked(layers[order[n_held]]) : 0;
 }
 
-size_t llama_dense_homes::device_bytes(const layer & l) const {
+size_t llama_dense_homes::device_bytes_locked(const layer & l) const {
     ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
     const size_t align = ggml_backend_buft_get_alignment(buft);
     size_t bytes = 0;
@@ -239,12 +280,13 @@ size_t llama_dense_homes::device_bytes(const layer & l) const {
 }
 
 size_t llama_dense_homes::plan_hold(size_t budget) const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     if (!dev) {
         return 0;
     }
     size_t planned = 0;
     for (size_t i = n_held; i < order.size(); ++i) {
-        const size_t bytes = device_bytes(layers[order[i]]);
+        const size_t bytes = device_bytes_locked(layers[order[i]]);
         if (bytes > budget - planned) {
             break;
         }
@@ -254,18 +296,31 @@ size_t llama_dense_homes::plan_hold(size_t budget) const {
 }
 
 size_t llama_dense_homes::hold(size_t budget) {
-    if (!dev) {
-        return 0;
+    ggml_backend_buffer_type_t buft = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!dev) {
+            return 0;
+        }
+        buft = ggml_backend_dev_buffer_type(dev);
     }
-    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
     const size_t align = ggml_backend_buft_get_alignment(buft);
     size_t held = 0;
-    while (n_held < order.size()) {
-        layer & l = layers[order[n_held]];
-        const size_t bytes = device_bytes(l);
-        if (bytes > budget - held) {
-            break;
+    for (;;) {
+        size_t idx = SIZE_MAX;
+        size_t bytes = 0;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (n_held >= order.size()) {
+                break;
+            }
+            idx = order[n_held];
+            bytes = device_bytes_locked(layers[idx]);
+            if (bytes > budget - held) {
+                break;
+            }
         }
+        layer & l = layers[idx];
         ggml_backend_buffer_t copy = ggml_backend_buft_alloc_buffer(buft, bytes);
         if (!copy) {
             break;
@@ -273,6 +328,7 @@ size_t llama_dense_homes::hold(size_t budget) {
         // a weights buffer: placing a quantized matrix zeroes its pad, as the model's own buffers do
         ggml_backend_buffer_set_usage(copy, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         char * base = static_cast<char *>(ggml_backend_buffer_get_base(copy));
+        const size_t copy_sz = ggml_backend_buffer_get_size(copy);
         size_t offset = 0;
         bool placed = true;
         for (auto & m : l.matrices) {
@@ -300,43 +356,58 @@ size_t llama_dense_homes::hold(size_t budget) {
             ggml_backend_buffer_free(copy);
             break;
         }
-        if (l.pinned) {
-            ggml_backend_buffer_free(l.pinned);
+        ggml_backend_buffer_t old_pinned = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            old_pinned = l.pinned;
             l.pinned = nullptr;
+            l.pinned_bytes = 0;
+            l.copy = copy;
+            l.copy_bytes = copy_sz;
+            ++n_held;
+        }
+        if (old_pinned) {
+            ggml_backend_buffer_free(old_pinned);
         }
         if (drop_pages) {
             for (const auto & m : l.matrices) {
                 drop_pages(m.host_data, ggml_nbytes(m.tensor));
             }
         }
-        l.copy = copy;
         held += bytes;
-        ++n_held;
     }
     if (held > 0) {
-        ++generation_;
+        generation_.fetch_add(1, std::memory_order_release);
     }
     return held;
 }
 
 size_t llama_dense_homes::give_back(size_t bytes, bool unified_only) {
-    if (unified_only && (!dev || !ssd::gpu::shares_host_memory(dev))) {
-        return 0;
-    }
     size_t given = 0;
-    while (n_held > 0 && given < bytes) {
-        layer & l = layers[order[n_held - 1]];
-        given += ggml_backend_buffer_get_size(l.copy);
-        for (auto & m : l.matrices) {
-            m.tensor->buffer = m.host_buffer;
-            m.tensor->data = m.host_data;
+    std::vector<ggml_backend_buffer_t> to_free;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (unified_only && (!dev || !ssd::gpu::shares_host_memory(dev))) {
+            return 0;
         }
-        ggml_backend_buffer_free(l.copy);
-        l.copy = nullptr;
-        --n_held;
+        while (n_held > 0 && given < bytes) {
+            layer & l = layers[order[n_held - 1]];
+            given += l.copy_bytes;
+            for (auto & m : l.matrices) {
+                m.tensor->buffer = m.host_buffer;
+                m.tensor->data = m.host_data;
+            }
+            to_free.push_back(l.copy);
+            l.copy = nullptr;
+            l.copy_bytes = 0;
+            --n_held;
+        }
+    }
+    for (ggml_backend_buffer_t b : to_free) {
+        ggml_backend_buffer_free(b);
     }
     if (given > 0) {
-        ++generation_;
+        generation_.fetch_add(1, std::memory_order_release);
     }
     return given;
 }
@@ -588,20 +659,40 @@ bool llama_dense_homes::is_publisher(uint64_t id) const {
     return id != 0 && publisher_id_ == id;
 }
 
-void llama_dense_homes::notify_publisher() {
+bool llama_dense_homes::notify_publisher() {
     uint64_t pub_id = 0;
     uint64_t unified_bytes = 0;
     std::function<void(uint64_t)> cb;
+    bool has_publisher = false;
     std::lock_guard<std::mutex> pub_lock(publish_mutex_);
     {
         std::lock_guard<std::mutex> lock(coord_mutex_);
+        consumer_entry * target = nullptr;
         for (auto & e : consumers_) {
-            if (e.id == publisher_id_ && !e.detaching && e.cb.on_publish_change) {
-                ++e.inflight_cbs;
-                pub_id = e.id;
-                unified_bytes = uint64_t(held_unified_bytes());
-                cb = e.cb.on_publish_change;
+            if (e.id == publisher_id_ && !e.detaching) {
+                target = &e;
                 break;
+            }
+        }
+        // If the current publisher already entered detach_consumer() while a peer holds mutating_
+        // (or no publisher is set yet), immediately hand off publication to a live host-backed
+        // consumer so callers never commit a tracked host ticket without an active publisher (F9).
+        if (!target) {
+            for (auto & e : consumers_) {
+                if (!e.detaching && e.can_publish) {
+                    publisher_id_ = e.id;
+                    target = &e;
+                    break;
+                }
+            }
+        }
+        if (target) {
+            has_publisher = true;
+            pub_id = target->id;
+            unified_bytes = uint64_t(held_unified_bytes());
+            if (target->cb.on_publish_change) {
+                ++target->inflight_cbs;
+                cb = target->cb.on_publish_change;
             }
         }
     }
@@ -628,6 +719,7 @@ void llama_dense_homes::notify_publisher() {
         }
         coord_cv_.notify_all();
     }
+    return has_publisher;
 }
 
 void llama_dense_homes::begin_mutate(uint64_t caller_id) {

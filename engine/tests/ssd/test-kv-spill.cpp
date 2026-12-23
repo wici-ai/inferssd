@@ -4793,11 +4793,120 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
     struct gov_streaming_gpu : fake_fit_gpu {
         int ordinal = 0;
         bool unified_flag = false;
+        bool has_host_buft_flag = false;
         bool fail_empty_stream_use = true;
         int stream_use_calls = 0;
         int stream_use_empty_failures = 0;
         std::function<void(size_t & free_bytes)> on_memory_query;
         std::function<bool(const ggml_tensor * op)> on_supports_op;
+        ggml_backend_buffer_type pin_buft{};
+
+        struct async_compute_ctrl {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool armed = false;
+            bool worker_started = false;
+            bool sync_entered = false;
+            bool release_worker = false;
+            std::function<void()> on_worker_resume;
+        };
+        async_compute_ctrl * async_ctrl = nullptr;
+
+        struct async_backend_state {
+            gov_streaming_gpu * owner = nullptr;
+            ggml_backend_t inner = nullptr;
+            std::mutex work_mtx;
+            std::thread worker;
+            ggml_status last_status = GGML_STATUS_SUCCESS;
+
+            void join_worker() {
+                std::thread t;
+                {
+                    std::lock_guard<std::mutex> lk(work_mtx);
+                    t = std::move(worker);
+                }
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        };
+        static const char * async_get_name(ggml_backend_t b) {
+            auto * st = static_cast<async_backend_state *>(b->context);
+            return st->owner->name.c_str();
+        }
+        static void async_free(ggml_backend_t b) {
+            auto * st = static_cast<async_backend_state *>(b->context);
+            st->join_worker();
+            ggml_backend_free(st->inner);
+            delete st;
+            delete b;
+        }
+        static void async_synchronize(ggml_backend_t b) {
+            auto * st = static_cast<async_backend_state *>(b->context);
+            if (st->owner->async_ctrl) {
+                std::lock_guard<std::mutex> lk(st->owner->async_ctrl->mtx);
+                if (st->owner->async_ctrl->worker_started) {
+                    st->owner->async_ctrl->sync_entered = true;
+                    st->owner->async_ctrl->cv.notify_all();
+                }
+            }
+            st->join_worker();
+            ggml_backend_synchronize(st->inner);
+        }
+        static enum ggml_status async_graph_compute(ggml_backend_t b, struct ggml_cgraph * cgraph) {
+            auto * st = static_cast<async_backend_state *>(b->context);
+            st->join_worker();
+            auto * ctrl = st->owner->async_ctrl;
+            bool run_async = false;
+            if (ctrl) {
+                std::lock_guard<std::mutex> lk(ctrl->mtx);
+                if (ctrl->armed) {
+                    ctrl->armed = false;
+                    run_async = true;
+                }
+            }
+            if (!run_async) {
+                return ggml_backend_graph_compute(st->inner, cgraph);
+            }
+            std::lock_guard<std::mutex> lk(st->work_mtx);
+            st->worker = std::thread([st, ctrl, cgraph]() {
+                {
+                    std::unique_lock<std::mutex> clk(ctrl->mtx);
+                    ctrl->worker_started = true;
+                    ctrl->cv.notify_all();
+                    ctrl->cv.wait(clk, [&]() { return ctrl->release_worker; });
+                }
+                if (ctrl->on_worker_resume) {
+                    ctrl->on_worker_resume();
+                }
+                st->last_status = ggml_backend_graph_compute(st->inner, cgraph);
+            });
+            return GGML_STATUS_SUCCESS;
+        }
+        static ggml_backend_t dev_init_backend_hook(ggml_backend_dev_t dev, const char * params) {
+            auto * self = static_cast<gov_streaming_gpu *>(dev->context);
+            if (!self->async_ctrl) {
+                return fake_fit_gpu::dev_init_backend(dev, params);
+            }
+            ggml_backend_t inner = ggml_backend_cpu_init();
+            if (!inner) { return nullptr; }
+            auto * st = new async_backend_state();
+            st->owner = self;
+            st->inner = inner;
+            auto * b = new ggml_backend{};
+            b->guid = inner->guid;
+            b->device = dev;
+            b->context = st;
+            b->iface.get_name = async_get_name;
+            b->iface.free = async_free;
+            b->iface.synchronize = async_synchronize;
+            b->iface.graph_compute = async_graph_compute;
+            return b;
+        }
+        static ggml_backend_buffer_type_t dev_get_host_buft_hook(ggml_backend_dev_t dev) {
+            auto * self = static_cast<gov_streaming_gpu *>(dev->context);
+            return self->has_host_buft_flag ? &self->pin_buft : nullptr;
+        }
 
         struct dummy_transport_state {
             gov_streaming_gpu * owner = nullptr;
@@ -4920,15 +5029,19 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             return fake_fit_gpu::dev_supports_op(dev, op);
         }
         std::string growable_name;
-        gov_streaming_gpu(std::string dev_name_in, bool is_unified, size_t free_bytes, size_t total_bytes)
+        gov_streaming_gpu(std::string dev_name_in, bool is_unified, size_t free_bytes, size_t total_bytes, bool has_host_buft = false)
             : fake_fit_gpu(std::move(dev_name_in), GGML_BACKEND_DEVICE_TYPE_GPU, free_bytes, total_bytes),
               unified_flag(is_unified),
+              has_host_buft_flag(has_host_buft),
               growable_name(name + "_Growable") {
-            buft.iface.get_name          = buft_name;
-            growable_buft.iface.get_name = growable_buft_name;
-            reg.iface.get_proc_address   = gov_proc_address;
-            device.iface.get_memory      = dev_memory_hook;
-            device.iface.supports_op     = dev_supports_op_hook;
+            buft.iface.get_name             = buft_name;
+            growable_buft.iface.get_name    = growable_buft_name;
+            pin_buft                        = *ggml_backend_cpu_buffer_type();
+            reg.iface.get_proc_address      = gov_proc_address;
+            device.iface.get_memory         = dev_memory_hook;
+            device.iface.supports_op        = dev_supports_op_hook;
+            device.iface.init_backend       = dev_init_backend_hook;
+            device.iface.get_host_buffer_type = dev_get_host_buft_hook;
             active_owner() = this;
         }
     };
@@ -5325,101 +5438,190 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             ctx_b.reset();
             ctx_a.reset();
 
-            // gov-d-attach: Single consumer A starts compute (consumer_count == 1). While A is paused
-            // mid-compute inside cb_eval, a brand-new peer context C attaches and tries to evict
-            // dense_homes. C MUST attach cleanly (consumer_count == 2) and wait until A completes
-            // execution and synchronizes before freeing!
-            struct compute_pause_state {
-                std::mutex mtx;
-                std::condition_variable cv;
-                bool armed = false;
-                bool paused = false;
-                bool release = false;
-                bool peer_attached = false;
-            } cpause;
-
-            llama_context_params cp_single = cp;
-            cp_single.cb_eval = [](ggml_tensor *, bool ask, void * ud) -> bool {
-                if (ask) {
-                    return true;
-                }
-                auto * st = static_cast<compute_pause_state *>(ud);
-                {
-                    std::unique_lock<std::mutex> lk(st->mtx);
-                    if (st->armed) {
-                        st->armed = false;
-                        st->paused = true;
-                        st->cv.notify_all();
-                        st->cv.wait(lk, [&]() { return st->release; });
-                    }
-                }
-                return true;
-            };
-            cp_single.cb_eval_user_data = &cpause;
+            // gov-d-attach: Real asynchronous GPU backend with outstanding device work.
+            // Sole consumer A submits a no-logits batch (n_outputs == 0, so decode() does NOT
+            // synchronize for output readback). async_graph_compute returns GGML_STATUS_SUCCESS
+            // immediately while its background worker is still paused mid-kernel. While the
+            // worker is in flight, a brand-new peer context C attaches (consumer_count 1 -> 2)
+            // and attempts scoped_mutate + give_back(SIZE_MAX). graph_compute() MUST drain the
+            // async backend via ggml_backend_sched_synchronize() BEFORE releasing scoped_use so
+            // C cannot free held weights while A's GPU worker still executes.
+            gov_streaming_gpu::async_compute_ctrl actrl;
+            sgpu.async_ctrl = &actrl;
 
             std::unique_ptr<llama_context, decltype(&llama_free)> ctx_solo(
-                llama_init_from_model(model.get(), cp_single), llama_free);
+                llama_init_from_model(model.get(), cp), llama_free);
             ok = require(ctx_solo != nullptr && model->dense_homes()->consumer_count() == 1 &&
                          model->dense_homes()->held_bytes() > 0,
-                         "gov-d-attach: sole context A initialized with consumer_count == 1 and held weights") && ok;
+                         "gov-d-attach: sole context A initialized on async GPU backend with held weights") && ok;
             if (ctx_solo) {
+                std::atomic<size_t> worker_observed_held{ 0 };
+                actrl.on_worker_resume = [&]() {
+                    worker_observed_held.store(model->dense_homes()->held_bytes(), std::memory_order_release);
+                };
                 {
-                    std::lock_guard<std::mutex> lk(cpause.mtx);
-                    cpause.armed = true;
+                    std::lock_guard<std::mutex> lk(actrl.mtx);
+                    actrl.armed = true;
                 }
                 std::atomic<int> rc_solo{ -1 };
                 std::thread t_solo([&]() {
-                    llama_token toks[4] = { 1, 2, 3, 4 };
-                    rc_solo.store(llama_decode(ctx_solo.get(), llama_batch_get_one(toks, 4)), std::memory_order_release);
+                    llama_batch b = llama_batch_init(4, 0, 1);
+                    b.n_tokens = 4;
+                    for (int32_t i = 0; i < 4; ++i) {
+                        b.token[i]     = llama_token(i + 1);
+                        b.pos[i]       = i;
+                        b.n_seq_id[i]  = 1;
+                        b.seq_id[i][0] = 0;
+                        b.logits[i]    = 0; // no output readback -> only graph_compute() drains async work!
+                    }
+                    rc_solo.store(llama_decode(ctx_solo.get(), b), std::memory_order_release);
+                    llama_batch_free(b);
                 });
                 {
-                    std::unique_lock<std::mutex> lk(cpause.mtx);
-                    cpause.cv.wait(lk, [&]() { return cpause.paused; });
+                    std::unique_lock<std::mutex> lk(actrl.mtx);
+                    actrl.cv.wait(lk, [&]() { return actrl.worker_started; });
                 }
 
-                // While sole consumer A is mid-compute, attach brand-new peer C and try to mutate!
+                // While async GPU work is still executing AFTER graph_compute_async returned,
+                // attach brand-new peer C and try to evict dense_homes!
+                std::mutex attach_mtx;
+                std::condition_variable attach_cv;
+                bool peer_attached_done = false;
                 std::atomic<bool> peer_attached_ok{ false };
                 std::atomic<bool> peer_evicted{ false };
                 std::unique_ptr<llama_context, decltype(&llama_free)> ctx_late(nullptr, llama_free);
                 std::thread t_late([&]() {
-                    // Use non-SSD peer context so constructor doesn't call hold_dense_layers() before attach;
-                    // attach_consumer() succeeds immediately and consumer_count becomes 2 while A is in flight.
+                    // Use non-SSD peer context so constructor attaches immediately while A is in flight.
                     llama_context_params cp_late = cp;
                     cp_late.ssd_options = nullptr;
                     ctx_late.reset(llama_init_from_model(model.get(), cp_late));
                     peer_attached_ok.store(ctx_late != nullptr, std::memory_order_release);
                     {
-                        std::lock_guard<std::mutex> lk(cpause.mtx);
-                        cpause.peer_attached = true;
-                        cpause.cv.notify_all();
+                        std::lock_guard<std::mutex> lk(attach_mtx);
+                        peer_attached_done = true;
+                        attach_cv.notify_all();
                     }
                     llama_dense_homes::scoped_mutate guard(model->dense_homes(), 0);
                     (void) model->dense_homes()->give_back(SIZE_MAX);
                     peer_evicted.store(true, std::memory_order_release);
                 });
 
-                // Wait deterministically until peer C has finished attaching while A is still paused.
                 {
-                    std::unique_lock<std::mutex> lk(cpause.mtx);
-                    cpause.cv.wait(lk, [&]() { return cpause.peer_attached; });
+                    std::unique_lock<std::mutex> lk(attach_mtx);
+                    attach_cv.wait(lk, [&]() { return peer_attached_done; });
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                bool sync_seen = false;
+                {
+                    std::lock_guard<std::mutex> lk(actrl.mtx);
+                    sync_seen = actrl.sync_entered;
+                }
                 ok = require(peer_attached_ok.load(std::memory_order_acquire) &&
                              model->dense_homes()->consumer_count() == 2 &&
+                             sync_seen &&
                              !peer_evicted.load(std::memory_order_acquire) &&
                              model->dense_homes()->held_bytes() > 0,
-                             "gov-d-attach (F7): late-attaching peer attached cleanly and blocked from freeing buffers while sole context A executed") && ok;
+                             "gov-d-attach (F7): sole consumer drained outstanding async GPU work before late peer could free weights") && ok;
 
                 {
-                    std::lock_guard<std::mutex> lk(cpause.mtx);
-                    cpause.release = true;
-                    cpause.cv.notify_all();
+                    std::lock_guard<std::mutex> lk(actrl.mtx);
+                    actrl.release_worker = true;
+                    actrl.cv.notify_all();
                 }
                 t_solo.join();
                 t_late.join();
-                ok = require(rc_solo.load() == 0 && peer_evicted.load() &&
+                ctx_late.reset();
+                ok = require(rc_solo.load() == 0 &&
+                             worker_observed_held.load(std::memory_order_acquire) > 0 &&
+                             peer_evicted.load() &&
                              model->dense_homes()->held_bytes() == 0,
-                             "gov-d-attach (F7): sole context A drained cleanly before late peer C mutated dense_homes") && ok;
+                             "gov-d-attach (F7): async GPU worker completed with live held weights before peer C evicted") && ok;
+            }
+            ctx_solo.reset();
+            sgpu.async_ctrl = nullptr;
+        }
+    }
+
+    // --- gov-d-overlap (F7): Concurrent pinned-layer reclaim + decode across two shared contexts ---
+    if (opts) {
+        // Discrete streaming GPU with pinned host buffer type and tight VRAM so layers stream
+        // through pinned host copies (pinned_bytes() > 0).
+        gov_streaming_gpu sgpu("FakeGovStreamF7Overlap", /*is_unified=*/false, 512 * 1024, 256 * MiB, /*has_host_buft=*/true);
+        auto gguf = make_dense_gguf();
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+        mp.devices      = devs;
+        mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+        mp.n_gpu_layers = 999;
+        mp.ssd_homes    = true;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+        ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                     "gov-d-overlap: discrete streaming model with pinned host buft loaded") && ok;
+        if (model) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 256;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx_a(
+                llama_init_from_model(model.get(), cp), llama_free);
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx_b(
+                llama_init_from_model(model.get(), cp), llama_free);
+            if (ctx_a && ctx_b) {
+                // Pin all streamed layers into host pinned memory so concurrent host-pressure
+                // reclamation enters unpin_dense_layers() -> pinned_bytes() / unpin() on both contexts.
+                llama_dense_homes::scoped_mutate g(model->dense_homes(), 0);
+                while (model->dense_homes()->pin_next()) {}
+            }
+            ok = require(ctx_a != nullptr && ctx_b != nullptr &&
+                         model->dense_homes()->pinned_bytes() > 0 &&
+                         model->dense_homes()->consumer_count() == 2,
+                         "gov-d-overlap: two contexts share discrete model with pinned streamed layers") && ok;
+            if (ctx_a && ctx_b) {
+                std::atomic<bool> start{ false };
+                std::atomic<bool> ok_a{ true };
+                std::atomic<bool> ok_b{ true };
+
+                // Overlap concurrent host-pressure reclaim (entering unpin_dense_layers -> pinned_bytes()
+                // + unpin()) and concurrent decode (reading generation() in graph_params() + graph build/compute).
+                std::thread t_a([&]() {
+                    while (!start.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+                    for (int iter = 0; iter < 6; ++iter) {
+                        (void) llama_host_reserve(ctx_a.get(), 1024ull << 30);
+                        llama_memory_clear(llama_get_memory(ctx_a.get()), true);
+                        llama_token toks[4] = { 1, 2, 3, 4 };
+                        if (llama_decode(ctx_a.get(), llama_batch_get_one(toks, 4)) != 0) {
+                            ok_a.store(false, std::memory_order_release);
+                            break;
+                        }
+                        if (iter % 2 == 0) {
+                            llama_dense_homes::scoped_mutate g(model->dense_homes(), 0);
+                            (void) model->dense_homes()->pin_next();
+                        }
+                    }
+                });
+                std::thread t_b([&]() {
+                    while (!start.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+                    for (int iter = 0; iter < 6; ++iter) {
+                        (void) llama_host_reserve(ctx_b.get(), 1024ull << 30);
+                        llama_memory_clear(llama_get_memory(ctx_b.get()), true);
+                        llama_token toks[4] = { 5, 6, 7, 8 };
+                        if (llama_decode(ctx_b.get(), llama_batch_get_one(toks, 4)) != 0) {
+                            ok_b.store(false, std::memory_order_release);
+                            break;
+                        }
+                    }
+                });
+                start.store(true, std::memory_order_release);
+                t_a.join();
+                t_b.join();
+                ok = require(ok_a.load() && ok_b.load(),
+                             "gov-d-overlap (F7): overlapping pinned reclaim and decode across two shared contexts succeeded cleanly") && ok;
             }
         }
     }

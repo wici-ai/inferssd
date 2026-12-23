@@ -2136,13 +2136,21 @@ void llama_context::hold_dense_layers() {
         held = homes->hold(budget);
         if (held > 0) {
             // Publish actual held bytes BEFORE committing the pending ticket so peer clients never
-            // observe a window with neither pending debit nor held bytes (including partial holds).
+            // observe a window with neither pending debit nor held bytes (including partial holds
+            // and reverse-order publisher detach, F9).
             if (dense_homes_consumer_id != 0) {
-                homes->notify_publisher();
+                const bool published = homes->notify_publisher();
+                if (unified && !published) {
+                    (void) homes->give_back(held, /*unified_only=*/true);
+                    held = 0;
+                    host_ticket.cancel();
+                } else {
+                    host_ticket.commit();
+                }
             } else {
                 publish_homes_device_held_dense(uint64_t(homes->held_unified_bytes()));
+                host_ticket.commit();
             }
-            host_ticket.commit();
         } else {
             host_ticket.cancel();
         }
