@@ -49,10 +49,6 @@ namespace ssd {
 struct sparse_space_ledger {
     std::mutex                             mtx;
     std::function<bool(uint64_t & avail)>  avail_query;
-    // Unmaterialized shortfall on filesystems that defer physical allocation despite materialization.
-    // On Linux (fallocate), macOS (mmap zero-touch + msync), and Windows (mapped zero-touch + FlushFileBuffers),
-    // actual_delta >= delta_bytes so this remains 0 with zero double-counting.
-    uint64_t                               unmaterialized_bytes = 0;
 };
 
 namespace {
@@ -1537,16 +1533,12 @@ bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcep
         if (!pimpl->query_avail_space_locked(*ledger, avail_before)) {
             return false;
         }
-        const uint64_t unmat = ledger->unmaterialized_bytes;
-        if (uint64_t(delta_bytes) > std::numeric_limits<uint64_t>::max() - unmat ||
-            avail_before < unmat + uint64_t(delta_bytes)) {
+        if (avail_before < uint64_t(delta_bytes)) {
             return false;
         }
     }
 
-    const uint64_t budget_limit = check_avail
-        ? (avail_before - ledger->unmaterialized_bytes)
-        : std::numeric_limits<uint64_t>::max();
+    const uint64_t budget_limit = avail_before;
     const size_t alloc_before = allocated_bytes();
 
 #if defined(__linux__)
@@ -1613,9 +1605,6 @@ bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcep
             }
         }
         return false;
-    }
-    if (actual_delta < uint64_t(delta_bytes)) {
-        ledger->unmaterialized_bytes += uint64_t(delta_bytes) - actual_delta;
     }
 #elif defined(__APPLE__)
     // Physically materialize uncovered pages through the mmap view + msync(MS_SYNC) so APFS
@@ -1684,9 +1673,6 @@ bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcep
             (void) madvise(base + u_off, u_end - u_off, MADV_DONTNEED);
         }
     }
-    if (actual_delta < uint64_t(delta_bytes)) {
-        ledger->unmaterialized_bytes += uint64_t(delta_bytes) - actual_delta;
-    }
 #elif defined(_WIN32)
     // Physically materialize uncovered pages through the mapped view + FlushViewOfFile +
     // FlushFileBuffers so NTFS commits sparse clusters (including 64 KiB sparse-unit rounding)
@@ -1731,9 +1717,6 @@ bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcep
         for (const auto & [u_off, u_end] : uncovered) {
             pimpl->flush_and_evict_covering(u_off, u_end - u_off);
         }
-    }
-    if (actual_delta < uint64_t(delta_bytes)) {
-        ledger->unmaterialized_bytes += uint64_t(delta_bytes) - actual_delta;
     }
 #else
     for (const auto & [u_off, u_end] : uncovered) {

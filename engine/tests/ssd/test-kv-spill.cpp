@@ -2217,6 +2217,7 @@ bool test_reactive_q8_ssd_fallback_tail_reservation_failure(
     budget->device_limit[&gpu.device]  = size_t(64) << 20; // generous static limit -> no proactive spill
     budget->device_shared[&gpu.device] = false;
     budget->host_limit                 = 0;
+    budget->ssd_page_cache_allowed.store(true, std::memory_order_release);
     budget->should_enable_ssd_page_cache = [](uint64_t) { return true; }; // exercise cached prefault guard too
     budget->synchronize                = [&](int32_t delta) { spilled_count += delta; };
     budget->ssd_sparse_avail_space     = [&](uint64_t & avail) {
@@ -2264,6 +2265,7 @@ bool test_reactive_q8_ssd_fallback_tail_reservation_failure(
         ggml_backend_tensor_get(v1, raw_v.data(), 0, raw_v.size());
         const bool any_k = std::any_of(raw_k.begin(), raw_k.end(), [](uint8_t b) { return b != 0; });
         const bool any_v = std::any_of(raw_v.begin(), raw_v.end(), [](uint8_t b) { return b != 0; });
+        ok = require(kv.ssd_backing_page_cache_allowed(), "11f: exercised cached SSD page-cache mode") && ok;
         ok = require(any_k && any_v, "11f: preserved Q8_0 K and V rows on SSD remain readable") && ok;
     }
     ggml_free(ctx);
@@ -2410,6 +2412,115 @@ bool test_sparse_shared_ledger_disjoint_and_partial_rollback(const std::filesyst
     }
 #endif
 
+
+    // 11g-4 (F7): Reserving inside an already-allocated gap (e.g. [2, 4) MiB after APFS hole-fill
+    // from 0 & 16 MiB allocated 18 MiB) must NOT charge phantom debt that blocks a subsequent fresh
+    // extent [18, 20) MiB within remaining free space.
+    {
+        constexpr size_t virt_bytes = size_t(128) << 20;
+        constexpr size_t seg_sz     = size_t(2) << 20;
+        ssd::kv_backing backing(directory, virt_bytes, /*allow_sparse=*/true);
+        if (backing.is_sparse()) {
+            const ssd::kv_backing::byte_range init_r[2] = {
+                { size_t(0) << 20,  seg_sz },
+                { size_t(16) << 20, seg_sz },
+            };
+            ok = require(backing.reserve_ranges(init_r, 2), "11g-4: init 0 & 16 MiB reserved") && ok;
+            auto * ptr = static_cast<uint8_t *>(backing.data());
+            std::memset(ptr + (size_t(0) << 20),  0x33, seg_sz);
+            std::memset(ptr + (size_t(16) << 20), 0x44, seg_sz);
+            backing.evict_pages(size_t(0) << 20,  seg_sz, /*dirty=*/true);
+            backing.evict_pages(size_t(16) << 20, seg_sz, /*dirty=*/true);
+            backing.finalize_dirty_evict();
+
+            const size_t base_alloc = backing.allocated_bytes();
+            // On macOS APFS base_alloc is 18 MiB -> cap 21 MiB (3 MiB free);
+            // on Linux ext4/tmpfs base_alloc is 4 MiB -> cap 9 MiB (5 MiB free so [2,4) + [18,20) = 4 MiB fits, [20,22) fails).
+            const size_t cap = (base_alloc >= (size_t(16) << 20))
+                ? (base_alloc + (size_t(3) << 20))
+                : (base_alloc + (size_t(5) << 20));
+            backing.set_sparse_avail_space_query([&](uint64_t & avail) {
+                const size_t cur = backing.allocated_bytes();
+                avail = (cap > cur) ? uint64_t(cap - cur) : 0;
+                return true;
+            });
+
+            ok = require(backing.reserve_range(size_t(2) << 20, seg_sz),
+                         "11g-4: reserve [2, 4) MiB inside gap succeeds") && ok;
+            ok = require(backing.reserve_range(size_t(18) << 20, seg_sz),
+                         "11g-4: fresh [18, 20) MiB succeeds without phantom debt from [2, 4) MiB") && ok;
+            ok = require(!backing.reserve_range(size_t(20) << 20, seg_sz),
+                         "11g-4: next [20, 22) MiB exceeds remaining headroom and is refused") && ok;
+        }
+    }
+
+    return ok;
+}
+
+// Test 11g-5 (F6): K-only (MLA-style, v_store uninitialized with GGML_TYPE_COUNT) unified
+// multi-sequence sparse SSD spill must skip V without asserting and preserve live K rows.
+bool test_sparse_k_only_mla_spill(
+        ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr uint32_t layers_cnt = 2;
+    constexpr uint32_t heads_cnt  = 2;
+    constexpr uint32_t hdim_k     = 32; // 64 F32 elems = 256 B/row
+    constexpr uint32_t row_elems  = heads_cnt * hdim_k;
+    constexpr uint32_t g_step     = 64;
+    constexpr uint32_t max_cells  = 512;
+
+    auto model = std::make_unique<llama_model>(llama_model_default_params());
+    model->hparams = {};
+    model->arch = LLM_ARCH_DEEPSEEK2;
+    model->hparams.n_layer = layers_cnt;
+    model->hparams.n_lora_kv = 32;
+    model->hparams.n_embd_head_k_full = hdim_k;
+    model->hparams.n_embd_head_v_full = hdim_k;
+    model->hparams.n_embd_head_k_mla_impl = 64;
+    model->hparams.n_embd_head_v_mla_impl = 32; // enables hparams.is_mla() -> K-only cache (v_store.buf == nullptr, type == GGML_TYPE_COUNT)
+    for (uint32_t il = 0; il < layers_cnt; ++il) {
+        model->hparams.n_head_kv_arr[il] = heads_cnt;
+    }
+
+    llama_kv_cache kv(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+        max_cells, /*n_seq_max=*/2, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", g_step, &gpu.device);
+
+    int32_t spilled_count = 0;
+    auto budget = std::make_shared<llama_kv_spill_budget>();
+    budget->spill_directory            = directory.u8string();
+    budget->host_spill                 = false;
+    budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+    budget->dynamic_q8                 = false;
+    budget->resident_cells             = 0;
+    budget->device_limit[&gpu.device]  = 0; // force all K-only layers onto sparse SSD
+    budget->device_shared[&gpu.device] = false;
+    budget->host_limit                 = 0;
+    budget->synchronize                = [&](int32_t delta) { spilled_count += delta; };
+
+    ok = require(kv.set_kv_spill(budget), "11g-5: K-only MLA budget accepted") && ok;
+    ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 64, nullptr, true });
+    if (ok) {
+        std::vector<std::vector<float>> ref_k(layers_cnt, std::vector<float>(size_t(g_step) * row_elems));
+        for (uint32_t il = 0; il < layers_cnt; ++il) {
+            for (size_t i = 0; i < ref_k[il].size(); ++i) {
+                ref_k[il][i] = float(il * 10000 + i) * 0.125f + 1.0f;
+            }
+            ggml_tensor * tk = view(ctx, kv, 0, il, g_step);
+            ggml_backend_tensor_set(tk, ref_k[il].data(), 0, ref_k[il].size() * sizeof(float));
+        }
+        ok = require(kv.grow_cells(2 * g_step), "11g-5: K-only MLA grew and spilled to sparse SSD") && ok;
+        ok = require(kv.ssd_backing_is_sparse() &&
+                     kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == layers_cnt &&
+                     spilled_count == int32_t(layers_cnt),
+                     "11g-5: all K-only MLA layers moved to sparse SSD") && ok;
+        for (uint32_t il = 0; il < layers_cnt && ok; ++il) {
+            ggml_tensor * tk = view(ctx, kv, 0, il, 2 * g_step);
+            std::vector<float> got(size_t(g_step) * row_elems);
+            ggml_backend_tensor_get(tk, got.data(), 0, got.size() * sizeof(float));
+            ok = require(got == ref_k[il], "11g-5: K-only MLA live rows preserved bit-for-bit on sparse SSD") && ok;
+        }
+    }
+    ggml_free(ctx);
     return ok;
 }
 
@@ -2454,9 +2565,28 @@ bool test_reactive_q8_ssd_fallback_live_row_preservation(
         return s_orig_alloc_11h(buft, sz);
     };
 
-    // Case 11h-1: 128 KiB available (< 136/160 KiB needed for 256 live Q8_0 K+V rows).
-    // Case 11h-2: V reservation/write fails on the 2nd sparse check after K succeeds.
-    for (int sub = 0; sub < 2; ++sub) {
+    static bool s_fail_dev_commit_11h = false;
+    static bool (*s_orig_commit_11h)(ggml_backend_buffer_t, size_t) = nullptr;
+    s_orig_commit_11h = fake_gpu_growable::s_cpu_set_committed;
+    s_fail_dev_commit_11h = false;
+    struct commit_guard {
+        std::function<void()> fn;
+        ~commit_guard() { fn(); }
+    } cguard{ [&]() {
+        s_fail_dev_commit_11h = false;
+        fake_gpu_growable::s_cpu_set_committed = s_orig_commit_11h;
+    } };
+    fake_gpu_growable::s_cpu_set_committed = [](ggml_backend_buffer_t buf, size_t bytes) -> bool {
+        if (s_fail_dev_commit_11h) {
+            return false;
+        }
+        return s_orig_commit_11h(buf, bytes);
+    };
+
+    // Case 11h-0: 128 KiB available in CACHED mode + virtual alloc refusal.
+    // Case 11h-1: 128 KiB available in DIRECT mode + virtual alloc refusal.
+    // Case 11h-2 (F2-B): virtual alloc SUCCEEDS while physical set_committed REFUSES + no fallback (128 KiB SSD).
+    for (int sub = 0; sub < 4; ++sub) {
         llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
             max_cells, /*n_seq_max=*/2, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", g_step, &gpu.device);
 
@@ -2469,7 +2599,7 @@ bool test_reactive_q8_ssd_fallback_live_row_preservation(
 
         int32_t spilled_count = 0;
         auto budget = std::make_shared<llama_kv_spill_budget>();
-        budget->spill_directory            = directory.u8string();
+        budget->spill_directory            = (sub == 3) ? std::string() : directory.u8string();
         budget->host_spill                 = false;
         budget->host_buft                  = llama_kv_growable_buft(ggml_backend_get_device(cpu));
         budget->dynamic_q8                 = true;
@@ -2477,7 +2607,9 @@ bool test_reactive_q8_ssd_fallback_live_row_preservation(
         budget->device_limit[&gpu.device]  = size_t(64) << 20;
         budget->device_shared[&gpu.device] = false;
         budget->host_limit                 = 0;
-        budget->should_enable_ssd_page_cache = [&](uint64_t) { return sub == 0; };
+        const bool want_cached = (sub == 0);
+        budget->ssd_page_cache_allowed.store(want_cached, std::memory_order_release);
+        budget->should_enable_ssd_page_cache = [want_cached](uint64_t) { return want_cached; };
         budget->synchronize                = [&](int32_t delta) { spilled_count += delta; };
         constexpr uint64_t tiny_cap = uint64_t(128) << 10; // < 136 KiB (4 KiB pages) / 160 KiB (16 KiB pages)
         budget->ssd_sparse_avail_space     = [&](uint64_t & avail) {
@@ -2509,45 +2641,75 @@ bool test_reactive_q8_ssd_fallback_live_row_preservation(
                 }
             }
 
-            if (sub == 1) {
-                // Trigger lazy SSD backing creation via a tiny no-op? Better: use write_fail_hook once backing exists,
-                // OR simply test 128 KiB in BOTH cached (sub=0) and direct (sub=1) modes!
-                // Here sub=1 ALSO tests 128 KiB in direct mode (no page cache), where write_direct runs.
-                budget->ssd_sparse_avail_space = [&](uint64_t & avail) {
-                    const size_t used = kv.ssd_backing_allocated_bytes();
-                    avail = (tiny_cap > used) ? (tiny_cap - used) : 0;
-                    return true;
-                };
-            }
+            budget->ssd_sparse_avail_space = [&](uint64_t & avail) {
+                const size_t used = kv.ssd_backing_allocated_bytes();
+                avail = (tiny_cap > used) ? (tiny_cap - used) : 0;
+                return true;
+            };
 
             bool threw = false;
             bool grew  = false;
-            s_fail_dev_alloc_11h = true;
+            if (sub >= 2) {
+                // Virtual alloc_buffer succeeds; only physical set_committed fails (CUDA VMM commit OOM).
+                s_fail_dev_commit_11h = true;
+            } else {
+                s_fail_dev_alloc_11h = true;
+            }
             try {
                 grew = kv.grow_cells(2 * g_step);
             } catch (...) {
                 threw = true;
             }
-            s_fail_dev_alloc_11h = false;
+            s_fail_dev_alloc_11h  = false;
+            s_fail_dev_commit_11h = false;
 
-            ok = require(!threw, "11h: reactive Q8_0 SSD refusal did NOT throw") && ok;
-            ok = require(!grew, "11h: grow_cells(512) cleanly returned false") && ok;
-            ok = require(kv.get_size() == g_step, "11h: size remained 256") && ok;
-            ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == layers_cnt &&
-                         kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 0 &&
-                         kv.get_n_layers_quantized() == 0 && spilled_count == 0,
-                         "11h: all layers remained RESIDENT F16 with consistent accounting") && ok;
+            ok = require(!threw, "11h: reactive Q8_0 refusal did NOT throw") && ok;
+            if (kv.has_ssd_backing()) {
+                ok = require(kv.ssd_backing_page_cache_allowed() == want_cached,
+                             "11h: SSD backing honored requested cached vs direct mode") && ok;
+            }
+            if (sub == 3) {
+                // No spill directory & no host_spill, virtual alloc succeeded, physical commit failed:
+                // emergency host Q8_0 preservation keeps every layer usable without throwing.
+                ok = require(grew && kv.get_size() == 2 * g_step,
+                             "11h-3: emergency host Q8_0 preservation kept cache live without throwing") && ok;
+                // No spill directory & no host_spill, virtual alloc succeeded, physical commit failed:
+                // emergency host Q8_0 preservation keeps every layer usable without throwing.
+                ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) >= 1 &&
+                             kv.get_n_layers_quantized() >= 1 &&
+                             spilled_count == int32_t(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST)),
+                             "11h-3: physical commit refusal preserved usable Q8_0 pair in host RAM with consistent accounting") && ok;
+                for (uint32_t il = 0; il < layers_cnt && ok; ++il) {
+                    for (int kind = 0; kind < 2 && ok; ++kind) {
+                        ggml_tensor * t = view(ctx, kv, kind, il, g_step);
+                        ok = require(t != nullptr && t->data != nullptr, "11h-3: live layer store remains valid") && ok;
+                        if (t && t->type == GGML_TYPE_Q8_0) {
+                            std::vector<uint8_t> raw(ggml_row_size(GGML_TYPE_Q8_0, row_elems) * g_step);
+                            ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+                            ok = require(std::any_of(raw.begin(), raw.end(), [](uint8_t b) { return b != 0; }),
+                                         "11h-3: preserved Q8_0 rows are readable and non-zero") && ok;
+                        }
+                    }
+                }
+            } else {
+                ok = require(!grew, "11h: grow_cells(512) cleanly returned false") && ok;
+                ok = require(kv.get_size() == g_step, "11h: size remained 256") && ok;
+                ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == layers_cnt &&
+                             kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 0 &&
+                             kv.get_n_layers_quantized() == 0 && spilled_count == 0,
+                             "11h: all layers remained RESIDENT F16 with consistent accounting") && ok;
 
-            for (uint32_t il = 0; il < layers_cnt && ok; ++il) {
-                for (int kind = 0; kind < 2 && ok; ++kind) {
-                    ggml_tensor * t = view(ctx, kv, kind, il, g_step);
-                    ok = require(t != nullptr && t->type == GGML_TYPE_F16,
-                                 "11h: live layer store remains valid F16") && ok;
-                    if (t) {
-                        std::vector<ggml_fp16_t> got(size_t(g_step) * row_elems);
-                        ggml_backend_tensor_get(t, got.data(), 0, got.size() * sizeof(ggml_fp16_t));
-                        ok = require(got == expected[il * 2 + kind],
-                                     "11h: live F16 rows preserved bit-for-bit after refusal") && ok;
+                for (uint32_t il = 0; il < layers_cnt && ok; ++il) {
+                    for (int kind = 0; kind < 2 && ok; ++kind) {
+                        ggml_tensor * t = view(ctx, kv, kind, il, g_step);
+                        ok = require(t != nullptr && t->type == GGML_TYPE_F16,
+                                     "11h: live layer store remains valid F16") && ok;
+                        if (t) {
+                            std::vector<ggml_fp16_t> got(size_t(g_step) * row_elems);
+                            ggml_backend_tensor_get(t, got.data(), 0, got.size() * sizeof(ggml_fp16_t));
+                            ok = require(got == expected[il * 2 + kind],
+                                         "11h: live F16 rows preserved bit-for-bit after refusal") && ok;
+                        }
                     }
                 }
             }
@@ -5059,6 +5221,7 @@ int main() {
         ok = test_sparse_kv_move_atomic_on_v_refusal(cpu, gpu, directory) && ok;
         ok = test_reactive_q8_ssd_fallback_tail_reservation_failure(cpu, gpu, directory) && ok;
         ok = test_sparse_shared_ledger_disjoint_and_partial_rollback(directory) && ok;
+        ok = test_sparse_k_only_mla_spill(cpu, gpu, directory) && ok;
         ok = test_reactive_q8_ssd_fallback_live_row_preservation(cpu, gpu, directory) && ok;
         ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;
         ok = test_kv_backing_async_read_ring_and_zero_direct(directory, "tempdir") && ok;

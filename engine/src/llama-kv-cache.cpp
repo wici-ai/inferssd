@@ -3079,26 +3079,25 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
             continue;
         }
 
-        // Step 3: Neither HOST nor SSD fallback is available. Only attempt destructive in-place
-        // F16 -> Q8_0 replacement when virtual buffer allocation itself succeeds (meaning Step 1
-        // failed purely due to physical VRAM headroom, not a hard device-allocation refusal).
-        bool can_try_inplace = false;
-        if (!layer.home_realloc) {
-            kv_store probe_k;
-            probe_k.buft = k_home_buft;
-            probe_k.type = GGML_TYPE_Q8_0;
-            probe_k.ne0  = k_ne0;
-            probe_k.name = k_name;
-            if (alloc_tensor(probe_k, nullptr)) {
-                can_try_inplace = true;
-            }
-        }
-        if (!can_try_inplace) {
-            LLAMA_LOG_WARN("%s: cannot allocate Q8_0 or fallback storage for layer %zu; keeping resident F16 intact\n",
+        // Step 3: No HOST or SSD fallback was secured in Step 2.
+        // If spill storage IS configured (HOST or SSD) and already refused, keep live F16 intact.
+        if (can_ssd_spill() || layer_can_host_spill(layer)) {
+            LLAMA_LOG_WARN("%s: cannot allocate Q8_0 or spill fallback for layer %zu; keeping resident F16 intact\n",
                            __func__, idx);
             continue;
         }
-
+        // Pure in-place VRAM compression (no spill tiers configured, e.g. tight unified GPU):
+        // drop orig_k_f16/orig_v_f16 only AFTER we no longer need them — actually keep them out
+        // of shared unified staging while trying device Q8_0, and fall back to F16 restore or
+        // emergency CPU HOST Q8_0 if physical commitment refuses so live KV is NEVER lost.
+        // Note: on shared/unified memory GPUs where device_shared is true, release orig_*_f16 first
+        // so host staging stays strictly bounded to Q8_0 (~53% of F16) during the commit check.
+        const bool is_shared_dev = spill_budget->device_shared.count(layer.home_dev) &&
+                                   spill_budget->device_shared.at(layer.home_dev);
+        if (is_shared_dev) {
+            std::vector<ggml_fp16_t>().swap(orig_k_f16);
+            std::vector<ggml_fp16_t>().swap(orig_v_f16);
+        }
         release_original_stores();
         if (make_q8_store(next_k, k_home_buft, k_ne0, k_name, false) &&
             make_q8_store(next_v, v_home_buft, v_ne0, v_name, false)) {
@@ -3108,19 +3107,45 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
         next_k = {};
         next_v = {};
 
-        // Restore the original resident F16 buffers from orig_k_f16 / orig_v_f16 on failure.
-        kv_store rest_k;
-        kv_store rest_v;
-        if (alloc_resident_store(rest_k, layer, k_home_buft, GGML_TYPE_F16, k_ne0, k_name, layer_cells, false) &&
-            alloc_resident_store(rest_v, layer, v_home_buft, GGML_TYPE_F16, v_ne0, v_name, layer_cells, false)) {
-            if (layer_cells > 0) {
-                ggml_backend_tensor_set(rest_k.t, orig_k_f16.data(), 0, orig_k_f16.size() * sizeof(ggml_fp16_t));
-                ggml_backend_tensor_set(rest_v.t, orig_v_f16.data(), 0, orig_v_f16.size() * sizeof(ggml_fp16_t));
+        // Try restoring resident F16 on device if we kept F16 snapshots.
+        if (!is_shared_dev) {
+            kv_store rest_k;
+            kv_store rest_v;
+            if (alloc_resident_store(rest_k, layer, k_home_buft, GGML_TYPE_F16, k_ne0, k_name, layer_cells, false) &&
+                alloc_resident_store(rest_v, layer, v_home_buft, GGML_TYPE_F16, v_ne0, v_name, layer_cells, false)) {
+                if (layer_cells > 0) {
+                    ggml_backend_tensor_set(rest_k.t, orig_k_f16.data(), 0, orig_k_f16.size() * sizeof(ggml_fp16_t));
+                    ggml_backend_tensor_set(rest_v.t, orig_v_f16.data(), 0, orig_v_f16.size() * sizeof(ggml_fp16_t));
+                }
+                layer.k_store = std::move(rest_k);
+                layer.v_store = std::move(rest_v);
+                rebind_layer_views(layer);
+                LLAMA_LOG_WARN("%s: Q8_0 reallocation failed for layer %zu; restored resident F16 cleanly\n",
+                               __func__, idx);
+                continue;
             }
-            layer.k_store = std::move(rest_k);
-            layer.v_store = std::move(rest_v);
+        }
+
+        // Emergency last-resort preservation: place the already-quantized Q8_0 tensors in host RAM
+        // (via host_buft) so physical device commitment failure NEVER drops live KV state or throws.
+        if (spill_budget->host_buft &&
+            make_q8_store(fb_host_k, k_home_buft, k_ne0, k_name, true) &&
+            make_q8_store(fb_host_v, v_home_buft, v_ne0, v_name, true)) {
+            if (layer_cells > 0) {
+                std::memcpy(fb_host_k.t->data, host_k_q8.data(), host_k_q8.size());
+                std::memcpy(fb_host_v.t->data, host_v_q8.data(), host_v_q8.size());
+            }
+            layer.k_store = std::move(fb_host_k);
+            layer.v_store = std::move(fb_host_v);
             rebind_layer_views(layer);
-            LLAMA_LOG_WARN("%s: Q8_0 reallocation failed for layer %zu; restored resident F16 cleanly\n",
+            budget_account_row_bytes(layer, kv_tier::RESIDENT, layer_cells, old_row_bytes,
+                                     kv_tier::HOST, layer_cells, new_row_bytes);
+            layer.tier      = kv_tier::HOST;
+            layer.quantized = true;
+            layer.row_bytes = new_row_bytes;
+            ++fallback_spilled_delta;
+            ++n_converted;
+            LLAMA_LOG_WARN("%s: device Q8_0 & F16 commit failed for layer %zu; preserved Q8_0 in host RAM\n",
                            __func__, idx);
             continue;
         }
@@ -3792,18 +3817,18 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                 }
                 return write_store_to_ssd(store, offset, slot_bytes, copy_cells, /*quantize=*/false, 0);
             };
-            // Atomically reserve both K and V destination ranges on sparse SSD before modifying
-            // either store, so capacity exhaustion never refuses V after K has been written.
+            // Atomically reserve destination ranges on sparse SSD before modifying either store
+            // (guarding K/V presence individually so K-only MLA layers never inspect an unset V type).
             if (spill->is_sparse() && copy_cells > 0) {
                 std::vector<ssd::kv_backing::byte_range> kv_ranges;
-                const size_t k_dst_row = ggml_row_size(entry.quantize ? GGML_TYPE_Q8_0 : layer.k_store.type, layer.k_store.ne0);
-                const size_t v_dst_row = ggml_row_size(entry.quantize ? GGML_TYPE_Q8_0 : layer.v_store.type, layer.v_store.ne0);
                 bool ranges_ok = true;
                 if (layer.k_store.buf) {
+                    const size_t k_dst_row = ggml_row_size(entry.quantize ? GGML_TYPE_Q8_0 : layer.k_store.type, layer.k_store.ne0);
                     ranges_ok = ranges_ok && append_ssd_store_cell_ranges(
                             layer.ssd_k_offset, layer.ssd_k_slot_bytes, k_dst_row, 0, copy_cells, kv_ranges);
                 }
                 if (layer.v_store.buf) {
+                    const size_t v_dst_row = ggml_row_size(entry.quantize ? GGML_TYPE_Q8_0 : layer.v_store.type, layer.v_store.ne0);
                     ranges_ok = ranges_ok && append_ssd_store_cell_ranges(
                             layer.ssd_v_offset, layer.ssd_v_slot_bytes, v_dst_row, 0, copy_cells, kv_ranges);
                 }
@@ -3812,42 +3837,64 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     continue;
                 }
             }
-            // For live aliased SSD-to-SSD F16 -> Q8_0 conversion, snapshot K's live F16 bytes
-            // before overwriting K in place so a V failure restores K bit-for-bit as F16.
-            const bool aliased_ssd_q8 = old_tier == kv_tier::SSD && entry.quantize && !zeroed_in_place &&
-                                        copy_cells > 0 && layer.k_store.buf != nullptr && layer.v_store.buf != nullptr;
+            // For live aliased SSD-to-SSD F16 -> Q8_0 conversion, snapshot BOTH K and V live F16
+            // bytes before overwriting either store in place so a partial/later-chunk failure in K
+            // or V restores both stores bit-for-bit as F16.
+            const bool aliased_ssd_q8 = old_tier == kv_tier::SSD && entry.quantize && !zeroed_in_place && copy_cells > 0;
             std::vector<uint8_t> k_f16_backup;
-            if (aliased_ssd_q8) {
-                const size_t k_f16_bytes = ggml_row_size(layer.k_store.type, layer.k_store.ne0) * size_t(copy_cells);
+            std::vector<uint8_t> v_f16_backup;
+            auto snapshot_ssd_store = [&](const kv_store & store, size_t offset, std::vector<uint8_t> & out) -> bool {
+                if (!store.buf) {
+                    return true;
+                }
+                const size_t nbytes = ggml_row_size(store.type, store.ne0) * size_t(copy_cells);
                 try {
-                    k_f16_backup.resize(k_f16_bytes);
+                    out.resize(nbytes);
                 } catch (...) {
+                    return false;
+                }
+                if (!spill->is_page_cache_allowed()) {
+                    spill->flush_for_direct_read(offset, nbytes);
+                    if (!spill->read_direct(offset, out.data(), nbytes, /*already_flushed=*/true)) {
+                        ggml_backend_tensor_get(store.t, out.data(), 0, nbytes);
+                    }
+                } else {
+                    ggml_backend_tensor_get(store.t, out.data(), 0, nbytes);
+                }
+                return true;
+            };
+            auto restore_ssd_store = [&](size_t offset, size_t slot_bytes, const std::vector<uint8_t> & backup) {
+                if (backup.empty()) {
+                    return;
+                }
+                if (spill->is_page_cache_allowed()) {
+                    std::memcpy(base + offset, backup.data(), backup.size());
+                    spill->mark_mmap_dirty();
+                } else if (!spill->write_direct(offset, backup.data(), backup.size())) {
+                    std::memcpy(base + offset, backup.data(), backup.size());
+                    spill->evict_pages(offset, slot_bytes, /*dirty=*/true);
+                    spill->finalize_dirty_evict();
+                }
+            };
+            if (aliased_ssd_q8) {
+                if (!snapshot_ssd_store(layer.k_store, layer.ssd_k_offset, k_f16_backup) ||
+                    !snapshot_ssd_store(layer.v_store, layer.ssd_v_offset, v_f16_backup)) {
                     all_ok = false;
                     continue;
                 }
-                if (!spill->is_page_cache_allowed()) {
-                    spill->flush_for_direct_read(layer.ssd_k_offset, k_f16_bytes);
-                    if (!spill->read_direct(layer.ssd_k_offset, k_f16_backup.data(), k_f16_bytes, /*already_flushed=*/true)) {
-                        ggml_backend_tensor_get(layer.k_store.t, k_f16_backup.data(), 0, k_f16_bytes);
-                    }
-                } else {
-                    ggml_backend_tensor_get(layer.k_store.t, k_f16_backup.data(), 0, k_f16_bytes);
-                }
             }
-            // Copy both K and V before mutating or releasing either original store so a failure on V
-            // leaves the live layer completely intact in its original tier.
+            // Copy both K and V before mutating or releasing either original store so a failure in
+            // any chunk of K or V leaves the live layer completely intact in its original tier.
             const bool k_copied = copy_to_ssd(layer.k_store, layer.ssd_k_offset, layer.ssd_k_slot_bytes, nrot_k);
             const bool v_copied = k_copied &&
                                   copy_to_ssd(layer.v_store, layer.ssd_v_offset, layer.ssd_v_slot_bytes, nrot_v);
             if (!v_copied) {
-                if (k_copied && aliased_ssd_q8 && !k_f16_backup.empty()) {
-                    if (spill->is_page_cache_allowed()) {
-                        std::memcpy(base + layer.ssd_k_offset, k_f16_backup.data(), k_f16_backup.size());
-                        spill->mark_mmap_dirty();
-                    } else if (!spill->write_direct(layer.ssd_k_offset, k_f16_backup.data(), k_f16_backup.size())) {
-                        std::memcpy(base + layer.ssd_k_offset, k_f16_backup.data(), k_f16_backup.size());
-                        spill->evict_pages(layer.ssd_k_offset, layer.ssd_k_slot_bytes, /*dirty=*/true);
-                        spill->finalize_dirty_evict();
+                if (aliased_ssd_q8) {
+                    // K was attempted and may have partially or fully overwritten ssd_k_offset.
+                    restore_ssd_store(layer.ssd_k_offset, layer.ssd_k_slot_bytes, k_f16_backup);
+                    if (k_copied) {
+                        // V was attempted and may have partially overwritten ssd_v_offset.
+                        restore_ssd_store(layer.ssd_v_offset, layer.ssd_v_slot_bytes, v_f16_backup);
                     }
                 }
                 all_ok = false;

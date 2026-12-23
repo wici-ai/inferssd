@@ -2814,80 +2814,99 @@ bool test_ssd_q8_retention_and_recovery(ggml_backend_t cpu, fake_gpu_growable & 
         }
     }
 
-    // 8c-sparse (F2b): Live SSD-to-SSD F16 -> Q8_0 conversion on a unified multi-sequence sparse
-    // cache where V write fails AFTER K has been overwritten in place must restore K bit-for-bit
-    // as F16 and return a clean refusal with consistent accounting.
-    {
-        auto model = make_model(n_layer, n_head, head_dim, head_dim);
-        llama_vocab vocab;
-        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
-                /*unified*/ true, kv_size, /*n_seq_max*/ 2, /*n_pad*/ 1, /*n_swa*/ 0,
-                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+    // 8c-sparse (F2a/F2b): Live multi-chunk SSD-to-SSD F16 -> Q8_0 conversion on a unified
+    // multi-sequence sparse cache (32,768 cells x 128 elems => 4,456,448 B Q8_0/store = 2 chunks
+    // per store = 4 direct writes total). Verify BOTH:
+    //   - fail_write == 2 (chunk 2 of K, after chunk 1 overwrote ~4 MiB of K in place)
+    //   - fail_write == 4 (chunk 2 of V, after K finished and chunk 1 overwrote ~4 MiB of V in place)
+    // restore BOTH K and V bit-for-bit as F16 with clean refusal and unchanged accounting.
+    for (int fail_write : { 2, 4 }) {
+        constexpr uint32_t mc_layers  = 1;
+        constexpr uint32_t mc_heads   = 2;
+        constexpr uint32_t mc_hdim    = 64;  // row = 128 elems -> 256 B F16, 136 B Q8_0
+        constexpr int64_t  mc_row     = mc_heads * mc_hdim;
+        constexpr uint32_t mc_cells   = 32768; // 32768 * 136 B = 4,456,448 B > 4 MiB chunk => 2 chunks/store
+        constexpr uint32_t mc_grow    = 16384;
+        constexpr uint32_t mc_max     = 65536;
 
-        const size_t f16_layer_32 = (2 * grow) * 2 * ggml_row_size(GGML_TYPE_F16, row);
+        auto model = make_model(mc_layers, mc_heads, mc_hdim, mc_hdim);
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, mc_max, /*n_seq_max*/ 2, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", mc_grow, &gpu.device);
+
+        int32_t spilled_count = 0;
         auto budget = std::make_shared<llama_kv_spill_budget>();
         budget->spill_directory = directory.u8string();
         budget->host_spill      = false;
         budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
-        budget->dynamic_q8      = false; // seed F16 sparse SSD layers first
-        budget->device_limit[&gpu.device]  = 2 * f16_layer_32;
+        budget->dynamic_q8      = false; // seed F16 sparse SSD layer first
+        budget->device_limit[&gpu.device]  = 0;
         budget->device_shared[&gpu.device] = false;
         budget->host_limit                 = 0;
+        budget->synchronize                = [&](int32_t delta) { spilled_count += delta; };
         ok = require(kv.set_kv_spill(budget), "8c-sparse: budget accepted") && ok;
 
-        constexpr uint32_t n_live = 12;
-        std::vector<std::vector<ggml_fp16_t>> ref_k(n_layer, std::vector<ggml_fp16_t>(size_t(row) * n_live));
-        std::vector<std::vector<ggml_fp16_t>> ref_v(n_layer, std::vector<ggml_fp16_t>(size_t(row) * n_live));
-        ok = require(apply_tokens(kv, vocab, uint32_t(row), 0, int32_t(n_live)), "8c-sparse: applied live tokens") && ok;
-        for (uint32_t il = 0; il < n_layer; ++il) {
-            for (size_t i = 0; i < ref_k[il].size(); ++i) {
-                ref_k[il][i] = ggml_fp32_to_fp16(det_signal(int64_t(i) + il * 17011 + 19));
-                ref_v[il][i] = ggml_fp32_to_fp16(det_signal(int64_t(i) + il * 31013 + 23));
-            }
-            write_f16_layer_rows(kv, 0, int32_t(il), 0, n_live, row, ref_k[il]);
-            write_f16_layer_rows(kv, 1, int32_t(il), 0, n_live, row, ref_v[il]);
+        // Grow to 32,768 cells so the single layer spills to sparse SSD as F16, then mark live cells
+        // and write deterministic non-zero F16 rows across BOTH chunk 1 and chunk 2!
+        ok = require(kv.grow_cells(mc_cells), "8c-sparse: grew to 32,768 cells on sparse SSD") && ok;
+        ok = require(kv.ssd_backing_is_sparse() && kv.get_n_layers_in_tier(T::SSD) == mc_layers &&
+                     kv.get_n_layers_quantized() == 0 && spilled_count == 1,
+                     "8c-sparse: seeded uncompressed sparse SSD F16 layer") && ok;
+
+        // Mark cell mc_cells - 1 as used via a small synthetic batch? Even cleaner: write all mc_cells
+        // rows (checking chunk 1 prefix AND chunk 2 tail!) and call compress_one_device_f16_layer()
+        // which copies copy_cells = get_size() = 32,768!
+        std::vector<ggml_fp16_t> ref_k(size_t(mc_row) * mc_cells);
+        std::vector<ggml_fp16_t> ref_v(size_t(mc_row) * mc_cells);
+        for (size_t i = 0; i < ref_k.size(); ++i) {
+            ref_k[i] = ggml_fp32_to_fp16(float(1 + int((i * 7 + fail_write) % 19)) * 0.25f);
+            ref_v[i] = ggml_fp32_to_fp16(float(1 + int((i * 11 + fail_write * 3) % 23)) * 0.25f);
         }
+        write_f16_layer_rows(kv, 0, 0, 0, mc_cells, mc_row, ref_k);
+        write_f16_layer_rows(kv, 1, 0, 0, mc_cells, mc_row, ref_v);
 
-        ok = require(kv.grow_cells(2 * grow), "8c-sparse: grew to 32 with F16 sparse SSD spills") && ok;
-        ok = require(kv.ssd_backing_is_sparse() && kv.get_n_layers_in_tier(T::SSD) == n_layer &&
-                     kv.get_n_layers_quantized() == 0,
-                     "8c-sparse: seeded uncompressed sparse SSD F16 layers") && ok;
+        // Also seed 1 used cell so max_stream_used() > 0 (disabling the empty-layer zero_ssd_range shortcut!).
+        llama_vocab vocab;
+        ok = require(apply_tokens(kv, vocab, uint32_t(mc_row), 0, 1), "8c-sparse: marked cache non-empty") && ok;
+        // Re-write cell 0 with exact ref_k / ref_v sentinel so the full 32,768-row compare is exact.
+        write_f16_layer_rows(kv, 0, 0, 0, 1, mc_row, std::vector<ggml_fp16_t>(ref_k.begin(), ref_k.begin() + mc_row));
+        write_f16_layer_rows(kv, 1, 0, 0, 1, mc_row, std::vector<ggml_fp16_t>(ref_v.begin(), ref_v.begin() + mc_row));
 
-        // Fail the 2nd direct SSD write (V of the first SSD F16 -> Q8_0 layer, right after K
-        // overwrote its aliased F16 source on SSD!) via compress_one_device_f16_layer().
         int write_calls = 0;
         kv.set_ssd_write_fail_hook_for_test([&](size_t /*off*/, size_t /*bytes*/) -> bool {
             ++write_calls;
-            return write_calls == 2;
+            return write_calls == fail_write;
         });
 
         budget->dynamic_q8 = true;
         const bool compressed = kv.compress_one_device_f16_layer();
         kv.set_ssd_write_fail_hook_for_test({});
 
-        ok = require(write_calls >= 2, "8c-sparse: V write failure was injected after K write") && ok;
-        ok = require(!compressed, "8c-sparse: compress_one_device_f16_layer refused cleanly when V write failed") && ok;
-        ok = require(kv.get_n_layers_in_tier(T::SSD) == n_layer && kv.get_n_layers_quantized() == 0,
-                     "8c-sparse: all SSD layers remained uncompressed F16 after V refusal") && ok;
+        ok = require(write_calls >= fail_write,
+                     fail_write == 2 ? "8c-sparse[K-chunk2]: reached 2nd K write before failure"
+                                     : "8c-sparse[V-chunk2]: reached 2nd V write after K + V chunk 1") && ok;
+        ok = require(!compressed,
+                     fail_write == 2 ? "8c-sparse[K-chunk2]: refused cleanly on K chunk 2 failure"
+                                     : "8c-sparse[V-chunk2]: refused cleanly on V chunk 2 failure") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::SSD) == mc_layers &&
+                     kv.get_n_layers_quantized() == 0 && spilled_count == 1,
+                     "8c-sparse: layer remained uncompressed F16 on SSD with unchanged accounting") && ok;
 
-        // Verify EVERY layer (especially the one whose K was overwritten in place and restored!)
-        // reads back bit-exact F16 for both K and V.
         ggml_context * vctx = ggml_init({ ggml_tensor_overhead() * 32, nullptr, true });
         const llama_kv_cache::slot_info sinfo = { 0, 0, { 0 }, { {} } };
-        for (uint32_t il = 0; il < n_layer; ++il) {
-            ggml_tensor * tk = kv.get_k(vctx, int32_t(il), 2 * grow, sinfo);
-            ggml_tensor * tv = kv.get_v(vctx, int32_t(il), 2 * grow, sinfo);
-            ok = require(tk != nullptr && tk->type == GGML_TYPE_F16 &&
-                         tv != nullptr && tv->type == GGML_TYPE_F16,
-                         "8c-sparse: SSD layer K and V tensors remain F16") && ok;
-            if (tk && tv) {
-                std::vector<ggml_fp16_t> got_k(size_t(row) * n_live);
-                std::vector<ggml_fp16_t> got_v(size_t(row) * n_live);
-                ggml_backend_tensor_get(tk, got_k.data(), 0, got_k.size() * sizeof(ggml_fp16_t));
-                ggml_backend_tensor_get(tv, got_v.data(), 0, got_v.size() * sizeof(ggml_fp16_t));
-                ok = require(got_k == ref_k[il] && got_v == ref_v[il],
-                             "8c-sparse: rolled-back SSD F16 layer K and V rows are bit-exact F16") && ok;
-            }
+        ggml_tensor * tk = kv.get_k(vctx, 0, mc_cells, sinfo);
+        ggml_tensor * tv = kv.get_v(vctx, 0, mc_cells, sinfo);
+        ok = require(tk != nullptr && tk->type == GGML_TYPE_F16 &&
+                     tv != nullptr && tv->type == GGML_TYPE_F16,
+                     "8c-sparse: K and V views remained F16 after partial chunk rollback") && ok;
+        if (tk && tv) {
+            std::vector<ggml_fp16_t> got_k(size_t(mc_row) * mc_cells);
+            std::vector<ggml_fp16_t> got_v(size_t(mc_row) * mc_cells);
+            ggml_backend_tensor_get(tk, got_k.data(), 0, got_k.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_get(tv, got_v.data(), 0, got_v.size() * sizeof(ggml_fp16_t));
+            ok = require(got_k == ref_k && got_v == ref_v,
+                         fail_write == 2 ? "8c-sparse[K-chunk2]: all 32,768 K and V rows bit-exact F16 after K chunk-2 rollback"
+                                         : "8c-sparse[V-chunk2]: all 32,768 K and V rows bit-exact F16 after V chunk-2 rollback") && ok;
         }
         ggml_free(vctx);
     }
