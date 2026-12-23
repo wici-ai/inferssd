@@ -338,6 +338,148 @@ static __global__ void lightning_indexer_tile_kernel(
     }
 }
 
+// Small-batch tiled kernel: 64 threads (8x8) compute an 8-token x 32-key tile (1x4 outputs per thread).
+// Loads the entire n_embd <= 128 Q row once per head (no d0 chunk loop) and quadruples Y-grid blocks
+// for small-batch / occupancy-starved dispatches.
+template <int K_TYPE>
+static __global__ void lightning_indexer_tile8_kernel(
+        const char * __restrict__ q,
+        const char * __restrict__ k,
+        const char * __restrict__ w,
+        const char * __restrict__ m,
+              char * __restrict__ dst,
+        const int n_embd,
+        const int n_head,
+        const int n_tokens,
+        const int n_kv,
+        const int n_stream,
+        const int nem3,
+        const size_t nbq1, const size_t nbq2, const size_t nbq3,
+        const size_t nbk2, const size_t nbk3,
+        const size_t nbw1, const size_t nbw3,
+        const size_t nbm1, const size_t nbm3,
+        const size_t nbd1, const size_t nbd3) {
+    __shared__ float s_k[32][132];
+    __shared__ float s_q[8][132];
+
+    const int tx  = (int) threadIdx.x; // 0..7 -> 4 keys each
+    const int ty  = (int) threadIdx.y; // 0..7 -> 1 token each
+    const int tid = ty * 8 + tx;       // 0..63
+
+    const int ik0 = (int) blockIdx.x * 32;
+    const int64_t n_t_blk  = (n_tokens + 7) / 8;
+    const int64_t n_ts_blk = n_t_blk * n_stream;
+    const int n_embd4 = n_embd >> 2;
+
+    for (int64_t tsb = blockIdx.y; tsb < n_ts_blk; tsb += gridDim.y) {
+        const int t0  = (int) (tsb % n_t_blk) * 8;
+        const int s   = (int) (tsb / n_t_blk);
+        const int sm  = s % nem3;
+        const int t_g = t0 + ty;
+
+        float mv[4];
+        bool local_active = false;
+        if (t_g < n_tokens) {
+            const half * m_row = (const half *) (m + (size_t) t_g * nbm1 + (size_t) sm * nbm3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int ik_g = ik0 + tx * 4 + j;
+                const float v = (ik_g < n_kv) ? __half2float(m_row[ik_g]) : -INFINITY;
+                mv[j] = v;
+                if (v != -INFINITY) {
+                    local_active = true;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                mv[j] = -INFINITY;
+            }
+        }
+
+        if (!__syncthreads_or(local_active)) {
+            if (t_g < n_tokens) {
+                float * d_row = (float *) (dst + (size_t) t_g * nbd1 + (size_t) s * nbd3);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int ik_g = ik0 + tx * 4 + j;
+                    if (ik_g < n_kv) {
+                        d_row[ik_g] = -INFINITY;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Load K[32, n_embd] into s_k once for all heads
+        const int total_k4 = 32 * n_embd4;
+        for (int idx = tid; idx < total_k4; idx += 64) {
+            const int kr  = idx / n_embd4;
+            const int kc4 = idx % n_embd4;
+            const int d   = kc4 << 2;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (ik0 + kr < n_kv) {
+                const char * k_row = k + (size_t) (ik0 + kr) * nbk2 + (size_t) s * nbk3;
+                v = li_load_k4<K_TYPE>(k_row, d);
+            }
+            *(float4 *) (&s_k[kr][d]) = v;
+        }
+        __syncthreads();
+
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        const char * q_s_base = q + (size_t) s * nbq3;
+        const char * w_s_base = w + (size_t) s * nbw3;
+        const float * w_row   = (t_g < n_tokens) ? (const float *) (w_s_base + (size_t) t_g * nbw1) : nullptr;
+        const int total_q4    = 8 * n_embd4;
+
+        for (int h = 0; h < n_head; ++h) {
+            const char * q_hs_base = q_s_base + (size_t) h * nbq1;
+            for (int idx = tid; idx < total_q4; idx += 64) {
+                const int qr  = idx / n_embd4;
+                const int qc4 = idx % n_embd4;
+                const int d   = qc4 << 2;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (t0 + qr < n_tokens) {
+                    const float * qf = (const float *) (q_hs_base + (size_t) (t0 + qr) * nbq2) + d;
+                    v = make_float4(qf[0], qf[1], qf[2], qf[3]);
+                }
+                *(float4 *) (&s_q[qr][d]) = v;
+            }
+            __syncthreads();
+
+            if (local_active) {
+                float qk[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int dd = 0; dd < n_embd; dd += 4) {
+                    const float4 qv = *(const float4 *) (&s_q[ty][dd]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float4 kv = *(const float4 *) (&s_k[tx * 4 + j][dd]);
+                        qk[j] += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                    }
+                }
+                const float wh = w_row[h];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[j] += fmaxf(qk[j], 0.0f) * wh;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (t_g < n_tokens) {
+            float * d_row = (float *) (dst + (size_t) t_g * nbd1 + (size_t) s * nbd3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int ik_g = ik0 + tx * 4 + j;
+                if (ik_g < n_kv) {
+                    d_row[ik_g] = (mv[j] == -INFINITY) ? -INFINITY : (acc[j] + mv[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <int K_TYPE>
 static void lightning_indexer_cuda_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
@@ -358,10 +500,34 @@ static void lightning_indexer_cuda_launch(ggml_backend_cuda_context & ctx, ggml_
 
     const bool use_tile = (n_tokens >= 8 && n_embd <= 128 && (n_embd % 4) == 0);
 
-    if (use_tile) {
+    const int64_t n_kv_blk   = (n_kv + 31) / 32;
+    const int64_t n_t_blk_32 = (n_tokens + 31) / 32;
+    const int64_t blocks_32  = n_kv_blk * n_t_blk_32 * n_stream;
+    const int     nsm        = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    // Use 8-token tiles when n_tokens == 8 (zero extra K-tile reloads vs 32-token tiles while
+    // eliminating 75% Q padding and 4x head syncs), or when 32-token tiles fill <= half an SM
+    // wave (2 * blocks_32 <= nsm) for n_tokens <= 64.
+    const bool use_tile8 = use_tile && (n_tokens == 8 || (n_tokens <= 64 && 2 * blocks_32 <= (int64_t) nsm));
+
+    if (use_tile8) {
+        const int64_t n_t_blk  = (n_tokens + 7) / 8;
+        const int64_t n_ts_blk = n_t_blk * n_stream;
+        const dim3 grid_dims((unsigned int) n_kv_blk, (unsigned int) std::min<int64_t>(n_ts_blk, 65535), 1);
+        const dim3 block_dims(8, 8, 1);
+
+        lightning_indexer_tile8_kernel<K_TYPE><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+            (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data,
+            (char *) dst->data,
+            n_embd, n_head, n_tokens, n_kv, n_stream, nem3,
+            q->nb[1], q->nb[2], q->nb[3],
+            k->nb[2], k->nb[3],
+            w->nb[1], w->nb[3],
+            m->nb[1], m->nb[3],
+            dst->nb[1], dst->nb[3]);
+    } else if (use_tile) {
         const int64_t n_t_blk  = (n_tokens + 31) / 32;
         const int64_t n_ts_blk = n_t_blk * n_stream;
-        const dim3 grid_dims((unsigned int) ((n_kv + 31) / 32), (unsigned int) std::min<int64_t>(n_ts_blk, 65535), 1);
+        const dim3 grid_dims((unsigned int) n_kv_blk, (unsigned int) std::min<int64_t>(n_ts_blk, 65535), 1);
         const dim3 block_dims(8, 8, 1);
 
         lightning_indexer_tile_kernel<K_TYPE><<<grid_dims, block_dims, 0, ctx.stream()>>>(

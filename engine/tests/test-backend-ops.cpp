@@ -10819,6 +10819,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_lightning_indexer(64,  16, 65, 32, 1, 1, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_lightning_indexer(256, 16, 65,  7, 1, 1, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer(128, 32, 65,  7, 2, 1, GGML_TYPE_BF16));
+    // Small-batch TILE_Q=8 coverage: exact single tile (nb=8) and partial second tile (nb=12), multi-stream & all K types
+    for (ggml_type type_k : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 65,  8, 2, 1, type_k));
+        test_cases.emplace_back(new test_lightning_indexer(128, 32, 65, 12, 2, 2, type_k));
+    }
     // GGML_OP_LIGHTNING_INDEXER_SELECT (internally tiled indexer + top-k + sparse index output)
     for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
         // Qwen4 QSA layout: USE_SCORE, uniform per-tile weights, blocks + extra, prefix vis, multi-tile with 64-row alignment and uneven tail
