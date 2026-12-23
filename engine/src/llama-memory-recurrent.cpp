@@ -42,8 +42,52 @@ llama_memory_recurrent::llama_memory_recurrent(
     used = 0;
     this->n_rs_seq = n_rs_seq;
     rs_idx.assign(mem_size, 0);
-    // every state tensor holds 1 + n_rs_seq planes of `size` rows
-    const int64_t n_rows = int64_t(mem_size) * (1 + n_rs_seq);
+    rs_last_ntok.assign(mem_size, 0);
+
+    // Check if O(1)-VRAM strict-F32 GDN snapshot + replay rollback can replace allocating
+    // (1 + n_rs_seq) full recurrent state planes.
+    const bool has_gdn_replay_inputs = model.arch == LLM_ARCH_QWEN4EXP;
+    const uint32_t s_v = hparams.ssm_d_state;
+    const uint32_t h_k = hparams.ssm_n_group;
+    const uint32_t h_v = hparams.ssm_dt_rank;
+    const uint64_t k_dim_u = uint64_t(s_v) * uint64_t(h_k);
+    const uint64_t v_dim_u = uint64_t(s_v) * uint64_t(h_v);
+    const uint64_t conv_ch_u = k_dim_u * 2 + v_dim_u;
+    const bool replay_dims_ok =
+        (s_v == 64 || s_v == 128) &&
+        h_k > 0 && h_v > 0 && (h_v % h_k == 0) &&
+        mem_size <= GGML_GDN_REPLAY_MAX_SEQS &&
+        conv_ch_u > 0 && (uint64_t(hparams.n_embd_r()) % conv_ch_u == 0) &&
+        (uint64_t(hparams.n_embd_r()) / conv_ch_u) > 0 &&
+        uint64_t(hparams.n_embd_s()) == uint64_t(s_v) * uint64_t(s_v) * uint64_t(h_v);
+    if (n_rs_seq > 1 && offload && has_gdn_replay_inputs && type_s == GGML_TYPE_F32 && type_r == GGML_TYPE_F32 && replay_dims_ok) {
+        ggml_backend_dev_t common_dev = nullptr;
+        bool single_dev = true;
+        int32_t n_gdn = 0;
+        for (int i = 0; i < n_layer; ++i) {
+            if (filter && !filter(i)) { continue; }
+            auto * dev = model.dev_layer(i);
+            if (!dev) { single_dev = false; break; }
+            if (!common_dev) { common_dev = dev; }
+            else if (common_dev != dev) { single_dev = false; break; }
+            ++n_gdn;
+        }
+        if (single_dev && common_dev && n_gdn > 0 && n_gdn <= GGML_GDN_REPLAY_MAX_LAYERS) {
+            if (auto * reg = ggml_backend_dev_backend_reg(common_dev)) {
+                auto fn = reinterpret_cast<ggml_gdn_replay_fn>(
+                    ggml_backend_reg_get_proc_address(reg, GGML_GDN_REPLAY_PROC));
+                if (fn != nullptr) {
+                    replay_mode = true;
+                    replay_dev  = common_dev;
+                    replay_fn   = fn;
+                }
+            }
+        }
+    }
+
+    // every state tensor holds 1 + n_rs_seq planes of `size` rows (or 1 plane in replay_mode for r_l/s_l)
+    const int64_t n_rows    = int64_t(mem_size) * (1 + n_rs_seq);
+    const int64_t n_rows_rs = replay_mode ? int64_t(mem_size) : n_rows;
 
     cells.clear();
     cells.resize(mem_size);
@@ -62,7 +106,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(((hparams.ple_conv_state() > 0 ? 3u : 2u)*n_layer + hparams.n_mtp)*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(((replay_mode ? 8u : (hparams.ple_conv_state() > 0 ? 3u : 2u))*n_layer + hparams.n_mtp)*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -83,6 +127,11 @@ llama_memory_recurrent::llama_memory_recurrent(
     p_l.resize(n_layer);
     r_l.resize(n_layer);
     s_l.resize(n_layer);
+    s_prev_l.assign(n_layer, nullptr);
+    s_replay_kv_l.assign(n_layer, nullptr);
+    s_replay_gb_l.assign(n_layer, nullptr);
+    r_prev_l.assign(n_layer, nullptr);
+    r_replay_x_l.assign(n_layer, nullptr);
     p_keep.assign(n_layer, nullptr);
     r_keep.assign(n_layer, nullptr);
     s_keep.assign(n_layer, nullptr);
@@ -116,12 +165,28 @@ llama_memory_recurrent::llama_memory_recurrent(
             throw std::runtime_error("failed to create ggml context for rs cache");
         }
 
-        ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), n_rows_rs);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows_rs);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
         s_l[i] = s;
+        if (replay_mode) {
+            replay_gdn_layers.push_back(i);
+            const int64_t k_dim   = (int64_t) hparams.ssm_d_state * (int64_t) hparams.ssm_n_group;
+            const int64_t v_dim   = (int64_t) hparams.ssm_d_state * (int64_t) hparams.ssm_dt_rank;
+            const int64_t conv_ch = k_dim * 2 + v_dim;
+            s_prev_l[i]      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_s(), mem_size);
+            s_replay_kv_l[i] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_dim + v_dim, n_rs_seq, mem_size);
+            s_replay_gb_l[i] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2 * hparams.ssm_dt_rank, n_rs_seq, mem_size);
+            r_prev_l[i]      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_r(), mem_size);
+            r_replay_x_l[i]  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, conv_ch, n_rs_seq, mem_size);
+            ggml_format_name(s_prev_l[i],      "cache_s_prev_l%d", i);
+            ggml_format_name(s_replay_kv_l[i], "cache_s_rkv_l%d",  i);
+            ggml_format_name(s_replay_gb_l[i], "cache_s_rgb_l%d",  i);
+            ggml_format_name(r_prev_l[i],      "cache_r_prev_l%d", i);
+            ggml_format_name(r_replay_x_l[i],  "cache_r_rx_l%d",   i);
+        }
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
             ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, hparams.ple_conv_state(), n_rows);
             ggml_format_name(p, "cache_ple_r_l%d", i);
@@ -165,10 +230,17 @@ llama_memory_recurrent::llama_memory_recurrent(
         const size_t memory_size_r = size_r_bytes();
         const size_t memory_size_s = size_s_bytes();
 
-        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs, %u rollback planes), R (%s): %7.2f MiB, S (%s): %7.2f MiB\n", __func__,
+        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs, %u rollback %s), R (%s): %7.2f MiB, S (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_r + memory_size_s) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq,
+                replay_mode ? "O(1)-replay-f32" : "planes",
                 ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
                 ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f));
+    }
+}
+
+void llama_memory_recurrent::bind_backend(ggml_backend_t backend) {
+    if (replay_mode && backend && ggml_backend_get_device(backend) == replay_dev) {
+        replay_backend = backend;
     }
 }
 
@@ -181,6 +253,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].rs_max = 0;
     }
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
+    std::fill(rs_last_ntok.begin(), rs_last_ntok.end(), 0);
     keep_changed(-1, 0, std::numeric_limits<llama_pos>::max(), 0);
 
     head = 0;
@@ -287,6 +360,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     for (uint32_t s = 0; s < size; ++s) {
         if ((seq_id < 0 || (llama_seq_id) s == seq_id) && cells[s].tail < 0) {
             rs_idx[s] = 0;
+            rs_last_ntok[s] = 0;
         }
     }
     for (auto & cell : cells) {
@@ -299,6 +373,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
 void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     if (seq_id_src == seq_id_dst) {
         return;
+    }
+    if (replay_mode) {
+        apply_pending_replay(/*sync=*/true);
     }
     // the destination's state becomes the source's
     keep_changed(seq_id_dst, 0, std::numeric_limits<llama_pos>::max(), 0);
@@ -334,6 +411,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         }
         // the copy reads the state the source does, a pending rollback's plane too
         rs_idx[seq_id_dst] = tail_src.tail >= 0 ? rs_idx[seq_id_src] : 0;
+        rs_last_ntok[seq_id_dst] = 0;
     }
 }
 
@@ -347,6 +425,8 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     for (uint32_t i = 0; i < size; ++i) {
         if ((llama_seq_id) i != seq_id) {
             cells[i].tail = -1;
+            rs_idx[i] = 0;
+            rs_last_ntok[i] = 0;
         }
 
         if (!cells[i].has_seq_id(seq_id)) {
@@ -541,6 +621,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_used = used;
     auto org_head = head;
     auto org_rs_idx = rs_idx; // find_slot consumes a pending rollback
+    auto org_rs_last_ntok = rs_last_ntok;
 
     bool success = true;
 
@@ -556,6 +637,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     used = org_used;
     head = org_head;
     rs_idx = std::move(org_rs_idx);
+    rs_last_ntok = std::move(org_rs_last_ntok);
 
     return success;
 }
@@ -733,6 +815,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
             cell.seq_id.insert(seq_id);
             cells[seq_id].tail = cell_id;
+            if (seq_id >= 0 && (uint32_t) seq_id < rs_last_ntok.size()) {
+                rs_last_ntok[seq_id] = cell.rs_max > 0 ? n_seq_tokens : 0;
+            }
         }
     }
 
@@ -764,7 +849,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 // and still make these values available when setting the inputs
                 cells[i].src0 = cells[i].src;
                 // a rolled back sequence reads its state from the plane of the position it kept
-                if (n_rs_seq > 0 && cells[i].seq_id.size() == 1) {
+                if (!replay_mode && n_rs_seq > 0 && cells[i].seq_id.size() == 1) {
                     const llama_seq_id seq = *cells[i].seq_id.begin();
                     if (seq >= 0 && (uint32_t) seq < rs_idx.size() && rs_idx[seq] > 0) {
                         cells[i].src0 += int32_t(rs_idx[seq] * size);
@@ -794,6 +879,7 @@ std::unique_ptr<llama_memory_recurrent::metadata_undo> llama_memory_recurrent::s
     saved->rs_z  = rs_z;
     saved->cells = cells;
     saved->rs_idx = rs_idx;
+    saved->rs_last_ntok = rs_last_ntok;
     saved->keep  = keep;
     return saved;
 }
@@ -806,6 +892,7 @@ void llama_memory_recurrent::restore_metadata(metadata_undo & saved) noexcept {
     // the cell count never changes, so the copy always has as many cells
     cells.swap(saved.cells);
     rs_idx.swap(saved.rs_idx);
+    rs_last_ntok.swap(saved.rs_last_ntok);
     keep = saved.keep;
 }
 
@@ -834,6 +921,8 @@ size_t llama_memory_recurrent::size_r_bytes() const {
 
     for (const auto & p : p_l) { if (p) size_r_bytes += ggml_nbytes(p); }
     for (const auto & h : h_l) { if (h) size_r_bytes += ggml_nbytes(h); }
+    for (const auto & rp : r_prev_l) { if (rp) size_r_bytes += ggml_nbytes(rp); }
+    for (const auto & rx : r_replay_x_l) { if (rx) size_r_bytes += ggml_nbytes(rx); }
     return size_r_bytes;
 }
 
@@ -845,6 +934,9 @@ size_t llama_memory_recurrent::size_s_bytes() const {
             size_s_bytes += ggml_nbytes(s);
         }
     }
+    for (const auto & sp : s_prev_l) { if (sp) size_s_bytes += ggml_nbytes(sp); }
+    for (const auto & kv : s_replay_kv_l) { if (kv) size_s_bytes += ggml_nbytes(kv); }
+    for (const auto & gb : s_replay_gb_l) { if (gb) size_s_bytes += ggml_nbytes(gb); }
 
     return size_s_bytes;
 }
@@ -949,7 +1041,133 @@ void llama_memory_recurrent::state_check(llama_state_format_reader & io, llama_s
     state_check_data(io, count);
 }
 
+void llama_memory_recurrent::apply_pending_replay(bool sync) {
+    if (!replay_mode || !replay_fn || hparams.no_alloc || replay_gdn_layers.empty()) {
+        return;
+    }
+
+    std::vector<int32_t>  cell_ids;
+    std::vector<int32_t>  k_steps;
+    std::vector<uint32_t> tiny_planes;
+    std::vector<std::pair<int32_t, uint32_t>> plane_rollbacks;
+
+    for (uint32_t s = 0; s < size; ++s) {
+        if (rs_idx[s] == 0) {
+            continue;
+        }
+        const int32_t cell_id = cells[s].tail;
+        if (cell_id < 0) {
+            rs_idx[s] = 0;
+            rs_last_ntok[s] = 0;
+            continue;
+        }
+        const uint32_t ntok = rs_last_ntok[s];
+        GGML_ASSERT(ntok > rs_idx[s]);
+        const int32_t k_step = int32_t(ntok - rs_idx[s]);
+        cell_ids.push_back(cell_id);
+        k_steps.push_back(k_step);
+        tiny_planes.push_back(rs_idx[s]);
+        plane_rollbacks.emplace_back(cell_id, rs_idx[s]);
+        rs_idx[s] = 0;
+        rs_last_ntok[s] = 0;
+        cells[cell_id].rs_max = 0;
+    }
+
+    if (cell_ids.empty()) {
+        return;
+    }
+    GGML_ASSERT(replay_backend != nullptr);
+
+    const int32_t n_layers = (int32_t) replay_gdn_layers.size();
+    std::vector<float *>       h_s_live(n_layers);
+    std::vector<const float *> h_s_prev(n_layers);
+    std::vector<const float *> h_kv_buf(n_layers);
+    std::vector<const float *> h_gb_buf(n_layers);
+    std::vector<float *>       h_r_live(n_layers);
+    std::vector<const float *> h_r_prev(n_layers);
+    std::vector<const float *> h_rx_buf(n_layers);
+
+    for (int32_t li = 0; li < n_layers; ++li) {
+        const int32_t il = replay_gdn_layers[li];
+        h_s_live[li] = (float *)       s_l[il]->data;
+        h_s_prev[li] = (const float *) s_prev_l[il]->data;
+        h_kv_buf[li] = (const float *) s_replay_kv_l[il]->data;
+        h_gb_buf[li] = (const float *) s_replay_gb_l[il]->data;
+        h_r_live[li] = (float *)       r_l[il]->data;
+        h_r_prev[li] = (const float *) r_prev_l[il]->data;
+        h_rx_buf[li] = (const float *) r_replay_x_l[il]->data;
+    }
+
+    std::vector<void *>        h_tiny_ptrs;
+    std::vector<size_t>        h_tiny_row_bytes;
+    std::vector<ggml_tensor *> fallback_tiny;
+    auto collect_tiny = [&](const std::vector<ggml_tensor *> & vec) {
+        for (ggml_tensor * t : vec) {
+            if (!t) { continue; }
+            ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+            ggml_backend_buffer_type_t buft = buf ? ggml_backend_buffer_get_type(buf) : nullptr;
+            ggml_backend_dev_t tdev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            if (tdev == replay_dev && h_tiny_ptrs.size() < GGML_GDN_REPLAY_MAX_TINY) {
+                h_tiny_ptrs.push_back(t->data);
+                h_tiny_row_bytes.push_back(t->nb[1]);
+            } else {
+                fallback_tiny.push_back(t);
+            }
+        }
+    };
+    collect_tiny(p_l);
+    collect_tiny(h_l);
+
+    const int32_t k_dim     = (int32_t) hparams.ssm_d_state * (int32_t) hparams.ssm_n_group;
+    const int32_t v_dim     = (int32_t) hparams.ssm_d_state * (int32_t) hparams.ssm_dt_rank;
+    const int32_t conv_ch   = k_dim * 2 + v_dim;
+    const int32_t conv_cols = conv_ch > 0 ? (int32_t) (hparams.n_embd_r() / (uint32_t) conv_ch) : 0;
+
+    ggml_gdn_replay_params rp = {};
+    rp.n_layers          = n_layers;
+    rp.n_seqs_replay     = (int32_t) cell_ids.size();
+    rp.h_cell_ids        = cell_ids.data();
+    rp.h_k_steps         = k_steps.data();
+    rp.n_rs_seq          = (int32_t) n_rs_seq;
+    rp.S_v               = (int32_t) hparams.ssm_d_state;
+    rp.H_v               = (int32_t) hparams.ssm_dt_rank;
+    rp.H_k               = (int32_t) hparams.ssm_n_group;
+    rp.conv_cols         = conv_cols;
+    rp.conv_channels     = conv_ch;
+    rp.h_s_live          = h_s_live.data();
+    rp.h_s_prev          = h_s_prev.data();
+    rp.h_kv_buf          = h_kv_buf.data();
+    rp.h_gb_buf          = h_gb_buf.data();
+    rp.h_r_live          = h_r_live.data();
+    rp.h_r_prev          = h_r_prev.data();
+    rp.h_rx_buf          = h_rx_buf.data();
+    rp.n_tiny_tensors    = (int32_t) h_tiny_ptrs.size();
+    rp.tiny_plane_stride = (int32_t) size;
+    rp.h_tiny_planes     = tiny_planes.data();
+    rp.h_tiny_ptrs       = h_tiny_ptrs.empty() ? nullptr : h_tiny_ptrs.data();
+    rp.h_tiny_row_bytes  = h_tiny_row_bytes.empty() ? nullptr : h_tiny_row_bytes.data();
+    rp.sync              = sync ? 1 : 0;
+
+    if (!replay_fn(replay_backend, &rp)) {
+        GGML_ABORT("GDN O(1) speculative replay failed");
+    }
+
+    for (ggml_tensor * t : fallback_tiny) {
+        const size_t row_bytes = t->nb[1];
+        std::vector<uint8_t> tmp(row_bytes);
+        for (const auto & [cell_id, plane] : plane_rollbacks) {
+            const size_t src_off = (size_t(cell_id) + size_t(plane) * size_t(size)) * row_bytes;
+            const size_t dst_off = size_t(cell_id) * row_bytes;
+            ggml_backend_tensor_get(t, tmp.data(), src_off, row_bytes);
+            ggml_backend_tensor_set(t, tmp.data(), dst_off, row_bytes);
+        }
+    }
+}
+
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (replay_mode) {
+        const_cast<llama_memory_recurrent *>(this)->apply_pending_replay(/*sync=*/true);
+    }
     GGML_UNUSED(flags);
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
@@ -1017,6 +1235,9 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (replay_mode) {
+        apply_pending_replay(/*sync=*/true);
+    }
     GGML_UNUSED(flags);
     // the sequence's state (every sequence's for -1) becomes the one read
     keep_changed(seq_id, 0, std::numeric_limits<llama_pos>::max(), 0);
@@ -1702,6 +1923,7 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
+    mem->apply_pending_replay(/*sync=*/false);
     mem->find_slot(ubatches[i_next]);
 
     // the graph built for this ubatch keeps the requested state if the ubatch goes past its place
@@ -1765,6 +1987,30 @@ ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
     return mem->s_l[il];
+}
+
+bool llama_memory_recurrent_context::is_replay_mode() const {
+    return mem->replay_mode;
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_prev_l(int32_t il) const {
+    return mem->s_prev_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_replay_kv_l(int32_t il) const {
+    return mem->s_replay_kv_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_replay_gb_l(int32_t il) const {
+    return mem->s_replay_gb_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_r_prev_l(int32_t il) const {
+    return mem->r_prev_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_r_replay_x_l(int32_t il) const {
+    return mem->r_replay_x_l[il];
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

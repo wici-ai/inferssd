@@ -481,6 +481,7 @@ struct llama_memory_i {
     // on devices without VMM growable buffers) so active graphs synchronize and drop stale tensor references.
     using sync_cb = std::function<void()>;
     virtual void set_sync(const sync_cb & cb) { (void) cb; }
+    virtual void bind_backend(ggml_backend_t backend) { (void) backend; }
 
     // Attach shared per-device and host spill budgets computed during context fitting.
     // Synchronize is invoked before rebinding any layer's storage.

@@ -1217,6 +1217,7 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
 
     q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
     k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+    ggml_tensor * k_conv_unrep = k_conv;
 
     // repeat to match shapes when head keys != value keys; unneeded with the fused GDN
     if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
@@ -1232,6 +1233,36 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     std::pair<ggml_tensor *, ggml_tensor *> attn_out = { nullptr, nullptr };
     if (inp->keep >= 0) {
         attn_out = build_delta_net_keep(inp, q_conv, k_conv, v_conv, gate, beta, state, il);
+    } else if (keeps_planes() && mctx_cur->is_replay_mode()) {
+        // O(1)-VRAM strict-F32 speculative rollback: save pre-step state + lightweight per-token
+        // replay inputs, then fall through to build_delta_net (single final state to Plane 0).
+        const uint32_t kv_head      = mctx_cur->get_head();
+        const int64_t  n_keep_steps = n_seq_tokens - 1;
+        ggml_tensor * s_prev = mctx_cur->get_s_prev_l(il);
+        ggml_tensor * kv_buf = mctx_cur->get_s_replay_kv_l(il);
+        ggml_tensor * gb_buf = mctx_cur->get_s_replay_gb_l(il);
+
+        ggml_tensor * s_src = ggml_reshape_2d(ctx0, state, hparams.n_embd_s(), n_seqs);
+        ggml_tensor * s_dst = ggml_view_2d(ctx0, s_prev, hparams.n_embd_s(), n_seqs, s_prev->nb[1], kv_head * s_prev->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, s_src, s_dst));
+
+        const int64_t k_dim = head_k_dim * num_k_heads;
+        const int64_t v_dim = head_v_dim * num_v_heads;
+        ggml_tensor * k_src = ggml_view_3d(ctx0, k_conv_unrep, k_dim, n_keep_steps, n_seqs, k_conv_unrep->nb[2], k_conv_unrep->nb[3], 0);
+        ggml_tensor * v_src = ggml_view_3d(ctx0, v_conv,       v_dim, n_keep_steps, n_seqs, v_conv->nb[2],       v_conv->nb[3],       0);
+        ggml_tensor * k_dst = ggml_view_3d(ctx0, kv_buf, k_dim, n_keep_steps, n_seqs, kv_buf->nb[1], kv_buf->nb[2], kv_head * kv_buf->nb[2]);
+        ggml_tensor * v_dst = ggml_view_3d(ctx0, kv_buf, v_dim, n_keep_steps, n_seqs, kv_buf->nb[1], kv_buf->nb[2],
+                kv_head * kv_buf->nb[2] + ggml_row_size(kv_buf->type, k_dim));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, k_src, k_dst));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, v_src, v_dst));
+
+        ggml_tensor * g_src = ggml_view_3d(ctx0, gate, num_v_heads, n_keep_steps, n_seqs, gate->nb[2], gate->nb[3], 0);
+        ggml_tensor * b_src = ggml_view_3d(ctx0, beta, num_v_heads, n_keep_steps, n_seqs, beta->nb[2], beta->nb[3], 0);
+        ggml_tensor * g_dst = ggml_view_3d(ctx0, gb_buf, num_v_heads, n_keep_steps, n_seqs, gb_buf->nb[1], gb_buf->nb[2], kv_head * gb_buf->nb[2]);
+        ggml_tensor * b_dst = ggml_view_3d(ctx0, gb_buf, num_v_heads, n_keep_steps, n_seqs, gb_buf->nb[1], gb_buf->nb[2],
+                kv_head * gb_buf->nb[2] + ggml_row_size(gb_buf->type, num_v_heads));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, g_src, g_dst));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, b_src, b_dst));
     } else if (keeps_planes()) {
         attn_out = build_delta_net_planes(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
     } else if (n_seq_tokens == 1 && cparams.fused_gdn_ar && cparams.offload_kqv && ssm_states_all->type == GGML_TYPE_F32) {
@@ -1486,8 +1517,23 @@ ggml_tensor * llm_build_qwen4exp::build_conv_state_at(
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
     // a requested state inside the ubatch: the conv history there (llama_state_seq_keep_at)
     build_conv_keep_at(inp, conv_keep, conv_input, state_cols, channels);
-    // a draft's verification leaves its earlier tokens' histories as rollback planes
-    build_conv_planes(inp, conv_states_all, conv_input, state_cols, channels);
+    // a draft's verification leaves its earlier tokens' histories as rollback planes (or O(1) replay cache)
+    if (mctx_cur->is_replay_mode() && conv_states_all == mctx_cur->get_r_l(il)) {
+        if (keeps_planes() && inp->keep < 0) {
+            const int64_t n_keep_steps = ubatch.n_seq_tokens - 1;
+            ggml_tensor * r_prev = mctx_cur->get_r_prev_l(il);
+            ggml_tensor * r_rx   = mctx_cur->get_r_replay_x_l(il);
+            ggml_tensor * r_prev_dst = ggml_view_2d(ctx0, r_prev, row_total, n_seqs, r_prev->nb[1], kv_head * r_prev->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, rows, r_prev_dst));
+            ggml_tensor * x_src = ggml_view_3d(ctx0, x, channels, n_keep_steps, n_seqs,
+                    x->nb[1], x->nb[1] * ubatch.n_seq_tokens, 0);
+            ggml_tensor * rx_dst = ggml_view_3d(ctx0, r_rx, channels, n_keep_steps, n_seqs,
+                    r_rx->nb[1], r_rx->nb[2], kv_head * r_rx->nb[2]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, x_src, rx_dst));
+        }
+    } else {
+        build_conv_planes(inp, conv_states_all, conv_input, state_cols, channels);
+    }
 
     return conv_input;
 }

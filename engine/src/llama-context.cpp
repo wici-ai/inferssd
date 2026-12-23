@@ -739,6 +739,9 @@ llama_context::llama_context(
         };
         if (memory) {
             memory->set_sync(sync_memory_rebind);
+            for (const auto & backend : backends) {
+                memory->bind_backend(backend.get());
+            }
         }
         if (spill_budget) {
             spill_budget->synchronize = [this, sync_memory_rebind](int32_t spilled_delta) {
