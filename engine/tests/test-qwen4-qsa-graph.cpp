@@ -348,7 +348,11 @@ std::vector<float> decode_seq(
 float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
     float m = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
-        m = std::max(m, std::fabs(a[i] - b[i]));
+        const float diff = std::fabs(a[i] - b[i]);
+        if (!std::isfinite(diff)) {
+            return diff;
+        }
+        m = std::max(m, diff);
     }
     return m;
 }
@@ -429,12 +433,12 @@ void test_prefix_mask_parity(const std::filesystem::path & path, int32_t n_gpu_l
     const float diff_full  = max_abs_diff(logits_single, logits_seq1);
     const float diff_chunk = max_abs_diff(logits_single, logits_chunk);
     const float tol = n_gpu_layers == 0 ? 1e-4f : 2e-3f;
-    std::printf("PASS [%s parity]: max_diff(visible vs full)=%.3e, max_diff(single vs chunk)=%.3e\n",
-            label, diff_full, diff_chunk);
     if (diff_full > tol || diff_chunk > tol || !std::isfinite(diff_full) || !std::isfinite(diff_chunk)) {
-        std::fprintf(stderr, "FAIL [%s]: logit diff exceeded tol=%.3e\n", label, tol);
+        std::fprintf(stderr, "FAIL [%s]: full diff=%.3e, chunk diff=%.3e, tol=%.3e\n", label, diff_full, diff_chunk, tol);
         std::exit(1);
     }
+    std::printf("PASS [%s parity]: max_diff(visible vs full)=%.3e, max_diff(single vs chunk)=%.3e\n",
+            label, diff_full, diff_chunk);
 
     llama_model_free(model);
 }
@@ -522,12 +526,12 @@ void test_packed_hc_split_prompt(
     const float diff_p = max_abs_diff(logits_unpacked_p, logits_packed_p);
     const float diff_d = max_abs_diff(logits_unpacked_d, logits_packed_d);
     const float tol = n_gpu_layers == 0 ? 1e-4f : 2e-3f;
-    std::printf("PASS [%s packed-hc split-prompt]: strided_scale_nodes=%zu, max_diff(prompt)=%.3e, max_diff(decode)=%.3e\n",
-            label, probe.strided_scale_nodes, diff_p, diff_d);
     if (diff_p > tol || diff_d > tol || !std::isfinite(diff_p) || !std::isfinite(diff_d)) {
-        std::fprintf(stderr, "FAIL [%s packed-hc]: logit diff exceeded tol=%.3e\n", label, tol);
+        std::fprintf(stderr, "FAIL [%s packed-hc]: prompt diff=%.3e, decode diff=%.3e, tol=%.3e\n", label, diff_p, diff_d, tol);
         std::exit(1);
     }
+    std::printf("PASS [%s packed-hc split-prompt]: strided_scale_nodes=%zu, max_diff(prompt)=%.3e, max_diff(decode)=%.3e\n",
+            label, probe.strided_scale_nodes, diff_p, diff_d);
 
     llama_free(ctx_packed);
     llama_free(ctx_unpacked);
