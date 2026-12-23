@@ -256,6 +256,14 @@ there are licensed under Apache-2.0.
    src-tauri/src/proxy/providers/transform.rs, revision c8388dd25440).
    Copyright (c) 2025 Jason Young. The MIT permission notice above applies.
 
+10. vLLM
+   https://github.com/vllm-project/vllm
+   The truncation of tool call IDs for Mistral's chat templates
+   (truncate_tool_call_ids in engine/common/chat.cpp) is adapted from
+   truncate_tool_call_ids in vllm/tokenizers/mistral.py, revision
+   1d6fc7f9a8b5. Copyright contributors to the vLLM project.
+   Licensed under the Apache License, Version 2.0 (see LICENSE).
+
 Historical note: reference float math
 -------------------------------------
 

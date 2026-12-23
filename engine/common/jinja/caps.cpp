@@ -76,6 +76,7 @@ std::map<std::string, bool> caps::to_map() const {
         {"supports_preserve_reasoning", supports_preserve_reasoning},
         {"supports_object_arguments", supports_object_arguments},
         {"supports_multiple_system_messages", supports_multiple_system_messages},
+        {"supports_long_tool_call_ids", supports_long_tool_call_ids},
     };
 }
 
@@ -372,6 +373,85 @@ caps caps_get(jinja::program & prog) {
                 if (!tool_calls->stats.used) {
                     result.supports_tool_calls = false;
                     return;
+                }
+            }
+        );
+    }
+
+    if (result.supports_tool_calls) {
+        JJ_DEBUG("%s\n", ">>> Running capability check: tool call ID longer than 9 characters");
+
+        // case: the tool call conversation above with a 10-character ID, which the template raises on while it renders
+        // one of 9 characters
+        caps_try_execute(
+            prog,
+            [&]() {
+                json args = json(R"({"arg": "value"})");
+                if (result.supports_object_arguments) {
+                    args = json{{"arg", "value"}};
+                }
+
+                // messages
+                return json::array({
+                    {
+                        {"role", "user"},
+                        {"content", "User message"},
+                    },
+                    {
+                        {"role", "assistant"},
+                        {"content", ""}, // Some templates expect content to be empty with tool calls
+                        {"tool_calls", json::array({
+                            {
+                                {"id", "call000001"},
+                                {"type", "function"},
+                                {"function", {
+                                    {"name", "tool1"},
+                                    {"arguments", args}
+                                }}
+                            }
+                        })}
+                    },
+                    {
+                        {"role", "tool"},
+                        {"content", "Tool response"},
+                        {"tool_call_id", "call000001"}
+                    },
+                    {
+                        {"role", "assistant"},
+                        {"content", "The tool response was 'tool response'"}
+                    },
+                    {
+                        {"role", "user"},
+                        {"content", "User message"},
+                    },
+                });
+            },
+            [&]() {
+                // tools
+                return json::array({
+                    {
+                        {"name", "tool"},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", "tool1"},
+                            {"description", "Tool description"},
+                            {"parameters", {
+                                {"type", "object"},
+                                {"properties", {
+                                    {"arg", {
+                                        {"type", "string"},
+                                        {"description", "Arg description"},
+                                    }},
+                                }},
+                                {"required", json::array({ "arg" })},
+                            }},
+                        }},
+                    },
+                });
+            },
+            [&](bool success, value &, value &) {
+                if (!success) {
+                    result.supports_long_tool_call_ids = false;
                 }
             }
         );

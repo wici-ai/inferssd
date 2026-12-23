@@ -23,6 +23,9 @@ struct caps {
     // renders a second system message after the first without raising (Qwen3.5, Apertus and Mistral's templates raise)
     bool supports_multiple_system_messages = true;
 
+    // renders a tool call ID longer than 9 characters without raising (Mistral's templates raise unless it is 9)
+    bool supports_long_tool_call_ids = true;
+
     // for reporting on server
     std::map<std::string, bool> to_map() const;
 

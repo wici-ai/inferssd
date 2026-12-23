@@ -1943,6 +1943,95 @@ static void test_anthropic_system_messages() {
     }
 }
 
+// Mistral's templates raise unless a tool call ID is 9 characters long. A longer one keeps its last 9 characters, as
+// vLLM does for Mistral models, in the call and in its result alike, and only in the prompt.
+static void test_long_tool_call_ids() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto call = [](const std::string & id) {
+        common_chat_msg msg;
+        msg.role       = "assistant";
+        msg.tool_calls = { { "special_function", "{\"arg1\": 1}", id } };
+        return msg;
+    };
+    const auto result = [](const std::string & id) {
+        common_chat_msg msg;
+        msg.role         = "tool";
+        msg.tool_name    = "special_function";
+        msg.tool_call_id = id;
+        msg.content      = "ok";
+        return msg;
+    };
+    const auto count = [](const std::string & text, const std::string & part) {
+        size_t n = 0;
+        for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    for (const char * path : { "models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja",
+                               "models/templates/mistralai-Mistral-Nemo-Instruct-2407.jinja" }) {
+        auto tmpls = read_templates(path);
+        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_long_tool_call_ids"));
+        common_chat_templates_inputs inputs;
+        inputs.tools                 = { special_function_tool };
+        inputs.add_generation_prompt = false;
+        // Claude Code's ID, in the call and in its result
+        inputs.messages = { message_user, call("toolu_01CheckLayoutRead0001"), result("toolu_01CheckLayoutRead0001") };
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals((size_t)2, count(prompt, "tRead0001"));
+        assert_equals(std::string::npos, prompt.find("toolu_"));
+        assert_equals(std::string("toolu_01CheckLayoutRead0001"), inputs.messages[1].tool_calls[0].id);
+
+        // the next turn renders this one the same
+        inputs.messages.push_back(call("call_00000000000000000002"));
+        inputs.messages.push_back(result("call_00000000000000000002"));
+        const std::string next = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals(prompt, next.substr(0, prompt.size()));
+        assert_equals((size_t)2, count(next, "000000002"));
+
+        // an ID of 9 characters stays, so an ID the model wrote renders as written when the Responses API sends it
+        // back with its prefix
+        inputs.messages = { message_user, call("fc_abcDEF123"), result("fc_abcDEF123") };
+        const std::string sent_back = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals((size_t)2, count(sent_back, "abcDEF123"));
+        assert_equals(std::string::npos, sent_back.find("fc_"));
+    }
+
+    // the model's ID as Mistral Small 3.2 writes it is the one the server returns
+    {
+        auto tmpls = read_templates("models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja");
+        common_chat_templates_inputs inputs;
+        inputs.tools    = { special_function_tool };
+        inputs.messages = { message_user };
+        const auto rendered = common_chat_templates_apply(tmpls.get(), inputs);
+        common_chat_parser_params params(rendered);
+        params.parser.load(rendered.parser);
+        const auto msg = common_chat_parse("[TOOL_CALLS]special_function[CALL_ID]abcDEF123[ARGS]{\"arg1\": 1}", false, params);
+        assert_equals((size_t)1, msg.tool_calls.size());
+        assert_equals(std::string("abcDEF123"), msg.tool_calls[0].id);
+        inputs.messages = { message_user, call("fc_" + msg.tool_calls[0].id) };
+        inputs.add_generation_prompt = false;
+        assert_equals(true, common_chat_templates_apply(tmpls.get(), inputs).prompt.find(
+                                "[TOOL_CALLS]special_function[CALL_ID]abcDEF123[ARGS]{\"arg1\": 1}") != std::string::npos);
+    }
+
+    // a template that takes any ID renders it as sent
+    {
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr,
+            "{%- for m in messages -%}"
+            "{%- if m.tool_calls -%}{%- for tc in m.tool_calls -%}[{{ tc.id }}:{{ tc.function.name }}]{%- endfor -%}"
+            "{%- elif m.role == 'tool' -%}({{ m.tool_call_id }}:{{ m.content }}){%- else -%}{{ m.content }}{%- endif -%}"
+            "{%- endfor -%}"));
+        assert_equals(true, common_chat_templates_get_caps(tmpls.get()).at("supports_long_tool_call_ids"));
+        common_chat_templates_inputs inputs;
+        inputs.add_generation_prompt = false;
+        inputs.messages = { message_user, call("toolu_01CheckLayoutRead0001"), result("toolu_01CheckLayoutRead0001") };
+        assert_equals(std::string("Hey there![toolu_01CheckLayoutRead0001:special_function](toolu_01CheckLayoutRead0001:ok)"),
+                      common_chat_templates_apply(tmpls.get(), inputs).prompt);
+    }
+}
+
 static void test_muse_spark_peg_parsers(bool detailed_debug) {
     // Exercise prompt rendering as well as output parsing: the old capability
     // detector cannot discover these features through Muse's Jinja macros.
@@ -5585,10 +5674,8 @@ struct known_trace_failure {
 };
 
 static const known_trace_failure known_trace_failures[] = {
-    { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
     { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Codex CLI", "conversation roles must alternate" },
     { "mistralai-Ministral-3-14B-Reasoning-2512.jinja", "Codex CLI", "conversation roles must alternate" },
-    { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
     { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Codex CLI", "conversation roles must alternate" },
 };
 
@@ -5780,6 +5867,7 @@ int main(int argc, char ** argv) {
         test_responses_system_messages();
         test_responses_user_context();
         test_anthropic_system_messages();
+        test_long_tool_call_ids();
         test_reka_edge_common_path();
         test_inkling_media_blocks();
         test_deepseek_v41_media_blocks();

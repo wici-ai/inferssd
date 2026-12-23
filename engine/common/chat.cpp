@@ -2018,6 +2018,41 @@ static void system_message_not_supported(json & messages) {
     }
 }
 
+// Mistral's templates raise unless a tool call ID is 9 characters long. As vLLM does for Mistral models
+// (truncate_tool_call_ids in vllm/tokenizers/mistral.py), a longer ID keeps its last 9 characters, in the assistant's
+// tool calls and in the tool messages alike: a call and its result keep one ID, and a conversation renders the same on
+// every turn. An ID the model wrote renders as written when the client sends it back with a prefix, as the Responses
+// API does ("fc_"). Only the prompt changes: the IDs the server returns are the client's or the model's own.
+static void truncate_tool_call_ids(json & messages) {
+    const auto last_9 = [](json & id) {
+        if (!id.is_string()) {
+            return;
+        }
+        const std::string & text = id.get_ref<const std::string &>();
+        size_t start = text.size();
+        size_t chars = 0;
+        while (start > 0 && chars < 9) {
+            --start;
+            chars += (static_cast<unsigned char>(text[start]) & 0xC0) != 0x80; // counts UTF-8 lead bytes
+        }
+        if (start > 0) {
+            id = text.substr(start);
+        }
+    };
+    for (auto & message : messages) {
+        if (message.contains("tool_calls") && message.at("tool_calls").is_array()) {
+            for (auto & tool_call : message.at("tool_calls")) {
+                if (tool_call.contains("id")) {
+                    last_9(tool_call.at("id"));
+                }
+            }
+        }
+        if (message.contains("tool_call_id")) {
+            last_9(message.at("tool_call_id"));
+        }
+    }
+}
+
 static void requires_non_null_content(json & messages) {
     GGML_ASSERT(messages.is_array());
     for (auto & message : messages) {
@@ -2409,6 +2444,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
     if (tmpl.original_caps().supports_object_arguments) {
         workaround::func_args_not_string(params.messages);
+    }
+
+    if (!tmpl.original_caps().supports_long_tool_call_ids) {
+        workaround::truncate_tool_call_ids(params.messages);
     }
 
     // Derive the generation prefix with the same template kwargs as the real
