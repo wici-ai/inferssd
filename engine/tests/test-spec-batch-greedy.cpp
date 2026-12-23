@@ -274,20 +274,25 @@ void run_suite_for_device(const std::filesystem::path & model_path, int32_t n_gp
         llama_free(ctx_ref);
     }
 
-    // 4. Bare (non-chain) greedy sampler works cleanly, and non-greedy backend sampler still rejects >1 outputs/seq.
+    // 4. Multi-slot multi-row greedy (seq 0 + seq 1), and non-greedy backend sampler still rejects >1 outputs/seq.
     {
         llama_context * ctx_ref = make_ctx();
         llama_context * ctx     = make_ctx();
-        llama_sampler * bare_greedy = llama_sampler_init_greedy();
-        GGML_ASSERT(llama_set_sampler(ctx, 0, bare_greedy));
+        llama_sampler * greedy0 = make_greedy_chain();
+        llama_sampler * greedy1 = make_greedy_chain();
+        GGML_ASSERT(llama_set_sampler(ctx, 0, greedy0));
+        GGML_ASSERT(llama_set_sampler(ctx, 1, greedy1));
 
-        llama_batch batch = llama_batch_init(4, 0, 1);
+        llama_batch batch = llama_batch_init(8, 0, 1);
         for (int32_t i = 0; i < 4; ++i) {
             common_batch_add(batch, (i * 5 + 6) % (kVocab - 2) + 1, i, { 0 }, true);
         }
+        for (int32_t i = 0; i < 4; ++i) {
+            common_batch_add(batch, (i * 7 + 2) % (kVocab - 2) + 1, i, { 1 }, true);
+        }
         GGML_ASSERT(llama_decode(ctx_ref, batch) == 0);
         GGML_ASSERT(llama_decode(ctx, batch) == 0);
-        for (int32_t i = 0; i < 4; ++i) {
+        for (int32_t i = 0; i < 8; ++i) {
             GGML_ASSERT(llama_get_sampled_token_ith(ctx, i) == common_sampler_argmax(llama_get_logits_ith(ctx_ref, i), kVocab));
         }
 
@@ -306,14 +311,16 @@ void run_suite_for_device(const std::filesystem::path & model_path, int32_t n_gp
         llama_batch_free(batch2);
         llama_batch_free(batch);
         llama_set_sampler(ctx, 0, nullptr);
+        llama_set_sampler(ctx, 1, nullptr);
         llama_sampler_free(dist_chain);
-        llama_sampler_free(bare_greedy);
+        llama_sampler_free(greedy1);
+        llama_sampler_free(greedy0);
         llama_free(ctx);
         llama_free(ctx_ref);
     }
 
     llama_model_free(model);
-    std::printf("[%s] PASS (multi-row, mixed-batch, graph-reuse, bare-greedy, non-greedy-reject)\n", label);
+    std::printf("[%s] PASS (multi-row, mixed-batch, graph-reuse, multi-slot-greedy, non-greedy-reject)\n", label);
 }
 
 } // namespace
