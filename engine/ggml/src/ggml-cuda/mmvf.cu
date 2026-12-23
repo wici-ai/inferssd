@@ -99,16 +99,18 @@ static __global__ void mul_mat_vec_f(
         buf_iw_gate = (float *) (data_mmv + warp_size*sizeof(float));
     }
 
-    if (block_size > warp_size) {
-        if (tid < warp_size) {
-            buf_iw[tid] = 0.0f;
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    buf_iw_gate[tid] = 0.0f;
+    if constexpr (ncols_dst == 1 || has_fusion) {
+        if (block_size > warp_size) {
+            if (tid < warp_size) {
+                buf_iw[tid] = 0.0f;
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        buf_iw_gate[tid] = 0.0f;
+                    }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     float sumf[ncols_dst] = {0.0f};
@@ -298,6 +300,46 @@ static __global__ void mul_mat_vec_f(
         static_assert(std::is_same_v<T, void>, "unsupported type");
     }
 
+    if constexpr (ncols_dst > 1 && !has_fusion) {
+        constexpr int nwarps = block_size / warp_size;
+        const int warp_id = tid / warp_size;
+        const int lane_id = tid % warp_size;
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
+            if constexpr (nwarps > 1) {
+                if (lane_id == 0) {
+                    buf_iw[warp_id * ncols_dst + j] = sumf[j];
+                }
+            }
+        }
+        if constexpr (nwarps > 1) {
+            __syncthreads();
+            if (tid >= ncols_dst) {
+                return;
+            }
+            // Match warp_reduce_sum zero-padded XOR-butterfly order for every reachable nwarps (2..8)
+            // so all existing multi-column shapes stay bitwise identical to main.
+            static_assert(nwarps <= 8, "mul_mat_vec_f expects at most 8 warps per block");
+            const auto bw = [&](int w) -> float {
+                return (w < nwarps) ? buf_iw[w * ncols_dst + tid] : 0.0f;
+            };
+            const float s0 = bw(0) + bw(4);
+            const float s1 = bw(1) + bw(5);
+            const float s2 = bw(2) + bw(6);
+            const float s3 = bw(3) + bw(7);
+            const float acc = (s0 + s2) + (s1 + s3);
+            dst[tid*stride_col_dst + row] = acc;
+            return;
+        }
+        if (tid == 0) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                dst[j*stride_col_dst + row] = sumf[j];
+            }
+        }
+        return;
+    } else {
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
         sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
@@ -371,6 +413,7 @@ static __global__ void mul_mat_vec_f(
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, glu_op, gate_x, x_bias, gate_bias, sumf_gate);
     }
+    }
 }
 
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false>
@@ -438,8 +481,23 @@ void launch_mul_mat_vec_f_cuda(
     }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+    if constexpr (ncols_dst > 1 && !is_multi_token_id) {
+        if (!ids && !has_fusion && nrows <= 4 && nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1) {
+            // Map each output column to a parallel blockIdx.y slice when nrows is tiny (e.g. 1-4 row routers).
+            launch_mul_mat_vec_f_cuda<T, type_acc, 1, false>(
+                x, y, nullptr, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+                /*nchannels_x=*/1, /*nchannels_y=*/ncols_dst, /*nchannels_dst=*/ncols_dst,
+                /*stride_channel_x=*/0, /*stride_channel_y=*/stride_col_y, /*stride_channel_dst=*/stride_col_dst,
+                nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
+                nsamples_or_ntokens, ids_stride, stream);
+            return;
+        }
+    }
 
-    const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
+    const int nwarps_best = (int) (block_size_best / warp_size);
+    const int nbytes_shared = (ncols_dst > 1 && !has_fusion)
+        ? (int) (ncols_dst * nwarps_best * sizeof(float))
+        : (warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0));
     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(block_size_best, 1, 1);
     switch (block_size_best) {
@@ -776,7 +834,11 @@ void ggml_cuda_op_mul_mat_vec_f(
     GGML_UNUSED_VARS(ctx, src1, dst, src1_ddq_i, src1_ncols, src1_padded_row_size);
 }
 
-bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0_ne, const size_t * src0_nb, int64_t ne11) {
+bool ggml_cuda_should_use_mmvf(
+        enum ggml_type type, int cc,
+        const int64_t * src0_ne, const size_t * src0_nb,
+        const size_t * src1_nb, int64_t ne11,
+        const void * src0_data, const void * src1_data) {
     if (src0_ne[0] % 2 != 0) {
         return false;
     }
@@ -786,9 +848,24 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
         return false;
     }
 
-    // Pointers not aligned to the size of half2/nv_bfloat162/float2 would result in a crash:
+    // Pointers and outer strides must stay aligned to half2/nv_bfloat162/float2 for vector loads:
+    if (src0_data != nullptr && (((uintptr_t) src0_data) % (2*ts)) != 0) {
+        return false;
+    }
     for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
         if (src0_nb[i] % (2*ts) != 0) {
+            return false;
+        }
+    }
+
+    if (src1_nb == nullptr || src1_nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (src1_data != nullptr && (((uintptr_t) src1_data) % (2*sizeof(float))) != 0) {
+        return false;
+    }
+    for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (src1_nb[i] % (2*sizeof(float)) != 0) {
             return false;
         }
     }
