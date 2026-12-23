@@ -1761,6 +1761,9 @@ target_include_directories(test-growable-graph PRIVATE ${PROJECT_SOURCE_DIR}/ggm
 set_tests_properties(test-growable-graph PROPERTIES LABELS unit)
 inferssd_ci_test(test-growable-graph test-growable-graph)
 
+llama_build_and_test(test-spec-batched-dflash2.cpp)
+inferssd_ci_test(test-spec-batched-dflash2 test-spec-batched-dflash2)
+
 llama_build(export-graph-ops.cpp)
 target_include_directories(export-graph-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 if (TARGET gguf-model-data)

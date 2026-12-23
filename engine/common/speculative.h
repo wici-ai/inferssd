@@ -51,11 +51,36 @@ void common_speculative_begin(common_speculative * spec, const llama_tokens & pr
 // Clear cached target-conditioned draft state (e.g. when a slot is cleared, replaced, or shifted).
 void common_speculative_clear(common_speculative * spec);
 
+// Clear cached target-conditioned draft state for a single sequence in a shared multi-slot drafter.
+void common_speculative_clear_seq(common_speculative * spec, llama_seq_id seq_id);
+
 // Feed a successfully decoded target batch into target-conditioned drafters.
 bool common_speculative_process(
         common_speculative * spec,
         const llama_batch & batch,
         llama_seq_id target_seq_id);
+
+// Feed all active sequences in a decoded target batch into a shared multi-slot paired drafter in one pass.
+bool common_speculative_process_batch(
+        common_speculative * spec,
+        const llama_batch & batch);
+
+struct common_speculative_batch_req {
+    llama_seq_id seq_id         = 0;
+    llama_token  id_last        = LLAMA_TOKEN_NULL;
+    llama_pos    pos0           = -1;
+    int32_t      n_draft        = 0;
+    int32_t      n_min          = -1;     // < 0 inherits params
+    float        p_min          = -1.0f;  // < 0 inherits params
+    bool         p_min_explicit = false;
+    bool         has_p_min      = false;
+};
+
+// Generate draft blocks for multiple sequences in one batched draft forward pass (shared DFlash/DFlash2/DSpark).
+std::vector<llama_tokens> common_speculative_draft_batch(
+                     common_speculative * spec,
+        const common_params_speculative & params,
+        const std::vector<common_speculative_batch_req> & reqs);
 
 // Synchronize any asynchronous backend work queued on draft contexts.
 void common_speculative_synchronize(common_speculative * spec);
