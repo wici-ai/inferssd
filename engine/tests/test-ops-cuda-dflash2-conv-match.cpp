@@ -12,6 +12,7 @@ struct BuildOpts {
     bool  bad_bcast_t0  = false;
     bool  bad_bcast_t1  = false;
     bool  base1_from_t0 = false;
+    bool  inplace_dyn1  = false;
 };
 
 static ggml_tensor * build_dflash2_conv2_graph(
@@ -59,7 +60,10 @@ static ggml_tensor * build_dflash2_conv2_graph(
         if (!skip_bcast_reshape) {
             coeff_t = ggml_reshape_3d(ctx, coeff_t, 1, n_groups, n_tokens);
         }
-        ggml_tensor * mul_dyn = ggml_mul(ctx, ggml_reshape_3d(ctx, values, group_size, n_groups, n_tokens), coeff_t);
+        ggml_tensor * grouped = ggml_reshape_3d(ctx, values, group_size, n_groups, n_tokens);
+        ggml_tensor * mul_dyn = tap == 1 && opts.inplace_dyn1
+            ? ggml_mul_inplace(ctx, grouped, coeff_t)
+            : ggml_mul(ctx, grouped, coeff_t);
         ggml_tensor * term_dyn = ggml_reshape_2d(ctx, mul_dyn, hidden_size, n_tokens);
 
         ggml_tensor * term = ggml_add(ctx, term_dyn, term_base);
@@ -197,20 +201,23 @@ int main() {
         ggml_free(ctx);
     }
 
-    // 5. Reject non-zero FILL
-    {
+    // 5. Reject padding other than positive zero and a destructive tap-1 MUL.
+    BuildOpts nonzero{}, negative_zero{}, inplace{};
+    nonzero.fill_val = 1.0f;
+    negative_zero.fill_val = -0.0f;
+    inplace.inplace_dyn1 = true;
+    for (const BuildOpts & opts : { nonzero, negative_zero, inplace }) {
         std::vector<uint8_t> mem(4 * 1024 * 1024);
         ggml_init_params p{ mem.size(), mem.data(), false };
         ggml_context * ctx = ggml_init(p);
         ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden_size, n_tokens);
         ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_groups * 4, n_tokens);
         ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden_size, 2, 2);
-        BuildOpts opts{};
-        opts.fill_val = 1.0f;
         ggml_tensor * res = build_dflash2_conv2_graph(ctx, hidden, dynamic, base, block_size, group_size, opts);
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, res);
         int idx = find_first_cont(gf);
+        CHECK(idx >= 0);
         ggml_cuda_dflash2_conv2_match m{};
         CHECK(!ggml_cuda_match_dflash2_conv2(gf, idx, m));
         ggml_free(ctx);

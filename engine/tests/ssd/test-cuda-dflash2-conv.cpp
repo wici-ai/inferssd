@@ -195,7 +195,8 @@ static int verify_one(
     }
 
     if (bench) {
-        printf("BENCH %lld %lld %lld %lld %d %.2f %.2f %.2f %.2f %zu %.3e\n",
+        printf("%s %lld %lld %lld %lld %d %.2f %.2f %.2f %.2f %zu %.3e\n",
+               use_mul_mat_producer ? "BENCH_MM" : "BENCH",
                (long long) s.hidden_size, (long long) s.block_size, (long long) s.n_blocks,
                (long long) s.group_size, s.side,
                *out_us_unfused_ab, *out_us_fused_ab, *out_us_unfused_ba, *out_us_fused_ba,
@@ -234,10 +235,13 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
+    // Include the dynamic projection in both the parity check and the two timing orders.
+    for (int side : { 0, 1 }) {
+        double u_ab = 0, f_ab = 0, u_ba = 0, f_ba = 0;
+        if (verify_one(cpu, gpu, { 256, 8, 2, 16, side }, 0.0f, false, true, false, bench,
+                       &u_ab, &f_ab, &u_ba, &f_ba) != 0) return 1;
+    }
     if (!bench) {
-        // Real MUL_MAT producer order (side=0 and side=1): same-GPU fused vs unfused must match bit-for-bit
-        if (verify_one(cpu, gpu, { 256,  8, 2, 16, 0 }, 0.0f, false, true, false, false, nullptr, nullptr, nullptr, nullptr) != 0) return 1;
-        if (verify_one(cpu, gpu, { 256,  8, 2, 16, 1 }, 0.0f, false, true, false, false, nullptr, nullptr, nullptr, nullptr) != 0) return 1;
         // Negative guards: non-zero FILL, external consumer, and wrong [n_groups, 1, T] broadcast fallback
         if (verify_one(cpu, gpu, { 256,  8, 2, 16, 0 }, 1.0f, false, false, false, false, nullptr, nullptr, nullptr, nullptr) != 0) return 1;
         if (verify_one(cpu, gpu, { 256,  8, 2, 16, 0 }, 0.0f, true,  false, false, false, nullptr, nullptr, nullptr, nullptr) != 0) return 1;

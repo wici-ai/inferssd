@@ -3,7 +3,6 @@
 #include "ggml-impl.h"
 #include <climits>
 #include <cstdint>
-#include <cstring>
 
 struct ggml_cuda_dflash2_conv2_match {
     const ggml_tensor * hidden;
@@ -134,9 +133,10 @@ static inline bool ggml_cuda_match_dflash2_conv2(
         result->ne[2] != 1 || result->ne[3] != 1) { return false; }
 
     // Verify FILL(0.0f) and CONCAT(zeros, previous, dim=1)
-    float fill_val = 1.0f;
-    std::memcpy(&fill_val, zeros->op_params, sizeof(float));
-    if (fill_val != 0.0f || zeros->type != GGML_TYPE_F32 || !ggml_is_contiguous(zeros)) { return false; }
+    // The kernel starts with positive zero. Negative zero can change the sign of a zero sum.
+    if (ggml_get_op_params_i32(zeros, 0) != 0 || zeros->type != GGML_TYPE_F32 || !ggml_is_contiguous(zeros)) {
+        return false;
+    }
     if (ggml_get_op_params_i32(values1, 0) != 1 || values1->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(values1)) { return false; }
     if (values1->src[0] != zeros || !values1->src[1]) { return false; }
@@ -158,6 +158,8 @@ static inline bool ggml_cuda_match_dflash2_conv2(
         previous->nb[2] != (size_t) hidden_size * (size_t) block_size * sizeof(float)) { return false; }
 
     // Verify tap 1 MUL inputs come from values1
+    // An explicit in-place dynamic MUL would overwrite values1 before the base MUL reads it.
+    if (mul_dyn1->view_src) { return false; }
     if (!term_base1->src[0] || !term_base1->src[1] ||
         term_base1->type != GGML_TYPE_F32 || !ggml_is_contiguous(term_base1)) { return false; }
     if (unwrap_reshape(term_base1->src[0]) != values1 ||
@@ -222,7 +224,7 @@ static inline bool ggml_cuda_match_dflash2_conv2(
 
     // Guard kernel 32-bit index and CUDA gridDim.y limits
     if (hidden_size > INT_MAX || block_size > INT_MAX || group_size > INT_MAX ||
-        n_blocks > INT_MAX || dyn_tok_stride > INT_MAX ||
+        n_blocks > INT_MAX || n_tokens > INT_MAX || dyn_tok_stride > INT_MAX ||
         (hidden_size + 255) / 256 > 65535) {
         return false;
     }
