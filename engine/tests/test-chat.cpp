@@ -4560,6 +4560,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_assist_call)
             .run();
 
+        // Tool with an array param that has no "items" (llama.cpp issue 30781)
+        tst.test(" to=functions.todo_list<|channel|>analysis<|message|>{\"todos\": [\"buy milk\"]}")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ todo_list })
+            .expect(simple_assist_msg("", "", "todo_list", "{\"todos\": [\"buy milk\"]}"))
+            .run();
+
         // Tool call with recipient in channel header: "<|channel|>analysis to=functions.NAME<|message|>JSON"
         tst.test("<|channel|>analysis to=functions.special_function<|message|>{\"arg1\": 1}")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
@@ -5553,8 +5560,6 @@ struct known_trace_failure {
 
 static const known_trace_failure known_trace_failures[] = {
     { "Apertus-8B-Instruct.jinja", "Codex CLI", "Invalid message role" },
-    { "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "Claude Code", "Function has no builtins" },
-    { "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "Codex CLI", "Function has no builtins" },
     { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
     { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Codex CLI", "conversation roles must alternate" },
     { "Qwen-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
