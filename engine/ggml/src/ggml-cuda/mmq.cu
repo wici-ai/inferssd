@@ -1,6 +1,5 @@
 #include "common.cuh"
 #include "mmq.cuh"
-#include "mmq-q8-fast.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -182,13 +181,6 @@ void ggml_cuda_mul_mat_q(
                                 :
                                 ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
         const int64_t s13 = ne12*s12;
-
-        if (!use_native_mxfp4 &&
-            ggml_cuda_q8_fast::try_launch_q8_0_fast(
-                ctx, src0, src0_d, src1_q8_1.ptr, dst_d,
-                ne00, ne01, ne11, ne02, ne12, ne03, ne13, s1, stream)) {
-            return;
-        }
 
         const mmq_args args = {
             src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, nullptr, dst_d,

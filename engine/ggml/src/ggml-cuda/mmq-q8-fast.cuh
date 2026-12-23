@@ -1,7 +1,6 @@
 #pragma once
 
 #include "common.cuh"
-#include "mmq.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -452,21 +451,53 @@ static inline size_t q8_0_fast_smem_bytes(int BM, int BN) {
     return (size_t) 2 * ((size_t) BM * (BM == 128 ? 160 : 144) + (size_t) BN * sizeof(block_q8_1_mmq));
 }
 
+template <int BN>
+static inline int q8_0_fast_max_blocks_per_sm(int dev_id, int BM, size_t smem) {
+    static int cache[GGML_CUDA_MAX_DEVICES][2] = {};
+    const int slot = (BM == 32) ? 0 : 1;
+    int mb = cache[dev_id][slot];
+    if (mb > 0) {
+        return mb;
+    }
+    if (BM == 32) {
+        CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<32, BN, 3>), smem);
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, q8_0_gemm_fast_splitk<32, BN, 3>, 64, smem));
+    } else {
+        CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<64, BN, 2>), smem);
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, q8_0_gemm_fast_splitk<64, BN, 2>, 128, smem));
+    }
+    cache[dev_id][slot] = mb > 0 ? mb : 1;
+    return cache[dev_id][slot];
+}
+
 struct q8_0_fast_plan {
-    bool   eligible = false;
-    int    bn       = 0;
-    int    bm       = 0;
-    int    sk       = 1;
-    bool   use_sk2  = false;
-    size_t smem     = 0;
+    bool   eligible   = false;
+    int    bm         = 0;
+    int    sk         = 1;
+    bool   use_sk2    = false;
+    bool   need_fixup = false;
+    size_t smem       = 0;
     size_t pool_bytes = 0;
 };
 
+// Unified tile & split-K planner shared by launch_mul_mat_q<GGML_TYPE_Q8_0, BN>
+// and ggml_cuda_mul_mat_q_pool_size. All cutoffs derive from tile geometry,
+// device SM count, dynamic shared-memory limit, and launch_mul_mat_q wave efficiency:
+//  - BM=128 (8 warps/CTA, 16-byte cp.async.cg): chosen whenever M-tiles fill >= 1 full
+//    SM wave (nty128 >= nsm) or >= 75% of one wave with >= 3 K-tiles (amortizing K-loop
+//    pipelining without split-K reduction overhead). Whole-tile multiples (nty128 % nsm == 0)
+//    and >= 90% wave-efficient grids run direct with zero fixup, matching launch_mul_mat_q.
+//  - BM=64 (4 warps/CTA) / BM=32 (2 warps/CTA): chosen when BM=128 underfills the GPU.
+//    BM=32 is used when BM=64 produces <= nsm/8 tiles (small M <= 512 on ~64-82 SM GPUs),
+//    doubling M-parallelism before splitting K. Split-K fills one resident occupancy wave
+//    (max_blocks_per_sm * nsm, or 2*nsm upper bound for pool sizing without kernel handle),
+//    capped at n_kb128 / 2 so each split keeps >= 2 K-tiles for double-buffered overlap.
 static inline q8_0_fast_plan q8_0_fast_make_plan(
-        const ggml_tensor * src0,
+        int BN,
         int64_t ne00, int64_t ne01, int64_t ne11,
-        int64_t ne02, int64_t ne12, int64_t ne03, int64_t ne13,
-        const void * src0_d, const void * src1_q8_1_ptr) {
+        int64_t x_row_stride_bytes,
+        const void * src0_d, const void * src1_q8_1_ptr,
+        int max_blocks_per_sm_hint = 0) {
     q8_0_fast_plan plan;
     const int id = ggml_cuda_get_device();
     const auto & dev = ggml_cuda_info().devices[id];
@@ -475,18 +506,14 @@ static inline q8_0_fast_plan q8_0_fast_make_plan(
         ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
         return plan;
     }
-    if (src0->type != GGML_TYPE_Q8_0) {
-        return plan;
-    }
-    if (ne02 != 1 || ne12 != 1 || ne03 != 1 || ne13 != 1) {
+    if (BN != 16 && BN != 32 && BN != 48 && BN != 64 && BN != 80) {
         return plan;
     }
     if (ne00 < 128 || ne00 > INT_MAX || (ne00 % 128) != 0 ||
-        ne01 < 32 || ne01 > INT_MAX || ne11 < 9 || ne11 > 80) {
+        ne01 < 32 || ne01 > INT_MAX || ne11 < 9 || ne11 > BN) {
         return plan;
     }
-    const int64_t x_row_stride_g = (int64_t) src0->nb[1];
-    if ((x_row_stride_g & 7) != 0) {
+    if ((x_row_stride_bytes & 7) != 0) {
         return plan;
     }
     if (src0_d != nullptr && ((((uintptr_t) src0_d) & 7u) != 0u)) {
@@ -503,33 +530,47 @@ static inline q8_0_fast_plan q8_0_fast_make_plan(
     const int n_kb128 = K >> 7;
     const int nty128  = (M + 127) / 128;
 
-    const int BN = N <= 16 ? 16 : (N <= 32 ? 32 : (N <= 48 ? 48 : (N <= 64 ? 64 : 80)));
-    plan.bn = BN;
-
-    if (nty128 >= 4 * nsm || (nty128 >= 64 && nty128 <= nsm && n_kb128 > 2)) {
+    if (nty128 >= nsm) {
         plan.bm = 128;
-        plan.sk = 1;
-        plan.use_sk2 = false;
+        const int tiles_nwaves = (nty128 + nsm - 1) / nsm;
+        const int tiles_efficiency_percent = 100 * nty128 / (nsm * tiles_nwaves);
+        const bool whole_tiles = (nty128 % nsm) == 0;
+        if (whole_tiles || tiles_efficiency_percent >= 90 || n_kb128 < 4) {
+            plan.use_sk2    = false;
+            plan.need_fixup = false;
+            plan.sk         = 1;
+            plan.pool_bytes = 0;
+        } else {
+            plan.use_sk2    = true;
+            plan.need_fixup = true;
+            plan.sk         = 1;
+            plan.pool_bytes = ggml_cuda_pool_alloc_size((size_t) nsm * 128 * (size_t) BN * sizeof(float));
+        }
+    } else if (nty128 * 4 >= nsm * 3 && n_kb128 > 2) {
+        // >= 75% of 1 wave at BM=128 with > 2 K-tiles: direct 128-row cp.async.cg avoids split-K reduction.
+        plan.bm         = 128;
+        plan.use_sk2    = false;
+        plan.need_fixup = false;
+        plan.sk         = 1;
         plan.pool_bytes = 0;
-    } else if (nty128 > nsm && n_kb128 >= 4) {
-        plan.bm = 128;
-        plan.sk = 1;
-        plan.use_sk2 = true;
-        plan.pool_bytes = ggml_cuda_pool_alloc_size((size_t) nsm * 128 * (size_t) BN * sizeof(float));
     } else {
-        const bool use_bm32 = (M <= 512);
+        const int nty64 = (M + 63) / 64;
+        // Prefer BM=32 when BM=64 produces <= nsm/8 tiles so M-parallelism doubles before splitting K.
+        const bool use_bm32 = (nty64 * 8 <= nsm);
         plan.bm = use_bm32 ? 32 : 64;
         const int nty = (M + plan.bm - 1) / plan.bm;
-        const int target_ctas = 2 * nsm;
+        const int mb_sm = max_blocks_per_sm_hint > 0 ? max_blocks_per_sm_hint : (use_bm32 ? 3 : 2);
+        const int target_ctas = mb_sm * nsm;
         int sk = 1;
-        if (nty < nsm) {
-            const int sk_floor = target_ctas / nty;
-            const int sk_ceil  = (target_ctas + nty - 1) / nty;
-            const int sk_want  = (sk_floor >= 1 && nty * sk_floor >= (3 * nsm) / 2) ? sk_floor : sk_ceil;
-            sk = std::max(1, std::min(n_kb128, std::min(16, sk_want)));
+        if (nty < nsm && n_kb128 >= 2) {
+            const int sk_wave = std::max(1, target_ctas / nty);
+            // Keep >= 2 K-tiles per split so double-buffered cp.async overlaps compute.
+            const int sk_max  = std::max(1, n_kb128 / 2);
+            sk = std::min(sk_wave, sk_max);
         }
-        plan.sk = sk;
-        plan.use_sk2 = false;
+        plan.sk         = sk;
+        plan.use_sk2    = false;
+        plan.need_fixup = (sk > 1);
         plan.pool_bytes = sk > 1 ? ggml_cuda_pool_alloc_size((size_t) sk * (size_t) M * (size_t) N * sizeof(float)) : 0;
     }
 
@@ -541,124 +582,124 @@ static inline q8_0_fast_plan q8_0_fast_make_plan(
     return plan;
 }
 
-template <int BN>
-static void launch_q8_0_fast_bn(
-        ggml_backend_cuda_context & ctx,
-        const q8_0_fast_plan & plan,
-        const uint8_t * X, const block_q8_1_mmq * Y, float * D,
-        int M, int N, int K, int64_t x_row_stride_g, int64_t d_col_stride,
-        cudaStream_t stream) {
-    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-    const int n_kb128 = K >> 7;
-
-    if (plan.bm == 128 && !plan.use_sk2) {
-        const int nty128 = (M + 127) / 128;
-        CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<128, BN, 1>), plan.smem);
-        q8_0_gemm_fast_splitk<128, BN, 1><<<dim3(nty128, 1, 1), 256, plan.smem, stream>>>(
-            X, Y, D, nullptr, M, N, K, x_row_stride_g, d_col_stride, 1);
-        return;
-    }
-
-    if (plan.use_sk2) {
-        // nty128 > nsm guarantees each CTA spans > n_kb128 tiles, so at most one CTA
-        // splits any m_tile boundary (kb_beg > 0) and fixup writes are race-free.
-        CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_sk2<128, BN, 1>), plan.smem);
-        ggml_cuda_pool_alloc<float> tmp_fixup(ctx.pool(), (size_t) nsm * 128 * BN);
-        q8_0_gemm_fast_sk2<128, BN, 1><<<dim3(nsm, 1, 1), 256, plan.smem, stream>>>(
-            X, Y, D, tmp_fixup.get(), M, N, K, x_row_stride_g, d_col_stride);
-        CUDA_CHECK(cudaGetLastError());
-        q8_0_gemm_fast_sk2_fixup<128, BN><<<dim3(nsm, 1, 1), 256, 0, stream>>>(
-            D, tmp_fixup.get(), M, N, n_kb128, nsm, d_col_stride);
-        return;
-    }
-
-    const int nty = (M + plan.bm - 1) / plan.bm;
-    ggml_cuda_pool_alloc<float> tmp_splitk(ctx.pool());
-    if (plan.sk > 1) {
-        tmp_splitk.alloc((size_t) plan.sk * (size_t) M * (size_t) N);
-    }
-
-    if (plan.bm == 32) {
-        CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<32, BN, 3>), plan.smem);
-        q8_0_gemm_fast_splitk<32, BN, 3><<<dim3(nty, plan.sk, 1), 64, plan.smem, stream>>>(
-            X, Y, D, tmp_splitk.get(), M, N, K, x_row_stride_g, d_col_stride, plan.sk);
-    } else {
-        CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<64, BN, 2>), plan.smem);
-        q8_0_gemm_fast_splitk<64, BN, 2><<<dim3(nty, plan.sk, 1), 128, plan.smem, stream>>>(
-            X, Y, D, tmp_splitk.get(), M, N, K, x_row_stride_g, d_col_stride, plan.sk);
-    }
-    if (plan.sk > 1) {
-        CUDA_CHECK(cudaGetLastError());
-        const int64_t total = (int64_t) M * (int64_t) N;
-        const int blocks = (int) ((total + 255) / 256);
-        q8_0_splitk_reduce_kernel<<<blocks, 256, 0, stream>>>(
-            tmp_splitk.get(), D, M, N, d_col_stride, plan.sk);
-    }
-}
-
-static size_t q8_0_fast_scratch_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids) {
-    if (ids != nullptr) {
+static inline size_t q8_0_fast_scratch_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids) {
+    if (ids != nullptr || src0->type != GGML_TYPE_Q8_0) {
         return 0;
     }
+    if (src0->ne[2] != 1 || src1->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[3] != 1) {
+        return 0;
+    }
+    const int64_t N = src1->ne[1];
+    if (N < 9 || N > 80) {
+        return 0;
+    }
+    const int BN = (int) (((N + 15) / 16) * 16);
     const q8_0_fast_plan plan = q8_0_fast_make_plan(
-        src0, src0->ne[0], src0->ne[1], src1->ne[1],
-        src0->ne[2], src1->ne[2], src0->ne[3], src1->ne[3],
-        nullptr, nullptr);
+        BN, src0->ne[0], src0->ne[1], N, (int64_t) src0->nb[1], nullptr, nullptr, 0);
     return plan.eligible ? plan.pool_bytes : 0;
 }
 
-static bool try_launch_q8_0_fast(
+template <int BN>
+static inline bool try_launch_q8_0_fast_from_args(
         ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0,
-        const char * src0_d,
-        const void * src1_q8_1_ptr,
-        float * dst_d,
-        int64_t ne00, int64_t ne01, int64_t ne11,
-        int64_t ne02, int64_t ne12, int64_t ne03, int64_t ne13,
-        int64_t d_col_stride,
+        const mmq_args & args,
         cudaStream_t stream) {
-    const q8_0_fast_plan plan = q8_0_fast_make_plan(
-        src0, ne00, ne01, ne11, ne02, ne12, ne03, ne13, src0_d, src1_q8_1_ptr);
-    if (!plan.eligible) {
+    if constexpr (BN != 16 && BN != 32 && BN != 48 && BN != 64 && BN != 80) {
+        GGML_UNUSED_VARS(ctx, args, stream);
         return false;
-    }
-
-    const int64_t x_row_stride_g = (int64_t) src0->nb[1];
-    const uint8_t * X = reinterpret_cast<const uint8_t *>(src0_d);
-    const block_q8_1_mmq * Y = reinterpret_cast<const block_q8_1_mmq *>(src1_q8_1_ptr);
-    const int M = (int) ne01;
-    const int N = (int) ne11;
-    const int K = (int) ne00;
-
-    if (plan.bn == 16) {
-        launch_q8_0_fast_bn<16>(ctx, plan, X, Y, dst_d, M, N, K, x_row_stride_g, d_col_stride, stream);
-    } else if (plan.bn == 32) {
-        launch_q8_0_fast_bn<32>(ctx, plan, X, Y, dst_d, M, N, K, x_row_stride_g, d_col_stride, stream);
-    } else if (plan.bn == 48) {
-        launch_q8_0_fast_bn<48>(ctx, plan, X, Y, dst_d, M, N, K, x_row_stride_g, d_col_stride, stream);
-    } else if (plan.bn == 64) {
-        launch_q8_0_fast_bn<64>(ctx, plan, X, Y, dst_d, M, N, K, x_row_stride_g, d_col_stride, stream);
     } else {
-        launch_q8_0_fast_bn<80>(ctx, plan, X, Y, dst_d, M, N, K, x_row_stride_g, d_col_stride, stream);
+        if (!args.use_stream_k ||
+            args.ids_dst != nullptr || args.expert_bounds != nullptr || args.x_channel_ids != nullptr ||
+            args.nchannels_x != 1 || args.nchannels_y != 1 ||
+            args.nsamples_x != 1 || args.nsamples_y != 1) {
+            return false;
+        }
+        const int64_t x_row_stride_g = (int64_t) args.stride_row_x * (int64_t) sizeof(block_q8_0);
+        // Probe quick eligibility first to get bm/smem, then refine sk with actual device occupancy.
+        q8_0_fast_plan plan = q8_0_fast_make_plan(
+            BN, args.ncols_x, args.nrows_x, args.ncols_dst, x_row_stride_g, args.x, args.y, 0);
+        if (!plan.eligible) {
+            return false;
+        }
+        const int id  = ggml_cuda_get_device();
+        const int nsm = ggml_cuda_info().devices[id].nsm;
+        if (plan.bm < 128) {
+            const int mb_sm = q8_0_fast_max_blocks_per_sm<BN>(id, plan.bm, plan.smem);
+            plan = q8_0_fast_make_plan(
+                BN, args.ncols_x, args.nrows_x, args.ncols_dst, x_row_stride_g, args.x, args.y, mb_sm);
+            if (!plan.eligible) {
+                return false;
+            }
+        }
+
+        const uint8_t * X = reinterpret_cast<const uint8_t *>(args.x);
+        const block_q8_1_mmq * Y = reinterpret_cast<const block_q8_1_mmq *>(args.y);
+        float * D = args.dst;
+        const int M = (int) args.nrows_x;
+        const int N = (int) args.ncols_dst;
+        const int K = (int) args.ncols_x;
+        const int64_t d_col_stride = args.nrows_dst;
+        const int n_kb128 = K >> 7;
+
+        if (plan.bm == 128 && !plan.use_sk2) {
+            const int nty128 = (M + 127) / 128;
+            CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<128, BN, 1>), plan.smem);
+            q8_0_gemm_fast_splitk<128, BN, 1><<<dim3(nty128, 1, 1), 256, plan.smem, stream>>>(
+                X, Y, D, nullptr, M, N, K, x_row_stride_g, d_col_stride, 1);
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+
+        if (plan.use_sk2) {
+            // nty128 > nsm guarantees each CTA spans > n_kb128 tiles, so at most one CTA
+            // splits any m_tile boundary (kb_beg > 0) and fixup writes are race-free.
+            CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_sk2<128, BN, 1>), plan.smem);
+            ggml_cuda_pool_alloc<float> tmp_fixup(ctx.pool(id), (size_t) nsm * 128 * BN);
+            q8_0_gemm_fast_sk2<128, BN, 1><<<dim3(nsm, 1, 1), 256, plan.smem, stream>>>(
+                X, Y, D, tmp_fixup.get(), M, N, K, x_row_stride_g, d_col_stride);
+            CUDA_CHECK(cudaGetLastError());
+            q8_0_gemm_fast_sk2_fixup<128, BN><<<dim3(nsm, 1, 1), 256, 0, stream>>>(
+                D, tmp_fixup.get(), M, N, n_kb128, nsm, d_col_stride);
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+
+        const int nty = (M + plan.bm - 1) / plan.bm;
+        ggml_cuda_pool_alloc<float> tmp_splitk(ctx.pool(id));
+        if (plan.sk > 1) {
+            tmp_splitk.alloc((size_t) plan.sk * (size_t) M * (size_t) N);
+        }
+
+        if (plan.bm == 32) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<32, BN, 3>), plan.smem);
+            q8_0_gemm_fast_splitk<32, BN, 3><<<dim3(nty, plan.sk, 1), 64, plan.smem, stream>>>(
+                X, Y, D, tmp_splitk.get(), M, N, K, x_row_stride_g, d_col_stride, plan.sk);
+        } else {
+            CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<64, BN, 2>), plan.smem);
+            q8_0_gemm_fast_splitk<64, BN, 2><<<dim3(nty, plan.sk, 1), 128, plan.smem, stream>>>(
+                X, Y, D, tmp_splitk.get(), M, N, K, x_row_stride_g, d_col_stride, plan.sk);
+        }
+        if (plan.sk > 1) {
+            CUDA_CHECK(cudaGetLastError());
+            const int64_t total = (int64_t) M * (int64_t) N;
+            const int blocks = (int) ((total + 255) / 256);
+            q8_0_splitk_reduce_kernel<<<blocks, 256, 0, stream>>>(
+                tmp_splitk.get(), D, M, N, d_col_stride, plan.sk);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
     }
-    CUDA_CHECK(cudaGetLastError());
-    return true;
 }
 
 #else
-static size_t q8_0_fast_scratch_pool_size(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) {
+static inline size_t q8_0_fast_scratch_pool_size(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) {
     return 0;
 }
 
-static bool try_launch_q8_0_fast(
+template <int BN>
+static inline bool try_launch_q8_0_fast_from_args(
         ggml_backend_cuda_context & /*ctx*/,
-        const ggml_tensor * /*src0*/,
-        const char * /*src0_d*/,
-        const void * /*src1_q8_1_ptr*/,
-        float * /*dst_d*/,
-        int64_t /*ne00*/, int64_t /*ne01*/, int64_t /*ne11*/,
-        int64_t /*ne02*/, int64_t /*ne12*/, int64_t /*ne03*/, int64_t /*ne13*/,
-        int64_t /*d_col_stride*/,
+        const mmq_args & /*args*/,
         cudaStream_t /*stream*/) {
     return false;
 }

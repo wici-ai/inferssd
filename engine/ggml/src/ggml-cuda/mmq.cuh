@@ -4345,8 +4345,16 @@ static size_t mmq_get_nbytes_shared(const int mmq_x, const int mmq_y, const int 
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, nwarps*warp_size*sizeof(int));
 }
 
+#include "mmq-q8-fast.cuh"
+
 template <ggml_type type, int mmq_x>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (ggml_cuda_q8_fast::try_launch_q8_0_fast_from_args<mmq_x>(ctx, args, stream)) {
+            return;
+        }
+    }
+
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
