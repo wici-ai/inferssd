@@ -85,8 +85,39 @@ size_t ggml_cuda_mul_mat_q_fixup_pool_size() {
     return ggml_cuda_pool_alloc_size(size_t(nsm) * get_mmq_x_max_host(cc) * get_mmq_y_host(cc) * sizeof(float));
 }
 
+static size_t ggml_cuda_mul_mat_q_scratch_pool_size_switch_type(
+        const ggml_type type, const int id, const mmq_plan_input & in) {
+    switch (type) {
+        case GGML_TYPE_Q1_0:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q1_0>(id, in);
+        case GGML_TYPE_Q2_0:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q2_0>(id, in);
+        case GGML_TYPE_Q4_0:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q4_0>(id, in);
+        case GGML_TYPE_Q4_1:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q4_1>(id, in);
+        case GGML_TYPE_Q5_0:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q5_0>(id, in);
+        case GGML_TYPE_Q5_1:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q5_1>(id, in);
+        case GGML_TYPE_Q8_0:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q8_0>(id, in);
+        case GGML_TYPE_MXFP4:   return mul_mat_q_scratch_pool_size<GGML_TYPE_MXFP4>(id, in);
+        case GGML_TYPE_NVFP4:   return mul_mat_q_scratch_pool_size<GGML_TYPE_NVFP4>(id, in);
+        case GGML_TYPE_Q2_K:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q2_K>(id, in);
+        case GGML_TYPE_Q3_K:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q3_K>(id, in);
+        case GGML_TYPE_Q4_K:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q4_K>(id, in);
+        case GGML_TYPE_Q5_K:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q5_K>(id, in);
+        case GGML_TYPE_Q6_K:    return mul_mat_q_scratch_pool_size<GGML_TYPE_Q6_K>(id, in);
+        case GGML_TYPE_IQ2_XXS: return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ2_XXS>(id, in);
+        case GGML_TYPE_IQ2_XS:  return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ2_XS>(id, in);
+        case GGML_TYPE_IQ2_S:   return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ2_S>(id, in);
+        case GGML_TYPE_IQ3_XXS: return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ3_XXS>(id, in);
+        case GGML_TYPE_IQ3_S:   return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ3_S>(id, in);
+        case GGML_TYPE_IQ1_S:   return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ1_S>(id, in);
+        case GGML_TYPE_IQ4_XS:  return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ4_XS>(id, in);
+        case GGML_TYPE_IQ4_NL:  return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ4_NL>(id, in);
+        default:
+            return ggml_cuda_mul_mat_q_fixup_pool_size();
+    }
+}
+
 size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids) {
-    const int     cc          = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int     id          = ggml_cuda_get_device();
+    const int     cc          = ggml_cuda_info().devices[id].cc;
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
 
     size_t  size = 0;
@@ -98,8 +129,26 @@ size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor
     }
     size += ggml_cuda_pool_alloc_size(rows * ne10_padded * sizeof(block_q8_1) / QK8_1 +
                                       get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq));
-    const size_t scratch = std::max(ggml_cuda_mul_mat_q_fixup_pool_size(),
-                                    ggml_cuda_q8_fast::q8_0_fast_scratch_pool_size(src0, src1, ids));
+
+    const mmq_plan_input plan_in = {
+        src0->ne[0],
+        src0->ne[1],
+        ids ? ids->ne[0] : src1->ne[1],
+        ids ? src1->ne[2] : src1->ne[1],
+        src0->ne[2],
+        ids ? 1 : src1->ne[2],
+        src0->ne[3],
+        ids ? 1 : src1->ne[3],
+        (int64_t) src0->nb[1],
+        mmq_use_stream_k(cc),
+        ids != nullptr,
+        src0->data,
+        nullptr, // src1_q8_1 is allocated from ctx.pool() (256-byte aligned)
+    };
+    const size_t plan_scratch = ggml_cuda_mul_mat_q_scratch_pool_size_switch_type(src0->type, id, plan_in);
+    const size_t scratch = (ids != nullptr || src0->data == nullptr)
+        ? std::max(ggml_cuda_mul_mat_q_fixup_pool_size(), plan_scratch)
+        : plan_scratch;
     return size + scratch;
 }
 
@@ -147,8 +196,7 @@ void ggml_cuda_mul_mat_q(
     const int64_t s03 = src0->nb[3] / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
-    const bool use_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
-                            || GGML_CUDA_CC_IS_CDNA(cc);
+    const bool use_stream_k = mmq_use_stream_k(cc);
 
     // TODO: tighter pool buffer size vs q8 path
     const bool use_native_mxfp4 = blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4;
@@ -258,8 +306,7 @@ void ggml_cuda_moe_stream_mmq(
         const int * y, int64_t n, float * dst, cudaStream_t stream) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
-    const bool use_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
-                            || GGML_CUDA_CC_IS_CDNA(cc);
+    const bool use_stream_k = mmq_use_stream_k(cc);
     const bool use_native_mxfp4 = blackwell_mma_available(cc) && type == GGML_TYPE_MXFP4;
 
     // the operand's layout is that of ggml_cuda_mul_mat_q without ids: one channel and one sample of n columns
@@ -306,9 +353,7 @@ void ggml_cuda_op_mul_mat_q(
     // The stream-k decomposition is only faster for recent NVIDIA GPUs.
     // Also its fixup needs to allocate a temporary buffer in the memory pool.
     // There are multiple parallel CUDA streams for src1_ncols != ne11 which would introduce a race condition for this buffer.
-    const bool use_stream_k = ((GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
-                            || GGML_CUDA_CC_IS_CDNA(cc))
-                            && src1_ncols == ne11;
+    const bool use_stream_k = mmq_use_stream_k(cc) && src1_ncols == ne11;
     const mmq_args args = {
         src0_dd_i, src0->type, (const int *) src1_ddq_i, nullptr, nullptr, nullptr, dst_dd_i,
         ne00, row_diff, src1_ncols, stride01, ne11, nrows_dst,
