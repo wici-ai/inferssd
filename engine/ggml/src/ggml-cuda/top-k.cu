@@ -301,6 +301,8 @@ static __device__ __forceinline__ bool topk_pair_better(uint32_t ka, int ia, uin
     return ia < ib;
 }
 
+static constexpr int TOP_K_BLOCK_SMALL_K_MAX_CAND = 2048;
+
 static __global__ void top_k_block_small_k_f32_i32_kernel(
         const float * __restrict__ src,
         int * __restrict__ dst,
@@ -310,7 +312,7 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
     constexpr int NTHREADS  = 1024;
     constexpr int NWARPS    = NTHREADS / WARP_SIZE;
     constexpr int NBINS_MAX = 2048;
-    constexpr int MAX_CAND  = 2048;
+    constexpr int MAX_CAND  = TOP_K_BLOCK_SMALL_K_MAX_CAND;
 
     __shared__ uint32_t hist[NBINS_MAX];
     __shared__ uint32_t warp_sum[NWARPS];
@@ -521,29 +523,39 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
             out_pos = (int) s_cand_cnt;
         }
 
-        // Pad unused candidate slots to MAX_CAND (2048) with lowest sentinel
-        for (int i = out_pos + tid; i < MAX_CAND; i += NTHREADS) {
+        // Pad unused candidate slots up to next power of 2 (<= MAX_CAND) with lowest sentinel
+        if (out_pos > MAX_CAND) {
+            out_pos = MAX_CAND;
+        }
+        int sort_n = 2;
+        while (sort_n < out_pos && sort_n < MAX_CAND) {
+            sort_n <<= 1;
+        }
+        for (int i = out_pos + tid; i < sort_n; i += NTHREADS) {
             cand_key[i] = 0u;
             cand_idx[i] = INT_MAX;
         }
         __syncthreads();
 
-        // Bitonic sort of MAX_CAND (2048) pairs in shared memory (NTHREADS = 1024 = MAX_CAND/2)
-        for (int size = 2; size <= MAX_CAND; size <<= 1) {
+        // Bitonic sort of sort_n pairs in shared memory (all threads hit every barrier)
+        const int half_sort = sort_n >> 1;
+        for (int size = 2; size <= sort_n; size <<= 1) {
             for (int stride = size >> 1; stride >= 1; stride >>= 1) {
-                const int p0 = ((tid & ~(stride - 1)) << 1) | (tid & (stride - 1));
-                const int p1 = p0 | stride;
-                const bool want_better_first = ((p0 & size) == 0);
-                const uint32_t ka = cand_key[p0];
-                const int      ia = cand_idx[p0];
-                const uint32_t kb = cand_key[p1];
-                const int      ib = cand_idx[p1];
-                const bool b_better = topk_pair_better(kb, ib, ka, ia);
-                if (want_better_first ? b_better : !b_better) {
-                    cand_key[p0] = kb;
-                    cand_idx[p0] = ib;
-                    cand_key[p1] = ka;
-                    cand_idx[p1] = ia;
+                if (tid < half_sort) {
+                    const int p0 = ((tid & ~(stride - 1)) << 1) | (tid & (stride - 1));
+                    const int p1 = p0 | stride;
+                    const bool want_better_first = ((p0 & size) == 0);
+                    const uint32_t ka = cand_key[p0];
+                    const int      ia = cand_idx[p0];
+                    const uint32_t kb = cand_key[p1];
+                    const int      ib = cand_idx[p1];
+                    const bool b_better = topk_pair_better(kb, ib, ka, ia);
+                    if (want_better_first ? b_better : !b_better) {
+                        cand_key[p0] = kb;
+                        cand_idx[p0] = ib;
+                        cand_key[p1] = ka;
+                        cand_idx[p1] = ia;
+                    }
                 }
                 __syncthreads();
             }
@@ -559,9 +571,12 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
 static bool top_k_block_small_k(
         const float * src, int * dst, const int64_t ncols, const int64_t nrows,
         const int64_t k, cudaStream_t stream, bool launch = true) {
-    // Single-row TOP_K uses multi-block CUB radix sort across all SMs; this 1-CTA-per-row kernel
-    // targets batched rows (nrows >= 2) where segmented CUB sort serializes and allocates scratch.
-    if (k <= 0 || k > 32 || nrows < 2 || ncols <= 1024 || ncols > INT_MAX) {
+    // Single-row TOP_K uses multi-block CUB radix sort (CUDA) or tiled bitonic merge (HIP) across
+    // all SMs, and rows with ncols <= TOP_K_BLOCK_SMALL_K_MAX_CAND (2048) fit in <= 2 tiled bitonic
+    // blocks on HIP (BITONIC_LARGE_BLOCK_ELEMS = 1024) where the 2048-wide shared-memory bitonic
+    // sort in this kernel adds barrier overhead. Target batched rows (nrows >= 2) strictly wider
+    // than TOP_K_BLOCK_SMALL_K_MAX_CAND so both backends avoid multi-pass scratch and global traffic.
+    if (k <= 0 || k > 32 || nrows < 2 || ncols <= TOP_K_BLOCK_SMALL_K_MAX_CAND || ncols > INT_MAX) {
         return false;
     }
     if (launch) {
