@@ -157,9 +157,8 @@ static void set_rows_cuda_quant(
 
     if (ne_total > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
 #if !defined(GGML_USE_HIP)
-        // On HIP/ROCm, the per-thread 256-blocks/workgroup kernel already saturates L1/memory bandwidth
-        // with 32x fewer workgroups and no cross-lane shuffles; restrict warp-parallel SET_ROWS to CUDA
-        // while keeping the shared warp quantizer active for CPY on both CUDA and HIP.
+        // On HIP the per-thread kernel below was faster on RDNA in both Linux and Windows tests.
+        // It quantizes 256 blocks per full workgroup without shuffles, versus eight here.
         if constexpr (std::is_same_v<block_type, block_q8_0> && qk == QK8_0) {
             const int64_t n_blks_0 = ne00 / QK8_0;
             constexpr int warps_per_cta = 8; // 256 threads (multiple of both wave32 and wave64)
