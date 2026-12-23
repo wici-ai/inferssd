@@ -62,6 +62,13 @@ constexpr uint32_t LLAMA_PREFILL_RESIDENT_UBATCH_CAP = 2048;
 // or spill resident KV before trying a smaller ubatch.
 constexpr uint32_t LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512;
 
+// Minimum prompt ubatch below which an oversized dense prompt reserve stops refusing in favor of
+// dense_prefill_refit() and may evict tail homed dense layers or spill resident KV. On CPU this
+// matches the 64-token FlashAttention query tile (GGML_FA_TILE_Q = 64); on CUDA, where FlashAttention
+// dispatches across multiple query widths (8/16/32/64 in ggml-cuda/fattn.cu), 64 is the empirical
+// dense prompt throughput knee below which GEMM arithmetic intensity drops sharply.
+constexpr uint32_t LLAMA_PREFILL_DENSE_HOMES_FLOOR = 64;
+
 // The ubatch of a request's prefill graph when a graph of the request's own size, target, does not fit (graphs sized
 // to the request).  Every pass of a smaller ubatch reads its layers' experts again, so the search takes the largest
 // size that fits: binary, in steps of the granularity, at least 256 tokens and at most half the target, and ending
@@ -70,11 +77,12 @@ constexpr uint32_t LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512;
 uint32_t llama_prefill_ubatch_search(uint32_t target, uint32_t granularity, const std::function<bool(uint32_t)> & reserve);
 
 struct llama_prefill_ubatch_hint {
-    uint32_t requested_tokens      = 0;     // total prompt tokens (for chunk-count boundary snapping)
-    uint32_t initial_probe         = 0;     // direct first probe from failure telemetry (0 = none)
-    uint32_t min_step              = 256;   // search alignment granularity floor
-    bool     target_already_failed = false; // skip redundant reserve(target) call
-    bool     repeated_refit        = false; // the real graph refused a successful stand-in
+    uint32_t requested_tokens      = 0;                               // total prompt tokens (for chunk-count boundary snapping)
+    uint32_t initial_probe         = 0;                               // direct first probe from failure telemetry (0 = none)
+    uint32_t min_step              = 256;                             // search alignment granularity floor
+    uint32_t homes_floor           = LLAMA_PREFILL_REFIT_HOMES_FLOOR; // defer <= homes_floor probes until > homes_floor is exhausted
+    bool     target_already_failed = false;                           // skip redundant reserve(target) call
+    bool     repeated_refit        = false;                           // the real graph refused a successful stand-in
 };
 
 // A trim allows one same-size retry per request. A successful stand-in matters only
@@ -121,7 +129,8 @@ uint32_t llama_prefill_estimate_ubatch(
     uint32_t granularity,
     uint64_t avail_bytes,
     uint64_t needed_bytes,
-    uint32_t align_step = 128);
+    uint32_t align_step = 128,
+    uint32_t homes_floor = LLAMA_PREFILL_REFIT_HOMES_FLOOR);
 
 uint32_t llama_prefill_ubatch_search(
     uint32_t target,
@@ -152,14 +161,15 @@ bool llama_prefill_refit_protects_homes(
 
 // Whether an oversized refittable causal prompt graph reserve should refuse before evicting
 // any resident state (expert homes, dense homes, or spillable resident KV layers) so
-// prefill_refit() shrinks ubatch first instead of thrashing SSD KV spills across probes.
+// prefill_refit() / dense_prefill_refit() shrinks ubatch first instead of thrashing evictions.
 bool llama_prefill_refit_before_evict(
     bool prefill,
     bool actual_shape_active,
     bool reserve_pending,
     bool causal_attn,
     uint32_t ubatch_tokens,
-    bool has_protected_state);
+    bool has_protected_state,
+    uint32_t homes_floor = LLAMA_PREFILL_REFIT_HOMES_FLOOR);
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -320,6 +330,9 @@ struct llama_context {
     uint64_t state_resource_refusals() const { return n_state_resource_refusals; }
     void     set_state_resource_refusals(uint64_t count) { n_state_resource_refusals = count; }
     uint32_t active_ubatch_tokens() const { return cur_ubatch_tokens; }
+    // Active dense prompt pass size: equals cparams.n_ubatch unless a splittable dense prompt
+    // shrank dense_text_ubatch under memory pressure (cparams.n_ubatch stays the configured capacity).
+    uint32_t dense_active_ubatch() const;
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
     size_t state_set_data(const uint8_t * src, size_t size);
@@ -498,6 +511,11 @@ private:
     bool make_host_room(uint64_t host_bytes, uint64_t device_bytes = 0);
     ssd::result<ssd::host::allocation_ticket> take_host_room(
         uint64_t host_bytes, uint64_t device_bytes = 0, uint64_t pages = UINT64_MAX);
+    // Dense-only OOM fallback: shrink dense_text_ubatch on splittable prompt reserve failures
+    // without enabling MoE one-pass mode or mutating configured cparams.n_ubatch.
+    bool dense_batch_can_split() const;
+    bool reserve_dense_graph_ubatch(uint32_t ubatch, uint32_t max_outputs);
+    bool dense_prefill_refit(uint32_t max_ubatch = 0, uint32_t max_outputs = 0);
     // Deferred routed-expert layers elastically homed on the GPU (llama_expert_homes): held while
     // GPU/host memory has room, evicted from the tail when KV growth or a large compute graph
     // needs memory, and re-promoted when memory frees again.
@@ -566,6 +584,7 @@ private:
     bool cpu_prefill_used_sink = false;
     bool in_reserve_compute_graph = false;
     bool in_refittable_prefill_reserve = false;
+    bool in_dense_decode_refit = false;
     bool in_prefill_refit_probe = false;
     llama_prefill_refit_state cpu_prefill_refit;
     bool cpu_prefill_used_memo = false;
@@ -599,6 +618,11 @@ private:
     mutable bool backend_graph_capture_procs_init = false;
     mutable std::vector<std::pair<ggml_backend_t, ggml_backend_graph_captures_t>> backend_graph_capture_procs;
     bool cpu_prefill_output_sizing_enabled = false;
+    // Shrunk dense splittable prompt pass size (0 = use configured cparams.n_ubatch) and the last
+    // dense prompt ubatch size reserved into `sched`, kept separate from configured cparams.n_ubatch
+    // so unsplittable inputs (e.g. non-causal images or pooled embeddings) retain full capacity.
+    uint32_t dense_text_ubatch = 0;
+    uint32_t dense_reserved_ubatch = 0;
     uint32_t cpu_prefill_configured_ubatch = 0;
     uint32_t cpu_prefill_selected_ubatch = 0;
     uint32_t cpu_prefill_quota_ubatch = 0;

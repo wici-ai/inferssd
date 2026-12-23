@@ -15,6 +15,7 @@
 //     clear(true) zeroing, and budget-wide SSD page eviction.
 
 #include "llama-context.h"
+#include "llama-ext.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-dsv4.h"
 #include "llama-model.h"
@@ -6937,20 +6938,1034 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                              "gov-h: 32-token prompt decoded cleanly across ACCEL host layers and GPU layers") && ok;
 
                 // Now verify a genuine GPU-layer fallback (GPU refusing MUL_MAT on GPU-assigned
-                // layer 2 at bs>=32) IS still caught and refused by reserve_compute_graph().
+                // layer 2 at bs>=32) IS caught and refused by reserve_compute_graph():
+                // 1) On a splittable causal prompt, dense_prefill_refit() recovers by shrinking
+                //    the active dense ubatch below 32 so layer 2 stays on GPU without CPU fallback.
+                // 2) On a non-splittable (non-causal) prompt, the refusal cannot refit and fails.
+                std::atomic<int> layer2_refused_hits{ 0 };
+                std::atomic<int> layer2_gpu_small_hits{ 0 };
                 gpu.on_supports_op = [&](const ggml_tensor * op) -> bool {
-                    if (op && op->op == GGML_OP_MUL_MAT && op->ne[1] >= 32 &&
+                    if (op && op->op == GGML_OP_MUL_MAT &&
                             op->name[0] != '\0' && std::strstr(op->name, "-2") != nullptr) {
-                        return false;
+                        if (op->ne[1] >= 32) {
+                            layer2_refused_hits.fetch_add(1, std::memory_order_relaxed);
+                            return false;
+                        }
+                        if (op->ne[1] > 1) {
+                            layer2_gpu_small_hits.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
                     return fake_fit_gpu::dev_supports_op(&gpu.device, op);
                 };
                 llama_memory_clear(llama_get_memory(ctx.get()), true);
                 std::vector<llama_token> prompt40(40, 2);
-                const int rc_fallback = llama_decode(ctx.get(), llama_batch_get_one(prompt40.data(), 40));
+                const int rc_refit = llama_decode(ctx.get(), llama_batch_get_one(prompt40.data(), 40));
+                ok = require(rc_refit == 0 &&
+                             layer2_refused_hits.load(std::memory_order_relaxed) > 0 &&
+                             layer2_gpu_small_hits.load(std::memory_order_relaxed) > 0 &&
+                             llama_n_ubatch(ctx.get()) == 64,
+                             "gov-h: causal GPU-layer fallback at bs>=32 refused by reserve_compute_graph() and refit below 32 on GPU") && ok;
+
                 gpu.on_supports_op = nullptr;
-                ok = require(rc_fallback != 0,
-                             "gov-h: genuine GPU-layer fallback to CPU/ACCEL during prompt is still refused") && ok;
+                llama_context_params cp_nc = cp;
+                cp_nc.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx_nc(
+                    llama_init_from_model(model.get(), cp_nc), llama_free);
+                ok = require(ctx_nc != nullptr, "gov-h: non-causal partial-offload context initialized cleanly") && ok;
+                if (ctx_nc) {
+                    gpu.on_supports_op = [&](const ggml_tensor * op) -> bool {
+                        if (op && op->op == GGML_OP_MUL_MAT && op->ne[1] >= 32 &&
+                                op->name[0] != '\0' && std::strstr(op->name, "-2") != nullptr) {
+                            return false;
+                        }
+                        return fake_fit_gpu::dev_supports_op(&gpu.device, op);
+                    };
+                    const int rc_fallback = llama_decode(ctx_nc.get(), llama_batch_get_one(prompt40.data(), 40));
+                    gpu.on_supports_op = nullptr;
+                    ok = require(rc_fallback != 0,
+                                 "gov-h: non-splittable GPU-layer fallback to CPU/ACCEL during prompt is still refused") && ok;
+                }
+            }
+        }
+    }
+
+    return ok;
+}
+
+// Test 16: Dense-only prefill ubatch refit (PR #894) covering:
+// - 16a: core refit under working-set pressure without mutating llama_n_ubatch(), plus KV-shrink restore
+// - 16b (F1): causal pooled MEAN embeddings never split (reclaim homes to succeed whole-sequence, or refuse before submission)
+// - 16c (F2): later-ubatch output growth after n_tokens_prev != 0 keeps normal reclaim recovery, and pre-submit output growth refits cleanly
+// - 16d (F3): text refit followed by a 256-token non-causal image without any KV resize
+// - 16e (F4): causal MTP draft batches with distinct hidden states never split across dense ubatches
+// - 16f (F5): memory-backed non-causal context with n_ctx < n_ubatch reuses scheduler without repeated rebuilds
+static bool test_dense_prefill_refit(const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // Deterministic non-zero tensor initializer so token 1 and token 2 produce distinct hidden
+    // states, MEAN embeddings, and logits across both held and evicted/streamed layers.
+    auto distinct_init_tensor = [](ggml_tensor * t, void *) {
+        const size_t nbytes = ggml_nbytes(t);
+        if (t->type != GGML_TYPE_F32) {
+            std::vector<uint8_t> zeros(nbytes, 0);
+            ggml_backend_tensor_set(t, zeros.data(), 0, nbytes);
+            return;
+        }
+        const size_t ne = nbytes / sizeof(float);
+        std::vector<float> vals(ne, 0.0f);
+        const char * name = t->name;
+        if (std::strstr(name, "norm.weight") != nullptr ||
+                std::strstr(name, "rope_freqs") != nullptr) {
+            std::fill(vals.begin(), vals.end(), 1.0f);
+        } else if (std::strcmp(name, "token_embd.weight") == 0) {
+            const int64_t n_embd  = t->ne[0];
+            const int64_t n_vocab = t->ne[1];
+            for (int64_t v = 0; v < n_vocab; ++v) {
+                for (int64_t e = 0; e < n_embd; ++e) {
+                    if (v == 1) {
+                        vals[size_t(v * n_embd + e)] = (e % 2 == 0) ? 1.0f : 0.0f;
+                    } else if (v == 2) {
+                        vals[size_t(v * n_embd + e)] = (e % 2 == 1) ? 1.0f : 0.0f;
+                    } else {
+                        vals[size_t(v * n_embd + e)] = 0.25f * float((v + e) % 5);
+                    }
+                }
+            }
+        } else if (std::strcmp(name, "output.weight") == 0) {
+            const int64_t n_embd  = t->ne[0];
+            const int64_t n_vocab = t->ne[1];
+            for (int64_t v = 0; v < n_vocab; ++v) {
+                for (int64_t e = 0; e < n_embd; ++e) {
+                    vals[size_t(v * n_embd + e)] = float(((v * 3 + e) % 17) - 8) * 0.01f;
+                }
+            }
+        }
+        ggml_backend_tensor_set(t, vals.data(), 0, nbytes);
+    };
+
+    // Streaming fake GPU with dynamic free_vram callback so evicting held llama_dense_homes layers
+    // visibly returns VRAM to the scheduler during reserve recovery.
+    struct refit_streaming_gpu : fake_fit_gpu {
+        int ordinal = 0;
+        bool unified_flag = false;
+        std::function<void(size_t & free_bytes)> on_memory_query;
+
+        struct transport_state {
+            std::vector<ssd::gpu::stream_item> items;
+        };
+        static refit_streaming_gpu *& active_owner() {
+            static refit_streaming_gpu * p = nullptr;
+            return p;
+        }
+        static void * transport_create(const ssd::runtime_services *, int, char *, size_t) noexcept {
+            return new (std::nothrow) transport_state();
+        }
+        static void transport_quiesce(void *) noexcept {}
+        static void transport_destroy(void * ptr) noexcept {
+            delete static_cast<transport_state *>(ptr);
+        }
+        static bool transport_stream_plan(
+                void * ptr, const ssd::gpu::stream_item * items, size_t n, uint64_t, uint64_t, void *) noexcept {
+            auto * st = static_cast<transport_state *>(ptr);
+            st->items.assign(items, items + n);
+            return true;
+        }
+        static bool transport_stream_use(void * ptr, size_t idx, void *, bool * ahead) noexcept {
+            auto * st = static_cast<transport_state *>(ptr);
+            if (idx >= st->items.size()) { return false; }
+            const auto & item = st->items[idx];
+            if (item.device && item.host && item.bytes > 0) {
+                std::memcpy(item.device, item.host, item.bytes);
+            }
+            if (ahead) { *ahead = false; }
+            return true;
+        }
+        static bool transport_stream_release(void *, size_t, void *) noexcept { return true; }
+        static bool transport_stream_files(void *, const ssd::gpu::stream_file *, size_t) noexcept { return true; }
+        static bool provider_is_unified(int) { return active_owner() ? active_owner()->unified_flag : false; }
+        static int provider_ordinal(ggml_backend_t b) {
+            return (b && b->device && b->device->context)
+                ? static_cast<refit_streaming_gpu *>(b->device->context)->ordinal : -1;
+        }
+        static bool provider_attach_services(ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept {
+            return true;
+        }
+        static void * provider_stream(ggml_backend_t) { return nullptr; }
+        static const ssd::gpu::provider_v1 * get_provider() {
+            static const ssd::gpu::transport_v2 t = []() {
+                ssd::gpu::transport_v2 x = {};
+                x.version               = 3;
+                x.size                  = sizeof(x);
+                x.runtime_services_size = sizeof(ssd::runtime_services);
+                x.create                = transport_create;
+                x.quiesce               = transport_quiesce;
+                x.destroy               = transport_destroy;
+                x.stream_plan           = transport_stream_plan;
+                x.stream_use            = transport_stream_use;
+                x.stream_release        = transport_stream_release;
+                x.stream_files          = transport_stream_files;
+                return x;
+            }();
+            static const ssd_vram_tier_api api = {};
+            static const ssd_vram_residency_api res = {};
+            static const ssd_vram_prefill_api pre = {};
+            static const ssd::gpu::settings_api set = {};
+            static const ssd::gpu::provider_v1 p = []() {
+                ssd::gpu::provider_v1 x = {};
+                x.version           = 2;
+                x.size              = sizeof(x);
+                x.api               = &api;
+                x.residency         = &res;
+                x.prefill           = &pre;
+                x.settings          = &set;
+                x.transport         = &t;
+                x.device_is_unified = provider_is_unified;
+                x.device_ordinal    = provider_ordinal;
+                x.attach_services   = provider_attach_services;
+                x.stream            = provider_stream;
+                return x;
+            }();
+            return &p;
+        }
+        static const char * buft_name(ggml_backend_buffer_type_t b) {
+            return static_cast<refit_streaming_gpu *>(b->device->context)->name.c_str();
+        }
+        static const char * growable_buft_name(ggml_backend_buffer_type_t b) {
+            return static_cast<refit_streaming_gpu *>(b->device->context)->growable_name.c_str();
+        }
+        static void dev_memory_hook(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+            auto * self = static_cast<refit_streaming_gpu *>(dev->context);
+            *free  = self->free_vram;
+            *total = self->total_vram;
+            if (self->on_memory_query) {
+                self->on_memory_query(*free);
+            }
+        }
+        static bool dev_shares_host_memory(ggml_backend_dev_t dev) {
+            return dev && dev->context && static_cast<refit_streaming_gpu *>(dev->context)->unified_flag;
+        }
+        static void * proc_address(ggml_backend_reg_t reg, const char * proc) {
+            if (std::strcmp(proc, "ggml_backend_ssd_provider_v1") == 0) {
+                return reinterpret_cast<void *>(&get_provider);
+            }
+            if (std::strcmp(proc, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
+                return reinterpret_cast<void *>(&dev_shares_host_memory);
+            }
+            return fake_fit_gpu::reg_get_proc_address(reg, proc);
+        }
+        std::string growable_name;
+        refit_streaming_gpu(std::string dev_name_in, bool is_unified, size_t free_bytes, size_t total_bytes)
+            : fake_fit_gpu(std::move(dev_name_in), GGML_BACKEND_DEVICE_TYPE_GPU, free_bytes, total_bytes),
+              unified_flag(is_unified),
+              growable_name(name + "_Growable") {
+            buft.iface.get_name          = buft_name;
+            growable_buft.iface.get_name = growable_buft_name;
+            reg.iface.get_proc_address   = proc_address;
+            device.iface.get_memory      = dev_memory_hook;
+            active_owner() = this;
+        }
+    };
+
+    auto make_refit_gguf = [](uint32_t n_vocab, uint32_t n_ctx_train, uint32_t n_embd, uint32_t n_ff) {
+        gguf_context_ptr gguf(gguf_init_empty());
+        llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                  n_vocab);
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,              n_ctx_train);
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            n_embd);
+        ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(4));
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         n_ff);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+        return gguf;
+    };
+
+    char err[256] = {};
+    std::string spill_json = "[\"" + directory.u8string() + "\"]";
+    llama_ssd_override ovs[] = {
+        { "kv.spill_directory", spill_json.c_str() },
+    };
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
+        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_free);
+    ok = require(opts != nullptr, "16: SSD options created") && ok;
+    if (!opts) {
+        return ok;
+    }
+
+    // --- 16a: Core dense refit under working-set pressure + separate configured capacity ---
+    {
+        fake_fit_gpu igpu("FakeDenseRefitGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+        auto model = make_real_tiny_llama(&igpu.device, 4, 16384);
+        ok = require(model != nullptr, "16a: dense model created") && ok;
+        if (model) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 2048;
+            cp.n_ubatch        = 512;
+            cp.type_k          = GGML_TYPE_Q8_0;
+            cp.type_v          = GGML_TYPE_Q8_0;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            ok = require(ctx != nullptr && llama_n_ubatch(ctx.get()) == 512 &&
+                         ctx->dense_active_ubatch() == 512,
+                         "16a: dense context initialized with configured & active ubatch == 512") && ok;
+            if (ctx) {
+                ok = require(llama_ssd_prefill_phase(ctx.get(), true, 10000, 10000),
+                             "16a: grew KV to 16384 cells via prefill phase") && ok;
+                (void) llama_ssd_prefill_phase(ctx.get(), false, 0, 0);
+
+                igpu.free_vram = 1 * MiB;
+                std::vector<llama_token> tokens(1200, 1);
+                llama_batch batch = llama_batch_get_one(tokens.data(), int32_t(tokens.size()));
+                const int rc = llama_decode(ctx.get(), batch);
+                ok = require(rc == 0, "16a: dense prompt decode succeeded after dense_prefill_refit") && ok;
+                ok = require(llama_n_ubatch(ctx.get()) == 512,
+                             "16a: configured llama_n_ubatch() stayed 512 after text refit") && ok;
+                ok = require(ctx->dense_active_ubatch() < 512 && ctx->dense_active_ubatch() >= 1,
+                             "16a: dense_active_ubatch() shrank below 512 under pressure") && ok;
+                auto * kv = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
+                ok = require(kv != nullptr && kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 0,
+                             "16a: dense_prefill_refit preserved resident KV with zero SSD spill") && ok;
+
+                // Restore free VRAM, clear KV, and shrink KV cells: active ubatch restores to 512.
+                igpu.free_vram = 64 * MiB;
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                const bool phase_ok = llama_ssd_prefill_phase(ctx.get(), true, 16, 16);
+                ok = require(phase_ok && ctx->dense_active_ubatch() == 512 && llama_n_ubatch(ctx.get()) == 512,
+                             "16a: fit_prefill_cells restored active dense ubatch to 512") && ok;
+                (void) llama_ssd_prefill_phase(ctx.get(), false, 0, 0);
+            }
+        }
+    }
+
+    // --- 16b (F1): Causal pooled MEAN embeddings must execute single-pass or refuse cleanly ---
+    {
+        constexpr uint32_t k_embd  = 128;
+        constexpr uint32_t k_vocab = 64;
+        std::vector<llama_token> mixed_512(512, 1);
+        for (size_t i = 256; i < 512; ++i) { mixed_512[i] = 2; }
+        std::vector<llama_token> second_256(256, 2);
+
+        // Compute unpressured whole-sequence reference MEAN embedding and second-half-only MEAN.
+        std::vector<float> ref_full(k_embd, 0.0f);
+        std::vector<float> ref_half(k_embd, 0.0f);
+        {
+            fake_fit_gpu ref_gpu("FakeDenseMeanRef", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+            auto gguf = make_refit_gguf(k_vocab, 1024, k_embd, 256);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &ref_gpu.device, nullptr };
+            mp.devices = devs;
+            mp.n_gpu_layers = 999;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), distinct_init_tensor, nullptr, mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 1024;
+            cp.n_batch         = 512;
+            cp.n_ubatch        = 512;
+            cp.embeddings      = true;
+            cp.pooling_type    = LLAMA_POOLING_TYPE_MEAN;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            ok = require(ctx != nullptr, "16b: reference MEAN context created") && ok;
+            if (ctx) {
+                ok = require(llama_decode(ctx.get(), llama_batch_get_one(mixed_512.data(), 512)) == 0,
+                             "16b: reference full-512 MEAN decode succeeded") && ok;
+                const float * e_full = llama_get_embeddings_seq(ctx.get(), 0);
+                ok = require(e_full != nullptr, "16b: reference full-512 embedding present") && ok;
+                if (e_full) { ref_full.assign(e_full, e_full + k_embd); }
+
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                ok = require(llama_decode(ctx.get(), llama_batch_get_one(second_256.data(), 256)) == 0,
+                             "16b: reference second-half-256 MEAN decode succeeded") && ok;
+                const float * e_half = llama_get_embeddings_seq(ctx.get(), 0);
+                ok = require(e_half != nullptr, "16b: reference second-half-256 embedding present") && ok;
+                if (e_half) { ref_half.assign(e_half, e_half + k_embd); }
+
+                float max_sep = 0.0f;
+                for (uint32_t i = 0; i < k_embd; ++i) {
+                    max_sep = std::max(max_sep, std::fabs(ref_full[i] - ref_half[i]));
+                }
+                ok = require(max_sep > 0.25f,
+                             "16b: whole-sequence MEAN differs strongly from second-half MEAN") && ok;
+            }
+        }
+
+        // 16b-1: Under reclaimable dense_homes pressure, causal MEAN must NOT split: eviction
+        // protection is disabled, homes evict so 512 tokens run single-pass, matching ref_full.
+        {
+            refit_streaming_gpu sgpu("FakeDenseMeanF1Homes", /*is_unified=*/true, 128 * MiB, 256 * MiB);
+            auto gguf = make_refit_gguf(k_vocab, 1024, k_embd, 256);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices = devs;
+            mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), distinct_init_tensor, nullptr, mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 1024;
+            cp.n_batch         = 512;
+            cp.n_ubatch        = 512;
+            cp.embeddings      = true;
+            cp.pooling_type    = LLAMA_POOLING_TYPE_MEAN;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            ok = require(ctx != nullptr && model->dense_homes() != nullptr &&
+                         model->dense_homes()->held_bytes() > 0,
+                         "16b-1: streaming MEAN context initialized with held dense_homes") && ok;
+            if (ctx) {
+                const size_t initial_held = model->dense_homes()->held_bytes();
+                // Trigger fresh re-reserve under tight free VRAM (512 KiB) where 512-token MEAN
+                // cannot fit while all homes are held, but fits as soon as dense_homes evicts.
+                ctx->set_embeddings(false);
+                ctx->set_embeddings(true);
+                sgpu.on_memory_query = [&](size_t & free_out) {
+                    const size_t cur_held = model->dense_homes()->held_bytes();
+                    const size_t freed = initial_held > cur_held ? (initial_held - cur_held) : 0;
+                    free_out = 512 * 1024 + (freed > 0 ? 32 * MiB : 0);
+                };
+                const int rc = llama_decode(ctx.get(), llama_batch_get_one(mixed_512.data(), 512));
+                sgpu.on_memory_query = nullptr;
+                ok = require(rc == 0,
+                             "16b-1: causal MEAN decoded whole sequence via home eviction instead of splitting") && ok;
+                ok = require(model->dense_homes()->held_bytes() < initial_held &&
+                             ctx->dense_active_ubatch() == 512 && llama_n_ubatch(ctx.get()) == 512,
+                             "16b-1: homes evicted and active ubatch stayed 512 for causal MEAN") && ok;
+                const float * got = llama_get_embeddings_seq(ctx.get(), 0);
+                ok = require(got != nullptr, "16b-1: pooled MEAN embedding returned") && ok;
+                if (got) {
+                    float max_err_full = 0.0f;
+                    float max_err_half = 0.0f;
+                    for (uint32_t i = 0; i < k_embd; ++i) {
+                        max_err_full = std::max(max_err_full, std::fabs(got[i] - ref_full[i]));
+                        max_err_half = std::max(max_err_half, std::fabs(got[i] - ref_half[i]));
+                    }
+                    ok = require(max_err_full < 1e-4f && max_err_half > 0.25f,
+                                 "16b-1: causal MEAN matched whole-sequence reference (not second-half chunk)") && ok;
+                }
+            }
+        }
+
+        // 16b-2: With no reclaimable homes and insufficient VRAM for 512 tokens, causal MEAN must
+        // refuse cleanly before submission with zero KV positions committed and ubatch unchanged.
+        {
+            fake_fit_gpu igpu("FakeDenseMeanF1Refuse", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+            auto gguf = make_refit_gguf(k_vocab, 1024, k_embd, 256);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+            mp.devices = devs;
+            mp.n_gpu_layers = 999;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), distinct_init_tensor, nullptr, mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 1024;
+            cp.n_batch         = 512;
+            cp.n_ubatch        = 512;
+            cp.embeddings      = true;
+            cp.pooling_type    = LLAMA_POOLING_TYPE_MEAN;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            ok = require(ctx != nullptr, "16b-2: unpressured MEAN context initialized") && ok;
+            if (ctx) {
+                ctx->set_embeddings(false);
+                ctx->set_embeddings(true);
+                igpu.free_vram = 512 * 1024; // cannot fit 512-token MEAN graph
+                const int rc = llama_decode(ctx.get(), llama_batch_get_one(mixed_512.data(), 512));
+                ok = require(rc != 0,
+                             "16b-2: causal MEAN refused cleanly when single-pass 512-token graph cannot fit") && ok;
+                ok = require(ctx->get_memory()->seq_pos_max(0) == -1 &&
+                             ctx->dense_active_ubatch() == 512 && llama_n_ubatch(ctx.get()) == 512,
+                             "16b-2: refusal committed zero KV positions and left ubatch at 512") && ok;
+            }
+        }
+    }
+
+    // --- 16c (F2): Output growth on later ubatch (n_tokens_prev != 0) & first ubatch (== 0) ---
+    {
+        constexpr uint32_t k_vocab = 2048;
+        constexpr uint32_t k_embd  = 128;
+        constexpr uint32_t k_ff    = 256;
+        // 1,024-token batch = two 512-token ubatches:
+        // ubatch 1 requests 1 logit row (row 0); ubatch 2 requests all 512 logit rows (512..1023).
+        auto make_two_ubatch_1024 = []() {
+            llama_batch b = llama_batch_init(1024, 0, 1);
+            b.n_tokens = 1024;
+            for (int32_t i = 0; i < 1024; ++i) {
+                b.token[i]    = (i % 2 == 0) ? 1 : 2;
+                b.pos[i]      = i;
+                b.n_seq_id[i] = 1;
+                b.seq_id[i][0] = 0;
+                b.logits[i]   = (i == 0 || i >= 512) ? 1 : 0;
+            }
+            return b;
+        };
+
+        // Reference logits on unpressured context.
+        std::vector<float> ref_logit_0(k_vocab, 0.0f);
+        std::vector<float> ref_logit_512(k_vocab, 0.0f);
+        std::vector<float> ref_logit_1023(k_vocab, 0.0f);
+        {
+            fake_fit_gpu ref_gpu("FakeDenseF2Ref", GGML_BACKEND_DEVICE_TYPE_IGPU, 128 * MiB, 256 * MiB);
+            auto gguf = make_refit_gguf(k_vocab, 2048, k_embd, k_ff);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &ref_gpu.device, nullptr };
+            mp.devices = devs;
+            mp.n_gpu_layers = 999;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), distinct_init_tensor, nullptr, mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 2048;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 512;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            llama_batch b = make_two_ubatch_1024();
+            ok = require(ctx != nullptr && llama_decode(ctx.get(), b) == 0,
+                         "16c: reference 1024-token two-ubatch decode succeeded") && ok;
+            if (ctx) {
+                const float * l0    = llama_get_logits_ith(ctx.get(), 0);
+                const float * l512  = llama_get_logits_ith(ctx.get(), 512);
+                const float * l1023 = llama_get_logits_ith(ctx.get(), 1023);
+                ok = require(l0 && l512 && l1023, "16c: reference logits rows 0, 512, 1023 present") && ok;
+                if (l0 && l512 && l1023) {
+                    ref_logit_0.assign(l0, l0 + k_vocab);
+                    ref_logit_512.assign(l512, l512 + k_vocab);
+                    ref_logit_1023.assign(l1023, l1023 + k_vocab);
+                }
+            }
+            llama_batch_free(b);
+        }
+
+        // 16c-1: Streaming GPU with reclaimable dense_homes:
+        // free_vram fits ubatch 1 (512 tokens, 1 output) while homes stay held, fails ubatch 2
+        // (512 tokens, 512 outputs = +4 MiB logits) until dense_homes evicts. Because
+        // n_tokens_prev == 512 != 0 on ubatch 2, dense eviction suppression must be OFF so normal
+        // home eviction runs and all 513 requested logits + 1,024 KV positions succeed.
+        {
+            refit_streaming_gpu sgpu("FakeDenseF2Stream", /*is_unified=*/true, 128 * MiB, 256 * MiB);
+            auto gguf = make_refit_gguf(k_vocab, 2048, k_embd, k_ff);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices = devs;
+            mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), distinct_init_tensor, nullptr, mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 2048;
+            cp.n_batch         = 1024;
+            cp.n_ubatch        = 512;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            ok = require(ctx != nullptr && model->dense_homes() != nullptr &&
+                         model->dense_homes()->held_bytes() > 0,
+                         "16c-1: streaming context initialized with held dense_homes") && ok;
+            if (ctx) {
+                const size_t initial_held = model->dense_homes()->held_bytes();
+                // Measure exact 1-output GPU compute buffer size; 512 outputs adds >= 4 MiB.
+                const size_t compute_1out = ctx->get_sched()
+                    ? ggml_backend_sched_get_buffer_size(ctx->get_sched(), ctx->get_sched() ? ggml_backend_sched_get_backend(ctx->get_sched(), 0) : nullptr)
+                    : 2 * MiB;
+                const size_t tight_free = compute_1out + 1 * MiB;
+                sgpu.on_memory_query = [&](size_t & free_out) {
+                    const size_t cur_held = model->dense_homes()->held_bytes();
+                    const size_t freed = initial_held > cur_held ? (initial_held - cur_held) : 0;
+                    free_out = tight_free + (freed > 0 ? 32 * MiB : 0);
+                };
+                llama_batch b = make_two_ubatch_1024();
+                const int rc = llama_decode(ctx.get(), b);
+                sgpu.on_memory_query = nullptr;
+                llama_batch_free(b);
+
+                ok = require(rc == 0,
+                             "16c-1: later-ubatch output growth succeeded via normal home eviction (did not return -2)") && ok;
+                ok = require(model->dense_homes()->held_bytes() < initial_held,
+                             "16c-1: reclaimable dense_homes evicted during second ubatch output growth") && ok;
+                ok = require(ctx->get_memory()->seq_pos_max(0) == 1023,
+                             "16c-1: all 1024 KV positions committed") && ok;
+                bool all_rows_present = true;
+                for (int32_t i = 512; i < 1024; ++i) {
+                    const float * row = llama_get_logits_ith(ctx.get(), i);
+                    if (!row || !std::isfinite(row[0])) {
+                        all_rows_present = false;
+                        break;
+                    }
+                }
+                const float * got_0    = llama_get_logits_ith(ctx.get(), 0);
+                const float * got_512  = llama_get_logits_ith(ctx.get(), 512);
+                const float * got_1023 = llama_get_logits_ith(ctx.get(), 1023);
+                float max_diff = 0.0f;
+                if (got_0 && got_512 && got_1023) {
+                    for (uint32_t v = 0; v < k_vocab; ++v) {
+                        max_diff = std::max(max_diff, std::fabs(got_0[v]    - ref_logit_0[v]));
+                        max_diff = std::max(max_diff, std::fabs(got_512[v]  - ref_logit_512[v]));
+                        max_diff = std::max(max_diff, std::fabs(got_1023[v] - ref_logit_1023[v]));
+                    }
+                }
+                ok = require(all_rows_present && got_0 && got_512 && got_1023 && max_diff < 1e-4f,
+                             "16c-1: all 513 requested logits present and match unpressured reference") && ok;
+            }
+        }
+
+        // 16c-2: Output growth on ubatch 1 (n_tokens_prev == 0) with no reclaimable homes:
+        // dense_prefill_refit() must account for all outputs, shrink dense_text_ubatch, re-split
+        // cleanly via refit=true (never executing oversized 512-row ubatch), and return all 512 logits.
+        {
+            fake_fit_gpu igpu("FakeDenseF2First", GGML_BACKEND_DEVICE_TYPE_IGPU, 128 * MiB, 256 * MiB);
+            auto gguf = make_refit_gguf(k_vocab, 2048, k_embd, k_ff);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+            mp.devices = devs;
+            mp.n_gpu_layers = 999;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), distinct_init_tensor, nullptr, mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 2048;
+            cp.n_batch         = 512;
+            cp.n_ubatch        = 512;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            ok = require(ctx != nullptr, "16c-2: first-ubatch output-growth context initialized") && ok;
+            if (ctx) {
+                // 512 outputs needs >= 4 MiB logits + compute; 128 outputs needs ~1 MiB logits + compute.
+                igpu.free_vram = 4 * MiB;
+                llama_batch b = llama_batch_init(512, 0, 1);
+                b.n_tokens = 512;
+                for (int32_t i = 0; i < 512; ++i) {
+                    b.token[i]     = (i % 2 == 0) ? 1 : 2;
+                    b.pos[i]       = i;
+                    b.n_seq_id[i]  = 1;
+                    b.seq_id[i][0] = 0;
+                    b.logits[i]    = 1;
+                }
+                const int rc = llama_decode(ctx.get(), b);
+                llama_batch_free(b);
+                ok = require(rc == 0 && ctx->dense_active_ubatch() < 512 && llama_n_ubatch(ctx.get()) == 512 &&
+                             ctx->get_memory()->seq_pos_max(0) == 511,
+                             "16c-2: pre-submit output growth refit & re-split cleanly with llama_n_ubatch == 512") && ok;
+                bool all_512_finite = true;
+                for (int32_t i = 0; i < 512; ++i) {
+                    const float * row = llama_get_logits_ith(ctx.get(), i);
+                    if (!row || !std::isfinite(row[0])) {
+                        all_512_finite = false;
+                        break;
+                    }
+                }
+                ok = require(all_512_finite, "16c-2: all 512 requested output logits finite after refit") && ok;
+            }
+        }
+    }
+
+    // --- 16d (F3): Text refit followed by 256-token non-causal image WITHOUT KV resize ---
+    {
+        fake_fit_gpu igpu("FakeDenseF3Image", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+        auto model = make_real_tiny_llama(&igpu.device, 4, 8192);
+        ok = require(model != nullptr, "16d: dense model created for text->image test") && ok;
+        if (model) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 0;
+            cp.n_batch         = 2048;
+            cp.n_ubatch        = 512;
+            cp.type_k          = GGML_TYPE_Q8_0;
+            cp.type_v          = GGML_TYPE_Q8_0;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            ok = require(ctx != nullptr && llama_n_ubatch(ctx.get()) == 512,
+                         "16d: initialized with configured n_ubatch == 512") && ok;
+            if (ctx) {
+                // Step 1: Refit a 600-token causal text prompt (> initial 512 reserve horizon so
+                // sched_reserve() runs under tight 640 KiB VRAM, below the ~850 KiB 256-token
+                // graph) -> active ubatch shrinks <= 128 while configured llama_n_ubatch() stays 512.
+                igpu.free_vram = 640 * 1024;
+                std::vector<llama_token> text_600(600, 1);
+                const int rc_text = llama_decode(ctx.get(), llama_batch_get_one(text_600.data(), 600));
+                ok = require(rc_text == 0 && ctx->dense_active_ubatch() <= 128 &&
+                             llama_n_ubatch(ctx.get()) == 512,
+                             "16d: text refit shrank active ubatch <= 128 while keeping llama_n_ubatch == 512") && ok;
+
+                // Step 2: Restore free VRAM WITHOUT clearing or resizing KV, then submit a
+                // 256-token non-causal image chunk (matching mtmd-helper.cpp:284-295).
+                const uint32_t mem_gen_before = ctx->get_memory()->get_generation();
+                igpu.free_vram = 64 * MiB;
+                ok = require(llama_n_ubatch(ctx.get()) >= 256,
+                             "16d: mtmd-helper admission check llama_n_ubatch() >= 256 passes") && ok;
+                llama_set_causal_attn(ctx.get(), false);
+                llama_batch img = llama_batch_init(256, 0, 1);
+                img.n_tokens = 256;
+                for (int32_t i = 0; i < 256; ++i) {
+                    img.token[i]     = 2;
+                    img.pos[i]       = 600 + i;
+                    img.n_seq_id[i]  = 1;
+                    img.seq_id[i][0] = 0;
+                    img.logits[i]    = (i == 255) ? 1 : 0;
+                }
+                const int rc_img = llama_decode(ctx.get(), img);
+                llama_batch_free(img);
+                llama_set_causal_attn(ctx.get(), true);
+
+                ok = require(rc_img == 0,
+                             "16d: 256-token non-causal image decoded cleanly after text refit without KV resize") && ok;
+                ok = require(ctx->get_memory()->get_generation() == mem_gen_before &&
+                             ctx->get_memory()->seq_pos_max(0) == 855,
+                             "16d: image ran within the exact same KV allocation (no KV resize)") && ok;
+                ok = require(ctx->dense_active_ubatch() == 512 && llama_n_ubatch(ctx.get()) == 512,
+                             "16d: full 512-token capacity restored once full reserve succeeded") && ok;
+
+                // Follow-up causal text token continues cleanly.
+                llama_token next_tok = 1;
+                llama_batch tail = llama_batch_init(1, 0, 1);
+                tail.n_tokens = 1;
+                tail.token[0] = next_tok;
+                tail.pos[0] = 856;
+                tail.n_seq_id[0] = 1;
+                tail.seq_id[0][0] = 0;
+                tail.logits[0] = 1;
+                ok = require(llama_decode(ctx.get(), tail) == 0 && ctx->get_memory()->seq_pos_max(0) == 856,
+                             "16d: follow-up causal decode succeeded after image") && ok;
+                llama_batch_free(tail);
+            }
+        }
+    }
+
+    // --- 16e (F4): Causal MTP draft batches with distinct hidden states must never split ---
+    {
+        constexpr uint32_t k_vocab = 64;
+        constexpr uint32_t k_embd  = 128;
+        constexpr uint32_t k_ff    = 256;
+        constexpr uint32_t k_head  = 2;
+        const auto eagle3_path = directory / "dense-f4-eagle3.gguf";
+        {
+            gguf_context_ptr gguf(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_EAGLE3, gguf.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_EAGLE3));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  k_vocab);
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(1024));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            k_embd);
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(1));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         k_ff);
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        k_head);
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     k_head);
+            ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,        k_embd / k_head);
+            ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,      k_embd / k_head);
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+            const int32_t target_layers[3] = { 0, 1, 2 };
+            gguf_set_arr_data(gguf.get(), LLM_KV(LLM_ARCH_EAGLE3)(LLM_KV_TARGET_LAYERS).c_str(),
+                GGUF_TYPE_INT32, target_layers, 3);
+            ms.add_kv(LLM_KV_TARGET_HIDDEN_SIZE,          k_embd);
+            ms.add_kv(LLM_KV_NORM_BEFORE_RESIDUAL,        false);
+            ms.add_kv(LLM_KV_NORM_BEFORE_FC,              false);
+
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> w(
+                ggml_init({ size_t(16) << 20, nullptr, false }), ggml_free);
+            auto add1 = [&](const std::string & nm, int64_t ne0, float val) {
+                auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+                ggml_set_name(t, nm.c_str());
+                std::fill_n(static_cast<float *>(t->data), ne0, val);
+                gguf_add_tensor(gguf.get(), t);
+            };
+            auto add2_zero = [&](const std::string & nm, int64_t ne0, int64_t ne1) {
+                auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+                ggml_set_name(t, nm.c_str());
+                std::memset(t->data, 0, ggml_nbytes(t));
+                gguf_add_tensor(gguf.get(), t);
+            };
+            auto add2_pattern = [&](const std::string & nm, int64_t ne0, int64_t ne1) {
+                auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+                ggml_set_name(t, nm.c_str());
+                float * dst = static_cast<float *>(t->data);
+                for (int64_t r = 0; r < ne1; ++r) {
+                    for (int64_t c = 0; c < ne0; ++c) {
+                        dst[size_t(r * ne0 + c)] = float(((r * 3 + c) % 17) - 8) * 0.02f;
+                    }
+                }
+                gguf_add_tensor(gguf.get(), t);
+            };
+            add2_pattern("token_embd.weight", k_embd, k_vocab);
+            add1("output_norm.weight", k_embd, 1.0f);
+            add2_pattern("output.weight", k_embd, k_vocab);
+            add2_zero("fc.weight", 3 * k_embd, k_embd);
+            add1("blk.0.attn_norm.weight",   k_embd, 1.0f);
+            add1("blk.0.attn_norm_2.weight", k_embd, 1.0f);
+            add2_zero("blk.0.attn_q.weight",      2 * k_embd, k_embd);
+            add2_zero("blk.0.attn_k.weight",      2 * k_embd, k_embd);
+            add2_zero("blk.0.attn_v.weight",      2 * k_embd, k_embd);
+            add2_zero("blk.0.attn_output.weight", k_embd, k_embd);
+            add1("blk.0.ffn_norm.weight",    k_embd, 1.0f);
+            add2_zero("blk.0.ffn_gate.weight", k_embd, k_ff);
+            add2_zero("blk.0.ffn_up.weight",   k_embd, k_ff);
+            add2_zero("blk.0.ffn_down.weight", k_ff, k_embd);
+            ok = require(gguf_write_to_file(gguf.get(), eagle3_path.string().c_str(), false),
+                         "16e: wrote synthetic EAGLE3 MTP draft GGUF") && ok;
+        }
+
+        auto make_mtp_batch_256 = []() {
+            llama_batch b = llama_batch_init(256, 0, 1);
+            b.n_tokens = 256;
+            for (int32_t i = 0; i < 256; ++i) {
+                b.token[i]     = llama_token((i % 8) + 1);
+                b.pos[i]       = i;
+                b.n_seq_id[i]  = 1;
+                b.seq_id[i][0] = 0;
+                b.logits[i]    = (i == 255) ? 1 : 0;
+            }
+            return b;
+        };
+        // Distinct hidden states: rows 0..127 put +1 on even dims, rows 128..255 put +1 on odd dims.
+        std::vector<float> h_distinct(size_t(256) * k_embd, 0.0f);
+        std::vector<float> h_dup_first(size_t(256) * k_embd, 0.0f);
+        for (size_t r = 0; r < 256; ++r) {
+            for (size_t e = 0; e < k_embd; ++e) {
+                const float pat_a = (e % 2 == 0) ? 1.0f : 0.0f;
+                const float pat_b = (e % 2 == 1) ? 1.0f : 0.0f;
+                h_distinct[r * k_embd + e]  = (r < 128) ? pat_a : pat_b;
+                h_dup_first[r * k_embd + e] = pat_a;
+            }
+        }
+
+        // Compute unpressured unsplit 256-row reference vs duplicated-first-half corrupted reference.
+        std::vector<float> ref_logits(k_vocab, 0.0f);
+        std::vector<float> dup_logits(k_vocab, 0.0f);
+        std::vector<float> ref_hnext(k_embd, 0.0f);
+        std::vector<float> dup_hnext(k_embd, 0.0f);
+        {
+            fake_fit_gpu ref_gpu("FakeDenseF4Ref", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &ref_gpu.device, nullptr };
+            mp.devices = devs;
+            mp.n_gpu_layers = 999;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(eagle3_path.string().c_str(), mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx              = 1024;
+            cp.n_batch            = 512;
+            cp.n_ubatch           = 512;
+            cp.flash_attn_type    = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads          = 1;
+            cp.n_threads_batch    = 1;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            ok = require(ctx != nullptr, "16e: reference EAGLE3 context created") && ok;
+            if (ctx) {
+                llama_set_embeddings_nextn(ctx.get(), true, false);
+                llama_batch b = make_mtp_batch_256();
+                ok = require(llama_decode_mtp(ctx.get(), b, h_distinct.data()) == 0,
+                             "16e: reference unsplit 256-row MTP draft succeeded") && ok;
+                const float * rl = llama_get_logits_ith(ctx.get(), 255);
+                const float * rh = llama_get_embeddings_nextn_ith(ctx.get(), 255);
+                ok = require(rl != nullptr && rh != nullptr, "16e: reference row-255 outputs present") && ok;
+                if (rl && rh) {
+                    ref_logits.assign(rl, rl + k_vocab);
+                    ref_hnext.assign(rh, rh + k_embd);
+                }
+
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                ok = require(llama_decode_mtp(ctx.get(), b, h_dup_first.data()) == 0,
+                             "16e: duplicated-first-half 256-row MTP draft succeeded") && ok;
+                const float * dl = llama_get_logits_ith(ctx.get(), 255);
+                const float * dh = llama_get_embeddings_nextn_ith(ctx.get(), 255);
+                if (dl && dh) {
+                    dup_logits.assign(dl, dl + k_vocab);
+                    dup_hnext.assign(dh, dh + k_embd);
+                }
+                llama_batch_free(b);
+
+                float sep_l = 0.0f, sep_h = 0.0f;
+                for (uint32_t i = 0; i < k_vocab; ++i) { sep_l = std::max(sep_l, std::fabs(ref_logits[i] - dup_logits[i])); }
+                for (uint32_t i = 0; i < k_embd;  ++i) { sep_h = std::max(sep_h, std::fabs(ref_hnext[i]  - dup_hnext[i])); }
+                ok = require(sep_l > 0.05f && sep_h > 0.5f,
+                             "16e: distinct second-half hidden states separate strongly from duplicated first half") && ok;
+            }
+        }
+
+        // 16e-1: Under reclaimable dense_homes pressure, 256-row llama_decode_mtp must NOT shrink
+        // dense_active_ubatch or split: it evicts homes, runs unsplit, and matches ref_logits/ref_hnext.
+        {
+            refit_streaming_gpu sgpu("FakeDenseF4Homes", /*is_unified=*/true, 128 * MiB, 256 * MiB);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices = devs;
+            mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(eagle3_path.string().c_str(), mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx              = 1024;
+            cp.n_batch            = 512;
+            cp.n_ubatch           = 512;
+            cp.flash_attn_type    = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads          = 1;
+            cp.n_threads_batch    = 1;
+            cp.ssd_options        = opts.get();
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            ok = require(ctx != nullptr && model->dense_homes() != nullptr &&
+                         model->dense_homes()->held_bytes() > 0,
+                         "16e-1: streaming EAGLE3 context initialized with held dense_homes") && ok;
+            if (ctx) {
+                llama_set_embeddings_nextn(ctx.get(), true, false);
+                const size_t initial_held = model->dense_homes()->held_bytes();
+                const size_t compute_512 = ctx->get_sched()
+                    ? ggml_backend_sched_get_buffer_size(ctx->get_sched(), ggml_backend_sched_get_backend(ctx->get_sched(), 0))
+                    : 2 * MiB;
+                // Force fresh re-reserve with VRAM tight enough that 512 fails (while 128 would fit)
+                // until dense_homes evicts.
+                ctx->set_embeddings(true);
+                ctx->set_embeddings(false);
+                const size_t tight_free = compute_512 / 2;
+                sgpu.on_memory_query = [&](size_t & free_out) {
+                    const size_t cur_held = model->dense_homes()->held_bytes();
+                    const size_t freed = initial_held > cur_held ? (initial_held - cur_held) : 0;
+                    free_out = tight_free + (freed > 0 ? 32 * MiB : 0);
+                };
+                llama_batch b = make_mtp_batch_256();
+                const int rc = llama_decode_mtp(ctx.get(), b, h_distinct.data());
+                sgpu.on_memory_query = nullptr;
+                llama_batch_free(b);
+
+                ok = require(rc == 0 && model->dense_homes()->held_bytes() < initial_held &&
+                             ctx->dense_active_ubatch() == 512 && llama_n_ubatch(ctx.get()) == 512,
+                             "16e-1: llama_decode_mtp evicted homes and stayed unsplit at ubatch == 512") && ok;
+                const float * gl = llama_get_logits_ith(ctx.get(), 255);
+                const float * gh = llama_get_embeddings_nextn_ith(ctx.get(), 255);
+                ok = require(gl != nullptr && gh != nullptr, "16e-1: row-255 MTP outputs returned") && ok;
+                if (gl && gh) {
+                    float err_ref_l = 0.0f, err_dup_l = 0.0f, err_ref_h = 0.0f, err_dup_h = 0.0f;
+                    for (uint32_t i = 0; i < k_vocab; ++i) {
+                        err_ref_l = std::max(err_ref_l, std::fabs(gl[i] - ref_logits[i]));
+                        err_dup_l = std::max(err_dup_l, std::fabs(gl[i] - dup_logits[i]));
+                    }
+                    for (uint32_t i = 0; i < k_embd; ++i) {
+                        err_ref_h = std::max(err_ref_h, std::fabs(gh[i] - ref_hnext[i]));
+                        err_dup_h = std::max(err_dup_h, std::fabs(gh[i] - dup_hnext[i]));
+                    }
+                    ok = require(err_ref_l < 1e-4f && err_ref_h < 1e-4f &&
+                                 err_dup_l > 0.05f && err_dup_h > 0.5f,
+                                 "16e-1: unsplit MTP draft matched reference hidden states (never duplicated rows 0..127)") && ok;
+                }
+            }
+        }
+
+        // 16e-2: With no reclaimable homes and VRAM too tight for 512 tokens, llama_decode_mtp
+        // must refuse cleanly rather than splitting with corrupted hidden states.
+        {
+            fake_fit_gpu igpu("FakeDenseF4Refuse", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+            mp.devices = devs;
+            mp.n_gpu_layers = 999;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(eagle3_path.string().c_str(), mp), llama_model_free);
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx              = 1024;
+            cp.n_batch            = 512;
+            cp.n_ubatch           = 512;
+            cp.flash_attn_type    = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads          = 1;
+            cp.n_threads_batch    = 1;
+            cp.ssd_options        = opts.get();
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                model ? llama_init_from_model(model.get(), cp) : nullptr, llama_free);
+            ok = require(ctx != nullptr, "16e-2: unpressured EAGLE3 context initialized") && ok;
+            if (ctx) {
+                llama_set_embeddings_nextn(ctx.get(), true, false);
+                const size_t compute_512 = ctx->get_sched()
+                    ? ggml_backend_sched_get_buffer_size(ctx->get_sched(), ggml_backend_sched_get_backend(ctx->get_sched(), 0))
+                    : 2 * MiB;
+                ctx->set_embeddings(true);
+                ctx->set_embeddings(false);
+                igpu.free_vram = compute_512 / 2;
+                llama_batch b = make_mtp_batch_256();
+                const int rc = llama_decode_mtp(ctx.get(), b, h_distinct.data());
+                llama_batch_free(b);
+                ok = require(rc != 0 && ctx->get_memory()->seq_pos_max(0) == -1 &&
+                             ctx->dense_active_ubatch() == 512 && llama_n_ubatch(ctx.get()) == 512,
+                             "16e-2: llama_decode_mtp refused cleanly without splitting or committing KV") && ok;
+            }
+        }
+    }
+
+    // --- 16f (F5): Non-causal memory-backed context with n_ctx < n_ubatch must reuse scheduler ---
+    {
+        fake_fit_gpu igpu("FakeDenseF5Reuse", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
+        auto gguf = make_refit_gguf(64, 512, 128, 256);
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+        mp.devices = devs;
+        mp.n_gpu_layers = 999;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), distinct_init_tensor, nullptr, mp), llama_model_free);
+        ok = require(model != nullptr, "16f: dense model loaded for non-causal n_ctx < n_ubatch test") && ok;
+        if (model) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 256;
+            cp.n_batch         = 512;
+            cp.n_ubatch        = 512;
+            cp.attention_type  = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = nullptr; // non-SSD path must also avoid repeated rebuilds
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            ok = require(ctx != nullptr && ctx->get_sched() != nullptr &&
+                         llama_n_ctx(ctx.get()) == 256 && llama_n_ubatch(ctx.get()) == 512,
+                         "16f: non-causal context initialized with n_ctx=256 < n_ubatch=512") && ok;
+            if (ctx) {
+                const ggml_backend_sched_t sched0 = ctx->get_sched();
+                std::vector<llama_token> short_16(16, 1);
+
+                ok = require(llama_decode(ctx.get(), llama_batch_get_one(short_16.data(), 16)) == 0 &&
+                             ctx->get_sched() == sched0,
+                             "16f: first short non-causal decode reused initial scheduler") && ok;
+
+                const int32_t reused_before = llama_perf_context(ctx.get()).n_reused;
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                ok = require(llama_decode(ctx.get(), llama_batch_get_one(short_16.data(), 16)) == 0 &&
+                             ctx->get_sched() == sched0 &&
+                             llama_perf_context(ctx.get()).n_reused == reused_before + 1,
+                             "16f: second short non-causal decode reused scheduler and cached graph without rebuild") && ok;
             }
         }
     }
@@ -7002,6 +8017,7 @@ int main() {
         ok = test_driver_pinned_host_store_lifecycle(cpu, gpu, directory) && ok;
         ok = test_ssd_kv_cached_prefault_and_direct_init(cpu, gpu, directory) && ok;
         ok = test_dense_ssd_governance_context_paths(cpu, directory) && ok;
+        ok = test_dense_prefill_refit(directory) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/false) && ok;
         ok = test_scheduler_kv_direct_reader(cpu, directory, "tempdir", /*host_direct=*/true) && ok;
 #if defined(__linux__)
