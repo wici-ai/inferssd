@@ -4035,14 +4035,42 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
     constexpr size_t MiB = size_t(1) << 20;
 
     // Transport-capable streaming fake GPU matching provider_v1 (v2) + transport_v2 (v3) so both
-    // llama_ssd_device_streams() and llama_ssd_context::attach_backend() execute their real paths.
+    // llama_ssd_device_streams() and llama_ssd_context::attach_backend() execute their real paths,
+    // recording per-device service attachment, VRAM reserve registration, transport creation, and cleanup.
     struct streaming_fake_gpu : fake_fit_gpu {
         int ordinal = 0;
+        int attach_count = 0;
+        int detach_count = 0;
+        int attached_ordinal = -1;
+        size_t attached_reserve_bytes = 0;
+        size_t active_reserve_bytes = 0;
+        bool attached_has_transport = false;
+        const ssd::runtime_services * attached_services = nullptr;
+
+        static int & transport_create_counter() {
+            static int count = 0;
+            return count;
+        }
+        static void (*& orig_backend_free())(ggml_backend_t) {
+            static void (*fn)(ggml_backend_t) = nullptr;
+            return fn;
+        }
+
+        void reset_observations() {
+            attach_count = 0;
+            detach_count = 0;
+            attached_ordinal = -1;
+            attached_reserve_bytes = 0;
+            active_reserve_bytes = 0;
+            attached_has_transport = false;
+            attached_services = nullptr;
+        }
 
         struct dummy_transport_state {
             std::vector<ssd::gpu::stream_item> items;
         };
         static void * transport_create(const ssd::runtime_services *, int, char *, size_t) noexcept {
+            ++transport_create_counter();
             return new (std::nothrow) dummy_transport_state();
         }
         static void transport_quiesce(void *) noexcept {}
@@ -4079,10 +4107,52 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
             }
             return static_cast<streaming_fake_gpu *>(b->device->context)->ordinal;
         }
-        static bool provider_attach_services(ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept {
+        static bool provider_attach_services(
+                ggml_backend_t b, const ssd::runtime_services * services, char *, size_t) noexcept {
+            if (!b || !b->device || !b->device->context || !services || !services->gpu) {
+                return false;
+            }
+            auto * self = static_cast<streaming_fake_gpu *>(b->device->context);
+            if (services->gpu_device != self->ordinal) {
+                return false;
+            }
+            ++self->attach_count;
+            self->attached_ordinal = services->gpu_device;
+            self->attached_reserve_bytes = services->gpu_reserve_bytes;
+            self->active_reserve_bytes = services->gpu_reserve_bytes;
+            self->attached_has_transport = services->gpu_transport != nullptr;
+            self->attached_services = services;
             return true;
         }
         static void * provider_stream(ggml_backend_t) { return nullptr; }
+
+        static void wrapped_backend_free(ggml_backend_t b) {
+            if (b && b->device && b->device->context) {
+                auto * self = static_cast<streaming_fake_gpu *>(b->device->context);
+                if (self->attached_services) {
+                    if (self->attached_services->gpu_transport && self->attached_services->gpu &&
+                            self->attached_services->gpu->transport) {
+                        self->attached_services->gpu->transport->quiesce(self->attached_services->gpu_transport);
+                    }
+                    self->active_reserve_bytes = 0;
+                    self->attached_services = nullptr;
+                    ++self->detach_count;
+                }
+            }
+            if (orig_backend_free()) {
+                orig_backend_free()(b);
+            }
+        }
+        static ggml_backend_t streaming_init_backend(ggml_backend_dev_t dev, const char * params) {
+            ggml_backend_t b = fake_fit_gpu::dev_init_backend(dev, params);
+            if (b) {
+                if (!orig_backend_free()) {
+                    orig_backend_free() = b->iface.free;
+                }
+                b->iface.free = wrapped_backend_free;
+            }
+            return b;
+        }
 
         static const ssd::gpu::provider_v1 * get_provider() {
             static const ssd::gpu::transport_v2 dummy_transport = []() {
@@ -4100,6 +4170,7 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
                 return t;
             }();
             static const ssd_vram_tier_api dummy_api = {};
+            static const ssd_vram_residency_api dummy_residency = {};
             static const ssd_vram_prefill_api dummy_prefill = {};
             static const ssd::gpu::settings_api dummy_settings = {};
             static const ssd::gpu::provider_v1 provider = []() {
@@ -4107,6 +4178,7 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
                 p.version           = 2;
                 p.size              = sizeof(p);
                 p.api               = &dummy_api;
+                p.residency         = &dummy_residency;
                 p.prefill           = &dummy_prefill;
                 p.settings          = &dummy_settings;
                 p.transport         = &dummy_transport;
@@ -4138,6 +4210,7 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
             buft.iface.get_name          = buft_name;
             growable_buft.iface.get_name = growable_buft_name;
             reg.iface.get_proc_address   = streaming_proc_address;
+            device.iface.init_backend    = streaming_init_backend;
         }
     };
 
@@ -4146,15 +4219,17 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
     ok = require(llama_ssd_device_streams(&dgpu0.device) && llama_ssd_device_streams(&dgpu1.device),
                  "15: streaming fake GPUs advertise llama_ssd_device_streams() == true") && ok;
 
+    constexpr size_t reserve_bytes = size_t(1024) * MiB;
     char err[256] = {};
     std::string spill_json = "[\"" + directory.u8string() + "\"]";
     llama_ssd_override ovs[] = {
         { "kv.spill_directory", spill_json.c_str() },
+        { "vram.reserve_mib",   "1024" },
     };
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
-        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_create(nullptr, ovs, 2, nullptr, err, sizeof(err)),
         llama_ssd_options_free);
-    ok = require(opts != nullptr, "15: created dense SSD options") && ok;
+    ok = require(opts != nullptr, "15: created dense SSD options with vram.reserve_mib=1024") && ok;
 
     auto make_dense_gguf = []() {
         gguf_context_ptr gguf(gguf_init_empty());
@@ -4172,10 +4247,14 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
         return gguf;
     };
 
-    auto run_ssd_decode = [&](llama_model * model, const char * tag) -> bool {
+    auto run_ssd_decode = [&](llama_model * model, const char * tag, bool expect_streaming, bool expect_gpu1) -> bool {
         if (!model || !opts) {
             return false;
         }
+        dgpu0.reset_observations();
+        dgpu1.reset_observations();
+        streaming_fake_gpu::transport_create_counter() = 0;
+
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx           = 256;
         cp.n_batch         = 64;
@@ -4185,18 +4264,45 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
         cp.ssd_options     = opts.get();
         std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
             llama_init_from_model(model, cp), llama_free);
-        const std::string ctx_msg = std::string(tag) + ": SSD context initialized cleanly";
-        if (!require(ctx != nullptr, ctx_msg.c_str())) {
+        bool local_ok = require(ctx != nullptr, (std::string(tag) + ": SSD context initialized cleanly").c_str());
+        if (!local_ok) {
             return false;
         }
+        local_ok = require(
+            dgpu0.attach_count == 1 && dgpu0.attached_ordinal == 0 &&
+            dgpu0.attached_reserve_bytes == reserve_bytes && dgpu0.active_reserve_bytes == reserve_bytes &&
+            dgpu0.attached_has_transport == expect_streaming,
+            (std::string(tag) + ": GPU0 attached with ordinal 0, nonzero reserve, and expected streaming mode").c_str()) && local_ok;
+        if (expect_gpu1) {
+            local_ok = require(
+                dgpu1.attach_count == 1 && dgpu1.attached_ordinal == 1 &&
+                dgpu1.attached_reserve_bytes == reserve_bytes && dgpu1.active_reserve_bytes == reserve_bytes &&
+                !dgpu1.attached_has_transport,
+                (std::string(tag) + ": GPU1 attached with ordinal 1, nonzero reserve, and streaming off").c_str()) && local_ok;
+        }
+        const int expected_transports = expect_streaming ? 1 : 0;
+        local_ok = require(
+            streaming_fake_gpu::transport_create_counter() == expected_transports,
+            (std::string(tag) + ": transport creation count matches streaming expectation").c_str()) && local_ok;
+
         llama_token toks[4] = { 1, 2, 3, 4 };
         llama_batch batch = llama_batch_get_one(toks, 4);
         const int rc = llama_decode(ctx.get(), batch);
-        const std::string dec_msg = std::string(tag) + ": llama_decode succeeded on SSD context";
-        return require(rc == 0, dec_msg.c_str());
+        local_ok = require(rc == 0, (std::string(tag) + ": llama_decode succeeded on SSD context").c_str()) && local_ok;
+
+        ctx.reset();
+        local_ok = require(
+            dgpu0.detach_count == 1 && dgpu0.active_reserve_bytes == 0,
+            (std::string(tag) + ": GPU0 reserve unregistered cleanly on context teardown").c_str()) && local_ok;
+        if (expect_gpu1) {
+            local_ok = require(
+                dgpu1.detach_count == 1 && dgpu1.active_reserve_bytes == 0,
+                (std::string(tag) + ": GPU1 reserve unregistered cleanly on context teardown").c_str()) && local_ok;
+        }
+        return local_ok;
     };
 
-    // Control: single streaming GPU with ssd_homes=true MUST populate dense_homes and decode cleanly.
+    // Control 15a: single streaming GPU with ssd_homes=true MUST populate dense_homes, stream, and decode cleanly.
     {
         auto gguf = make_dense_gguf();
         llama_model_params mparams = llama_model_default_params();
@@ -4211,11 +4317,30 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
             llama_model_free);
         ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
                      "15a: single streaming GPU with ssd_homes=true populates dense_homes") && ok;
-        ok = run_ssd_decode(model.get(), "15a") && ok;
+        ok = run_ssd_decode(model.get(), "15a", /*expect_streaming=*/true, /*expect_gpu1=*/false) && ok;
     }
 
-    // Layer split across two transport-capable GPUs: must disable single-GPU dense_homes,
-    // construct the SSD context without throwing on the second GPU, and complete llama_decode().
+    // Control 15a-no-homes: single streaming GPU with empty dense_homes still enables single-GPU streaming
+    // even when CPU accelerator backends (e.g. BLAS) are present.
+    {
+        auto gguf = make_dense_gguf();
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &dgpu0.device, nullptr };
+        mparams.devices      = devs;
+        mparams.split_mode   = LLAMA_SPLIT_MODE_NONE;
+        mparams.n_gpu_layers = 999;
+        mparams.ssd_homes    = false;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mparams),
+            llama_model_free);
+        ok = require(model != nullptr && (model->dense_homes() == nullptr || model->dense_homes()->empty()),
+                     "15a-no-homes: ssd_homes=false leaves dense_homes empty") && ok;
+        ok = run_ssd_decode(model.get(), "15a-no-homes", /*expect_streaming=*/true, /*expect_gpu1=*/false) && ok;
+    }
+
+    // 15b: Layer split across two transport-capable GPUs: must disable single-GPU dense_homes,
+    // register reserves on both cards without streaming transport, and complete llama_decode().
     {
         auto gguf = make_dense_gguf();
         llama_model_params mparams = llama_model_default_params();
@@ -4236,12 +4361,45 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
             const llama_dense_homes * dhomes = model->dense_homes();
             ok = require(dhomes == nullptr || dhomes->empty(),
                          "15b: single-GPU dense_homes safely disabled across multi-GPU layer split") && ok;
-            ok = run_ssd_decode(model.get(), "15b") && ok;
+            ok = run_ssd_decode(model.get(), "15b", /*expect_streaming=*/false, /*expect_gpu1=*/true) && ok;
         }
     }
 
-    // Row split across two transport-capable GPUs: must also disable single-GPU dense_homes,
-    // construct the SSD context cleanly, and complete llama_decode().
+    // 15b-out: Output-only layer split ({4.0, 1.0} puts all 4 repeating layers on GPU0 and only output on GPU1):
+    // must still detect the two-GPU placement, disable single-GPU dense_homes, register reserves on both cards,
+    // keep streaming off, and complete llama_decode().
+    {
+        auto gguf = make_dense_gguf();
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t devs[3] = { &dgpu0.device, &dgpu1.device, nullptr };
+        const float splits[2] = { 4.0f, 1.0f };
+        mparams.devices      = devs;
+        mparams.tensor_split = splits;
+        mparams.split_mode   = LLAMA_SPLIT_MODE_LAYER;
+        mparams.n_gpu_layers = 999;
+        mparams.ssd_homes    = true;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mparams),
+            llama_model_free);
+        ok = require(model != nullptr,
+                     "15b-out: output-only split loaded with ssd_homes=true without throwing") && ok;
+        if (model) {
+            bool repeating_on_gpu0 = true;
+            for (uint32_t il = 0; il < 4; ++il) {
+                repeating_on_gpu0 = repeating_on_gpu0 && (model->dev_layer(int(il)) == &dgpu0.device);
+            }
+            ok = require(repeating_on_gpu0 && model->dev_output() == &dgpu1.device,
+                         "15b-out: repeating layers placed on GPU0 and output placed on GPU1") && ok;
+            const llama_dense_homes * dhomes = model->dense_homes();
+            ok = require(dhomes == nullptr || dhomes->empty(),
+                         "15b-out: single-GPU dense_homes disabled when output lives on second GPU") && ok;
+            ok = run_ssd_decode(model.get(), "15b-out", /*expect_streaming=*/false, /*expect_gpu1=*/true) && ok;
+        }
+    }
+
+    // 15c: Row split across two transport-capable GPUs: must also disable single-GPU dense_homes,
+    // register reserves on both cards without streaming transport, and complete llama_decode().
     {
         auto gguf = make_dense_gguf();
         llama_model_params mparams = llama_model_default_params();
@@ -4262,7 +4420,7 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
             const llama_dense_homes * dhomes = model->dense_homes();
             ok = require(dhomes == nullptr || dhomes->empty(),
                          "15c: single-GPU dense_homes safely disabled across multi-GPU row split") && ok;
-            ok = run_ssd_decode(model.get(), "15c") && ok;
+            ok = run_ssd_decode(model.get(), "15c", /*expect_streaming=*/false, /*expect_gpu1=*/true) && ok;
         }
     }
 

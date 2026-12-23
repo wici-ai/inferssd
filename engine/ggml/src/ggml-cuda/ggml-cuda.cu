@@ -4339,7 +4339,9 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
 #ifdef GGML_SSD_CUDA_EXECUTOR
     if (cuda_ctx->ssd_services) {
         const auto & services = *cuda_ctx->ssd_services;
-        services.gpu->transport->quiesce(services.gpu_transport);
+        if (services.gpu_transport && services.gpu && services.gpu->transport) {
+            services.gpu->transport->quiesce(services.gpu_transport);
+        }
         if (g_cuda_context_reserves.remove(cuda_ctx) != ssd::status::ok) {
             GGML_ABORT("cannot unregister CUDA context allocation reserve");
         }
