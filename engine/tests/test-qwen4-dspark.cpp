@@ -1982,8 +1982,10 @@ bool test_dflash_tensor_scales(
                 mp_split.n_gpu_layers          = 0;
                 mp_split.tensor_buft_overrides = overrides;
                 llama_model * mg_split = llama_model_load_from_file(mg_scaled_path.string().c_str(), mp_split);
+                // Metal mmap loads into MTL0_Mapped rather than the non-mmap MTL0 default buft,
+                // so check non-CPU-accessibility rather than exact buft pointer equality.
                 if (!mg_split || !mg_split->output_s || !mg_split->output_s->buffer ||
-                    ggml_backend_buffer_get_type(mg_split->output_s->buffer) != gpu_buft ||
+                    (cpu_dev && ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_split->output_s->buffer))) ||
                     !mg_split->tok_embd || !mg_split->tok_embd->buffer ||
                     !ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_split->tok_embd->buffer)) ||
                     !mg_split->output || !mg_split->output->buffer ||
