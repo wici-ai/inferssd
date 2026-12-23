@@ -155,6 +155,25 @@ void run_suite_for_device(const std::filesystem::path & model_path, int32_t n_gp
         return ctx;
     };
 
+    // Probe whether this device supports backend +greedy (e.g. paravirtual Metal VMs lack ARGMAX).
+    {
+        llama_context * ctx_probe = make_ctx();
+        llama_sampler * greedy_probe = make_greedy_chain();
+        GGML_ASSERT(llama_set_sampler(ctx_probe, 0, greedy_probe));
+        const llama_sampler * elem = llama_sampler_chain_get(greedy_probe, 0);
+        const char * elem_name = elem ? llama_sampler_name(elem) : nullptr;
+        const bool supported = elem_name && std::strcmp(elem_name, "+greedy") == 0;
+        llama_set_sampler(ctx_probe, 0, nullptr);
+        llama_sampler_free(greedy_probe);
+        llama_free(ctx_probe);
+        if (!supported) {
+            std::printf("[%s] SKIP (output device does not support backend +greedy ARGMAX; got '%s')\n",
+                label, elem_name ? elem_name : "null");
+            llama_model_free(model);
+            return;
+        }
+    }
+
     // 1. Multi-row speculative verification on a single sequence (8 output rows on seq_id=0).
     {
         llama_context * ctx_ref = make_ctx();
