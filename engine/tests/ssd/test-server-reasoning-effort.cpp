@@ -309,7 +309,7 @@ static const std::string qwen4_template = R"JINJA({%- macro render_content(conte
 static void test_qwen4_reasoning_effort_normalization() {
     // Non-Qwen4 and partial-anchor templates must be left completely untouched.
     for (const char * path : {"models/templates/unsloth-Qwen3.6-35B-A3B.jinja",
-                              "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
+                              "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
                               "models/templates/muse-spark.jinja"}) {
         const std::string orig = read_file(path);
         std::string copy = orig;

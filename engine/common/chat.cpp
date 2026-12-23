@@ -2361,7 +2361,7 @@ static common_chat_specialized_kind common_chat_detect_specialized_template(
     }
 
     // DeepSeek V4.1: the template names its DSML tags with a leading space, as its tool instructions show
-    // (models/templates/deepseek-ai-DeepSeek-V4.1.jinja, the model's own template).
+    // (models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja, the template of the model's GGUF).
     if (inferssd::chat::is_deepseek_v41_template(src)) {
         return common_chat_specialized_kind::deepseek_v4_1;
     }

@@ -1657,7 +1657,7 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(std::string("user"), msgs[4].at("role").get<std::string>());
 
         for (const char * path : {"models/templates/unsloth-Qwen3.6-35B-A3B.jinja", "models/templates/google-gemma-4-31B-it.jinja",
-                                  "models/templates/deepseek-ai-DeepSeek-V4.1.jinja", "models/templates/muse-spark.jinja"}) {
+                                  "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja", "models/templates/muse-spark.jinja"}) {
             auto tmpls = read_templates(path);
             common_chat_templates_inputs inputs;
             inputs.messages = common_chat_msgs_parse_oaicompat(msgs);
@@ -1774,7 +1774,7 @@ static void test_responses_system_messages() {
 
     // templates that take one system message at the start render the first turn; Qwen3.6's dropped the third
     // leading developer message and the later one
-    for (const char * path : { "models/templates/Qwen-Qwen3.8-Flash-Next.jinja", "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
+    for (const char * path : { "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
                                "models/templates/unsloth-Qwen3.8-Flash-Next.jinja", "models/templates/Qwen3.5-4B.jinja",
                                "models/templates/unsloth-Qwen3.6-35B-A3B.jinja" }) {
         auto tmpls = read_templates(path);
@@ -1932,7 +1932,7 @@ static void test_anthropic_system_messages() {
     }
     assert_equals(std::string("between"), msgs2[6].at("content").get<std::string>());
 
-    for (const char * path : { "models/templates/Qwen-Qwen3.8-Flash-Next.jinja", "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
+    for (const char * path : { "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
                                "models/templates/unsloth-Qwen3.8-Flash-Next.jinja", "models/templates/unsloth-Qwen3.6-35B-A3B.jinja" }) {
         auto tmpls = read_templates(path);
         common_chat_templates_inputs inputs;
@@ -3346,11 +3346,11 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     // The first and every later system message start with <｜System｜>; the generation prompt ends in <think>
     // (thinking mode) or </think> (chat mode).
     {
-        auto tst = peg_tester("models/templates/deepseek-ai-DeepSeek-V4.1.jinja", detailed_debug);
+        auto tst = peg_tester("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja", detailed_debug);
 
         {
             // Prompts as the official encoder renders them (without the BOS token, which needs a model).
-            auto tmpls = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1.jinja");
+            auto tmpls = read_templates("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja");
             auto without_bos = [](const std::string & prompt) {
                 const std::string bos = "<｜begin▁of▁sentence｜>";
                 return prompt.rfind(bos, 0) == 0 ? prompt.substr(bos.size()) : prompt;
@@ -3412,8 +3412,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
         // Preserve the server accumulator contract independently of retired templates.
         if (g_template_filter.empty() ||
-                std::string("models/templates/deepseek-ai-DeepSeek-V4.1.jinja").find(g_template_filter) != std::string::npos) {
-            auto tmpls = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1.jinja");
+                std::string("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja").find(g_template_filter) != std::string::npos) {
+            auto tmpls = read_templates("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja");
             common_chat_templates_inputs inputs;
             inputs.messages = { message_user };
             inputs.enable_thinking = true;
@@ -5353,7 +5353,7 @@ static void test_inkling_media_blocks() {
 }
 
 // DeepSeek V4.1 joins the content blocks of a message with two newlines, an image being the block <｜deepseek_image｜>,
-// in the bundled template and in the templates of the unsloth and ISTA-DASLab GGUFs. A message with images gets that
+// in the templates of the unsloth and ISTA-DASLab GGUFs. A message with images gets that
 // layout with the media marker in place of each image (mtmd puts the image there). A message without one keeps its
 // rendering, its text parts joined with one newline.
 static void test_deepseek_v41_media_blocks() {
@@ -5381,8 +5381,7 @@ static void test_deepseek_v41_media_blocks() {
     const std::string expected = "<｜begin▁of▁sentence｜>" + USER + "a\nb<｜Assistant｜></think>ok<｜end▁of▁sentence｜>" +
                                  USER + "Describe\n\n" + M + "\n\n" + M + "\n\nbriefly<｜Assistant｜></think>";
 
-    for (const std::string path : { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
-                                    "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
+    for (const std::string path : { "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
                                     "models/templates/ISTA-DASLab-DeepSeek-V4.1-Flash-1017.jinja" }) {
         auto tmpls = read_templates(path);
         inputs.prompt_only = false;
@@ -5625,7 +5624,7 @@ static void test_prompt_only() {
     const std::vector<template_case> file_cases = {
         { "models/templates/google-gemma-4-31B-it.jinja", true },
         { "models/templates/unsloth-Qwen3.6-35B-A3B.jinja", true },
-        { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja", true },
+        { "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja", true },
         { "models/templates/muse-spark.jinja", true },
         { "models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", false },
         { "models/templates/openai-gpt-oss-120b.jinja", false },

@@ -418,7 +418,6 @@ static void test_template_that_needs_a_user_message() {
 
     // unsloth's Flash Next template renders the system message on its own: its shared prefix still ends there
     for (const auto & [path, needs_user] : std::vector<std::pair<std::string, bool>>{
-             {"models/templates/Qwen-Qwen3.8-Flash-Next.jinja", true},
              {"models/templates/bartowski-Qwen3.8-Flash-Next.jinja", true},
              {"models/templates/Qwen3.5-4B.jinja", true},
              {"models/templates/unsloth-Qwen3.8-Flash-Next.jinja", false}}) {

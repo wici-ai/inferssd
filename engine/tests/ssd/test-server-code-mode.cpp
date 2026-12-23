@@ -2,7 +2,7 @@
 // functions, a call of one goes out as an exec call of a fixed script, and that exec call comes back as the call. Runs on
 // the "functions" namespace of the ChatGPT desktop app 26.1120 as it sends it on macOS (50957) and on Windows (41243),
 // on the tools Codex 0.172 sends itself with a model it does not run in code mode, and on the server's own request and
-// output steps with the repository's DeepSeek-V4.1 template; a vocabulary is loaded alone, no model.
+// output steps with the DeepSeek-V4.1 template of unsloth's GGUF; a vocabulary is loaded alone, no model.
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-task.h"
@@ -386,7 +386,7 @@ static task_params task_of(const llama_vocab * vocab, bool stream) {
     opt.use_jinja         = true;
     opt.prefill_assistant = true;
     opt.reasoning_format  = COMMON_REASONING_FORMAT_DEEPSEEK;
-    opt.tmpls             = common_chat_templates_init(nullptr, read_file("models/templates/deepseek-ai-DeepSeek-V4.1.jinja"));
+    opt.tmpls             = common_chat_templates_init(nullptr, read_file("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja"));
     opt.reasoning         = common_chat_templates_reasoning(opt.tmpls.get());
     json body = server_chat_convert_responses_to_chatcmpl(app_request(
         "macos", json::array({ user_message("list my files") }), { { "stream", stream }, { "reasoning", { { "effort", "none" } } } }));

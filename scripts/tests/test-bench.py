@@ -53,7 +53,7 @@ def _make_fake_repo(root: Path, revision_marker: str, template_text: str):
     engine = root / "engine"
     tpl_dir = engine / "models" / "templates"
     tpl_dir.mkdir(parents=True, exist_ok=True)
-    (tpl_dir / "deepseek-ai-DeepSeek-V4.1.jinja").write_text(template_text + "\n", encoding="utf-8")
+    (tpl_dir / "unsloth-DeepSeek-V4.1-Flash-1017.jinja").write_text(template_text + "\n", encoding="utf-8")
     (tpl_dir / "muse-spark.jinja").write_text(template_text + " muse\n", encoding="utf-8")
     (root / "framework" / "src").mkdir(parents=True, exist_ok=True)
     env = {"GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "test",

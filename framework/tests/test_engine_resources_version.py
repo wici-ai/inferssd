@@ -47,7 +47,7 @@ def git(repository, *arguments, date=DAY):
 def clone(tmp_path):
     engine = tmp_path / "engine"
     (engine / "models/templates").mkdir(parents=True)
-    for name in ("deepseek-ai-DeepSeek-V4.1.jinja", "muse-spark.jinja"):
+    for name in ("unsloth-DeepSeek-V4.1-Flash-1017.jinja", "muse-spark.jinja"):
         (engine / "models/templates" / name).write_text("")
     git(engine, "init", "-q")
     git(engine, "commit", "-q", "--allow-empty", "-m", "first")

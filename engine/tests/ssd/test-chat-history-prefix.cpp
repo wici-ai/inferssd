@@ -94,8 +94,7 @@ static void history_is_a_prefix(const std::string & path) {
 int main() {
     try {
         const std::string qwen36 = "models/templates/unsloth-Qwen3.6-35B-A3B.jinja";
-        for (const char * path : { qwen36.c_str(), "models/templates/Qwen-Qwen3.8-Flash-Next.jinja",
-                                   "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
+        for (const char * path : { qwen36.c_str(), "models/templates/bartowski-Qwen3.8-Flash-Next.jinja",
                                    "models/templates/unsloth-Qwen3.8-Flash-Next.jinja" }) {
             history_is_a_prefix(path);
         }

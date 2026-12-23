@@ -3,8 +3,9 @@
 // offered to the model as a function of one string argument, "input"; a call of it in the request
 // (custom_tool_call, custom_tool_call_output) goes into the prompt as a call of that function does, and a call the
 // model writes comes out as a custom_tool_call item, its input streamed as text. Runs the server's own request and
-// output steps on a trimmed copy of the app's exec tool and on the repository's DeepSeek-V4.1 template; a vocabulary
-// is loaded alone, no model. The output steps also report a reply that a generation limit cut off as incomplete.
+// output steps on a trimmed copy of the app's exec tool and on the DeepSeek-V4.1 template of unsloth's GGUF; a
+// vocabulary is loaded alone, no model. The output steps also report a reply that a generation limit cut off as
+// incomplete.
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-task.h"
@@ -202,7 +203,7 @@ static task_params test_prompt(const llama_vocab * vocab, bool stream) {
     opt.use_jinja         = true;
     opt.prefill_assistant = true;
     opt.reasoning_format  = COMMON_REASONING_FORMAT_DEEPSEEK;
-    opt.tmpls             = common_chat_templates_init(nullptr, read_file("models/templates/deepseek-ai-DeepSeek-V4.1.jinja"));
+    opt.tmpls             = common_chat_templates_init(nullptr, read_file("models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja"));
     opt.reasoning         = common_chat_templates_reasoning(opt.tmpls.get());
 
     json input = json::array({ json::parse(app_tools_item), user_message("list my files") });
