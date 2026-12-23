@@ -4680,9 +4680,11 @@ struct ssd_cpu_sink {
     // headroom (bounded by lookahead_staging_max_bytes, recycled across layers, shed under host pressure, released on
     // decode begin), else—when free headroom cannot cover the run, at least four active cache layers exist, and at
     // least one idle window has been observed in this pass—the coldest unique valid entry of a layer this pass has
-    // already finished (`l.id < layer`), capped at two layers' worth of the lower-median window's reads
-    // (`2 * steady_reads`) across compatible empty/lent and staging slots (unique entries of unreached layers are never
-    // borrowed).
+    // already finished (`l.id < layer`), capped at one lower-median window's reads (`steady_reads`) per layer and two
+    // layers' worth (`2 * steady_reads`) across compatible empty/lent and staging slots (unique entries of unreached
+    // layers are never borrowed). Once two or more idle windows are observed in the pass, the overall plan length is
+    // also capped at `steady_reads + depth` (one steady window plus one ring wave of tail-drain backfill) so an
+    // outlier stall window cannot feed back and inflate plans far past what typical gaps can read.
     // The fresh slots' room comes from the host ledger as a decode admission's does (sink_cache::take_fresh), for the
     // plan at once; a ledger without it leaves the plan the one made without fresh slots. Phase 2 (free-headroom
     // staging growth and bounded finished-layer borrowing) runs after fresh-slot room is settled so transient slots
@@ -4780,9 +4782,10 @@ struct ssd_cpu_sink {
             all_worths.push_back(worth_at(rc.gain, rc.role, resolved_list.size()));
             resolved_list.push_back(rc);
         }
-        const size_t best_possible = ssd::place::best_read_run(all_worths);
+        size_t best_possible = ssd::place::best_read_run(all_worths);
         // Only measured gaps fund loans of unique entries. Once two or more gaps are available, the lower
-        // median keeps a single long warmup gap from setting the budget.
+        // median keeps a single long warmup gap or OS I/O stall from setting the borrow budget or creating a
+        // feedback loop that inflates plans beyond what steady gaps plus one ring wave of tail drain can read.
         size_t steady_reads = 0;
         if (!window_samples.empty() && best_possible > 0) {
             std::vector<double> sorted_w(window_samples.begin(), window_samples.end());
@@ -4801,6 +4804,9 @@ struct ssd_cpu_sink {
                 median_worths.push_back(w);
             }
             steady_reads = std::min(best_possible, ssd::place::best_read_run(median_worths));
+            if (window_samples.size() >= 2) {
+                best_possible = std::min(best_possible, steady_reads + depth);
+            }
         }
         std::vector<sink_lookahead_read> plan;
         plan.reserve(best_possible);
@@ -4882,7 +4888,8 @@ struct ssd_cpu_sink {
         };
         // Remaining bounded destructive-borrow budget from finished layers (`rank 2`): requires at least one measured
         // idle window and >= 4 active cache layers (so a 2-layer ping-pong pool serves >= 3 handovers and strictly
-        // amortizes its 2x footprint), capped at 2 * steady_reads compatible empty/lent + staging slots in flight.
+        // amortizes its 2x footprint), capped at `steady_reads` per layer and `2 * steady_reads` compatible empty/lent
+        // plus staging slots in flight across the two-layer ping-pong pool.
         auto destructive_borrow_avail = [&]() -> size_t {
             if (!steady_reads || lookahead_staging_active_layers() < 4 || !cache.arena || !cache.stride) { return 0; }
             if (!ranked) { lendable = cache.lendable(next, layer); ranked = true; }
@@ -4891,7 +4898,7 @@ struct ssd_cpu_sink {
             if (!avail_donors) { return 0; }
             const size_t pool_now = cache.empty_slots(cache.layer_min_stride(next)) + lookahead_staging_used_count();
             const size_t cap = 2 * steady_reads;
-            return pool_now < cap ? std::min(avail_donors, cap - pool_now) : 0;
+            return pool_now < cap ? std::min({ avail_donors, cap - pool_now, steady_reads }) : 0;
         };
         auto count_fresh = [&]() {
             return size_t(std::count_if(plan.begin(), plan.end(),

@@ -5778,6 +5778,8 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                     }
                     const std::string log = capture.read();
                     const uint64_t l1_borrowed = field(log, "[ssd_cpu_prefill_lookahead] layer=1 ", "borrowed");
+                    const uint64_t l2_borrowed = field(log, "[ssd_cpu_prefill_lookahead] layer=2 ", "borrowed");
+                    const uint64_t l3_borrowed = field(log, "[ssd_cpu_prefill_lookahead] layer=3 ", "borrowed");
                     const uint64_t total_borrowed = sum_lookahead_field(log, "borrowed");
                     const uint64_t total_staged = sum_lookahead_field(log, "staged");
                     // End pass so lent slots return empty; measure exact emptied slots across the whole cache.
@@ -5787,6 +5789,10 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                     require(l1_borrowed == 0,
                             "lookahead_outlier_median_cap: layer 1 borrowed from unreached layers (borrowed=" +
                             std::to_string(l1_borrowed) + ")");
+                    require(l2_borrowed == 2 && l3_borrowed == 2,
+                            "lookahead_outlier_median_cap: single-layer destructive borrow must be balanced at "
+                            "steady_reads=2 per layer (l2_borrowed=" + std::to_string(l2_borrowed) +
+                            ", l3_borrowed=" + std::to_string(l3_borrowed) + ") log=\n" + lookahead_lines(log));
                     require(total_borrowed > 0 && total_staged == 0,
                             "lookahead_outlier_median_cap: expected finished-layer borrowing without staging "
                             "(borrowed=" + std::to_string(total_borrowed) + ", staged=" + std::to_string(total_staged) +
@@ -5796,8 +5802,28 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                             "(emptied=" + std::to_string(emptied_slots) + ", valid_start=" +
                             std::to_string(valid_start) + ", valid_end=" + std::to_string(valid_end) +
                             ", min_valid=" + std::to_string(min_valid) + ") log=\n" + lookahead_lines(log));
-                    std::printf("case=lookahead_outlier_median_cap borrowed=%llu emptied_slots=%llu status=PASS\n",
-                        (unsigned long long) total_borrowed, (unsigned long long) emptied_slots);
+
+                    // (3) Even when the target layer has 6 unpredicted own slots available, an 80 ms outlier spike
+                    // beside 15 ms steady gaps (steady_reads=2, depth=2) must cap next_planned at steady_reads + depth
+                    // (4), not 6.
+                    begin_cache(sink.get(), 96, 2, false);
+                    std::vector<int32_t> b6_misses(b6_tokens);
+                    for (int t = 0; t < b6_tokens; ++t) { b6_misses[size_t(t)] = 6 + (t % 6); }
+                    stderr_capture cap_plan;
+                    ssd_cpu_sink_prefill_hint(sink.get(), 2, b6_misses.data(), b6_tokens, b6_nslots);
+                    run_b6(0, b6_cached, b6_x, outs[0]);
+                    require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
+                            "lookahead_outlier_plan_cap: worker timed out");
+                    const std::string plan_log = cap_plan.read();
+                    const uint64_t cap_planned = field(plan_log, "[ssd_cpu_prefill_lookahead] layer=1 ", "next_planned");
+                    require(cap_planned == 4,
+                            "lookahead_outlier_plan_cap: outlier spike inflated next_planned past steady_reads+depth=4 "
+                            "(next_planned=" + std::to_string(cap_planned) + ") log=\n" + lookahead_lines(plan_log));
+                    std::printf("case=lookahead_outlier_median_cap borrowed=%llu l2=%llu l3=%llu emptied_slots=%llu "
+                        "outlier_planned=%llu status=PASS\n",
+                        (unsigned long long) total_borrowed, (unsigned long long) l2_borrowed,
+                        (unsigned long long) l3_borrowed, (unsigned long long) emptied_slots,
+                        (unsigned long long) cap_planned);
                 }
             }
         }
