@@ -1034,6 +1034,8 @@ struct llm_graph_params {
     }
 };
 
+bool llama_samplers_are_pure_greedy(const std::map<llama_seq_id, llama_sampler *> & samplers);
+
 class llm_graph_result {
 public:
     llm_graph_result(int64_t max_nodes);
@@ -1083,6 +1085,7 @@ public:
     std::map<llama_seq_id, ggml_tensor*> t_sampled_logits;
     std::map<llama_seq_id, ggml_tensor*> t_candidates;
     std::map<llama_seq_id, ggml_tensor*> t_sampled;
+    ggml_tensor * t_sampled_all = nullptr;
     std::map<llama_seq_id, ggml_tensor*> t_sampled_probs;
 
     std::vector<llm_graph_input_ptr> inputs;

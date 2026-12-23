@@ -1609,6 +1609,7 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
     t_sampled.clear();
+    t_sampled_all = nullptr;
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
@@ -5160,6 +5161,31 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
+bool llama_samplers_are_pure_greedy(const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    if (samplers.empty()) {
+        return false;
+    }
+    for (const auto & entry : samplers) {
+        llama_sampler * smpl = entry.second;
+        if (!smpl) {
+            return false;
+        }
+        const char * root_name = llama_sampler_name(smpl);
+        if (root_name && std::strcmp(root_name, "+greedy") == 0) {
+            continue;
+        }
+        if (!root_name || std::strcmp(root_name, "chain") != 0 || llama_sampler_chain_n(smpl) != 1) {
+            return false;
+        }
+        const llama_sampler * elem = llama_sampler_chain_get(smpl, 0);
+        const char * name = elem ? llama_sampler_name(elem) : nullptr;
+        if (!name || std::strcmp(name, "+greedy") != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits || res->t_logits->ne[1] == 0) {
         return;
@@ -5188,6 +5214,18 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits already has ne[1] >= 1 here, so inactive samplers can safely view row 0
     // without allocating and copying an extra padded logits row on every step.
     ggml_tensor * logits_t = res->t_logits;
+
+    // Fast batched path: when all configured backend samplers are pure +greedy argmax chains,
+    // compute argmax across every output row in one ggml_argmax(logits_t) op. This covers
+    // single-token decode, multi-slot decode, multi-row speculative verification, and mixed
+    // greedy/non-greedy batches while keeping graph structure dependent only on `samplers`.
+    if (llama_samplers_are_pure_greedy(samplers)) {
+        ggml_tensor * sampled_all = ggml_argmax(ctx0, logits_t);
+        ggml_format_name(sampled_all, "sampled_all");
+        res->t_sampled_all = sampled_all;
+        ggml_build_forward_expand(gf, sampled_all);
+        return;
+    }
 
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = seq_to_logit_row.find(seq_id);

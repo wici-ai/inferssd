@@ -275,7 +275,8 @@ bool common_sampler_should_use_backend_greedy(
         const struct common_params_sampling & params,
         bool is_speculative,
         bool output_dev_supports_exact_argmax) {
-    if (!output_dev_supports_exact_argmax || is_speculative) {
+    GGML_UNUSED(is_speculative);
+    if (!output_dev_supports_exact_argmax) {
         return false;
     }
     if (params.backend_sampling_disabled && !params.backend_sampling) {

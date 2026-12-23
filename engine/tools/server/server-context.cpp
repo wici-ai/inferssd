@@ -2321,9 +2321,10 @@ private:
                 return false;
             }
 
-            const bool need_logits    = task.params.sampling.n_probs > 0;
             const bool is_speculative = slot.can_speculate() &&
                 common_speculative_n_max(slot.spec.get(), task.params.speculative) > 0;
+            const bool need_logits    = task.params.sampling.n_probs > 0 ||
+                (is_speculative && server_spec_audit_enabled());
             const bool use_backend_greedy =
                 !task.need_embd() &&
                 !need_logits &&
