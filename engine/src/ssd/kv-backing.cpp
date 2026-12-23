@@ -46,6 +46,15 @@
 
 namespace ssd {
 
+struct sparse_space_ledger {
+    std::mutex                             mtx;
+    std::function<bool(uint64_t & avail)>  avail_query;
+    // Unmaterialized shortfall on filesystems that defer physical allocation despite materialization.
+    // On Linux (fallocate), macOS (mmap zero-touch + msync), and Windows (mapped zero-touch + FlushFileBuffers),
+    // actual_delta >= delta_bytes so this remains 0 with zero double-counting.
+    uint64_t                               unmaterialized_bytes = 0;
+};
+
 namespace {
 
 constexpr size_t   k_max_bounce_bytes    = size_t(4) << 20;   // 4 MiB reusable aligned bounce buffer
@@ -245,11 +254,13 @@ struct kv_backing::impl {
     std::atomic<bool>         page_cache_allowed{false};
     std::mutex                mode_mtx;
 
-    // Coalesced page-aligned [begin, end) ranges already reserved or written in sparse mode.
-    std::mutex                             reserve_mtx;
-    std::vector<std::pair<size_t, size_t>> reserved_ranges;
-    size_t                                 reserved_total_bytes = 0;
-    std::function<bool(uint64_t & avail)>  sparse_avail_query;
+    // Coalesced page-aligned [begin, end) ranges already reserved and materialized in sparse mode.
+    std::mutex                                               reserve_mtx;
+    std::shared_ptr<sparse_space_ledger>                     sparse_ledger = std::make_shared<sparse_space_ledger>();
+    std::vector<std::pair<size_t, size_t>>                   reserved_ranges;
+    size_t                                                   reserved_total_bytes = 0;
+    std::function<int(int fd, size_t offset, size_t bytes)>  sparse_alloc_hook;
+    std::function<bool(size_t offset, size_t bytes)>         write_fail_hook;
 
     void compute_uncovered_locked(
             std::vector<std::pair<size_t, size_t>> & req,
@@ -301,36 +312,65 @@ struct kv_backing::impl {
         }
     }
 
-    void insert_reserved_locked(const std::vector<std::pair<size_t, size_t>> & added) {
-        if (added.empty()) {
-            return;
-        }
-        reserved_ranges.insert(reserved_ranges.end(), added.begin(), added.end());
-        std::sort(reserved_ranges.begin(), reserved_ranges.end());
+    // Build the coalesced post-commit reserved table ahead of committing extents so committing
+    // bookkeeping after disk allocation is a noexcept vector::swap (cannot throw std::bad_alloc).
+    void build_next_reserved_locked(
+            const std::vector<std::pair<size_t, size_t>> & added,
+            std::vector<std::pair<size_t, size_t>> & next_ranges,
+            size_t & next_total) const {
+        next_ranges.clear();
+        next_ranges.reserve(reserved_ranges.size() + added.size());
+        next_ranges.insert(next_ranges.end(), reserved_ranges.begin(), reserved_ranges.end());
+        next_ranges.insert(next_ranges.end(), added.begin(), added.end());
+        std::sort(next_ranges.begin(), next_ranges.end());
         size_t out   = 0;
         size_t total = 0;
-        for (const auto & iv : reserved_ranges) {
+        for (const auto & iv : next_ranges) {
             if (iv.second <= iv.first) {
                 continue;
             }
-            if (out > 0 && iv.first <= reserved_ranges[out - 1].second) {
-                if (iv.second > reserved_ranges[out - 1].second) {
-                    total += iv.second - reserved_ranges[out - 1].second;
-                    reserved_ranges[out - 1].second = iv.second;
+            if (out > 0 && iv.first <= next_ranges[out - 1].second) {
+                if (iv.second > next_ranges[out - 1].second) {
+                    total += iv.second - next_ranges[out - 1].second;
+                    next_ranges[out - 1].second = iv.second;
                 }
             } else {
-                reserved_ranges[out++] = iv;
+                next_ranges[out++] = iv;
                 total += iv.second - iv.first;
             }
         }
-        reserved_ranges.resize(out);
-        reserved_total_bytes = total;
+        next_ranges.resize(out);
+        next_total = total;
     }
 
-    bool query_avail_space_locked(uint64_t & avail) const noexcept {
-        if (sparse_avail_query) {
+    // Compute the enclosing strictly-unreserved gaps around `uncovered` (each bounded by the
+    // adjacent intervals in `reserved_ranges`, or [0, alloc_bytes)). Used on macOS/Windows to roll
+    // back both `uncovered` and any filesystem hole-filling triggered by writing `uncovered` without
+    // ever touching any previously reserved live range.
+    void compute_rollback_gaps_locked(
+            const std::vector<std::pair<size_t, size_t>> & uncovered,
+            std::vector<std::pair<size_t, size_t>> & gaps) const {
+        gaps.clear();
+        gaps.reserve(uncovered.size());
+        size_t j = 0;
+        for (const auto & [u_off, u_end] : uncovered) {
+            while (j < reserved_ranges.size() && reserved_ranges[j].second <= u_off) {
+                ++j;
+            }
+            const size_t gap_start = (j > 0) ? reserved_ranges[j - 1].second : 0;
+            const size_t gap_end   = (j < reserved_ranges.size()) ? reserved_ranges[j].first : alloc_bytes;
+            if (gap_end > gap_start) {
+                if (gaps.empty() || gaps.back().first != gap_start || gaps.back().second != gap_end) {
+                    gaps.emplace_back(gap_start, gap_end);
+                }
+            }
+        }
+    }
+
+    bool query_avail_space_locked(const sparse_space_ledger & ledger, uint64_t & avail) const noexcept {
+        if (ledger.avail_query) {
             try {
-                return sparse_avail_query(avail);
+                return ledger.avail_query(avail);
             } catch (...) {
                 return false;
             }
@@ -1357,12 +1397,47 @@ size_t kv_backing::allocated_bytes() const noexcept {
 #endif
 }
 
+std::shared_ptr<sparse_space_ledger> kv_backing::make_sparse_space_ledger() {
+    return std::make_shared<sparse_space_ledger>();
+}
+
+void kv_backing::set_sparse_space_ledger(std::shared_ptr<sparse_space_ledger> ledger) noexcept {
+    if (!pimpl || !ledger) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
+    pimpl->sparse_ledger = std::move(ledger);
+}
+
 void kv_backing::set_sparse_avail_space_query(std::function<bool(uint64_t & avail)> query) noexcept {
     if (!pimpl) {
         return;
     }
+    std::shared_ptr<sparse_space_ledger> ledger;
+    {
+        std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
+        ledger = pimpl->sparse_ledger;
+    }
+    if (ledger) {
+        std::lock_guard<std::mutex> llock(ledger->mtx);
+        ledger->avail_query = std::move(query);
+    }
+}
+
+void kv_backing::set_sparse_alloc_hook_for_test(std::function<int(int fd, size_t offset, size_t bytes)> hook) noexcept {
+    if (!pimpl) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
-    pimpl->sparse_avail_query = std::move(query);
+    pimpl->sparse_alloc_hook = std::move(hook);
+}
+
+void kv_backing::set_write_fail_hook_for_test(std::function<bool(size_t offset, size_t bytes)> hook) noexcept {
+    if (!pimpl) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
+    pimpl->write_fail_hook = std::move(hook);
 }
 
 bool kv_backing::reserve_range(size_t offset, size_t bytes) noexcept {
@@ -1374,7 +1449,10 @@ bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcep
     if (!pimpl) {
         return false;
     }
-    if (count > 0 && !ranges) {
+    if (count == 0) {
+        return true;
+    }
+    if (!ranges) {
         return false;
     }
     const size_t align = page_alignment();
@@ -1415,59 +1493,87 @@ bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcep
     }
 #endif
 
+    // Snapshot the shared ledger pointer under reserve_mtx, then lock in canonical order:
+    // ledger->mtx -> reserve_mtx (serializes capacity checks + materialization across all backings
+    // sharing one llama_kv_spill_budget, such as base + SWA caches in iSWA models).
+    std::shared_ptr<sparse_space_ledger> ledger;
+    {
+        std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
+        ledger = pimpl->sparse_ledger;
+    }
+    if (!ledger) {
+        return false;
+    }
+    std::lock_guard<std::mutex> ledger_lock(ledger->mtx);
     std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
+    if (pimpl->sparse_ledger != ledger) {
+        return false;
+    }
+
     std::vector<std::pair<size_t, size_t>> uncovered;
+    std::vector<std::pair<size_t, size_t>> next_reserved;
+    std::vector<std::pair<size_t, size_t>> rollback_gaps;
     size_t delta_bytes = 0;
+    size_t next_reserved_total = 0;
     try {
         pimpl->compute_uncovered_locked(req, uncovered, delta_bytes);
+        if (uncovered.empty()) {
+            return true;
+        }
+        // Build all bookkeeping tables BEFORE touching the filesystem so final commit is noexcept.
+        pimpl->build_next_reserved_locked(uncovered, next_reserved, next_reserved_total);
+        pimpl->compute_rollback_gaps_locked(uncovered, rollback_gaps);
     } catch (...) {
         return false;
     }
 
-    const bool check_avail = bool(pimpl->sparse_avail_query)
+    const bool check_avail = bool(ledger->avail_query)
 #if defined(_WIN32) || defined(__APPLE__)
         || true
 #endif
         ;
+    uint64_t avail_before = std::numeric_limits<uint64_t>::max();
     if (check_avail) {
-        uint64_t avail = 0;
-        if (!pimpl->query_avail_space_locked(avail)) {
+        if (!pimpl->query_avail_space_locked(*ledger, avail_before)) {
             return false;
         }
-        const uint64_t allocated = uint64_t(allocated_bytes());
-        const uint64_t unmaterialized = (uint64_t(pimpl->reserved_total_bytes) > allocated)
-            ? (uint64_t(pimpl->reserved_total_bytes) - allocated)
-            : 0;
-        if (uint64_t(delta_bytes) > std::numeric_limits<uint64_t>::max() - unmaterialized ||
-            avail < unmaterialized + uint64_t(delta_bytes)) {
+        const uint64_t unmat = ledger->unmaterialized_bytes;
+        if (uint64_t(delta_bytes) > std::numeric_limits<uint64_t>::max() - unmat ||
+            avail_before < unmat + uint64_t(delta_bytes)) {
             return false;
         }
     }
 
-    if (uncovered.empty()) {
-        return true;
-    }
+    const uint64_t budget_limit = check_avail
+        ? (avail_before - ledger->unmaterialized_bytes)
+        : std::numeric_limits<uint64_t>::max();
+    const size_t alloc_before = allocated_bytes();
 
 #if defined(__linux__)
-    std::vector<std::pair<size_t, size_t>> committed;
-    try {
-        committed.reserve(uncovered.size());
-    } catch (...) {
-        return false;
-    }
+    size_t n_attempted = 0;
     bool ok = true;
-    for (const auto & [u_off, u_end] : uncovered) {
-        const size_t u_len = u_end - u_off;
+    for (size_t i = 0; i < uncovered.size(); ++i) {
+        const size_t u_off = uncovered[i].first;
+        const size_t u_len = uncovered[i].second - u_off;
+        // Mark attempted BEFORE calling fallocate(2) so a partial prefix allocation on ext4
+        // that returns ENOSPC midway through uncovered[i] is still punched back to a hole.
+        n_attempted = i + 1;
         bool seg_ok = false;
         for (;;) {
-            if (fallocate(pimpl->file, 0, off_t(u_off), off_t(u_len)) == 0) {
+            int err = 0;
+            if (pimpl->sparse_alloc_hook) {
+                err = pimpl->sparse_alloc_hook(pimpl->file, u_off, u_len);
+            } else {
+                err = (fallocate(pimpl->file, 0, off_t(u_off), off_t(u_len)) == 0) ? 0 : errno;
+            }
+            if (err == 0) {
                 seg_ok = true;
                 break;
             }
-            if (errno == EINTR) {
+            if (err == EINTR) {
                 continue;
             }
-            if (errno == EOPNOTSUPP || errno == ENOSYS) {
+            if (!pimpl->sparse_alloc_hook && (err == EOPNOTSUPP || err == ENOSYS)) {
                 seg_ok = (posix_fallocate(pimpl->file, off_t(u_off), off_t(u_len)) == 0);
                 break;
             }
@@ -1477,16 +1583,159 @@ bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcep
             ok = false;
             break;
         }
-        committed.emplace_back(u_off, u_end);
+    }
+    const size_t alloc_after = ok ? allocated_bytes() : alloc_before;
+    const uint64_t actual_delta = (alloc_after > alloc_before) ? uint64_t(alloc_after - alloc_before) : 0;
+    if (ok && check_avail && actual_delta > budget_limit) {
+        ok = false;
     }
     if (!ok) {
-        for (const auto & [c_off, c_end] : committed) {
-            (void) fallocate(pimpl->file, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                             off_t(c_off), off_t(c_end - c_off));
+        for (size_t i = 0; i < n_attempted; ++i) {
+            const size_t c_off = uncovered[i].first;
+            const size_t c_len = uncovered[i].second - c_off;
+            bool punched = false;
+            int punch_err = 0;
+            for (;;) {
+                if (fallocate(pimpl->file, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                              off_t(c_off), off_t(c_len)) == 0) {
+                    punched = true;
+                    break;
+                }
+                punch_err = errno;
+                if (punch_err == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (!punched) {
+                LLAMA_LOG_WARN("[ssd_kv_backing] rollback punch_hole failed for [%zu, %zu) (errno=%d)\n",
+                               c_off, c_off + c_len, punch_err);
+            }
         }
         return false;
     }
-#elif !defined(_WIN32) && !defined(__APPLE__)
+    if (actual_delta < uint64_t(delta_bytes)) {
+        ledger->unmaterialized_bytes += uint64_t(delta_bytes) - actual_delta;
+    }
+#elif defined(__APPLE__)
+    // Physically materialize uncovered pages through the mmap view + msync(MS_SYNC) so APFS
+    // commits disk blocks (including any APFS hole-filling between neighboring extents) BEFORE
+    // returning true. Subsequent mapped writes then allocate zero additional blocks, and any
+    // volume-space or hole-filling overrun is caught and rolled back with F_PUNCHHOLE.
+    auto * base = static_cast<uint8_t *>(pimpl->address);
+    if (!base) {
+        return false;
+    }
+    bool ok = true;
+    for (const auto & [u_off, u_end] : uncovered) {
+        for (size_t p = u_off; p < u_end; p += pimpl->page_size) {
+            volatile uint8_t * vp = base + p;
+            *vp = 0;
+        }
+        for (;;) {
+            if (msync(base + u_off, u_end - u_off, MS_SYNC) == 0) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if (!ok) {
+            break;
+        }
+    }
+    const size_t alloc_after = ok ? allocated_bytes() : alloc_before;
+    const uint64_t actual_delta = (alloc_after > alloc_before) ? uint64_t(alloc_after - alloc_before) : 0;
+    if (ok && actual_delta > budget_limit) {
+        ok = false;
+    }
+    if (!ok) {
+        for (const auto & [g_off, g_end] : rollback_gaps) {
+            fpunchhole_t ph{};
+            ph.fp_flags  = 0;
+            ph.reserved  = 0;
+            ph.fp_offset = off_t(g_off);
+            ph.fp_length = off_t(g_end - g_off);
+            bool punched = false;
+            int punch_err = 0;
+            for (;;) {
+                if (fcntl(pimpl->file, F_PUNCHHOLE, &ph) == 0) {
+                    punched = true;
+                    break;
+                }
+                punch_err = errno;
+                if (punch_err == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (!punched) {
+                LLAMA_LOG_WARN("[ssd_kv_backing] rollback F_PUNCHHOLE failed for [%zu, %zu) (errno=%d)\n",
+                               g_off, g_end, punch_err);
+            }
+            (void) madvise(base + g_off, g_end - g_off, MADV_DONTNEED);
+        }
+        return false;
+    }
+    if (!is_page_cache_allowed()) {
+        for (const auto & [u_off, u_end] : uncovered) {
+            (void) madvise(base + u_off, u_end - u_off, MADV_DONTNEED);
+        }
+    }
+    if (actual_delta < uint64_t(delta_bytes)) {
+        ledger->unmaterialized_bytes += uint64_t(delta_bytes) - actual_delta;
+    }
+#elif defined(_WIN32)
+    // Physically materialize uncovered pages through the mapped view + FlushViewOfFile +
+    // FlushFileBuffers so NTFS commits sparse clusters (including 64 KiB sparse-unit rounding)
+    // BEFORE returning true. Any disk-full or budget overrun rolls back via FSCTL_SET_ZERO_DATA.
+    auto * base = static_cast<uint8_t *>(pimpl->address);
+    if (!base) {
+        return false;
+    }
+    bool ok = true;
+    for (const auto & [u_off, u_end] : uncovered) {
+        for (size_t p = u_off; p < u_end; p += pimpl->page_size) {
+            volatile uint8_t * vp = base + p;
+            *vp = 0;
+        }
+        if (!FlushViewOfFile(base + u_off, u_end - u_off)) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok && !FlushFileBuffers(pimpl->file)) {
+        ok = false;
+    }
+    const size_t alloc_after = ok ? allocated_bytes() : alloc_before;
+    const uint64_t actual_delta = (alloc_after > alloc_before) ? uint64_t(alloc_after - alloc_before) : 0;
+    if (ok && actual_delta > budget_limit) {
+        ok = false;
+    }
+    if (!ok) {
+        for (const auto & [g_off, g_end] : rollback_gaps) {
+            FILE_ZERO_DATA_INFORMATION zdi{};
+            zdi.FileOffset.QuadPart      = LONGLONG(g_off);
+            zdi.BeyondFinalZero.QuadPart = LONGLONG(g_end);
+            DWORD ret = 0;
+            if (!DeviceIoControl(pimpl->file, FSCTL_SET_ZERO_DATA, &zdi, sizeof(zdi), nullptr, 0, &ret, nullptr)) {
+                LLAMA_LOG_WARN("[ssd_kv_backing] rollback FSCTL_SET_ZERO_DATA failed for [%zu, %zu) (err=%lu)\n",
+                               g_off, g_end, (unsigned long) GetLastError());
+            }
+        }
+        return false;
+    }
+    if (!is_page_cache_allowed()) {
+        for (const auto & [u_off, u_end] : uncovered) {
+            pimpl->flush_and_evict_covering(u_off, u_end - u_off);
+        }
+    }
+    if (actual_delta < uint64_t(delta_bytes)) {
+        ledger->unmaterialized_bytes += uint64_t(delta_bytes) - actual_delta;
+    }
+#else
     for (const auto & [u_off, u_end] : uncovered) {
         if (posix_fallocate(pimpl->file, off_t(u_off), off_t(u_end - u_off)) != 0) {
             return false;
@@ -1494,11 +1743,9 @@ bool kv_backing::reserve_ranges(const byte_range * ranges, size_t count) noexcep
     }
 #endif
 
-    try {
-        pimpl->insert_reserved_locked(uncovered);
-    } catch (...) {
-        return false;
-    }
+    // Noexcept commit of pre-built reservation table.
+    pimpl->reserved_ranges.swap(next_reserved);
+    pimpl->reserved_total_bytes = next_reserved_total;
     return true;
 }
 size_t kv_backing::page_alignment() const noexcept { return std::max(pimpl->page_size, pimpl->direct_align); }
@@ -1779,6 +2026,16 @@ bool kv_backing::write_direct(size_t offset, const void * src, size_t bytes, boo
     }
     if (!src || offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
         return false;
+    }
+    {
+        std::function<bool(size_t, size_t)> hook;
+        {
+            std::lock_guard<std::mutex> lock(pimpl->reserve_mtx);
+            hook = pimpl->write_fail_hook;
+        }
+        if (hook && hook(offset, bytes)) {
+            return false;
+        }
     }
     if (pimpl->sparse && !reserve_range(offset, bytes)) {
         return false;

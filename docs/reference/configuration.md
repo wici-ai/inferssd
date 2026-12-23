@@ -84,9 +84,10 @@ past what VRAM and host RAM hold, only the overflow layers move to private tempo
 storage while the remaining layers stay resident in memory, staging spilled attention
 inputs back to their existing devices. Multi-sequence unified caches use sparse
 on-demand SSD backing so disk space is consumed as cells are reserved and written rather
-than upfront for the full logical window; non-unified multi-sequence caches and existing
-backends that cannot grow their cache keep their normal fitted context. (The separate
-single-sequence limit for SSD CPU experts still applies.)
+than upfront for the full logical window. Explicitly setting `kv.spill_directory` for a
+non-unified multi-sequence context is rejected; backends that cannot grow their cache
+keep their normal fitted context. (The separate single-sequence limit for SSD CPU
+experts still applies.)
 
 ```sh
 inferssd serve -m /path/to/model.gguf --set 'kv.spill_directory=["/path/to/kv-ssd"]'

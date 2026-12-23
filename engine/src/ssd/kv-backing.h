@@ -8,6 +8,11 @@
 
 namespace ssd {
 
+// Shared sparse-space admission ledger for multiple kv_backing files sharing one spill budget
+// (e.g. base + SWA caches in iSWA models). Serializes sparse reservations across backings and
+// tracks any unmaterialized shortfall on filesystems that defer physical allocation.
+struct sparse_space_ledger;
+
 // A private, zero-filled temporary file mapping with OS page-cache governance and
 // Direct I/O bulk transfer support. In default eager mode (allow_sparse = false), full disk
 // space is reserved before mapping; in sparse mode (allow_sparse = true), physical extents
@@ -56,9 +61,25 @@ public:
     // punched back to holes).
     bool reserve_ranges(const byte_range * ranges, size_t count) noexcept;
 
+    // Create a shared sparse-space admission ledger to attach to multiple kv_backing files
+    // sharing one spill budget (e.g. iSWA base + SWA caches).
+    static std::shared_ptr<sparse_space_ledger> make_sparse_space_ledger();
+
+    // Attach a shared sparse-space ledger (replaces the private per-backing default ledger).
+    void set_sparse_space_ledger(std::shared_ptr<sparse_space_ledger> ledger) noexcept;
+
     // Optional override reporting available volume bytes for sparse reservation checks
     // (tests only; unset in production so OS capacity queries / fallocate are used directly).
     void set_sparse_avail_space_query(std::function<bool(uint64_t & avail)> query) noexcept;
+
+    // Optional Linux allocation hook for fault-injection testing of partial fallocate(2) failures
+    // (tests only; unset in production so fallocate(2) is invoked directly).
+    // Returns 0 on success or a positive errno value (e.g. ENOSPC) on failure.
+    void set_sparse_alloc_hook_for_test(std::function<int(int fd, size_t offset, size_t bytes)> hook) noexcept;
+
+    // Optional write-failure hook for fault-injection testing of aliased SSD writes (tests only).
+    // When set and returning true for (offset, bytes), write_direct() fails without writing.
+    void set_write_fail_hook_for_test(std::function<bool(size_t offset, size_t bytes)> hook) noexcept;
 
     // Effective page / direct-I/O alignment for this backing instance (>= alignment()).
     size_t page_alignment() const noexcept;

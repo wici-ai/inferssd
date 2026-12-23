@@ -229,6 +229,7 @@ public:
     size_t   ssd_backing_alignment() const;
     size_t   ssd_active_bytes() const noexcept;
     ssd::kv_backing::io_stats ssd_backing_stats() const noexcept;
+    void set_ssd_write_fail_hook_for_test(std::function<bool(size_t offset, size_t bytes)> hook) noexcept;
     void     evict_ssd_pages(bool flush_dirty = false) const noexcept;
     static bool has_ssd_backing_for_budget(const llama_kv_spill_budget * budget) noexcept;
     static size_t ssd_active_bytes_for_budget(const llama_kv_spill_budget * budget) noexcept;

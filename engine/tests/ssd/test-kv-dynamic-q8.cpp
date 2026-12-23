@@ -2814,6 +2814,83 @@ bool test_ssd_q8_retention_and_recovery(ggml_backend_t cpu, fake_gpu_growable & 
         }
     }
 
+    // 8c-sparse (F2b): Live SSD-to-SSD F16 -> Q8_0 conversion on a unified multi-sequence sparse
+    // cache where V write fails AFTER K has been overwritten in place must restore K bit-for-bit
+    // as F16 and return a clean refusal with consistent accounting.
+    {
+        auto model = make_model(n_layer, n_head, head_dim, head_dim);
+        llama_vocab vocab;
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans*/ false, /*offload*/ false,
+                /*unified*/ true, kv_size, /*n_seq_max*/ 2, /*n_pad*/ 1, /*n_swa*/ 0,
+                LLAMA_SWA_TYPE_NONE, {}, {}, "", grow, &gpu.device);
+
+        const size_t f16_layer_32 = (2 * grow) * 2 * ggml_row_size(GGML_TYPE_F16, row);
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = false;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->dynamic_q8      = false; // seed F16 sparse SSD layers first
+        budget->device_limit[&gpu.device]  = 2 * f16_layer_32;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0;
+        ok = require(kv.set_kv_spill(budget), "8c-sparse: budget accepted") && ok;
+
+        constexpr uint32_t n_live = 12;
+        std::vector<std::vector<ggml_fp16_t>> ref_k(n_layer, std::vector<ggml_fp16_t>(size_t(row) * n_live));
+        std::vector<std::vector<ggml_fp16_t>> ref_v(n_layer, std::vector<ggml_fp16_t>(size_t(row) * n_live));
+        ok = require(apply_tokens(kv, vocab, uint32_t(row), 0, int32_t(n_live)), "8c-sparse: applied live tokens") && ok;
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            for (size_t i = 0; i < ref_k[il].size(); ++i) {
+                ref_k[il][i] = ggml_fp32_to_fp16(det_signal(int64_t(i) + il * 17011 + 19));
+                ref_v[il][i] = ggml_fp32_to_fp16(det_signal(int64_t(i) + il * 31013 + 23));
+            }
+            write_f16_layer_rows(kv, 0, int32_t(il), 0, n_live, row, ref_k[il]);
+            write_f16_layer_rows(kv, 1, int32_t(il), 0, n_live, row, ref_v[il]);
+        }
+
+        ok = require(kv.grow_cells(2 * grow), "8c-sparse: grew to 32 with F16 sparse SSD spills") && ok;
+        ok = require(kv.ssd_backing_is_sparse() && kv.get_n_layers_in_tier(T::SSD) == n_layer &&
+                     kv.get_n_layers_quantized() == 0,
+                     "8c-sparse: seeded uncompressed sparse SSD F16 layers") && ok;
+
+        // Fail the 2nd direct SSD write (V of the first SSD F16 -> Q8_0 layer, right after K
+        // overwrote its aliased F16 source on SSD!) via compress_one_device_f16_layer().
+        int write_calls = 0;
+        kv.set_ssd_write_fail_hook_for_test([&](size_t /*off*/, size_t /*bytes*/) -> bool {
+            ++write_calls;
+            return write_calls == 2;
+        });
+
+        budget->dynamic_q8 = true;
+        const bool compressed = kv.compress_one_device_f16_layer();
+        kv.set_ssd_write_fail_hook_for_test({});
+
+        ok = require(write_calls >= 2, "8c-sparse: V write failure was injected after K write") && ok;
+        ok = require(!compressed, "8c-sparse: compress_one_device_f16_layer refused cleanly when V write failed") && ok;
+        ok = require(kv.get_n_layers_in_tier(T::SSD) == n_layer && kv.get_n_layers_quantized() == 0,
+                     "8c-sparse: all SSD layers remained uncompressed F16 after V refusal") && ok;
+
+        // Verify EVERY layer (especially the one whose K was overwritten in place and restored!)
+        // reads back bit-exact F16 for both K and V.
+        ggml_context * vctx = ggml_init({ ggml_tensor_overhead() * 32, nullptr, true });
+        const llama_kv_cache::slot_info sinfo = { 0, 0, { 0 }, { {} } };
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            ggml_tensor * tk = kv.get_k(vctx, int32_t(il), 2 * grow, sinfo);
+            ggml_tensor * tv = kv.get_v(vctx, int32_t(il), 2 * grow, sinfo);
+            ok = require(tk != nullptr && tk->type == GGML_TYPE_F16 &&
+                         tv != nullptr && tv->type == GGML_TYPE_F16,
+                         "8c-sparse: SSD layer K and V tensors remain F16") && ok;
+            if (tk && tv) {
+                std::vector<ggml_fp16_t> got_k(size_t(row) * n_live);
+                std::vector<ggml_fp16_t> got_v(size_t(row) * n_live);
+                ggml_backend_tensor_get(tk, got_k.data(), 0, got_k.size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_get(tv, got_v.data(), 0, got_v.size() * sizeof(ggml_fp16_t));
+                ok = require(got_k == ref_k[il] && got_v == ref_v[il],
+                             "8c-sparse: rolled-back SSD F16 layer K and V rows are bit-exact F16") && ok;
+            }
+        }
+        ggml_free(vctx);
+    }
     return ok;
 }
 
