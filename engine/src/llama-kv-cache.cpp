@@ -1671,12 +1671,47 @@ void llama_kv_cache::prefault_ssd_active_pages() const noexcept {
     }
 }
 
+bool llama_kv_cache::reserve_ssd_layer_cells(
+        const kv_layer & layer, ggml_type type_k, ggml_type type_v,
+        uint32_t cell_begin, uint32_t cell_end) const noexcept {
+    if (!spill || !spill->is_sparse() || cell_end <= cell_begin) {
+        return true;
+    }
+    const uint32_t streams = std::max<uint32_t>(1u, n_stream);
+    auto reserve_store = [&](const kv_store & store, ggml_type type, size_t offset, size_t slot_bytes) -> bool {
+        if (!store.buf || slot_bytes == 0) {
+            return true;
+        }
+        const size_t row           = ggml_row_size(type, store.ne0);
+        const size_t stream_stride = row * size_t(size_max);
+        const size_t start_rel     = row * size_t(cell_begin);
+        const size_t end_rel       = row * size_t(cell_end);
+        for (uint32_t s = 0; s < streams; ++s) {
+            const size_t s_off = size_t(s) * stream_stride;
+            if (s_off + end_rel > slot_bytes) {
+                return false;
+            }
+            if (!spill->reserve_range(offset + s_off + start_rel, end_rel - start_rel)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return reserve_store(layer.k_store, type_k, layer.ssd_k_offset, layer.ssd_k_slot_bytes) &&
+           reserve_store(layer.v_store, type_v, layer.ssd_v_offset, layer.ssd_v_slot_bytes);
+}
+
 void llama_kv_cache::zero_ssd_range(size_t offset, size_t bytes, size_t slot_bytes) const noexcept {
     if (!spill) {
         return;
     }
     if (bytes > 0) {
         if (!spill->zero_direct(offset, bytes)) {
+            if (!spill->reserve_range(offset, bytes)) {
+                LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for zero_ssd_range (%zu bytes at %zu)\n",
+                        __func__, bytes, offset);
+                return;
+            }
             std::memset(static_cast<char *>(spill->data()) + offset, 0, bytes);
             spill->evict_pages(offset, slot_bytes, /*dirty=*/true);
             return;
@@ -1699,9 +1734,16 @@ void llama_kv_cache::write_store_to_ssd(
 
     if (copy_cells > 0) {
         if (spill->is_page_cache_allowed()) {
+            const size_t dst_row   = ggml_row_size(quantize ? GGML_TYPE_Q8_0 : store.type, store.ne0);
+            const size_t dst_bytes = dst_row * size_t(copy_cells);
+            if (!spill->reserve_range(ssd_offset, dst_bytes)) {
+                LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for cached write (%zu bytes at %zu)\n",
+                        __func__, dst_bytes, ssd_offset);
+                return;
+            }
             if (quantize) {
                 const size_t f16_row = ggml_row_size(store.type, store.ne0);
-                const size_t q8_row  = ggml_row_size(GGML_TYPE_Q8_0, store.ne0);
+                const size_t q8_row  = dst_row;
                 const uint32_t max_rows = aligned_chunk_rows(copy_cells, q8_row, align, k_chunk_target);
                 std::vector<ggml_fp16_t> tmp_f16(size_t(max_rows) * size_t(store.ne0));
                 uint32_t done_rows = 0;
@@ -1712,8 +1754,7 @@ void llama_kv_cache::write_store_to_ssd(
                     done_rows += rows_now;
                 }
             } else {
-                const size_t row = ggml_row_size(store.type, store.ne0);
-                ggml_backend_tensor_get(store.t, base + ssd_offset, 0, row * copy_cells);
+                ggml_backend_tensor_get(store.t, base + ssd_offset, 0, dst_bytes);
             }
             spill->mark_mmap_dirty();
             return;
@@ -1755,10 +1796,20 @@ void llama_kv_cache::write_store_to_ssd(
                 if (have_q8) {
                     convert_f16_to_hadamard_q8(tmp_f16.data(), q8_buf.ptr, rows_now, store.ne0, nrot);
                     if (!spill->write_direct(dst_off, q8_buf.ptr, q8_bytes, /*already_flushed=*/true)) {
+                        if (!spill->reserve_range(dst_off, q8_bytes)) {
+                            LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for Q8_0 write fallback (%zu bytes at %zu)\n",
+                                    __func__, q8_bytes, dst_off);
+                            break;
+                        }
                         std::memcpy(base + dst_off, q8_buf.ptr, q8_bytes);
                         spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                     }
                 } else {
+                    if (!spill->reserve_range(dst_off, q8_bytes)) {
+                        LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for Q8_0 mapped write (%zu bytes at %zu)\n",
+                                __func__, q8_bytes, dst_off);
+                        break;
+                    }
                     convert_f16_to_hadamard_q8(tmp_f16.data(), base + dst_off, rows_now, store.ne0, nrot);
                     spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                 }
@@ -1774,8 +1825,13 @@ void llama_kv_cache::write_store_to_ssd(
                                      store.t && store.t->data != nullptr;
             if (src_is_host) {
                 if (!spill->write_direct(ssd_offset, store.t->data, total_bytes)) {
-                    std::memcpy(base + ssd_offset, store.t->data, total_bytes);
-                    spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
+                    if (!spill->reserve_range(ssd_offset, total_bytes)) {
+                        LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for host write fallback (%zu bytes at %zu)\n",
+                                __func__, total_bytes, ssd_offset);
+                    } else {
+                        std::memcpy(base + ssd_offset, store.t->data, total_bytes);
+                        spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
+                    }
                 }
             } else {
                 const uint32_t max_rows = aligned_chunk_rows(copy_cells, row, align, k_chunk_target);
@@ -1789,14 +1845,24 @@ void llama_kv_cache::write_store_to_ssd(
                         const size_t nbytes   = size_t(rows_now) * row;
                         ggml_backend_tensor_get(store.t, chunk.ptr, byte_off, nbytes);
                         if (!spill->write_direct(ssd_offset + byte_off, chunk.ptr, nbytes, /*already_flushed=*/true)) {
+                            if (!spill->reserve_range(ssd_offset + byte_off, nbytes)) {
+                                LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for device write fallback (%zu bytes at %zu)\n",
+                                        __func__, nbytes, ssd_offset + byte_off);
+                                break;
+                            }
                             std::memcpy(base + ssd_offset + byte_off, chunk.ptr, nbytes);
                             spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
                         }
                         done_rows += rows_now;
                     }
                 } else {
-                    ggml_backend_tensor_get(store.t, base + ssd_offset, 0, total_bytes);
-                    spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
+                    if (!spill->reserve_range(ssd_offset, total_bytes)) {
+                        LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for mapped device copy (%zu bytes at %zu)\n",
+                                __func__, total_bytes, ssd_offset);
+                    } else {
+                        ggml_backend_tensor_get(store.t, base + ssd_offset, 0, total_bytes);
+                        spill->evict_pages(ssd_offset, ssd_slot_bytes, /*dirty=*/true);
+                    }
                 }
             }
         }
@@ -2843,8 +2909,12 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
             const size_t k_ssd_bytes = k_row_q8 * size_t(size_max) * size_t(n_stream);
             const size_t v_ssd_bytes = v_row_q8 * size_t(size_max) * size_t(n_stream);
             GGML_ASSERT(k_ssd_bytes <= layer.ssd_k_size && v_ssd_bytes <= layer.ssd_v_size);
-            ggml_backend_buffer_ptr ssd_k_buf(ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_k_offset, k_ssd_bytes));
-            ggml_backend_buffer_ptr ssd_v_buf(ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_v_offset, v_ssd_bytes));
+            const uint32_t ssd_reserve_cells = (n_grow == 0) ? size_max : std::max(get_size(), layer_cells);
+            const bool sparse_ok = !spill->is_sparse() ||
+                (spill->reserve_range(layer.ssd_k_offset, k_row_q8 * size_t(ssd_reserve_cells) * size_t(n_stream)) &&
+                 spill->reserve_range(layer.ssd_v_offset, v_row_q8 * size_t(ssd_reserve_cells) * size_t(n_stream)));
+            ggml_backend_buffer_ptr ssd_k_buf(sparse_ok ? ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_k_offset, k_ssd_bytes) : nullptr);
+            ggml_backend_buffer_ptr ssd_v_buf(sparse_ok ? ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_v_offset, v_ssd_bytes) : nullptr);
             if (ssd_k_buf && ssd_v_buf) {
                 ggml_backend_buffer_set_usage(ssd_k_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
                 ggml_backend_buffer_set_usage(ssd_v_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
@@ -3161,8 +3231,12 @@ void llama_kv_cache::restore_dynamic_q8_layers(bool zero_data) {
                 const size_t k_ssd_bytes = k_row_q8 * size_t(size_max) * size_t(n_stream);
                 const size_t v_ssd_bytes = v_row_q8 * size_t(size_max) * size_t(n_stream);
                 GGML_ASSERT(k_ssd_bytes <= layer.ssd_k_size && v_ssd_bytes <= layer.ssd_v_size);
-                ggml_backend_buffer_ptr ssd_k_buf(ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_k_offset, k_ssd_bytes));
-                ggml_backend_buffer_ptr ssd_v_buf(ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_v_offset, v_ssd_bytes));
+                const uint32_t ssd_reserve_cells = (n_grow == 0) ? size_max : std::max(get_size(), cur_n);
+                const bool sparse_ok = !spill->is_sparse() ||
+                    (spill->reserve_range(layer.ssd_k_offset, k_row_q8 * size_t(ssd_reserve_cells) * size_t(n_stream)) &&
+                     spill->reserve_range(layer.ssd_v_offset, v_row_q8 * size_t(ssd_reserve_cells) * size_t(n_stream)));
+                ggml_backend_buffer_ptr ssd_k_buf(sparse_ok ? ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_k_offset, k_ssd_bytes) : nullptr);
+                ggml_backend_buffer_ptr ssd_v_buf(sparse_ok ? ggml_backend_cpu_buffer_from_ptr(base + layer.ssd_v_offset, v_ssd_bytes) : nullptr);
                 if (ssd_k_buf && ssd_v_buf) {
                     ggml_backend_buffer_set_usage(ssd_k_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
                     ggml_backend_buffer_set_usage(ssd_v_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
@@ -3473,6 +3547,13 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
                     if (ok) {
                         ggml_backend_buffer_set_usage(entry.ssd_v_buf.get(), GGML_BACKEND_BUFFER_USAGE_SSD_KV);
                     }
+                }
+                if (ok && !reserve_ssd_layer_cells(layer, dst_type_k, dst_type_v, 0, plan_cells)) {
+                    LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for layer %zu (%u cells)\n",
+                            __func__, req.idx, plan_cells);
+                    entry.ssd_k_buf.reset();
+                    entry.ssd_v_buf.reset();
+                    ok = false;
                 }
                 if (ok) {
                     entry.target = kv_tier::SSD;
@@ -4767,6 +4848,18 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         const uint32_t logical_n = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(n) * uint64_t(cell_ratio)));
         spill_budget->active_cells = std::max(spill_budget->active_cells, logical_n);
         plan_and_apply_spills(n_old, n, restoring);
+    }
+
+    if (spill && spill->is_sparse() && n > n_old) {
+        for (const auto & layer : layers) {
+            if (layer.tier != kv_tier::SSD) {
+                continue;
+            }
+            if (!reserve_ssd_layer_cells(layer, layer.k_store.type, layer.v_store.type, n_old, n)) {
+                LLAMA_LOG_ERROR("%s: cannot reserve sparse SSD backing for %u -> %u cells\n", __func__, n_old, n);
+                return false;
+            }
+        }
     }
 
     size_t final_host   = 0;

@@ -37,6 +37,13 @@ public:
     // POSIX; FileStandardInfo::AllocationSize on Windows), or 0 if the query fails.
     size_t allocated_bytes() const noexcept;
 
+    // Ensure physical backing headroom for [offset, offset + bytes) before exposing the range to
+    // mapped writes. No-op (returns true for in-bounds ranges) when sparse mode is inactive.
+    // On Linux commits physical extents via fallocate(2) without modifying existing data so
+    // subsequent mmap stores cannot raise SIGBUS on ENOSPC; on macOS/Windows verifies free volume
+    // space for the aligned range. Returns false if out of bounds or disk space is exhausted.
+    bool reserve_range(size_t offset, size_t bytes) noexcept;
+
     // Effective page / direct-I/O alignment for this backing instance (>= alignment()).
     size_t page_alignment() const noexcept;
 

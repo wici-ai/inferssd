@@ -36,6 +36,8 @@
 #include <fcntl.h>
 #if defined(__linux__)
 #include <linux/falloc.h>
+#elif defined(__APPLE__)
+#include <sys/statvfs.h>
 #endif
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -167,6 +169,7 @@ bool pwrite_exact_fd(int fd, const void * src, size_t bytes, size_t offset) noex
 } // namespace
 
 struct kv_backing::impl {
+    std::filesystem::path directory;
     void * address       = nullptr;
     size_t logical_bytes = 0;
     size_t alloc_bytes   = 0;
@@ -952,6 +955,7 @@ size_t kv_backing::alignment() noexcept {
 
 kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes, bool allow_sparse) : pimpl(new impl) {
     if (!bytes) { throw std::invalid_argument("SSD-backed KV cache: mapping size must be positive"); }
+    pimpl->directory     = directory;
     pimpl->logical_bytes = bytes;
     pimpl->page_size     = system_page_size();
 
@@ -1232,6 +1236,71 @@ size_t kv_backing::allocated_bytes() const noexcept {
         return 0;
     }
     return size_t(st.st_blocks) * 512u;
+#endif
+}
+
+bool kv_backing::reserve_range(size_t offset, size_t bytes) noexcept {
+    if (!pimpl) {
+        return false;
+    }
+    if (offset > pimpl->logical_bytes || bytes > pimpl->logical_bytes - offset) {
+        return false;
+    }
+    if (bytes == 0 || !pimpl->sparse) {
+        return true;
+    }
+    const size_t align       = page_alignment();
+    const size_t aligned_off = align_down(offset, align);
+    const size_t end         = offset + bytes;
+    const size_t aligned_end = (end > pimpl->alloc_bytes - (align - 1))
+        ? pimpl->alloc_bytes
+        : align_up(end, align);
+    const size_t aligned_len = aligned_end - aligned_off;
+    if (aligned_len == 0) {
+        return true;
+    }
+#ifdef _WIN32
+    if (pimpl->file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::error_code ec;
+    const auto sp = std::filesystem::space(pimpl->directory, ec);
+    return !ec && sp.available >= aligned_len;
+#elif defined(__linux__)
+    if (pimpl->file < 0) {
+        return false;
+    }
+    for (;;) {
+        if (fallocate(pimpl->file, 0, off_t(aligned_off), off_t(aligned_len)) == 0) {
+            return true;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EOPNOTSUPP || errno == ENOSYS) {
+            return posix_fallocate(pimpl->file, off_t(aligned_off), off_t(aligned_len)) == 0;
+        }
+        return false;
+    }
+#elif defined(__APPLE__)
+    if (pimpl->file < 0) {
+        return false;
+    }
+    struct statvfs sv{};
+    if (fstatvfs(pimpl->file, &sv) != 0 || sv.f_frsize == 0) {
+        return false;
+    }
+    const uint64_t bavail = uint64_t(sv.f_bavail);
+    const uint64_t frsize = uint64_t(sv.f_frsize);
+    const uint64_t avail  = (bavail > std::numeric_limits<uint64_t>::max() / frsize)
+        ? std::numeric_limits<uint64_t>::max()
+        : bavail * frsize;
+    return avail >= aligned_len;
+#else
+    if (pimpl->file < 0) {
+        return false;
+    }
+    return posix_fallocate(pimpl->file, off_t(aligned_off), off_t(aligned_len)) == 0;
 #endif
 }
 size_t kv_backing::page_alignment() const noexcept { return std::max(pimpl->page_size, pimpl->direct_align); }

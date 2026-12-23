@@ -1144,6 +1144,76 @@ bool test_fit_context_ssd_spill_under_system_pressure(const std::filesystem::pat
         }
     }
 
+    // 9f. Unified multi-sequence context (n_seq_max=2, kv_unified=true) with kv.spill_directory:
+    //     admits full trained context under system_surplus == 0, spills to sparse SSD backing,
+    //     preserves explicit unified n_ctx > n_train without clamping, and keeps non-unified
+    //     multi-sequence contexts rejected.
+    {
+        // Use 131072 cells (32 MiB per K/V slot) so APFS 16 MiB hole-rounding still leaves measurable holes.
+        constexpr uint32_t multi_train = 131072;
+        fake_fit_gpu igpu("FakeUnifiedMultiGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(512) << 20, size_t(512) << 20);
+        auto model = make_real_tiny_llama(&igpu.device, 4, multi_train);
+        auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
+        ok = require(model != nullptr && opts != nullptr, "9f: unified multi-seq model and SSD options created") && ok;
+        if (model && opts) {
+            // 9f-1: fit_requested (n_ctx == 0), n_seq_max == 2, kv_unified == true -> admits multi_train & spills sparsely.
+            llama_context_params cp = base_cparams(opts.get());
+            cp.n_seq_max  = 2;
+            cp.kv_unified = true;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            ok = require(ctx != nullptr, "9f-1: unified 2-seq context created with kv.spill_directory") && ok;
+            if (ctx) {
+                ok = require(llama_n_ctx(ctx.get()) == multi_train,
+                             "9f-1: fit_context admitted full trained context (131072) for unified 2-seq") && ok;
+                auto * kv = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
+                ok = require(kv != nullptr, "9f-1: context memory is llama_kv_cache") && ok;
+                if (kv) {
+                    ok = require(kv->grow_cells(16384) && kv->get_size() == 16384,
+                                 "9f-1: unified 2-seq KV cache grew past 8192 cells") && ok;
+                    ok = require(kv->has_ssd_backing() &&
+                                 kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD) == 4,
+                                 "9f-1: all layers spilled to SSD when host_limit == 0") && ok;
+                    ok = require(kv->ssd_backing_is_sparse(),
+                                 "9f-1: unified 2-seq context selected sparse SSD backing") && ok;
+                    ok = require(kv->ssd_backing_allocated_bytes() < kv->ssd_backing_size_bytes(),
+                                 "9f-1: sparse physical allocation stays below virtual backing size") && ok;
+                    std::printf("kv_context_unified2[fit]: n_ctx=%u size=%zu sparse=%d alloc=%zu\n",
+                                llama_n_ctx(ctx.get()), kv->ssd_backing_size_bytes(),
+                                kv->ssd_backing_is_sparse() ? 1 : 0, kv->ssd_backing_allocated_bytes());
+                }
+            }
+
+            // 9f-2: explicit unified multi-seq n_ctx > multi_train is preserved without clamping and spills sparsely.
+            llama_context_params cp_explicit = base_cparams(opts.get());
+            cp_explicit.n_ctx      = multi_train * 2;
+            cp_explicit.n_seq_max  = 2;
+            cp_explicit.kv_unified = true;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx_exp(
+                llama_init_from_model(model.get(), cp_explicit), llama_free);
+            ok = require(ctx_exp != nullptr, "9f-2: explicit 2x n_train unified 2-seq context created") && ok;
+            if (ctx_exp) {
+                ok = require(llama_n_ctx(ctx_exp.get()) == multi_train * 2,
+                             "9f-2: explicit unified multi-seq n_ctx preserved without clamping") && ok;
+                auto * kv = dynamic_cast<llama_kv_cache *>(ctx_exp->get_memory());
+                ok = require(kv != nullptr && kv->grow_cells(16384) && kv->has_ssd_backing() &&
+                             kv->ssd_backing_is_sparse() &&
+                             kv->ssd_backing_allocated_bytes() < kv->ssd_backing_size_bytes(),
+                             "9f-2: explicit unified 2-seq context grows and spills sparsely") && ok;
+            }
+
+            // 9f-3: non-unified multi-seq (kv_unified == false, n_seq_max == 2) with kv.spill_directory remains rejected.
+            llama_context_params cp_non_unified = base_cparams(opts.get());
+            cp_non_unified.n_ctx      = 32768;
+            cp_non_unified.n_seq_max  = 2;
+            cp_non_unified.kv_unified = false;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx_rej(
+                llama_init_from_model(model.get(), cp_non_unified), llama_free);
+            ok = require(ctx_rej == nullptr,
+                         "9f-3: non-unified multi-sequence context still rejects kv.spill_directory") && ok;
+        }
+    }
+
     return ok;
 }
 
@@ -1658,6 +1728,23 @@ bool test_kv_backing_sparse_virtual(const std::filesystem::path & directory) {
         if (mapped[mid_off + i] != 0) { mmap_zero = false; break; }
     }
     ok = require(mmap_zero, "sparse: unwritten hole reads as zero via mmap") && ok;
+
+    // Verify reserve_range() bounds checks, data preservation, and physical extent reservation.
+    ok = require(!backing.reserve_range(virt_bytes, 4096), "sparse: reserve_range rejects offset at EOF") && ok;
+    ok = require(!backing.reserve_range(virt_bytes - 4096, 8192), "sparse: reserve_range rejects range past EOF") && ok;
+    ok = require(!backing.reserve_range(std::numeric_limits<size_t>::max() - 16, 64), "sparse: reserve_range rejects overflow") && ok;
+    const size_t res_off = size_t(64) << 20;
+    const size_t res_len = size_t(1) << 20;
+    ok = require(backing.reserve_range(0, chunk), "sparse: reserve_range over existing data succeeds") && ok;
+    ok = require(std::memcmp(mapped, pat0.data(), chunk) == 0, "sparse: reserve_range preserves existing bytes") && ok;
+    ok = require(backing.reserve_range(res_off, res_len), "sparse: reserve_range over hole succeeds") && ok;
+#if defined(__linux__)
+    if (backing.is_sparse()) {
+        const size_t alloc_reserved = backing.allocated_bytes();
+        ok = require(alloc_reserved >= alloc_after + res_len && alloc_reserved < virt_bytes / 4,
+                     "sparse: Linux reserve_range commits physical extents without allocating full file") && ok;
+    }
+#endif
     return ok;
 }
 

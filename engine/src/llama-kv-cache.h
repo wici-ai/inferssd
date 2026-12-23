@@ -698,6 +698,8 @@ private:
     void maybe_release_ssd_backing();
     void reset_ssd_prefaulted() const noexcept;
     void prefault_ssd_active_pages() const noexcept;
+    bool reserve_ssd_layer_cells(const kv_layer & layer, ggml_type type_k, ggml_type type_v,
+                                 uint32_t cell_begin, uint32_t cell_end) const noexcept;
     void zero_ssd_range(size_t offset, size_t bytes, size_t slot_bytes) const noexcept;
     void write_store_to_ssd(const kv_store & store, size_t ssd_offset, size_t ssd_slot_bytes,
                             uint32_t copy_cells, bool quantize, int64_t nrot) const;

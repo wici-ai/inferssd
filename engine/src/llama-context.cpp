@@ -579,8 +579,8 @@ llama_context::llama_context(
     std::shared_ptr<llama_kv_spill_budget> spill_budget;
     if (ssd_runtime) {
         if (const auto * paths = ssd_runtime->settings.paths("kv.spill_directory"); paths && !paths->empty()) {
-            if (paths->size() != 1 || cparams.n_seq_max != 1) {
-                throw std::invalid_argument("kv.spill_directory requires one directory and one sequence");
+            if (paths->size() != 1 || (cparams.n_seq_max != 1 && !cparams.kv_unified)) {
+                throw std::invalid_argument("kv.spill_directory requires one directory and one sequence (or unified KV cache)");
             }
             spill_directory = paths->front();
         }
@@ -611,19 +611,21 @@ llama_context::llama_context(
         // without (the expert caches and the layers a GPU holds give it room as it grows). On a discrete GPU with
         // growable host buffers, overflow layers can spill to host RAM automatically; with kv.spill_directory, overflow
         // past memory spills layer-by-layer to the SSD directory.
-        const bool fit_requested = params.n_ctx == 0 && ssd_runtime && cparams.n_seq_max == 1;
+        const bool single_kv_stream = cparams.n_seq_max == 1 || cparams.kv_unified;
+        const bool fit_requested = params.n_ctx == 0 && ssd_runtime && single_kv_stream;
         const bool has_discrete_gpu = std::any_of(model.devices.begin(), model.devices.end(),
                 [](const auto & dev) { return dev.dev && !ssd::gpu::shares_host_memory(dev.dev); });
-        const bool host_spill_candidate = ssd_runtime && cparams.n_seq_max == 1 &&
+        const bool host_spill_candidate = ssd_runtime && single_kv_stream &&
             has_discrete_gpu && cparams.n_ctx > llama_kv_cache::n_grow_default;
-        const bool dynamic_q8_candidate = ssd_runtime && cparams.n_seq_max == 1 &&
+        const bool dynamic_q8_candidate = ssd_runtime && single_kv_stream &&
             cparams.flash_attn &&
             params_mem.type_k == GGML_TYPE_F16 && params_mem.type_v == GGML_TYPE_F16 &&
             cparams.n_ctx > llama_kv_cache::n_grow_default;
         bool backend_limit_checked = false;
         if (fit_requested || !spill_directory.empty() || host_spill_candidate || dynamic_q8_candidate) {
             const uint32_t fitted = fit_context(params_mem, spill_directory, spill_budget, fit_requested, &backend_limit_checked);
-            const bool clamp_explicit_ssd = !spill_directory.empty() && spill_budget != nullptr && spill_budget->resident_cells > 0;
+            const bool multi_seq_unified_explicit = !fit_requested && cparams.kv_unified && cparams.n_seq_max > 1;
+            const bool clamp_explicit_ssd = !multi_seq_unified_explicit && !spill_directory.empty() && spill_budget != nullptr && spill_budget->resident_cells > 0;
             if (fitted && fitted < cparams.n_ctx && (fit_requested || clamp_explicit_ssd)) {
                 apply_n_ctx_seq(fitted);
             }
@@ -1576,6 +1578,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
         // Layer-wise spill to SSD: keep as many layers as fit in VRAM and host RAM, backing only the
         // remaining overflow layers with kv.spill_directory while leaving room for single-layer staging
         // and decode's mask row on every device that spills.
+        const bool sparse_ssd_backing = cparams.kv_unified && cparams.n_seq_max > 1;
         const auto ssd_spill_fits = [&](uint32_t logical) {
             if (spill_directory.empty()) {
                 return false;
@@ -1590,7 +1593,8 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             }
             const double backing = std::max(0.0,
                     small_bytes + (large_bytes - small_bytes)*(double(logical) - double(step))/double(n_train - step));
-            return host_scratch <= host_ssd_room && backing <= double(disk.available);
+            const double required_disk = sparse_ssd_backing ? std::max(0.0, small_bytes) : backing;
+            return host_scratch <= host_ssd_room && required_disk <= double(disk.available);
         };
 
         const uint32_t target = std::min(cparams.n_ctx, fit_requested && backend_limit < cparams.n_ctx_seq ? fit_limit : n_train);
