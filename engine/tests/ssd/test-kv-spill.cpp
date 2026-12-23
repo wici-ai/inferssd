@@ -2154,7 +2154,8 @@ bool test_reactive_q8_ssd_fallback_tail_reservation_failure(
     constexpr uint32_t hdim       = 64; // 256 F16 elems -> 512 B F16, 272 B Q8_0
     constexpr uint32_t row_elems  = heads_cnt * hdim;
     constexpr uint32_t g_step     = 256; // 256 * 272 B = 69,632 B/store (5 x 16 KiB pages = 80 KiB; K+V = 160 KiB)
-    constexpr uint32_t max_cells  = 1024;
+    // 65,536 cells * 512 B F16 = 32 MiB/store (> 16 MiB) so macOS APFS keeps disjoint K/V slots sparse.
+    constexpr uint32_t max_cells  = 65536;
 
     auto model = std::make_unique<llama_model>(llama_model_default_params());
     model->hparams = {};
