@@ -909,8 +909,15 @@ struct common_speculative_state_dflash : public common_speculative_state {
                             layers[j] + (size_t) row * hidden, (size_t) hidden * sizeof(float));
                 }
             }
+            const bool track_reuse = common_speculative_graph_reuse_enabled();
+            const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
+            const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
             if (llama_decode(ctx, inject) != 0) {
                 return false;
+            }
+            if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx) != captures_before)) {
+                last_process_graph_rebuilt = true;
             }
             n_ingest_tokens += (size_t) inject.n_tokens;
             begin += inject.n_tokens;
@@ -933,9 +940,13 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         const int32_t max_seqs = (int32_t) llama_n_seq_max(ctx);
         std::vector<uint8_t> seen_seq((size_t) std::max<int32_t>(1, max_seqs), 0);
-        std::vector<size_t> valid;
+        struct valid_item {
+            size_t  idx;
+            int32_t req_count;
+            int32_t ctx_avail;
+        };
+        std::vector<valid_item> valid;
         valid.reserve(reqs.size());
-        int32_t count = n_max(params);
         for (size_t r = 0; r < reqs.size(); ++r) {
             const auto & req = reqs[r];
             if (req.seq_id < 0 || req.seq_id >= max_seqs || seen_seq[req.seq_id]) {
@@ -946,52 +957,82 @@ struct common_speculative_state_dflash : public common_speculative_state {
                     !llama_memory_seq_rm(mem, req.seq_id, start, -1)) {
                 continue;
             }
-            const int32_t req_max = req.n_draft > 0 ? std::min<int32_t>(req.n_draft, block_limit) : n_max(params);
-            const int32_t avail = std::min<int32_t>(req_max, n_ctx_seq - start - first_draft);
-            if (avail < 1) {
+            const int32_t req_max   = req.n_draft > 0 ? std::min<int32_t>(req.n_draft, block_limit) : n_max(params);
+            const int32_t ctx_avail = std::min<int32_t>(block_limit, n_ctx_seq - start - first_draft);
+            const int32_t req_count = std::min<int32_t>(req_max, ctx_avail);
+            if (req_count < 1) {
                 continue;
             }
             seen_seq[req.seq_id] = 1;
-            count = std::min(count, avail);
-            valid.push_back(r);
+            valid.push_back({ r, req_count, ctx_avail });
         }
-        if (valid.empty() || count < 1) {
+        if (valid.empty()) {
             return true;
         }
 
-        const int32_t noise_count = count + first_draft;
-        const size_t max_seqs_per_pass = std::max<size_t>(1, (size_t) (capacity / noise_count));
         const bool need_logits = !selector_top_k && !dspark;
+        std::vector<uint8_t> done(valid.size(), 0);
+        for (size_t start_i = 0; start_i < valid.size(); ++start_i) {
+            if (done[start_i]) {
+                continue;
+            }
+            int32_t group_count = valid[start_i].req_count;
+            for (size_t j = start_i + 1; j < valid.size(); ++j) {
+                if (!done[j] && valid[j].ctx_avail >= group_count && valid[j].req_count > group_count) {
+                    if (valid[start_i].ctx_avail >= valid[j].req_count) {
+                        group_count = valid[j].req_count;
+                    }
+                }
+            }
+            const int32_t noise_count = group_count + first_draft;
+            const size_t max_seqs_per_pass = std::max<size_t>(1, (size_t) (capacity / noise_count));
+            std::vector<valid_item> chunk;
+            chunk.reserve(max_seqs_per_pass);
+            for (size_t j = start_i; j < valid.size() && chunk.size() < max_seqs_per_pass; ++j) {
+                if (!done[j] && valid[j].ctx_avail >= group_count && valid[j].req_count <= group_count) {
+                    chunk.push_back(valid[j]);
+                    done[j] = 1;
+                }
+            }
+            if (chunk.empty()) {
+                continue;
+            }
 
-        for (size_t chunk_begin = 0; chunk_begin < valid.size(); chunk_begin += max_seqs_per_pass) {
-            const size_t chunk_end = std::min(valid.size(), chunk_begin + max_seqs_per_pass);
-            const size_t chunk_n   = chunk_end - chunk_begin;
-
+            const size_t chunk_n = chunk.size();
             common_batch_clear(noise);
             for (size_t idx = 0; idx < chunk_n; ++idx) {
-                const auto & req = reqs[valid[chunk_begin + idx]];
+                const auto & req = reqs[chunk[idx].idx];
                 for (int32_t i = 0; i < noise_count; ++i) {
                     common_batch_add(noise, i == 0 ? req.id_last : mask, req.pos0 + i, { req.seq_id },
                             need_logits && i != 0);
                 }
             }
 
+            const bool track_reuse = common_speculative_graph_reuse_enabled();
+            const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
+            const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
             const int64_t t0 = ggml_time_us();
             const int rc = llama_decode(ctx, noise);
             if (rc == 0) {
+                if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
+                        llama_ssd_backend_graph_captures(ctx) != captures_before)) {
+                    last_draft_graph_rebuilt = true;
+                }
                 llama_synchronize(ctx);
                 if (dspark || selector_top_k) {
                     if (const float * lattice = llama_get_embeddings_nextn(ctx)) {
                         for (size_t idx = 0; idx < chunk_n; ++idx) {
-                            const auto & req = reqs[valid[chunk_begin + idx]];
-                            auto & out = results[valid[chunk_begin + idx]];
+                            const auto & item     = chunk[idx];
+                            const auto & req      = reqs[item.idx];
+                            auto & out            = results[item.idx];
+                            const int32_t r_cnt   = item.req_count;
                             const float req_p_min = req.has_p_min ? req.p_min : params.draft.p_min;
                             const bool  req_p_exp = req.has_p_min ? req.p_min_explicit : params.draft.p_min_explicit;
                             const int32_t req_n_min = req.n_min >= 0 ? req.n_min : n_min(params);
                             const float * seq_lattice = lattice + idx * (size_t) noise_count * (size_t) hidden;
                             if (dspark) {
                                 const float dp_min = dspark_has_confidence ? req_p_min : 0.0f;
-                                for (int32_t i = first_draft; i < count + first_draft; ++i) {
+                                for (int32_t i = first_draft; i < r_cnt + first_draft; ++i) {
                                     const float * row = seq_lattice + (size_t) i * hidden;
                                     if (dp_min > 0.0f && row[1] < dp_min) {
                                         break;
@@ -1001,7 +1042,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
                             } else {
                                 const float sel_p_min = req_p_exp ? req_p_min : 0.0f;
                                 int32_t predecessor = 0;
-                                for (int32_t i = 1; i <= count; ++i) {
+                                for (int32_t i = 1; i <= r_cnt; ++i) {
                                     const float * row    = seq_lattice + (size_t) i * hidden;
                                     const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
                                     predecessor = (int32_t) (std::max_element(scores, scores + selector_top_k) - scores);
@@ -1026,12 +1067,14 @@ struct common_speculative_state_dflash : public common_speculative_state {
                     }
                 } else {
                     for (size_t idx = 0; idx < chunk_n; ++idx) {
-                        const auto & req = reqs[valid[chunk_begin + idx]];
-                        auto & out = results[valid[chunk_begin + idx]];
+                        const auto & item       = chunk[idx];
+                        const auto & req        = reqs[item.idx];
+                        auto & out              = results[item.idx];
+                        const int32_t r_cnt     = item.req_count;
                         const float   req_p_min = req.has_p_min ? req.p_min : params.draft.p_min;
                         const int32_t req_n_min = req.n_min >= 0 ? req.n_min : n_min(params);
                         common_sampler_reset(sampler.get());
-                        for (int32_t i = 1; i <= count; ++i) {
+                        for (int32_t i = 1; i <= r_cnt; ++i) {
                             const int32_t row_idx = (int32_t) (idx * (size_t) noise_count) + i;
                             common_sampler_sample(sampler.get(), ctx, row_idx, true);
                             const auto * candidates = common_sampler_get_candidates(sampler.get(), true);
@@ -1052,7 +1095,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
             t_draft_us += ggml_time_us() - t0;
 
             for (size_t idx = 0; idx < chunk_n; ++idx) {
-                const auto & req = reqs[valid[chunk_begin + idx]];
+                const auto & req = reqs[chunk[idx].idx];
                 llama_memory_seq_rm(mem, req.seq_id, req.pos0, -1);
             }
         }
@@ -2212,7 +2255,7 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
 };
 
 struct common_speculative {
-    std::vector<std::unique_ptr<common_speculative_state>> impls; // list of implementations to use and their states
+    std::vector<std::shared_ptr<common_speculative_state>> impls; // list of implementations to use and their states
 
     common_speculative_state * curr_impl = nullptr; // current implementation in use (for stats)
 };
@@ -2375,9 +2418,10 @@ static std::string common_speculative_model_arch(const llama_model * model) {
 
 // initialization of the speculative decoding system
 //
-common_speculative * common_speculative_init(
+static common_speculative * common_speculative_init_impl(
         common_params_speculative & params,
-        llama_context             * ctx_tgt) {
+        llama_context             * ctx_tgt,
+        common_speculative        * shared_paired_owner) {
     const common_speculative_type paired_type = common_speculative_paired_type(params.draft.model);
     const bool is_paired_model           = paired_type != COMMON_SPECULATIVE_TYPE_NONE;
     const bool want_paired               = common_speculative_is_paired(params.type);
@@ -2451,8 +2495,9 @@ common_speculative * common_speculative_init(
         }
     }
 
+    const bool reuse_paired = shared_paired_owner != nullptr && is_paired_model;
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx_dft(nullptr, llama_free);
-    if (params.draft.model) {
+    if (!reuse_paired && params.draft.model) {
         if (is_paired_model || is_eagle3_model) {
             const auto cparams = common_speculative_paired_context(params.draft.cparams, ctx_tgt);
             ctx_dft.reset(llama_init_from_model(params.draft.model, cparams));
@@ -2559,7 +2604,7 @@ common_speculative * common_speculative_init(
         }
     }
 
-    std::vector<std::unique_ptr<common_speculative_state>> impls = {};
+    std::vector<std::shared_ptr<common_speculative_state>> impls = {};
 
     for (const common_speculative_config & config : configs) {
         LOG_DBG("%s: adding implementation %s\n", __func__, common_speculative_type_to_str(config.type).c_str());
@@ -2580,9 +2625,24 @@ common_speculative * common_speculative_init(
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
+                if (reuse_paired) {
+                    std::shared_ptr<common_speculative_state> shared_impl;
+                    for (const auto & owner_impl : shared_paired_owner->impls) {
+                        if (common_speculative_is_paired(owner_impl->type)) {
+                            shared_impl = owner_impl;
+                            break;
+                        }
+                    }
+                    if (!shared_impl) {
+                        LOG_ERR("%s: shared_paired_owner has no paired drafter implementation\n", __func__);
+                        return nullptr;
+                    }
+                    impls.push_back(std::move(shared_impl));
+                    break;
+                }
                 const int32_t selector_top_k = (int32_t) llama_model_dflash_selector_top_k(params.draft.model);
                 try {
-                    impls.push_back(std::make_unique<common_speculative_state_dflash>(
+                    impls.push_back(std::make_shared<common_speculative_state_dflash>(
                             ctx_tgt, std::move(ctx_dft), selector_top_k, config.type, params.draft));
                     LOG_INF("%s: initialized native %s (block_limit=%d)\n",
                             __func__,
@@ -2676,6 +2736,19 @@ common_speculative * common_speculative_init(
     return result;
 }
 
+common_speculative * common_speculative_init(
+        common_params_speculative & params,
+        llama_context             * ctx_tgt) {
+    return common_speculative_init_impl(params, ctx_tgt, nullptr);
+}
+
+common_speculative * common_speculative_init_shared_paired(
+        common_params_speculative & params,
+        llama_context             * ctx_tgt,
+        common_speculative        * shared_paired_owner) {
+    return common_speculative_init_impl(params, ctx_tgt, shared_paired_owner);
+}
+
 void common_speculative_free(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -2729,6 +2802,170 @@ bool common_speculative_process_batch(
         }
     }
     return true;
+}
+
+bool common_speculative_process_non_paired(
+        common_speculative * spec,
+        const llama_batch & batch,
+        llama_seq_id target_seq_id) {
+    if (spec == nullptr) {
+        return true;
+    }
+
+    bool result = true;
+    for (auto & impl : spec->impls) {
+        if (!common_speculative_is_paired(impl->type)) {
+            result = result && impl->process(batch, target_seq_id);
+        }
+    }
+    return result;
+}
+
+llama_tokens common_speculative_draft_non_paired(
+        common_speculative * spec,
+        const common_params_speculative & params,
+        const llama_tokens & prompt_tgt,
+        llama_token id_last,
+        common_speculative_adapt * adapt,
+        int32_t n_draft_cap,
+        int * adapt_len,
+        llama_pos pos0,
+        int * out_paired_len,
+        int32_t * out_paired_n_min,
+        bool * out_try_paired) {
+    llama_tokens result;
+    if (adapt_len)        { *adapt_len        = -1; }
+    if (out_paired_len)   { *out_paired_len   = 0; }
+    if (out_paired_n_min) { *out_paired_n_min = 0; }
+    if (out_try_paired)   { *out_try_paired   = false; }
+    if (spec == nullptr) {
+        return result;
+    }
+
+    if (pos0 < 0) {
+        pos0 = (llama_pos) prompt_tgt.size();
+    }
+
+    spec->curr_impl = nullptr;
+
+    for (auto & impl : spec->impls) {
+        if (common_speculative_is_paired(impl->type)) {
+            int32_t impl_max = impl->n_max(params);
+            if (n_draft_cap >= 0) {
+                impl_max = std::min(impl_max, n_draft_cap);
+            }
+            const int32_t impl_min = impl->n_min(params);
+            const bool is_adaptive = adapt != nullptr && common_speculative_type_is_adaptive(impl->type);
+            int target_len = impl_max;
+            if (is_adaptive) {
+                const int32_t adapt_min = std::min(impl_min, impl_max);
+                target_len = impl_max > 0 ? adapt->choose(adapt_min, impl_max) : 0;
+                if (adapt_len) {
+                    *adapt_len = target_len;
+                }
+            }
+            if (target_len > 0 && target_len >= impl_min) {
+                if (out_paired_len)   { *out_paired_len   = target_len; }
+                if (out_paired_n_min) { *out_paired_n_min = impl_min; }
+                if (out_try_paired)   { *out_try_paired   = true; }
+            }
+            return result;
+        }
+
+        common_params_speculative impl_params = params;
+        const bool is_adaptive = adapt != nullptr && common_speculative_type_is_adaptive(impl->type);
+        int chosen_len = -1;
+
+        if (is_adaptive) {
+            int32_t impl_max = impl->n_max(params);
+            if (n_draft_cap >= 0) {
+                impl_max = std::min(impl_max, n_draft_cap);
+            }
+            const int32_t impl_min = std::min(impl->n_min(params), impl_max);
+            chosen_len = impl_max > 0 ? adapt->choose(impl_min, impl_max) : 0;
+            if (adapt_len) {
+                *adapt_len = chosen_len;
+            }
+            if (chosen_len <= 0) {
+                continue;
+            }
+            impl_params.draft.n_max = chosen_len;
+        } else if (const auto * suffix = impl->hybrid_suffix()) {
+            int32_t impl_max = impl->n_max(params);
+            if (n_draft_cap >= 0) {
+                impl_max = std::min(impl_max, n_draft_cap);
+            }
+            const int32_t impl_min = std::min(impl->n_min(params), impl_max);
+            int target_len = impl_max;
+            if (adapt != nullptr) {
+                if (adapt->is_probing(impl_min, impl_max)) {
+                    continue;
+                }
+                target_len = adapt->best_suffix(impl_min, impl_max, suffix->hybrid_acceptance());
+            }
+            if (target_len <= 0) {
+                continue;
+            }
+            impl_params.draft.n_max = target_len;
+        } else if (impl->type == COMMON_SPECULATIVE_TYPE_SUFFIX) {
+            int32_t target_len = impl->n_max(params);
+            if (n_draft_cap >= 0) {
+                target_len = std::min(target_len, n_draft_cap);
+            }
+            if (target_len <= 0 || target_len < impl->n_min(params)) {
+                continue;
+            }
+            impl_params.draft.n_max = target_len;
+        } else if (n_draft_cap >= 0) {
+            if (impl->type == COMMON_SPECULATIVE_TYPE_EAGLE3) {
+                impl_params.draft.n_max = std::min(impl_params.draft.n_max, n_draft_cap);
+            }
+            if (impl->n_min(impl_params) > n_draft_cap) {
+                continue;
+            }
+        }
+
+        const int64_t t_start_us = ggml_time_us();
+        {
+            common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+            impl->draft(impl_params, prompt_tgt, id_last, pos0, result);
+            impl->n_call_draft++;
+        }
+        const double impl_draft_ms = (ggml_time_us() - t_start_us) / 1e3;
+
+        const int n_min = impl->n_min(impl_params);
+        if (!result.empty() && (int) result.size() < n_min) {
+            result.clear();
+        }
+
+        if (!result.empty()) {
+            spec->curr_impl = impl.get();
+            impl->n_gen_drafts++;
+            impl->n_gen_tokens += result.size();
+            if (adapt && !is_adaptive) {
+                adapt->interrupt();
+            }
+            return result;
+        }
+
+        if (is_adaptive && chosen_len > 0) {
+            adapt->on_empty(chosen_len, impl_draft_ms, impl->last_draft_graph_rebuilt);
+        }
+    }
+
+    return result;
+}
+
+void common_speculative_select_paired_impl(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        if (common_speculative_is_paired(impl->type)) {
+            spec->curr_impl = impl.get();
+            return;
+        }
+    }
 }
 
 std::vector<llama_tokens> common_speculative_draft_batch(

@@ -19,6 +19,14 @@ common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt);
 
+// Initialize a per-slot speculative handle that owns its own non-paired implementations
+// (e.g. ngram-simple, suffix) in configured priority order while sharing the paired
+// DFlash/DFlash2/DSpark draft context from `shared_paired_owner`.
+common_speculative * common_speculative_init_shared_paired(
+        common_params_speculative & params,
+        llama_context             * ctx_tgt,
+        common_speculative        * shared_paired_owner);
+
 // Resolve the paired speculative mode (DFlash / DFlash2 / DSpark) of a loaded draft model,
 // or COMMON_SPECULATIVE_TYPE_NONE for non-paired draft models.
 enum common_speculative_type common_speculative_paired_type(const llama_model * model_dft);
@@ -75,6 +83,33 @@ struct common_speculative_batch_req {
     bool         p_min_explicit = false;
     bool         has_p_min      = false;
 };
+
+// Feed non-paired implementations (if any) for a single target sequence.
+bool common_speculative_process_non_paired(
+        common_speculative * spec,
+        const llama_batch & batch,
+        llama_seq_id target_seq_id);
+
+// Try non-paired implementations before the paired drafter in configured priority order.
+// If an earlier implementation hits, returns its draft and sets `*out_try_paired = false`.
+// Otherwise, if the paired drafter should run, computes its per-slot adaptive/capped target
+// length (`*out_paired_len`) and minimum (`*out_paired_n_min`) and sets `*out_try_paired = true`.
+llama_tokens common_speculative_draft_non_paired(
+        common_speculative * spec,
+        const common_params_speculative & params,
+        const llama_tokens & prompt_tgt,
+        llama_token id_last,
+        common_speculative_adapt * adapt,
+        int32_t n_draft_cap,
+        int * adapt_len,
+        llama_pos pos0,
+        int * out_paired_len,
+        int32_t * out_paired_n_min,
+        bool * out_try_paired);
+
+// Mark the paired implementation as `curr_impl` for stats/accept/adaptive tracking after
+// a batched paired draft succeeds for this slot.
+void common_speculative_select_paired_impl(common_speculative * spec);
 
 // Generate draft blocks for multiple sequences in one batched draft forward pass (shared DFlash/DFlash2/DSpark).
 std::vector<llama_tokens> common_speculative_draft_batch(

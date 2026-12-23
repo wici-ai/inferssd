@@ -287,16 +287,20 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     server_prompt_checkpoint spec_ckpt;
     common_speculative_ptr spec;
-    common_speculative * spec_shared = nullptr;
-
-    common_speculative * spec_ptr() const {
-        return spec ? spec.get() : spec_shared;
-    }
+    bool         spec_shared_paired     = false;
+    bool         spec_predrafted        = false;
+    llama_tokens spec_predraft_tokens;
+    int          spec_predraft_len      = 0;
+    int64_t      spec_predraft_start_us = 0;
+    double       spec_predraft_ms       = 0.0;
 
     void clear_spec() {
-        if (spec_shared) {
-            common_speculative_clear_seq(spec_shared, id);
-        } else if (spec) {
+        if (!spec) {
+            return;
+        }
+        if (spec_shared_paired) {
+            common_speculative_clear_seq(spec.get(), id);
+        } else {
             common_speculative_clear(spec.get());
         }
     }
@@ -546,6 +550,11 @@ struct server_slot {
         if (can_speculate()) {
             spec_draft.clear();
             spec_i_batch.clear();
+            spec_predrafted = false;
+            spec_predraft_tokens.clear();
+            spec_predraft_len = 0;
+            spec_predraft_start_us = 0;
+            spec_predraft_ms = 0.0;
             spec_ckpt.clear();
         }
         generated_tokens.clear();
@@ -632,7 +641,7 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        return spec != nullptr || spec_shared != nullptr;
+        return !!spec;
     }
 
     void add_token(const completion_token_output & token) {
@@ -651,10 +660,10 @@ struct server_slot {
             return 0;
         }
 
-        const int n_draft_min = common_speculative_n_min(spec_ptr(), task->params.speculative);
+        const int n_draft_min = common_speculative_n_min(spec.get(), task->params.speculative);
 
         // determine the max draft that fits the current slot state
-        int n_draft_max = common_speculative_n_max(spec_ptr(), task->params.speculative);
+        int n_draft_max = common_speculative_n_max(spec.get(), task->params.speculative);
 
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
@@ -706,34 +715,34 @@ struct server_slot {
             } else {
                 GGML_ASSERT(spec_i_batch.empty());
 
-                // generate a new draft
-                spec_draft_len = n_draft_max;
-                t_spec_step_start_us = ggml_time_us();
-                if (spec_shared) {
-                    common_speculative_batch_req one_req;
-                    one_req.seq_id         = id;
-                    one_req.id_last        = sampled;
-                    one_req.pos0           = pos0;
-                    one_req.n_draft        = n_draft_max;
-                    one_req.n_min          = common_speculative_n_min(spec_shared, params_spec);
-                    one_req.p_min          = params_spec.draft.p_min;
-                    one_req.p_min_explicit = params_spec.draft.p_min_explicit;
-                    one_req.has_p_min      = true;
-                    std::vector<common_speculative_batch_req> one = { one_req };
-                    auto res = common_speculative_draft_batch(spec_shared, params_spec, one);
-                    spec_draft = res.empty() ? llama_tokens{} : std::move(res[0]);
-                } else if (spec_adaptive) {
-                    int chosen_len = -1;
-                    spec_draft = common_speculative_draft(
-                            spec_ptr(), params_spec, tokens, sampled,
-                            &spec_adapt, n_draft_max, &chosen_len, pos0);
-                    spec_draft_len = chosen_len >= 0 ? chosen_len : (int) spec_draft.size();
+                if (spec_predrafted) {
+                    // Shared batched drafting already finalized this turn's decision (possibly empty).
+                    spec_draft           = std::move(spec_predraft_tokens);
+                    spec_draft_len       = spec_predraft_len;
+                    t_spec_step_start_us = spec_predraft_start_us;
+                    t_spec_draft_ms      = spec_predraft_ms;
+                    spec_predrafted      = false;
+                    spec_predraft_tokens.clear();
+                    spec_predraft_len      = 0;
+                    spec_predraft_start_us = 0;
+                    spec_predraft_ms       = 0.0;
                 } else {
-                    spec_draft = common_speculative_draft(
-                            spec_ptr(), params_spec, tokens, sampled,
-                            nullptr, n_draft_max, nullptr, pos0);
+                    // generate a new draft
+                    spec_draft_len = n_draft_max;
+                    t_spec_step_start_us = ggml_time_us();
+                    if (spec_adaptive) {
+                        int chosen_len = -1;
+                        spec_draft = common_speculative_draft(
+                                spec.get(), params_spec, tokens, sampled,
+                                &spec_adapt, n_draft_max, &chosen_len, pos0);
+                        spec_draft_len = chosen_len >= 0 ? chosen_len : (int) spec_draft.size();
+                    } else {
+                        spec_draft = common_speculative_draft(
+                                spec.get(), params_spec, tokens, sampled,
+                                nullptr, n_draft_max, nullptr, pos0);
+                    }
+                    t_spec_draft_ms = (ggml_time_us() - t_spec_step_start_us) / 1e3;
                 }
-                t_spec_draft_ms = (ggml_time_us() - t_spec_step_start_us) / 1e3;
 
                 if (spec_draft.size() > (size_t) n_draft_max) {
                     SLT_WRN(*this, "draft size %d exceeds max %d, truncating\n", (int) spec_draft.size(), n_draft_max);
@@ -931,8 +940,8 @@ struct server_slot {
             );
         }
 
-        if (!spec_shared || id == 0) {
-            common_speculative_print_stats(spec_ptr());
+        if (!spec_shared_paired || id == 0) {
+            common_speculative_print_stats(spec.get());
         }
     }
 
@@ -1192,8 +1201,10 @@ private:
     llama_batch batch {};
 
     llama_model_ptr model_dft;
-    common_speculative_ptr shared_spec;
+    common_speculative * shared_paired_owner = nullptr;
     bool spec_interleave_prefill = false;
+    bool spec_prefer_plain       = false;
+    int  spec_rr_cursor          = 0;
 
     bool add_bos_token = true;
 
@@ -1301,12 +1312,12 @@ private:
             slot.detach_backend_sampler();
             slot.smpl.reset();
             slot.invalidate_prompt_stage();
-            slot.spec_shared = nullptr;
-            if (slot.spec) {
+            slot.spec_shared_paired = false;
+            if (slot.can_speculate()) {
                 slot.spec.reset();
             }
         }
-        shared_spec.reset();
+        shared_paired_owner = nullptr;
         output_dev_exact_gpu_argmax = false;
         if (ctx) {
             decode_cancel.end();
@@ -1628,11 +1639,8 @@ private:
                 const int32_t block_size = std::max<int32_t>(2, (int32_t) llama_model_dflash_block_size(model_dft.get()));
                 // Keep DFlash/DFlash2/DSpark draft ubatch compact so injection buffers and SWA KV stay small
                 // even when the target uses one-pass prefill with a context-sized ubatch.
-                const int32_t min_ub = share_paired_dft
-                    ? std::min<int32_t>(512, std::max<int32_t>(block_size, block_size * params_dft.n_parallel))
-                    : std::max<int32_t>(512, block_size);
-                params_dft.n_ubatch = std::min<int32_t>(params_dft.n_ctx, min_ub);
-                params_dft.n_batch  = std::min<int32_t>(params_dft.n_ctx, std::max<int32_t>(512, params_dft.n_ubatch));
+                params_dft.n_ubatch = std::min<int32_t>(params_dft.n_ctx, std::max<int32_t>(512, block_size));
+                params_dft.n_batch  = params_dft.n_ubatch;
 
                 if (params_base.speculative.type == COMMON_SPECULATIVE_TYPE_NONE ||
                         params_base.speculative.type == COMMON_SPECULATIVE_TYPE_DRAFT ||
@@ -1745,14 +1753,19 @@ private:
             if (standalone_suffix_full_ckpt) {
                 SRV_WRN("%s", "standalone suffix speculative decoding disabled: target requires full checkpoint rollback\n");
             } else if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
-                if (require_paired && params_base.n_parallel > 1 &&
-                        common_speculative_paired_type(params_base.speculative.draft.model) != COMMON_SPECULATIVE_TYPE_NONE) {
-                    if (!shared_spec) {
-                        shared_spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
+                const bool share_paired = require_paired && params_base.n_parallel > 1 &&
+                        common_speculative_paired_type(params_base.speculative.draft.model) != COMMON_SPECULATIVE_TYPE_NONE;
+                if (share_paired) {
+                    if (!shared_paired_owner) {
+                        slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
+                        shared_paired_owner = slot.spec.get();
+                    } else {
+                        slot.spec.reset(common_speculative_init_shared_paired(
+                                params_base.speculative, slot.ctx, shared_paired_owner));
                     }
-                    slot.spec_shared = shared_spec.get();
-                    if (slot.spec_shared) {
-                        SLT_INF(slot, "%s", "shared batched paired speculative decoding attached\n");
+                    slot.spec_shared_paired = (slot.spec != nullptr);
+                    if (slot.spec) {
+                        SLT_INF(slot, "%s", "speculative decoding context initialized (shared paired drafter)\n");
                     } else {
                         SRV_ERR("failed to initialize shared paired speculative decoding (%s)\n",
                                 common_speculative_type_to_str(params_base.speculative.type).c_str());
@@ -1774,7 +1787,7 @@ private:
                         common_speculative_type_to_str(params_base.speculative.type).c_str());
                 return false;
             }
-            slot.spec_adaptive = slot.spec_shared ? false : common_speculative_has_adaptive(slot.spec.get());
+            slot.spec_adaptive = common_speculative_has_adaptive(slot.spec.get());
             // Paired external drafters keep ascending 0..n_max warm-up; embedded MTP (pre-gated by
             // decode-probe breakeven) warms {n_max, n_max - 1} first to cut cold CUDA graph captures.
             slot.spec_adapt.warm_high_first = !require_paired;
@@ -2387,7 +2400,7 @@ private:
 
             const bool need_logits    = task.params.sampling.n_probs > 0;
             const bool is_speculative = slot.can_speculate() &&
-                common_speculative_n_max(slot.spec_ptr(), task.params.speculative) > 0;
+                common_speculative_n_max(slot.spec.get(), task.params.speculative) > 0;
             const bool use_backend_greedy =
                 !task.need_embd() &&
                 !need_logits &&
@@ -3383,8 +3396,10 @@ private:
                 ok = false;
                 break;
             }
-            if (shared_spec ? !common_speculative_process_batch(shared_spec.get(), replay_batch)
-                            : !common_speculative_process(slot.spec_ptr(), replay_batch, slot.id)) {
+            if (shared_paired_owner
+                    ? (!common_speculative_process_non_paired(slot.spec.get(), replay_batch, slot.id) ||
+                       !common_speculative_process_batch(shared_paired_owner, replay_batch))
+                    : !common_speculative_process(slot.spec.get(), replay_batch, slot.id)) {
                 SLT_ERR(slot,
                         "failed to inject target features during sequential speculative "
                         "recompute at row %zu/%zu\n",
@@ -4073,7 +4088,7 @@ private:
                 llama_memory_seq_rm (llama_get_memory(ctx), slot.id, n_keep            , n_keep + n_discard);
                 llama_memory_seq_add(llama_get_memory(ctx), slot.id, n_keep + n_discard, slot.prompt.n_tokens(), -n_discard);
                 if (slot.can_speculate()) {
-                    slot.clear_spec();
+                    common_speculative_clear(slot.spec.get());
                 }
 
                 // Shifted rows still depend on the discarded tokens, and earlier checkpoints
@@ -4128,98 +4143,273 @@ private:
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
 
-        // Shared multi-slot paired drafter (DFlash/DFlash2/DSpark): keep speculative verify batches strictly
-        // uniform across active generating slots (never mixed with unequal-length prompt chunks or
-        // 1-token slots, which would cause split_equal to slice a verify block across ubatches).
-        bool shared_spec_prefill_only = false;
-        bool shared_spec_non_spec_only = false;
-        bool has_spec_verify_batch = false;
-        if (shared_spec) {
-            bool has_prompt_work = false;
-            std::vector<server_slot *> gen_slots;
-            server_slot * probe_batched = nullptr;
+        // Shared batched paired speculative drafting (DFlash/DFlash2/DSpark, n_parallel > 1):
+        // - Preserves per-slot earlier implementations (e.g. ngram-simple) & per-slot adaptive policy (F5).
+        // - Makes every draft decision final (no silent re-drafting on empty results) and enforces
+        //   uniform verification block width, per-slot n_min, and target batch/ubatch capacity (F1).
+        // - Fairly alternates between plain (width 1) and speculative (width > 1) groups, and across
+        //   incompatible speculative widths, so neither can starve the other (F2).
+        // - Fairly interleaves waiting prompt prefills without changing non-shared cont_batching (F3).
+        bool shared_spec_prefill_only      = false;
+        bool defer_prompts_for_shared_spec = false;
+        std::vector<uint8_t> shared_admitted(slots.size(), 0);
+        const bool use_shared_sched = shared_paired_owner != nullptr;
+
+        if (use_shared_sched) {
             for (auto & slot : slots) {
-                if (!slot.is_processing() || (foreground_batch && slot.task->side_job_ready_ms)) {
+                slot.spec_predrafted = false;
+                slot.spec_predraft_tokens.clear();
+                slot.spec_predraft_len      = 0;
+                slot.spec_predraft_start_us = 0;
+                slot.spec_predraft_ms       = 0.0;
+            }
+
+            const int32_t max_b = std::max<int32_t>(1, std::min<int32_t>((int32_t) llama_n_batch(ctx), (int32_t) llama_n_ubatch(ctx)));
+
+            server_slot * first_gen = nullptr;
+            std::vector<server_slot *> gen_slots;
+            bool has_pending_prompt = false;
+            for (auto & slot : slots) {
+                if (foreground_batch && slot.task && slot.task->side_job_ready_ms) {
                     continue;
                 }
-                if (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
-                    has_prompt_work = true;
-                } else if (slot.state == SLOT_STATE_GENERATING) {
-                    if (!probe_batched) {
-                        probe_batched = &slot;
-                        gen_slots.push_back(&slot);
-                    } else if (probe_batched->can_batch_with(slot)) {
-                        gen_slots.push_back(&slot);
+                if (slot.state == SLOT_STATE_GENERATING) {
+                    if (!first_gen) {
+                        first_gen = &slot;
+                    } else if (!first_gen->can_batch_with(slot)) {
+                        continue;
                     }
+                    gen_slots.push_back(&slot);
+                } else if (slot.is_processing() &&
+                        (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
+                    has_pending_prompt = true;
                 }
             }
 
-            if (has_prompt_work && (gen_slots.empty() || spec_interleave_prefill)) {
-                shared_spec_prefill_only = true;
+            if (has_pending_prompt && !gen_slots.empty()) {
+                if (spec_interleave_prefill) {
+                    shared_spec_prefill_only = true;
+                }
+                spec_interleave_prefill = !spec_interleave_prefill;
+            } else {
                 spec_interleave_prefill = false;
-            } else if (!gen_slots.empty()) {
-                spec_interleave_prefill = has_prompt_work;
+            }
 
-                int32_t uniform_n_draft = INT32_MAX;
-                std::vector<server_slot *> draft_slots;
-                std::vector<common_speculative_batch_req> draft_reqs;
-                for (auto * s : gen_slots) {
-                    if (!s->spec_shared) {
-                        shared_spec_non_spec_only = true;
-                        break;
-                    }
+            if (!shared_spec_prefill_only && !gen_slots.empty()) {
+                struct slot_draft_info {
+                    server_slot * slot     = nullptr;
+                    bool          is_retry = false;
+                    int32_t       width    = 1;
+                    int32_t       n_min    = 0;
+                };
+                std::vector<slot_draft_info> infos(gen_slots.size());
+                std::vector<size_t> paired_idx;
+                std::vector<common_speculative_batch_req> paired_reqs;
+                std::vector<int> paired_chosen_lens;
+
+                for (size_t i = 0; i < gen_slots.size(); ++i) {
+                    auto * s = gen_slots[i];
+                    infos[i].slot = s;
                     if (!s->spec_draft.empty()) {
-                        uniform_n_draft = std::min<int32_t>(uniform_n_draft, (int32_t) s->spec_draft.size());
+                        infos[i].is_retry = true;
+                        infos[i].width    = 1 + (int32_t) s->spec_draft.size();
+                        infos[i].n_min    = (int32_t) s->spec_draft.size();
                         continue;
                     }
-                    const bool defer = (gen_slots.size() == 1) && s->n_decoded == 1 &&
-                                       s->task && s->task->params.stream && s->n_sent_text == 0;
-                    const int nd = defer ? 0 : s->get_n_draft_max();
-                    if (nd <= 0) {
-                        shared_spec_non_spec_only = true;
-                        break;
+
+                    const bool defer_first = s->n_decoded == 1 && s->task && s->task->params.stream && s->n_sent_text == 0;
+                    const int32_t n_draft_max = defer_first ? 0 : s->get_n_draft_max();
+                    const int32_t n_draft_cap = std::min<int32_t>(n_draft_max, max_b - 1);
+
+                    if (!s->can_speculate() || n_draft_cap <= 0) {
+                        s->spec_predrafted = true;
+                        s->spec_predraft_tokens.clear();
+                        infos[i].width = 1;
+                        infos[i].n_min = 0;
+                        continue;
                     }
-                    uniform_n_draft = std::min(uniform_n_draft, nd);
-                    draft_slots.push_back(s);
-                    common_speculative_batch_req breq;
-                    breq.seq_id         = s->id;
-                    breq.id_last        = s->sampled;
-                    breq.pos0           = s->prompt.tokens.pos_next();
-                    breq.n_draft        = nd;
-                    breq.n_min          = common_speculative_n_min(shared_spec.get(), s->task->params.speculative);
-                    breq.p_min          = s->task->params.speculative.draft.p_min;
-                    breq.p_min_explicit = s->task->params.speculative.draft.p_min_explicit;
-                    breq.has_p_min      = true;
-                    draft_reqs.push_back(breq);
+
+                    const auto & params_spec = s->task->params.speculative;
+                    const llama_tokens & tokens = s->prompt.tokens.get_text_tokens();
+                    const llama_pos pos0 = s->prompt.tokens.pos_next();
+
+                    int chosen_len       = -1;
+                    int paired_len       = 0;
+                    int32_t paired_n_min = 0;
+                    bool try_paired      = false;
+                    const int64_t t_np_start = ggml_time_us();
+                    llama_tokens np_draft = common_speculative_draft_non_paired(
+                            s->spec.get(), params_spec, tokens, s->sampled,
+                            s->spec_adaptive ? &s->spec_adapt : nullptr,
+                            n_draft_cap, &chosen_len, pos0,
+                            &paired_len, &paired_n_min, &try_paired);
+                    const double np_ms = (ggml_time_us() - t_np_start) / 1e3;
+
+                    if (!np_draft.empty()) {
+                        if ((int32_t) np_draft.size() > n_draft_cap) {
+                            np_draft.resize((size_t) n_draft_cap);
+                        }
+                        s->spec_predrafted        = true;
+                        s->spec_predraft_tokens   = std::move(np_draft);
+                        s->spec_predraft_len      = chosen_len >= 0 ? chosen_len : (int) s->spec_predraft_tokens.size();
+                        s->spec_predraft_start_us = t_np_start;
+                        s->spec_predraft_ms       = np_ms;
+                        infos[i].width = 1 + (int32_t) s->spec_predraft_tokens.size();
+                        infos[i].n_min = common_speculative_n_min(s->spec.get(), params_spec);
+                    } else if (try_paired && paired_len > 0 && paired_len >= paired_n_min) {
+                        common_speculative_batch_req req;
+                        req.seq_id         = s->id;
+                        req.id_last        = s->sampled;
+                        req.pos0           = pos0;
+                        req.n_draft        = std::min<int32_t>(paired_len, n_draft_cap);
+                        req.n_min          = paired_n_min;
+                        req.p_min          = params_spec.draft.p_min;
+                        req.p_min_explicit = params_spec.draft.p_min_explicit;
+                        req.has_p_min      = true;
+                        if (req.n_draft >= req.n_min && req.n_draft > 0) {
+                            paired_idx.push_back(i);
+                            paired_reqs.push_back(req);
+                            paired_chosen_lens.push_back(chosen_len >= 0 ? chosen_len : req.n_draft);
+                            infos[i].n_min = paired_n_min;
+                        } else {
+                            s->spec_predrafted = true;
+                            s->spec_predraft_tokens.clear();
+                            infos[i].width = 1;
+                            infos[i].n_min = 0;
+                        }
+                    } else {
+                        s->spec_predrafted = true;
+                        s->spec_predraft_tokens.clear();
+                        infos[i].width = 1;
+                        infos[i].n_min = 0;
+                    }
                 }
 
-                if (!shared_spec_non_spec_only && !draft_slots.empty() && uniform_n_draft > 0) {
-                    const int32_t max_b = std::min<int32_t>((int32_t) llama_n_batch(ctx), (int32_t) llama_n_ubatch(ctx));
-                    const int32_t per_slot_cap = std::max<int32_t>(0, max_b / (int32_t) gen_slots.size() - 1);
-                    uniform_n_draft = std::min(uniform_n_draft, per_slot_cap);
-                    if (uniform_n_draft > 0) {
-                        for (auto & r : draft_reqs) { r.n_draft = uniform_n_draft; }
-                        const int64_t t_draft_start = ggml_time_us();
-                        auto drafts = common_speculative_draft_batch(shared_spec.get(), draft_slots[0]->task->params.speculative, draft_reqs);
-                        const double draft_ms = (ggml_time_us() - t_draft_start) / 1e3;
-                        size_t min_len = drafts.size() == draft_slots.size() ? SIZE_MAX : 0;
-                        for (const auto & d : drafts) {
-                            min_len = std::min(min_len, d.size());
-                        }
-                        if (min_len > 0 && min_len < SIZE_MAX) {
-                            for (size_t i = 0; i < draft_slots.size(); ++i) {
-                                auto * s = draft_slots[i];
-                                if (drafts[i].size() > min_len) { drafts[i].resize(min_len); }
-                                s->spec_draft = std::move(drafts[i]);
-                                s->spec_draft_len = (int) s->spec_draft.size();
-                                s->t_spec_step_start_us = t_draft_start;
-                                s->t_spec_draft_ms = draft_ms;
+                if (!paired_reqs.empty()) {
+                    const int64_t t_draft_start = ggml_time_us();
+                    auto drafts = common_speculative_draft_batch(
+                            shared_paired_owner, gen_slots[paired_idx[0]]->task->params.speculative, paired_reqs);
+                    const double draft_ms = (ggml_time_us() - t_draft_start) / 1e3;
+
+                    for (size_t k = 0; k < paired_idx.size(); ++k) {
+                        const size_t gi = paired_idx[k];
+                        auto * s        = gen_slots[gi];
+                        s->spec_predrafted = true;
+                        if (k < drafts.size() && !drafts[k].empty() && (int32_t) drafts[k].size() >= paired_reqs[k].n_min) {
+                            s->spec_predraft_tokens   = std::move(drafts[k]);
+                            s->spec_predraft_len      = paired_chosen_lens[k];
+                            s->spec_predraft_start_us = t_draft_start;
+                            s->spec_predraft_ms       = draft_ms;
+                            common_speculative_select_paired_impl(s->spec.get());
+                            infos[gi].width = 1 + (int32_t) s->spec_predraft_tokens.size();
+                        } else {
+                            s->spec_predraft_tokens.clear();
+                            infos[gi].width = 1;
+                            infos[gi].n_min = 0;
+                            if (s->spec_adaptive && paired_chosen_lens[k] > 0) {
+                                s->spec_adapt.on_empty(paired_chosen_lens[k], draft_ms,
+                                        common_speculative_last_graph_rebuilt(s->spec.get()));
                             }
-                            has_spec_verify_batch = true;
                         }
                     }
-                } else if (!shared_spec_non_spec_only && uniform_n_draft > 0 && uniform_n_draft < INT32_MAX) {
-                    has_spec_verify_batch = true;
+                }
+
+                std::vector<size_t> plain_group;
+                std::vector<size_t> spec_group;
+                for (size_t i = 0; i < infos.size(); ++i) {
+                    if (infos[i].width > 1) {
+                        spec_group.push_back(i);
+                    } else {
+                        plain_group.push_back(i);
+                    }
+                }
+
+                bool run_plain = false;
+                if (!plain_group.empty() && !spec_group.empty()) {
+                    run_plain = spec_prefer_plain;
+                    spec_prefer_plain = !spec_prefer_plain;
+                } else if (!plain_group.empty()) {
+                    run_plain = true;
+                }
+
+                const int n_slots = (int) slots.size();
+                auto pick_pivot_pos = [&](const std::vector<size_t> & grp) -> size_t {
+                    for (size_t p = 0; p < grp.size(); ++p) {
+                        if (infos[grp[p]].slot->id >= spec_rr_cursor) {
+                            return p;
+                        }
+                    }
+                    return 0;
+                };
+
+                if (run_plain) {
+                    const size_t piv = pick_pivot_pos(plain_group);
+                    const size_t cap = std::min<size_t>(plain_group.size(), (size_t) max_b);
+                    for (size_t k = 0; k < cap; ++k) {
+                        const auto & info = infos[plain_group[(piv + k) % plain_group.size()]];
+                        shared_admitted[(size_t) info.slot->id] = 1;
+                    }
+                    spec_rr_cursor = (infos[plain_group[piv]].slot->id + 1) % std::max(1, n_slots);
+                } else if (!spec_group.empty()) {
+                    const size_t piv   = pick_pivot_pos(spec_group);
+                    const auto & pinfo = infos[spec_group[piv]];
+                    spec_rr_cursor     = (pinfo.slot->id + 1) % std::max(1, n_slots);
+
+                    int32_t target_w = std::min<int32_t>(pinfo.width, max_b);
+                    if (!pinfo.is_retry) {
+                        int32_t best_w     = target_w;
+                        size_t  best_count = 0;
+                        for (size_t gi : spec_group) {
+                            const int32_t cand_w = std::min<int32_t>(infos[gi].width, max_b);
+                            if (cand_w <= 1 || cand_w > pinfo.width || cand_w - 1 < pinfo.n_min) {
+                                continue;
+                            }
+                            size_t cnt = 0;
+                            for (size_t gj : spec_group) {
+                                const auto & inf = infos[gj];
+                                const bool compat = inf.is_retry
+                                    ? (inf.width == cand_w)
+                                    : (inf.width >= cand_w && cand_w - 1 >= inf.n_min);
+                                if (compat) {
+                                    ++cnt;
+                                }
+                            }
+                            const size_t cap_cnt = std::min<size_t>(cnt, (size_t) std::max<int32_t>(1, max_b / cand_w));
+                            if (cap_cnt > best_count || (cap_cnt == best_count && cand_w > best_w)) {
+                                best_count = cap_cnt;
+                                best_w     = cand_w;
+                            }
+                        }
+                        target_w = best_w;
+                    }
+
+                    const size_t max_slots_in_batch = (size_t) std::max<int32_t>(1, max_b / target_w);
+                    size_t admitted_cnt = 0;
+                    for (size_t k = 0; k < spec_group.size() && admitted_cnt < max_slots_in_batch; ++k) {
+                        const auto & inf = infos[spec_group[(piv + k) % spec_group.size()]];
+                        const bool compat = inf.is_retry
+                            ? (inf.width == target_w)
+                            : (inf.width >= target_w && target_w - 1 >= inf.n_min);
+                        if (!compat) {
+                            continue;
+                        }
+                        if (!inf.is_retry && inf.slot->spec_predraft_tokens.size() > (size_t) (target_w - 1)) {
+                            inf.slot->spec_predraft_tokens.resize((size_t) (target_w - 1));
+                        }
+                        shared_admitted[(size_t) inf.slot->id] = 1;
+                        ++admitted_cnt;
+                    }
+                    defer_prompts_for_shared_spec = admitted_cnt > 0;
+                }
+
+                for (auto * s : gen_slots) {
+                    if (!shared_admitted[(size_t) s->id]) {
+                        s->spec_predrafted = false;
+                        s->spec_predraft_tokens.clear();
+                        s->spec_predraft_len      = 0;
+                        s->spec_predraft_start_us = 0;
+                        s->spec_predraft_ms       = 0.0;
+                    }
                 }
             }
         }
@@ -4230,6 +4420,9 @@ private:
                 if (slot.state != SLOT_STATE_GENERATING || (foreground_batch && slot.task->side_job_ready_ms)) {
                     continue;
                 }
+                if (use_shared_sched && !shared_admitted[(size_t) slot.id]) {
+                    continue;
+                }
 
                 // check if we can batch this slot with the previous one
                 if (!slot_batched) {
@@ -4238,18 +4431,7 @@ private:
                     continue;
                 }
 
-                if (shared_spec_non_spec_only) {
-                    const bool defer = slot.n_decoded == 1 && slot.task && slot.task->params.stream && slot.n_sent_text == 0;
-                    const bool is_non_spec = !slot.spec_shared || (slot.spec_draft.empty() && (defer || slot.get_n_draft_max() <= 0));
-                    if (!is_non_spec) {
-                        continue;
-                    }
-                }
-
                 slot.update_batch(batch);
-                if (!slot.spec_draft.empty()) {
-                    has_spec_verify_batch = true;
-                }
             }
         }
 
@@ -4264,7 +4446,7 @@ private:
         int           monitor_start_done = 0;
 
         // next, batch any pending prompts without exceeding n_batch
-        if (!has_spec_verify_batch && (params_base.cont_batching || batch.n_tokens == 0)) {
+        if (!defer_prompts_for_shared_spec && (params_base.cont_batching || batch.n_tokens == 0)) {
             bool force_single_slot_batch = false;
             for (auto & slot : slots) {
                 if (!slot.is_processing() || (foreground_batch && slot.task->side_job_ready_ms)) {
@@ -5219,12 +5401,17 @@ private:
                 if (slot.is_processing()) {
                     slot.invalidate_prompt_stage();
                 }
-                if (!shared_spec && slot.can_speculate() &&
-                    !common_speculative_process(slot.spec_ptr(), batch_view, slot.id)) {
+                if (shared_paired_owner) {
+                    if (slot.can_speculate() &&
+                        !common_speculative_process_non_paired(slot.spec.get(), batch_view, slot.id)) {
+                        throw std::runtime_error("failed to process target-conditioned speculative batch");
+                    }
+                } else if (slot.can_speculate() &&
+                    !common_speculative_process(slot.spec.get(), batch_view, slot.id)) {
                     throw std::runtime_error("failed to process target-conditioned speculative batch");
                 }
             }
-            if (shared_spec && !common_speculative_process_batch(shared_spec.get(), batch_view)) {
+            if (shared_paired_owner && !common_speculative_process_batch(shared_paired_owner, batch_view)) {
                 throw std::runtime_error("failed to process batched target-conditioned speculative batch");
             }
             if (monitor_slot) {
@@ -5338,7 +5525,7 @@ private:
                     slot.state = SLOT_STATE_GENERATING;
 
                     if (slot.can_speculate()) {
-                        common_speculative_begin(slot.spec_ptr(), slot.prompt.tokens.get_text_tokens());
+                        common_speculative_begin(slot.spec.get(), slot.prompt.tokens.get_text_tokens());
                         slot.spec_adapt.interrupt();
                     }
                 } else if (slot.state != SLOT_STATE_GENERATING) {
@@ -5374,7 +5561,7 @@ private:
 
                 if (slot.t_plain_start_us > 0) {
                     const bool graph_rebuilt = decode_graph_rebuilt ||
-                            common_speculative_last_graph_rebuilt(slot.spec_ptr());
+                            common_speculative_last_graph_rebuilt(slot.spec.get());
                     slot.spec_adapt.on_plain((t_current - slot.t_plain_start_us) / 1e3, graph_rebuilt);
                     slot.t_plain_start_us = 0;
                 }
@@ -5413,105 +5600,125 @@ private:
                 }
             }
 
-            // speculative decoding - main model sample and accept
-            for (auto & slot : slots) {
-                if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_draft.empty()) {
-                    continue;
-                }
-
-                // save the original draft size
-                const size_t n_draft = slot.spec_draft.size();
-
-                GGML_ASSERT(n_draft > 0);
-
-                const bool spec_audit = server_spec_audit_enabled();
+            // speculative decoding - Pass 1: sample and verify ALL speculative slots in this batch
+            // before any slot invokes recompute_speculative_prefix() (which runs llama_decode and
+            // overwrites the shared context's logits/sampled output buffers for other slots).
+            struct spec_verified_slot {
+                server_slot * slot = nullptr;
+                size_t n_draft = 0;
+                bool spec_audit = false;
                 bool spec_partial = false;
-                bool spec_recomputed = false;
+                bool use_ckpt = false;
                 size_t spec_argmax_checked = 0;
                 size_t spec_argmax_matched = 0;
                 size_t spec_accepted_argmax_checked = 0;
                 size_t spec_accepted_argmax_matched = 0;
-                double spec_recompute_ms = 0.0;
-                // the probabilities of the kept tokens, when the request asks for them
+                llama_tokens accepted;
                 std::vector<completion_token_output> spec_probs;
+            };
+            std::vector<spec_verified_slot> verified_spec_slots;
 
-                // verify and try to accept the draft
-                {
-                    const bool use_ckpt = slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            for (auto & slot : slots) {
+                if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+                        slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                    continue;
+                }
 
-                    GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
+                spec_verified_slot v;
+                v.slot       = &slot;
+                v.n_draft    = slot.spec_draft.size();
+                v.spec_audit = server_spec_audit_enabled();
+                v.use_ckpt   = slot.ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                    // The rows are sampled in order, as common_sampler_sample_and_accept_n does, up to the first that
-                    // rejects its draft token. A request that asks for probabilities gets each kept token's from its
-                    // own row, as a step without drafts reports them: taken as the row is sampled, before the sampler
-                    // samples the next row and before a recomputation decodes again.
-                    const bool spec_with_probs = slot.task->params.sampling.n_probs > 0;
-                    const int32_t n_vocab = spec_audit ? llama_vocab_n_tokens(vocab) : 0;
-                    llama_tokens accepted;
-                    accepted.reserve(slot.spec_i_batch.size());
-                    llama_tokens verifier_argmax;
-                    if (spec_audit) {
-                        verifier_argmax.reserve(slot.spec_i_batch.size());
-                    }
-                    for (size_t i = 0; i < slot.spec_i_batch.size(); ++i) {
-                        const int32_t i_batch = slot.spec_i_batch[i];
-                        const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, i_batch);
-                        common_sampler_accept(slot.smpl.get(), id, true);
-                        accepted.push_back(id);
-                        // Compute verifier argmax only when speculative block audit is explicitly enabled.
-                        if (spec_audit) {
-                            if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
-                                int32_t best = 0;
-                                float best_v = logits[0];
-                                for (int32_t v = 1; v < n_vocab; ++v) {
-                                    if (logits[v] > best_v) {
-                                        best_v = logits[v];
-                                        best = v;
-                                    }
+                GGML_ASSERT(v.n_draft > 0);
+                GGML_ASSERT(slot.spec_i_batch.size() == v.n_draft + 1);
+
+                const bool spec_with_probs = slot.task->params.sampling.n_probs > 0;
+                const int32_t n_vocab = v.spec_audit ? llama_vocab_n_tokens(vocab) : 0;
+                v.accepted.reserve(slot.spec_i_batch.size());
+                llama_tokens verifier_argmax;
+                if (v.spec_audit) {
+                    verifier_argmax.reserve(slot.spec_i_batch.size());
+                }
+                if (spec_with_probs) {
+                    v.spec_probs.reserve(slot.spec_i_batch.size());
+                }
+
+                for (size_t i = 0; i < slot.spec_i_batch.size(); ++i) {
+                    const int32_t i_batch = slot.spec_i_batch[i];
+                    const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, i_batch);
+                    common_sampler_accept(slot.smpl.get(), id, true);
+                    v.accepted.push_back(id);
+                    if (v.spec_audit) {
+                        if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
+                            int32_t best = 0;
+                            float best_v = logits[0];
+                            for (int32_t tok = 1; tok < n_vocab; ++tok) {
+                                if (logits[tok] > best_v) {
+                                    best_v = logits[tok];
+                                    best = tok;
                                 }
-                                verifier_argmax.push_back((llama_token) best);
-                            } else {
-                                verifier_argmax.push_back(LLAMA_TOKEN_NULL);
                             }
-                        }
-                        if (spec_with_probs) {
-                            completion_token_output row;
-                            row.tok = id;
-                            row.prob = 1.0f;
-                            populate_token_probs(slot, row, slot.task->params.post_sampling_probs, params_base.special,
-                                    i_batch);
-                            spec_probs.push_back(std::move(row));
-                        }
-                        const bool stop_eog = !slot.task->params.sampling.ignore_eos && vocab != nullptr;
-                        if ((stop_eog && llama_vocab_is_eog(vocab, id)) || i == n_draft || slot.spec_draft[i] != id) {
-                            break;
+                            verifier_argmax.push_back((llama_token) best);
+                        } else {
+                            verifier_argmax.push_back(LLAMA_TOKEN_NULL);
                         }
                     }
-                    slot.spec_i_batch.clear();
+                    if (spec_with_probs) {
+                        completion_token_output row;
+                        row.tok = id;
+                        row.prob = 1.0f;
+                        populate_token_probs(slot, row, slot.task->params.post_sampling_probs, params_base.special,
+                                i_batch);
+                        v.spec_probs.push_back(std::move(row));
+                    }
+                    const bool stop_eog = !slot.task->params.sampling.ignore_eos && vocab != nullptr;
+                    if ((stop_eog && llama_vocab_is_eog(vocab, id)) || i == v.n_draft || slot.spec_draft[i] != id) {
+                        break;
+                    }
+                }
+                slot.spec_i_batch.clear();
 
-                    SLT_DBG(slot, "%s: n_draft=%zu, accepted=%zu\n", __func__, slot.spec_draft.size(), accepted.size());
+                SLT_DBG(slot, "%s: n_draft=%zu, accepted=%zu\n", __func__, slot.spec_draft.size(), v.accepted.size());
+                GGML_ASSERT(v.accepted.size() >= 1);
 
-                    GGML_ASSERT(accepted.size() >= 1);
-
-                    spec_partial = accepted.size() < slot.spec_draft.size() + 1;
-                    if (spec_audit) {
-                        spec_argmax_checked = accepted.size();
-                        spec_accepted_argmax_checked = accepted.size() - 1;
-                        for (size_t i = 0; i < accepted.size(); ++i) {
-                            spec_argmax_matched += accepted[i] == verifier_argmax[i];
-                            if (i < spec_accepted_argmax_checked) {
-                                spec_accepted_argmax_matched += accepted[i] == verifier_argmax[i];
-                            }
+                v.spec_partial = v.accepted.size() < slot.spec_draft.size() + 1;
+                if (v.spec_audit) {
+                    v.spec_argmax_checked = v.accepted.size();
+                    v.spec_accepted_argmax_checked = v.accepted.size() - 1;
+                    for (size_t i = 0; i < v.accepted.size(); ++i) {
+                        v.spec_argmax_matched += v.accepted[i] == verifier_argmax[i];
+                        if (i < v.spec_accepted_argmax_checked) {
+                            v.spec_accepted_argmax_matched += v.accepted[i] == verifier_argmax[i];
                         }
                     }
+                }
 
-                    if (spec_partial && !use_ckpt) {
-                        LOG_DBG("%s: partial acceptance: %zu < %zu\n", __func__, accepted.size(), slot.spec_draft.size());
-                    }
+                if (v.spec_partial && !v.use_ckpt) {
+                    LOG_DBG("%s: partial acceptance: %zu < %zu\n", __func__, v.accepted.size(), slot.spec_draft.size());
+                }
 
-                    if (use_ckpt) {
+                verified_spec_slots.push_back(std::move(v));
+            }
+
+            // speculative decoding - Pass 2: replay checkpoints (if FULL rollback), commit state, and emit tokens
+            for (auto & v : verified_spec_slots) {
+                auto & slot = *v.slot;
+                const size_t n_draft = v.n_draft;
+                const bool spec_audit = v.spec_audit;
+                const bool spec_partial = v.spec_partial;
+                bool spec_recomputed = false;
+                const size_t spec_argmax_checked = v.spec_argmax_checked;
+                const size_t spec_argmax_matched = v.spec_argmax_matched;
+                const size_t spec_accepted_argmax_checked = v.spec_accepted_argmax_checked;
+                const size_t spec_accepted_argmax_matched = v.spec_accepted_argmax_matched;
+                double spec_recompute_ms = 0.0;
+                auto spec_probs = std::move(v.spec_probs);
+
+                {
+                    if (v.use_ckpt) {
                         const int64_t t_recompute_start = ggml_time_us();
-                        if (!recompute_speculative_prefix(slot, accepted)) {
+                        if (!recompute_speculative_prefix(slot, v.accepted)) {
                             throw std::runtime_error(
                                 "failed to sequentially recompute speculative target prefix");
                         }
@@ -5519,9 +5726,9 @@ private:
                         spec_recomputed = true;
                     }
 
-                    common_speculative_accept(slot.spec_ptr(), accepted.size() - 1);
+                    common_speculative_accept(slot.spec.get(), v.accepted.size() - 1);
 
-                    slot.spec_draft = std::move(accepted);
+                    slot.spec_draft = std::move(v.accepted);
                 }
 
                 const int64_t t_current = ggml_time_us();
@@ -5531,9 +5738,9 @@ private:
                 slot.n_spec_blocks++;
                 const double spec_step_ms = slot.t_spec_step_start_us > 0 ?
                     (t_current - slot.t_spec_step_start_us) / 1e3 : 0.0;
-                if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec_ptr())) {
+                if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec.get())) {
                     const bool graph_rebuilt = decode_graph_rebuilt ||
-                            common_speculative_last_graph_rebuilt(slot.spec_ptr());
+                            common_speculative_last_graph_rebuilt(slot.spec.get());
                     const double block_ms = spec_step_ms - spec_recompute_ms;
                     // An early-stopped draft verified fewer rows than its requested width.
                     slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1, block_ms, graph_rebuilt,
@@ -5691,7 +5898,7 @@ common_speculative * server_context::get_speculative(int slot_id) const {
     if (slot_id < 0 || slot_id >= (int) impl->slots.size()) {
         return nullptr;
     }
-    return impl->slots[slot_id].spec_ptr();
+    return impl->slots[slot_id].spec.get();
 }
 
 const common_speculative_adapt * server_context::get_speculative_adapt(int slot_id) const {

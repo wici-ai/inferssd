@@ -952,7 +952,8 @@ bool test_server_slot_ngram_paired_adapt(
         const char * label,
         const std::filesystem::path & tgt_path,
         const std::filesystem::path & dft_path,
-        int32_t ngl) {
+        int32_t ngl,
+        int32_t n_parallel = 1) {
     const llama_tokens prompt_miss = { 1, 5, 11, 17, 23, 29 };
     const int n_predict_adapt = 48;
 
@@ -973,6 +974,8 @@ bool test_server_slot_ngram_paired_adapt(
     // 1. Combined ngram-simple + DFlash2: n-gram misses on a large size_n, so paired fallback runs
     // through server_slot's adaptive policy (choose, on_plain, on_block across lengths 0..block_limit).
     common_params combined_params = make_server_params(tgt_path, ngl);
+    combined_params.n_parallel = n_parallel;
+    combined_params.n_ctx = 256 * n_parallel;
     combined_params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
     combined_params.speculative.ngram_simple.size_n = 16;
     combined_params.speculative.ngram_simple.size_m = 4;
@@ -999,11 +1002,19 @@ bool test_server_slot_ngram_paired_adapt(
                 label, got.ok ? 1 : 0, got.tokens.size(), base.tokens.size());
         return false;
     }
-    // DFlash2 block_limit is 3 -> adaptive bursts cover lengths 0, 1, 2, 3 (4 buckets, bounded at 3).
-    if (adapt->c_len.size() != 4 ||
-            adapt->c_len[0] <= 0 || adapt->c_len[1] <= 0 || adapt->c_len[2] <= 0 || adapt->c_len[3] <= 0) {
-        std::fprintf(stderr, "[%s] expected server slot spec_adapt to measure lengths 0..3 (size=%zu)\n",
-                label, adapt->c_len.size());
+    // DFlash2 block_limit is 3 -> adaptive bursts cover lengths 0, 1, 2, 3 (4 buckets, bounded at 3)
+    // on the slot that served the request.
+    const common_speculative_adapt * used_adapt = nullptr;
+    for (int sid = 0; sid < n_parallel; ++sid) {
+        const auto * a = combined.server.get_speculative_adapt(sid);
+        if (a && a->c_len.size() == 4 &&
+                a->c_len[0] > 0 && a->c_len[1] > 0 && a->c_len[2] > 0 && a->c_len[3] > 0) {
+            used_adapt = a;
+            break;
+        }
+    }
+    if (!used_adapt) {
+        std::fprintf(stderr, "[%s] expected active server slot spec_adapt to measure lengths 0..3\n", label);
         return false;
     }
 
@@ -1029,6 +1040,8 @@ bool test_server_slot_ngram_paired_adapt(
     }
 
     common_params prio_params = make_server_params(tgt_path, ngl);
+    prio_params.n_parallel = n_parallel;
+    prio_params.n_ctx = 256 * n_parallel;
     prio_params.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
     prio_params.speculative.ngram_simple.size_n = 1;
     prio_params.speculative.ngram_simple.size_m = 4;
@@ -1060,16 +1073,357 @@ bool test_server_slot_ngram_paired_adapt(
                 label, got_hit.draft_n);
         return false;
     }
-    for (size_t i = 1; i < prio_adapt->c_len.size(); ++i) {
-        if (prio_adapt->c_len[i] != 0) {
-            std::fprintf(stderr, "[%s] n-gram hits unexpectedly recorded into spec_adapt[%zu]=%d\n",
-                    label, i, prio_adapt->c_len[i]);
-            return false;
+    for (int sid = 0; sid < n_parallel; ++sid) {
+        const auto * pa = prio.server.get_speculative_adapt(sid);
+        if (!pa) { continue; }
+        for (size_t i = 1; i < pa->c_len.size(); ++i) {
+            if (pa->c_len[i] != 0) {
+                std::fprintf(stderr, "[%s] n-gram hits unexpectedly recorded into slot %d spec_adapt[%zu]=%d\n",
+                        label, sid, i, pa->c_len[i]);
+                return false;
+            }
         }
     }
 
     std::printf("[PASS] %s (server slot ngram priority + paired adaptive lengths 0..3: %d/%d/%d/%d)\n",
-            label, adapt->c_len[0], adapt->c_len[1], adapt->c_len[2], adapt->c_len[3]);
+            label, used_adapt->c_len[0], used_adapt->c_len[1], used_adapt->c_len[2], used_adapt->c_len[3]);
+    return true;
+}
+
+
+struct streamed_completion {
+    bool         ok = false;
+    llama_tokens tokens;
+    std::vector<int64_t> emit_seq;
+};
+
+streamed_completion run_streamed_completion(
+        server_context & server,
+        const common_params_speculative & spec_params,
+        const llama_tokens & prompt,
+        int n_predict,
+        std::atomic<int64_t> & global_seq) {
+    streamed_completion out;
+    auto reader = server.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.tokens = server_tokens(prompt, false);
+    task.params.n_predict = n_predict;
+    task.params.stream = true;
+    task.params.return_tokens = true;
+    task.params.sampling.temp = 0.0f;
+    task.params.sampling.ignore_eos = true;
+    task.params.speculative = spec_params;
+    reader.post_task(std::move(task));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (true) {
+        auto res = reader.next([&] { return std::chrono::steady_clock::now() >= deadline; });
+        if (!res || res->is_error()) {
+            return out;
+        }
+        if (const auto * partial = dynamic_cast<const server_task_result_cmpl_partial *>(res.get())) {
+            if (!partial->tokens.empty()) {
+                for (llama_token tok : partial->tokens) {
+                    out.tokens.push_back(tok);
+                    out.emit_seq.push_back(global_seq.fetch_add(1, std::memory_order_relaxed));
+                }
+            }
+            continue;
+        }
+        if (const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(res.get())) {
+            if (out.tokens.empty() && !done->tokens.empty()) {
+                for (llama_token tok : done->tokens) {
+                    out.tokens.push_back(tok);
+                    out.emit_seq.push_back(global_seq.fetch_add(1, std::memory_order_relaxed));
+                }
+            }
+            out.ok = true;
+            return out;
+        }
+    }
+}
+
+bool test_server_shared_paired_scheduling(
+        const char * label,
+        const std::filesystem::path & tgt_path,
+        const std::filesystem::path & dft_path,
+        int32_t ngl) {
+    const llama_tokens prompt_a = { 1, 5, 11, 17, 23, 29 };
+    const llama_tokens prompt_b = { 2, 7, 13, 19, 31, 37 };
+    const int n_predict = 12;
+
+    // Plain single-slot reference outputs for greedy parity.
+    common_params plain_params = make_server_params(tgt_path, ngl);
+    plain_params.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+    server_runner plain(plain_params);
+    if (!plain.loaded) {
+        std::fprintf(stderr, "[%s] failed to load plain server\n", label);
+        return false;
+    }
+    const server_completion ref_a = run_server_completion(plain.server, plain_params.speculative, prompt_a, n_predict);
+    const server_completion ref_b = run_server_completion(plain.server, plain_params.speculative, prompt_b, n_predict);
+    if (!ref_a.ok || !ref_b.ok || (int) ref_a.tokens.size() != n_predict || (int) ref_b.tokens.size() != n_predict) {
+        std::fprintf(stderr, "[%s] plain reference completions failed\n", label);
+        return false;
+    }
+
+    // F1: Mixed p_min (1.0 empty draft vs 0.0 full draft) and small target batch (n_batch=6, n_ubatch=6)
+    // on recurrent Qwen4 (-np 2, DFlash2 n_max=3) through rejection and subsequent decodes.
+    {
+        common_params sp = make_server_params(tgt_path, ngl);
+        sp.n_parallel = 2;
+        sp.n_ctx      = 512;
+        sp.n_batch    = 6;
+        sp.n_ubatch   = 6;
+        sp.speculative.type               = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        sp.speculative.draft.mparams.path = dft_path.string();
+        sp.speculative.draft.n_gpu_layers = ngl;
+        sp.speculative.draft.n_max        = 3;
+        sp.speculative.draft.n_min        = 0;
+        sp.speculative.draft.p_min        = 0.0f;
+
+        server_runner srv(sp);
+        if (!srv.loaded) {
+            std::fprintf(stderr, "[%s] F1 failed to load server\n", label);
+            return false;
+        }
+        auto spec_empty = sp.speculative;
+        spec_empty.draft.p_min          = 1.0f;
+        spec_empty.draft.p_min_explicit = true;
+        spec_empty.draft.n_max          = 3;
+        spec_empty.draft.n_min          = 0;
+
+        auto spec_full = sp.speculative;
+        spec_full.draft.p_min          = 0.0f;
+        spec_full.draft.p_min_explicit = true;
+        spec_full.draft.n_max          = 3;
+        spec_full.draft.n_min          = 2;
+
+        server_completion got_a, got_b;
+        std::thread ta([&] { got_a = run_server_completion(srv.server, spec_empty, prompt_a, n_predict); });
+        std::thread tb([&] { got_b = run_server_completion(srv.server, spec_full,  prompt_b, n_predict); });
+        ta.join();
+        tb.join();
+
+        if (!got_a.ok || !got_b.ok || got_a.tokens != ref_a.tokens || got_b.tokens != ref_b.tokens) {
+            std::fprintf(stderr, "[%s] F1 mixed p_min/small-batch mismatch (a=%d/%zu b=%d/%zu)\n",
+                    label, got_a.ok ? 1 : 0, got_a.tokens.size(), got_b.ok ? 1 : 0, got_b.tokens.size());
+            return false;
+        }
+    }
+
+    // F2: Plain request (speculative.n_max=0) alongside paired peer (n_max=3) must both make progress
+    // before either finishes (no starvation in either direction).
+    {
+        common_params sp = make_server_params(tgt_path, ngl);
+        sp.n_parallel = 2;
+        sp.n_ctx      = 512;
+        sp.speculative.type               = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        sp.speculative.draft.mparams.path = dft_path.string();
+        sp.speculative.draft.n_gpu_layers = ngl;
+        sp.speculative.draft.n_max        = 3;
+        sp.speculative.draft.n_min        = 0;
+        sp.speculative.draft.p_min        = 0.0f;
+
+        server_runner srv(sp);
+        if (!srv.loaded) {
+            std::fprintf(stderr, "[%s] F2 failed to load server\n", label);
+            return false;
+        }
+        auto spec_plain = sp.speculative;
+        spec_plain.draft.n_max = 0;
+
+        auto spec_paired = sp.speculative;
+        spec_paired.draft.n_max          = 3;
+        spec_paired.draft.p_min          = 0.0f;
+        spec_paired.draft.p_min_explicit = true;
+
+        std::atomic<int64_t> seq{0};
+        streamed_completion sa, sb;
+        std::thread ta([&] { sa = run_streamed_completion(srv.server, spec_plain,  prompt_a, n_predict, seq); });
+        std::thread tb([&] { sb = run_streamed_completion(srv.server, spec_paired, prompt_b, n_predict, seq); });
+        ta.join();
+        tb.join();
+
+        if (!sa.ok || !sb.ok || sa.tokens != ref_a.tokens || sb.tokens != ref_b.tokens) {
+            std::fprintf(stderr, "[%s] F2 fairness parity mismatch\n", label);
+            return false;
+        }
+        // Verify interleaved progress: neither request's first token appeared only after the other's last token.
+        if (sa.emit_seq.empty() || sb.emit_seq.empty() ||
+                sa.emit_seq.front() > sb.emit_seq.back() || sb.emit_seq.front() > sa.emit_seq.back()) {
+            std::fprintf(stderr, "[%s] F2 starvation detected: a=[%lld..%lld] b=[%lld..%lld]\n",
+                    label,
+                    (long long) (sa.emit_seq.empty() ? -1 : sa.emit_seq.front()),
+                    (long long) (sa.emit_seq.empty() ? -1 : sa.emit_seq.back()),
+                    (long long) (sb.emit_seq.empty() ? -1 : sb.emit_seq.front()),
+                    (long long) (sb.emit_seq.empty() ? -1 : sb.emit_seq.back()));
+            return false;
+        }
+    }
+
+    // F3: Outside shared paired mode (ngram-simple only on a standard KV-cache model,
+    // cont_batching=true, -np 2), a second prompt arriving during sustained ngram-simple hits
+    // must be admitted immediately and advance before the first finishes.
+    {
+        const auto kv_tgt_path = tgt_path.parent_path() / "tiny-llama-f3.gguf";
+        {
+            gguf_builder b;
+            b.rng = 0x7777123456789abcULL;
+            gguf_set_val_str(b.ctx, "general.architecture", "llama");
+            gguf_set_val_str(b.ctx, "general.name", "tiny-llama-f3");
+            gguf_set_val_u32(b.ctx, "llama.context_length", 256);
+            gguf_set_val_u32(b.ctx, "llama.embedding_length", kEmbd);
+            gguf_set_val_u32(b.ctx, "llama.block_count", 1);
+            gguf_set_val_u32(b.ctx, "llama.feed_forward_length", 64);
+            gguf_set_val_u32(b.ctx, "llama.attention.head_count", kHead);
+            gguf_set_val_u32(b.ctx, "llama.attention.head_count_kv", kHeadKv);
+            gguf_set_val_f32(b.ctx, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+            gguf_set_val_u32(b.ctx, "llama.vocab_size", kVocab);
+            add_shared_vocab(b.ctx, "qwen4");
+
+            b.add_f32("token_embd.weight",     { kEmbd, kVocab }, 0.0f);
+            {
+                auto * embd = reinterpret_cast<float *>(b.storage.back().data());
+                for (int32_t tok = 0; tok < kVocab; ++tok) {
+                    const int32_t slot = tok > 0 ? ((tok - 1) & 7) : 0;
+                    embd[(size_t) tok * kEmbd + slot] = 2.0f;
+                }
+            }
+            b.add_f32("output.weight",         { kEmbd, kVocab }, 0.0f);
+            {
+                auto * outw = reinterpret_cast<float *>(b.storage.back().data());
+                for (int32_t slot = 0; slot < 8; ++slot) {
+                    const int32_t next_tok = 1 + ((slot + 1) & 7);
+                    outw[(size_t) next_tok * kEmbd + slot] = 2.0f;
+                }
+            }
+            b.add_f32("output_norm.weight",    { kEmbd }, 0.02f, 1.0f);
+            b.add_f32("blk.0.attn_norm.weight",{ kEmbd }, 0.02f, 1.0f);
+            b.add_f32("blk.0.attn_q.weight",   { kEmbd, kHead * kHeadK }, 0.02f);
+            b.add_f32("blk.0.attn_k.weight",   { kEmbd, kHeadKv * kHeadK }, 0.02f);
+            b.add_f32("blk.0.attn_v.weight",   { kEmbd, kHeadKv * kHeadK }, 0.02f);
+            b.add_f32("blk.0.attn_output.weight", { kHead * kHeadK, kEmbd }, 0.02f);
+            b.add_f32("blk.0.ffn_norm.weight", { kEmbd }, 0.02f, 1.0f);
+            b.add_f32("blk.0.ffn_gate.weight", { kEmbd, 64 }, 0.02f);
+            b.add_f32("blk.0.ffn_up.weight",   { kEmbd, 64 }, 0.02f);
+            b.add_f32("blk.0.ffn_down.weight", { 64, kEmbd }, 0.02f);
+            if (!b.write(kv_tgt_path)) {
+                std::fprintf(stderr, "[%s] F3 failed to write tiny llama model\n", label);
+                return false;
+            }
+        }
+
+        common_params kv_plain = make_server_params(kv_tgt_path, ngl);
+        kv_plain.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+        server_runner kv_plain_srv(kv_plain);
+        if (!kv_plain_srv.loaded) {
+            std::fprintf(stderr, "[%s] F3 failed to load plain kv server\n", label);
+            return false;
+        }
+
+        llama_tokens prompt_ngram;
+        prompt_ngram.reserve(69);
+        prompt_ngram.push_back(kMaskToken);
+        for (int32_t tok = 0; tok < kVocab; ++tok) { prompt_ngram.push_back(tok); }
+        prompt_ngram.push_back(1);
+        prompt_ngram.push_back(2);
+        prompt_ngram.push_back(3);
+        prompt_ngram.push_back(4);
+        const int n_pred_long = 120;
+        const server_completion ref_ng   = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_ngram, n_pred_long);
+        const server_completion ref_b_kv = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_b,     n_predict);
+        if (!ref_ng.ok || !ref_b_kv.ok || (int) ref_ng.tokens.size() != n_pred_long || (int) ref_b_kv.tokens.size() != n_predict) {
+            std::fprintf(stderr, "[%s] F3 plain kv reference failed\n", label);
+            return false;
+        }
+
+        common_params ng = make_server_params(kv_tgt_path, ngl);
+        ng.n_parallel = 2;
+        ng.n_ctx      = 512;
+        ng.cont_batching = true;
+        ng.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+        ng.speculative.ngram_simple.size_n = 1;
+        ng.speculative.ngram_simple.size_m = 4;
+        ng.speculative.draft.n_max = 4;
+        ng.speculative.draft.n_min = 0;
+
+        server_runner srv(ng);
+        if (!srv.loaded) {
+            std::fprintf(stderr, "[%s] F3 failed to load ngram server\n", label);
+            return false;
+        }
+        std::atomic<int64_t> seq{0};
+        streamed_completion sa, sb;
+        std::thread ta([&] { sa = run_streamed_completion(srv.server, ng.speculative, prompt_ngram, n_pred_long, seq); });
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (seq.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::yield();
+        }
+        std::thread tb([&] { sb = run_streamed_completion(srv.server, ng.speculative, prompt_b, n_predict, seq); });
+        ta.join();
+        tb.join();
+
+        if (!sa.ok || !sb.ok || sa.tokens != ref_ng.tokens || sb.tokens != ref_b_kv.tokens) {
+            size_t da = 0; while (da < sa.tokens.size() && da < ref_ng.tokens.size() && sa.tokens[da] == ref_ng.tokens[da]) ++da;
+            size_t db = 0; while (db < sb.tokens.size() && db < ref_b_kv.tokens.size() && sb.tokens[db] == ref_b_kv.tokens[db]) ++db;
+            std::fprintf(stderr, "[%s] F3 ngram cont_batching parity mismatch (sa=%d/%zu diff@%zu got=%d want=%d, sb=%d/%zu diff@%zu got=%d want=%d)\n",
+                    label,
+                    sa.ok ? 1 : 0, sa.tokens.size(), da, da < sa.tokens.size() ? sa.tokens[da] : -1, da < ref_ng.tokens.size() ? ref_ng.tokens[da] : -1,
+                    sb.ok ? 1 : 0, sb.tokens.size(), db, db < sb.tokens.size() ? sb.tokens[db] : -1, db < ref_b_kv.tokens.size() ? ref_b_kv.tokens[db] : -1);
+            return false;
+        }
+        if (sa.emit_seq.empty() || sb.emit_seq.empty() || sb.emit_seq.front() > sa.emit_seq.back()) {
+            std::fprintf(stderr, "[%s] F3 waiting prompt starved behind sustained ngram drafting: a=[%lld..%lld] b=[%lld..%lld]\n",
+                    label,
+                    (long long) (sa.emit_seq.empty() ? -1 : sa.emit_seq.front()),
+                    (long long) (sa.emit_seq.empty() ? -1 : sa.emit_seq.back()),
+                    (long long) (sb.emit_seq.empty() ? -1 : sb.emit_seq.front()),
+                    (long long) (sb.emit_seq.empty() ? -1 : sb.emit_seq.back()));
+            return false;
+        }
+    }
+
+    // F4: Recurrent Qwen4 started with --spec-draft-n-max 0 (no rollback planes -> COMMON_CONTEXT_SEQ_RM_TYPE_FULL)
+    // and two concurrent requests overriding per-request speculative.n_max=3, p_min=0:
+    // fresh shared drafts must create full checkpoints before appending rows, and sequential replay
+    // on slot 0 must preserve slot 1's logits/tokens cleanly.
+    {
+        common_params sp = make_server_params(tgt_path, ngl);
+        sp.n_parallel = 2;
+        sp.n_ctx      = 512;
+        sp.speculative.type               = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        sp.speculative.draft.mparams.path = dft_path.string();
+        sp.speculative.draft.n_gpu_layers = ngl;
+        sp.speculative.draft.n_max        = 0; // forces COMMON_CONTEXT_SEQ_RM_TYPE_FULL (no rollback planes)
+        sp.speculative.draft.n_min        = 0;
+        sp.speculative.draft.p_min        = 0.0f;
+
+        server_runner srv(sp);
+        if (!srv.loaded) {
+            std::fprintf(stderr, "[%s] F4 failed to load full-ckpt server\n", label);
+            return false;
+        }
+        auto req_spec = sp.speculative;
+        req_spec.draft.n_max          = 3;
+        req_spec.draft.p_min          = 0.0f;
+        req_spec.draft.p_min_explicit = true;
+
+        server_completion got_a, got_b;
+        std::thread ta([&] { got_a = run_server_completion(srv.server, req_spec, prompt_a, n_predict); });
+        std::thread tb([&] { got_b = run_server_completion(srv.server, req_spec, prompt_b, n_predict); });
+        ta.join();
+        tb.join();
+
+        if (!got_a.ok || !got_b.ok || got_a.tokens != ref_a.tokens || got_b.tokens != ref_b.tokens) {
+            std::fprintf(stderr, "[%s] F4 full-ckpt per-request n_max=3 mismatch (a=%d/%zu b=%d/%zu)\n",
+                    label, got_a.ok ? 1 : 0, got_a.tokens.size(), got_b.ok ? 1 : 0, got_b.tokens.size());
+            return false;
+        }
+    }
+
+    std::printf("PASS %s (F1 mixed-pmin/small-batch, F2 plain-vs-paired fairness, F3 ngram cont-batching, F4 full-ckpt replay)\n", label);
     return true;
 }
 
@@ -1732,6 +2086,14 @@ int main() {
 #ifdef INFERSD_TEST_WITH_SERVER
         ok = ok && test_server_slot_ngram_paired_adapt(
                 ("server-slot-ngram-paired-adapt-" + tag).c_str(),
+                tgt_path, dflash2_path, ngl, /*n_parallel=*/1);
+
+        ok = ok && test_server_slot_ngram_paired_adapt(
+                ("server-slot-ngram-paired-adapt-np2-" + tag).c_str(),
+                tgt_path, dflash2_path, ngl, /*n_parallel=*/2);
+
+        ok = ok && test_server_shared_paired_scheduling(
+                ("server-shared-paired-scheduling-" + tag).c_str(),
                 tgt_path, dflash2_path, ngl);
 
         ok = ok && test_server_completion_dflash2_p_min(

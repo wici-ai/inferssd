@@ -1,7 +1,8 @@
 // Regression tests for shared multi-slot batched DFlash2 drafting:
+// - DFlash2 selector fixture with explicit common_speculative_paired_type == DFLASH2 assertion (N1)
 // - common_speculative_process_batch + common_speculative_draft_batch vs single-seq parity
 // - common_speculative_clear_seq isolation across concurrent sequences
-// - per-request p_min / n_min isolation within one draft_batch call
+// - per-request p_min (with p_min_explicit=true) & varied n_min / n_draft isolation in one draft_batch
 // - duplicate and out-of-range seq_id handling
 
 #include "common.h"
@@ -12,6 +13,7 @@
 #include "speculative.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,16 +24,20 @@
 
 namespace {
 
-constexpr int32_t kVocab     = 64;
-constexpr int32_t kMaskToken = 63;
-constexpr int32_t kEosToken  = 62;
-constexpr int32_t kEmbd      = 64;
-constexpr int32_t kHead      = 2;
-constexpr int32_t kHeadK     = 32;
-constexpr int32_t kFf        = 128;
-constexpr int32_t kTgtLayers = 2;
-constexpr int32_t kDftLayers = 2;
-constexpr int32_t kBlockSize = 4;
+constexpr int32_t kVocab         = 64;
+constexpr int32_t kMaskToken     = 63;
+constexpr int32_t kEosToken      = 62;
+constexpr int32_t kEmbd          = 64;
+constexpr int32_t kHead          = 2;
+constexpr int32_t kHeadK         = 32;
+constexpr int32_t kFf            = 128;
+constexpr int32_t kTgtLayers     = 2;
+constexpr int32_t kDftLayers     = 2;
+constexpr int32_t kBlockSize     = 4;
+constexpr int32_t kSelectorRank  = 16;
+constexpr int32_t kSelectorTopK  = 4;
+constexpr int32_t kConvKernel    = 2;
+constexpr int32_t kConvGroup     = 16;
 
 struct temp_dir_guard {
     std::filesystem::path dir;
@@ -154,8 +160,9 @@ void write_muse_glimmer_target(const std::filesystem::path & path) {
     GGML_ASSERT(b.write(path));
 }
 
-void write_dflash2_draft(const std::filesystem::path & path) {
+void write_dflash2_drafter(const std::filesystem::path & path) {
     gguf_builder b;
+    b.rng = 0xfeedfacecafebeefULL;
     gguf_set_val_str(b.ctx, "general.architecture", "dflash");
     gguf_set_val_str(b.ctx, "general.name", "tiny-dflash2-batched");
     gguf_set_val_u32(b.ctx, "dflash.context_length", 256);
@@ -167,196 +174,235 @@ void write_dflash2_draft(const std::filesystem::path & path) {
     gguf_set_val_u32(b.ctx, "dflash.attention.key_length", kHeadK);
     gguf_set_val_u32(b.ctx, "dflash.attention.value_length", kHeadK);
     gguf_set_val_f32(b.ctx, "dflash.attention.layer_norm_rms_epsilon", 1e-6f);
-    gguf_set_val_f32(b.ctx, "dflash.rope.freq_base", 10000.0f);
-    gguf_set_val_u32(b.ctx, "dflash.vocab_size", kVocab);
+    gguf_set_val_f32(b.ctx, "dflash.rope.freq_base", 1000000.0f);
+    gguf_set_val_u32(b.ctx, "dflash.rope.dimension_count", kHeadK);
     gguf_set_val_u32(b.ctx, "dflash.block_size", kBlockSize);
-    gguf_set_val_u32(b.ctx, "dflash.attention.sliding_window", 128);
-    const int32_t taps[2] = { 0, 1 };
-    gguf_set_arr_data(b.ctx, "dflash.target_layers", GGUF_TYPE_INT32, taps, 2);
+    gguf_set_val_u32(b.ctx, "dflash.attention.sliding_window", 64);
+    const int8_t swa_pat[kDftLayers] = { 1, 1 };
+    gguf_set_arr_data(b.ctx, "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa_pat, kDftLayers);
+    const int32_t tgt_layers[2] = { 0, 1 };
+    gguf_set_arr_data(b.ctx, "dflash.target_layers", GGUF_TYPE_INT32, tgt_layers, 2);
+
+    // DFlash2 metadata (causal + grouped depthwise conv + selector head)
+    gguf_set_val_bool(b.ctx, "dflash.attention.causal", true);
+    gguf_set_val_u32(b.ctx, "dflash.conv_kernel_size", kConvKernel);
+    gguf_set_val_u32(b.ctx, "dflash.conv_group_size", kConvGroup);
+    gguf_set_val_u32(b.ctx, "dflash.selector_rank", kSelectorRank);
+    gguf_set_val_u32(b.ctx, "dflash.selector_top_k", kSelectorTopK);
+    gguf_set_val_f32(b.ctx, "dflash.logit_scale", 1.0f);
     add_shared_vocab(b.ctx);
 
-    b.add_f32("fc.weight", { kEmbd * 2, kEmbd }, 0.15f);
-    b.add_f32("enc.output_norm.weight", { kEmbd }, 0.05f, 1.0f);
-    b.add_f32("output_norm.weight", { kEmbd }, 0.05f, 1.0f);
-    for (int32_t il = 0; il < kDftLayers; ++il) {
-        const std::string p = "blk." + std::to_string(il) + ".";
-        b.add_f32(p + "attn_norm.weight", { kEmbd }, 0.05f, 1.0f);
-        b.add_f32(p + "attn_q.weight", { kEmbd, kEmbd }, 0.15f);
-        b.add_f32(p + "attn_k.weight", { kEmbd, kEmbd }, 0.15f);
-        b.add_f32(p + "attn_v.weight", { kEmbd, kEmbd }, 0.15f);
-        b.add_f32(p + "attn_output.weight", { kEmbd, kEmbd }, 0.15f);
-        b.add_f32(p + "attn_q_norm.weight", { kHeadK }, 0.05f, 1.0f);
-        b.add_f32(p + "attn_k_norm.weight", { kHeadK }, 0.05f, 1.0f);
-        b.add_f32(p + "ffn_norm.weight", { kEmbd }, 0.05f, 1.0f);
-        b.add_f32(p + "ffn_gate.weight", { kEmbd, kFf }, 0.15f);
-        b.add_f32(p + "ffn_up.weight", { kEmbd, kFf }, 0.15f);
-        b.add_f32(p + "ffn_down.weight", { kFf, kEmbd }, 0.15f);
+    b.add_f32("selector_predecessor.weight", { kSelectorRank, kVocab }, 0.1f);
+    b.add_f32("selector_successor.weight",   { kSelectorRank, kVocab }, 0.1f);
+    b.add_f32("selector_hidden.weight",      { kEmbd, kSelectorRank },  0.1f);
+    b.add_f32("fc.weight",                   { kEmbd * 2, kEmbd },      0.08f);
+    b.add_f32("enc.output_norm.weight",      { kEmbd }, 0.02f, 1.0f);
+    b.add_f32("output_norm.weight",          { kEmbd }, 0.02f, 1.0f);
+
+    const int64_t groups = kEmbd / kConvGroup;
+    const int64_t conv_proj_dim = 2 * kConvKernel * groups;
+    for (int i = 0; i < kDftLayers; ++i) {
+        const std::string p = "blk." + std::to_string(i) + ".";
+        b.add_f32(p + "attn_conv_base",        { kEmbd, kConvKernel, 2 }, 0.05f, 0.5f);
+        b.add_f32(p + "attn_conv_proj.weight", { kEmbd, conv_proj_dim },  0.05f);
+        b.add_f32(p + "ffn_conv_base",         { kEmbd, kConvKernel, 2 }, 0.05f, 0.5f);
+        b.add_f32(p + "ffn_conv_proj.weight",  { kEmbd, conv_proj_dim },  0.05f);
+        b.add_f32(p + "attn_norm.weight",      { kEmbd }, 0.02f, 1.0f);
+        b.add_f32(p + "attn_q.weight",         { kEmbd, kHead * kHeadK }, 0.08f);
+        b.add_f32(p + "attn_k.weight",         { kEmbd, kHead * kHeadK }, 0.08f);
+        b.add_f32(p + "attn_v.weight",         { kEmbd, kHead * kHeadK }, 0.08f);
+        b.add_f32(p + "attn_q_norm.weight",    { kHeadK }, 0.02f, 1.0f);
+        b.add_f32(p + "attn_k_norm.weight",    { kHeadK }, 0.02f, 1.0f);
+        b.add_f32(p + "attn_output.weight",    { kHead * kHeadK, kEmbd }, 0.08f);
+        b.add_f32(p + "ffn_norm.weight",       { kEmbd }, 0.02f, 1.0f);
+        b.add_f32(p + "ffn_gate.weight",       { kEmbd, kFf }, 0.08f);
+        b.add_f32(p + "ffn_up.weight",         { kEmbd, kFf }, 0.08f);
+        b.add_f32(p + "ffn_down.weight",       { kFf, kEmbd }, 0.08f);
     }
     GGML_ASSERT(b.write(path));
 }
 
-void run_for_device(const std::filesystem::path & tgt_path, const std::filesystem::path & dft_path, int32_t ngl, const char * tag) {
+void run_for_device(const std::filesystem::path & tgt_path, const std::filesystem::path & dft_path, int32_t ngl, const char * label) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
     llama_model * tgt_model = llama_model_load_from_file(tgt_path.string().c_str(), mp);
     llama_model * dft_model = llama_model_load_from_file(dft_path.string().c_str(), mp);
     GGML_ASSERT(tgt_model != nullptr && dft_model != nullptr);
 
-    const std::vector<llama_tokens> prompts = {
-        { 1, 5, 9, 13, 17 },
-        { 2, 8, 14, 20, 26, 32 },
-        { 3, 11, 19, 27 },
-    };
-    const llama_token last_toks[3] = { 21, 38, 35 };
+    // N1: assert DFlash2 selector model is actually detected as DFLASH2 (not plain DFLASH).
+    GGML_ASSERT(common_speculative_paired_type(dft_model) == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
 
-    // Reference: independent single-sequence DFlash drafts.
-    std::vector<llama_tokens> ref_drafts(3);
-    for (int s = 0; s < 3; ++s) {
-        llama_context_params tc = llama_context_default_params();
-        tc.n_ctx = 128; tc.n_batch = 64; tc.n_ubatch = 64; tc.n_seq_max = 1;
-        tc.n_threads = 2; tc.n_threads_batch = 2;
-        llama_context * tgt_ctx = llama_init_from_model(tgt_model, tc);
-        GGML_ASSERT(tgt_ctx != nullptr);
+    const std::vector<llama_tokens> prompts = {
+        { 1, 5, 11, 17, 23, 29 },
+        { 2, 7, 13, 19, 31, 37, 41 },
+        { 3, 9, 15, 21, 27 },
+    };
+    const std::vector<llama_token> last_toks = { 33, 43, 29 };
+
+    // Reference: single-sequence DFlash2 draft for each prompt independently.
+    std::vector<llama_tokens> ref_drafts(prompts.size());
+    for (size_t s = 0; s < prompts.size(); ++s) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 256; cp.n_batch = 64; cp.n_ubatch = 64; cp.n_seq_max = 1;
+        cp.n_threads = 2; cp.n_threads_batch = 2;
+        llama_context * ctx = llama_init_from_model(tgt_model, cp);
+        GGML_ASSERT(ctx != nullptr);
 
         common_params_speculative sp;
-        sp.type             = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
-        sp.draft.model      = dft_model;
-        sp.draft.n_max      = kBlockSize - 1;
-        sp.draft.n_min      = 1;
-        sp.draft.p_min      = 0.0f;
-        sp.draft.cparams    = llama_context_default_params();
-        sp.draft.cparams.n_ctx     = 128;
-        sp.draft.cparams.n_batch   = 64;
-        sp.draft.cparams.n_ubatch  = 64;
-        sp.draft.cparams.n_seq_max = 1;
-        sp.draft.cparams.n_threads = 2;
-        sp.draft.cparams.n_threads_batch = 2;
-        sp.draft.cparams.ctx_other = tgt_ctx;
-
-        common_speculative * spec = common_speculative_init(sp, tgt_ctx);
+        sp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        sp.draft.model = dft_model;
+        sp.draft.n_max = 3;
+        sp.draft.n_min = 0;
+        sp.draft.p_min = 0.0f;
+        sp.draft.p_min_explicit = true;
+        sp.draft.cparams = cp;
+        common_speculative * spec = common_speculative_init(sp, ctx);
         GGML_ASSERT(spec != nullptr);
 
-        llama_batch batch = llama_batch_init((int32_t) prompts[s].size(), 0, 1);
+        llama_batch b = llama_batch_init((int32_t) prompts[s].size(), 0, 1);
         for (size_t i = 0; i < prompts[s].size(); ++i) {
-            common_batch_add(batch, prompts[s][i], (llama_pos) i, { 0 }, i + 1 == prompts[s].size());
+            common_batch_add(b, prompts[s][i], (llama_pos) i, { 0 }, i + 1 == prompts[s].size());
         }
-        GGML_ASSERT(llama_decode(tgt_ctx, batch) == 0);
-        GGML_ASSERT(common_speculative_process(spec, batch, 0));
+        GGML_ASSERT(llama_decode(ctx, b) == 0);
+        GGML_ASSERT(common_speculative_process(spec, b, 0));
+        ref_drafts[s] = common_speculative_draft(spec, sp, prompts[s], last_toks[s], nullptr, 3, nullptr, (llama_pos) prompts[s].size());
+        GGML_ASSERT(ref_drafts[s].size() == 3);
 
-        ref_drafts[s] = common_speculative_draft(
-            spec, sp, prompts[s], last_toks[s], nullptr, kBlockSize - 1, nullptr, (llama_pos) prompts[s].size());
-        GGML_ASSERT(ref_drafts[s].size() == (size_t) (kBlockSize - 1));
-
-        llama_batch_free(batch);
+        llama_batch_free(b);
         common_speculative_free(spec);
-        llama_free(tgt_ctx);
+        llama_free(ctx);
     }
 
-    // Batched: one shared 3-slot target context + one shared 3-slot paired DFlash context.
+    // Batched multi-slot shared DFlash2 context (n_seq_max = 3).
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 768; cp.n_batch = 64; cp.n_ubatch = 64; cp.n_seq_max = 3;
+    cp.n_threads = 2; cp.n_threads_batch = 2;
+    llama_context * tgt_ctx = llama_init_from_model(tgt_model, cp);
+    GGML_ASSERT(tgt_ctx != nullptr);
+
+    common_params_speculative sp;
+    sp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+    sp.draft.model = dft_model;
+    sp.draft.n_max = 3;
+    sp.draft.n_min = 0;
+    sp.draft.p_min = 0.0f;
+    sp.draft.p_min_explicit = true;
+    sp.draft.cparams = cp;
+    common_speculative * spec = common_speculative_init(sp, tgt_ctx);
+    GGML_ASSERT(spec != nullptr);
+
+    // 1. Batched process + batched draft across 3 concurrent sequences matches single-seq parity.
     {
-        llama_context_params tc = llama_context_default_params();
-        tc.n_ctx = 384; tc.n_batch = 64; tc.n_ubatch = 64; tc.n_seq_max = 3;
-        tc.n_threads = 2; tc.n_threads_batch = 2;
-        llama_context * tgt_ctx = llama_init_from_model(tgt_model, tc);
-        GGML_ASSERT(tgt_ctx != nullptr);
-
-        common_params_speculative sp;
-        sp.type             = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
-        sp.draft.model      = dft_model;
-        sp.draft.n_max      = kBlockSize - 1;
-        sp.draft.n_min      = 1;
-        sp.draft.p_min      = 0.0f;
-        sp.draft.cparams    = llama_context_default_params();
-        sp.draft.cparams.n_ctx     = 384;
-        sp.draft.cparams.n_batch   = 64;
-        sp.draft.cparams.n_ubatch  = 64;
-        sp.draft.cparams.n_seq_max = 3;
-        sp.draft.cparams.n_threads = 2;
-        sp.draft.cparams.n_threads_batch = 2;
-        sp.draft.cparams.ctx_other = tgt_ctx;
-
-        common_speculative * spec = common_speculative_init(sp, tgt_ctx);
-        GGML_ASSERT(spec != nullptr);
-
-        int32_t total_toks = 0;
-        for (const auto & pr : prompts) { total_toks += (int32_t) pr.size(); }
-        llama_batch batch = llama_batch_init(total_toks, 0, 1);
-        for (int s = 0; s < 3; ++s) {
+        llama_batch b = llama_batch_init(32, 0, 1);
+        for (size_t s = 0; s < prompts.size(); ++s) {
             for (size_t i = 0; i < prompts[s].size(); ++i) {
-                common_batch_add(batch, prompts[s][i], (llama_pos) i, { s }, i + 1 == prompts[s].size());
+                common_batch_add(b, prompts[s][i], (llama_pos) i, { (llama_seq_id) s }, i + 1 == prompts[s].size());
             }
         }
-        GGML_ASSERT(llama_decode(tgt_ctx, batch) == 0);
-        GGML_ASSERT(common_speculative_process_batch(spec, batch));
+        GGML_ASSERT(llama_decode(tgt_ctx, b) == 0);
+        GGML_ASSERT(common_speculative_process_batch(spec, b));
+        llama_batch_free(b);
 
-        // 1. Multi-slot parity against independent single-sequence drafts.
         std::vector<common_speculative_batch_req> reqs(3);
-        for (int s = 0; s < 3; ++s) {
-            reqs[s].seq_id  = s;
-            reqs[s].id_last = last_toks[s];
-            reqs[s].pos0    = (llama_pos) prompts[s].size();
-            reqs[s].n_draft = kBlockSize - 1;
+        for (size_t s = 0; s < 3; ++s) {
+            reqs[s].seq_id         = (llama_seq_id) s;
+            reqs[s].id_last        = last_toks[s];
+            reqs[s].pos0           = (llama_pos) prompts[s].size();
+            reqs[s].n_draft        = 3;
+            reqs[s].n_min          = 0;
+            reqs[s].p_min          = 0.0f;
+            reqs[s].p_min_explicit = true;
+            reqs[s].has_p_min      = true;
         }
         auto got = common_speculative_draft_batch(spec, sp, reqs);
         GGML_ASSERT(got.size() == 3);
-        for (int s = 0; s < 3; ++s) {
-            if (got[s] != ref_drafts[s]) {
-                std::fprintf(stderr, "[%s] seq %d batched draft mismatch\n", tag, s);
-                std::abort();
-            }
+        for (size_t s = 0; s < 3; ++s) {
+            GGML_ASSERT(got[s] == ref_drafts[s]);
         }
-
-        // 2. Per-request p_min / n_min isolation + duplicate & out-of-range seq_id safety.
-        std::vector<common_speculative_batch_req> mixed(5);
-        mixed[0] = reqs[0]; mixed[0].has_p_min = true; mixed[0].p_min = 0.0f; mixed[0].n_min = 1;
-        mixed[1] = reqs[1]; mixed[1].has_p_min = true; mixed[1].p_min = 1.0f; mixed[1].n_min = 1; // prunes to empty
-        mixed[2] = reqs[0]; // duplicate seq_id 0 -> must be skipped safely
-        mixed[3] = reqs[2]; mixed[3].seq_id = 99; // out-of-range -> must be skipped safely
-        mixed[4] = reqs[2]; mixed[4].has_p_min = true; mixed[4].p_min = 0.0f; mixed[4].n_min = 1;
-        auto got_mix = common_speculative_draft_batch(spec, sp, mixed);
-        GGML_ASSERT(got_mix.size() == 5);
-        GGML_ASSERT(got_mix[0] == ref_drafts[0]);
-        GGML_ASSERT(got_mix[1].empty());
-        GGML_ASSERT(got_mix[2].empty());
-        GGML_ASSERT(got_mix[3].empty());
-        GGML_ASSERT(got_mix[4] == ref_drafts[2]);
-
-        // 3. clear_seq(1) removes only seq 1 while keeping seq 0 and seq 2 intact.
-        common_speculative_clear_seq(spec, 1);
-        auto got_after_clear = common_speculative_draft_batch(spec, sp, reqs);
-        GGML_ASSERT(got_after_clear.size() == 3);
-        GGML_ASSERT(got_after_clear[0] == ref_drafts[0]);
-        GGML_ASSERT(got_after_clear[1].empty());
-        GGML_ASSERT(got_after_clear[2] == ref_drafts[2]);
-
-        llama_batch_free(batch);
-        common_speculative_free(spec);
-        llama_free(tgt_ctx);
     }
 
+    // 2. Per-request p_min (with p_min_explicit=true), varied n_draft & varied n_min isolation in one batch:
+    //    - seq 0: p_min=1.0 (explicit) -> pruned to empty
+    //    - seq 1: n_draft=3, n_min=3, p_min=0.0 -> keeps all 3 tokens (must NOT be truncated by seq 2's n_draft=2!)
+    //    - seq 2: n_draft=2, n_min=2, p_min=0.0 -> keeps exact 2-token prefix of ref_drafts[2]
+    {
+        std::vector<common_speculative_batch_req> reqs(3);
+        reqs[0] = { 0, last_toks[0], (llama_pos) prompts[0].size(), 3, 0, 1.0f, true, true };
+        reqs[1] = { 1, last_toks[1], (llama_pos) prompts[1].size(), 3, 3, 0.0f, true, true };
+        reqs[2] = { 2, last_toks[2], (llama_pos) prompts[2].size(), 2, 2, 0.0f, true, true };
+        auto got = common_speculative_draft_batch(spec, sp, reqs);
+        GGML_ASSERT(got.size() == 3);
+        GGML_ASSERT(got[0].empty());
+        GGML_ASSERT(got[1] == ref_drafts[1]);
+        GGML_ASSERT(got[2].size() == 2 && got[2][0] == ref_drafts[2][0] && got[2][1] == ref_drafts[2][1]);
+
+        // Also verify n_min > n_draft drops ONLY that sequence while preserving peers.
+        reqs[2].n_draft = 2;
+        reqs[2].n_min   = 3;
+        auto got2 = common_speculative_draft_batch(spec, sp, reqs);
+        GGML_ASSERT(got2[0].empty());
+        GGML_ASSERT(got2[1] == ref_drafts[1]);
+        GGML_ASSERT(got2[2].empty());
+    }
+
+    // 3. Duplicate and out-of-range seq_id handling.
+    {
+        std::vector<common_speculative_batch_req> reqs = {
+            { -1, last_toks[0], (llama_pos) prompts[0].size(), 3, 0, 0.0f, true, true },
+            {  1, last_toks[1], (llama_pos) prompts[1].size(), 3, 0, 0.0f, true, true },
+            {  1, last_toks[1], (llama_pos) prompts[1].size(), 3, 0, 0.0f, true, true },
+            { 99, last_toks[2], (llama_pos) prompts[2].size(), 3, 0, 0.0f, true, true },
+        };
+        auto got = common_speculative_draft_batch(spec, sp, reqs);
+        GGML_ASSERT(got.size() == 4);
+        GGML_ASSERT(got[0].empty());
+        GGML_ASSERT(got[1] == ref_drafts[1]);
+        GGML_ASSERT(got[2].empty());
+        GGML_ASSERT(got[3].empty());
+    }
+
+    // 4. common_speculative_clear_seq(spec, 1) clears ONLY seq 1 while preserving seq 0 & seq 2.
+    {
+        common_speculative_clear_seq(spec, 1);
+        std::vector<common_speculative_batch_req> reqs(3);
+        for (size_t s = 0; s < 3; ++s) {
+            reqs[s] = { (llama_seq_id) s, last_toks[s], (llama_pos) prompts[s].size(), 3, 0, 0.0f, true, true };
+        }
+        auto got = common_speculative_draft_batch(spec, sp, reqs);
+        GGML_ASSERT(got[0] == ref_drafts[0]);
+        GGML_ASSERT(got[1].empty());
+        GGML_ASSERT(got[2] == ref_drafts[2]);
+    }
+
+    common_speculative_free(spec);
+    llama_free(tgt_ctx);
     llama_model_free(dft_model);
     llama_model_free(tgt_model);
-    std::printf("[%s] PASS (batched-parity-3seq, per-req-pmin, dup/oob-seqid, clear-seq-isolation)\n", tag);
+
+    std::printf("[%s] PASS (DFlash2-selector-detect, batched-parity-3seq, per-req-pmin-explicit, varied-nmin/ndraft, dup/oob-seqid, clear-seq-isolation)\n", label);
 }
 
 } // namespace
 
 int main() {
-    llama_backend_init();
-
+    ggml_backend_load_all();
     temp_dir_guard guard;
-    guard.dir = std::filesystem::temp_directory_path() / "inferssd-test-spec-batched-dflash2";
-    std::filesystem::create_directories(guard.dir);
-    const auto tgt_path = guard.dir / "mg.gguf";
-    const auto dft_path = guard.dir / "dflash2.gguf";
+    guard.dir = std::filesystem::temp_directory_path() / "test-spec-batched-dflash2";
+    std::error_code ec;
+    std::filesystem::remove_all(guard.dir, ec);
+    std::filesystem::create_directories(guard.dir, ec);
+
+    const auto tgt_path = guard.dir / "tiny-mg.gguf";
+    const auto dft_path = guard.dir / "tiny-dflash2.gguf";
     write_muse_glimmer_target(tgt_path);
-    write_dflash2_draft(dft_path);
+    write_dflash2_drafter(dft_path);
 
     run_for_device(tgt_path, dft_path, 0, "cpu");
 
     bool has_gpu = false;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        const auto t = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             has_gpu = true;
             break;
         }
@@ -364,7 +410,5 @@ int main() {
     if (has_gpu) {
         run_for_device(tgt_path, dft_path, 99, "gpu");
     }
-
-    llama_backend_free();
     return 0;
 }
