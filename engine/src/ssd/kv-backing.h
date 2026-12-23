@@ -9,8 +9,8 @@
 namespace ssd {
 
 // Shared sparse-space admission ledger for multiple kv_backing files sharing one spill budget
-// (e.g. base + SWA caches in iSWA models). Serializes sparse reservations across backings and
-// tracks any unmaterialized shortfall on filesystems that defer physical allocation.
+// (e.g. base + SWA caches in iSWA models). Serializes sparse reservation and physical
+// materialization across backings so concurrent checks observe committed on-disk usage.
 struct sparse_space_ledger;
 
 // A private, zero-filled temporary file mapping with OS page-cache governance and

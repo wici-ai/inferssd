@@ -2871,6 +2871,39 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
         const size_t   v_row_q8      = ggml_row_size(GGML_TYPE_Q8_0, v_ne0);
         log_cells = std::max(log_cells, layer_cells);
 
+        // When no spill tier (HOST or SSD) is configured and Step 1 cannot allocate Q8_0
+        // alongside live F16, verify live device admission headroom BEFORE reading/staging F16
+        // or releasing the resident F16 stores. This mirrors layer_can_convert_resident() used by
+        // proactive reclaim so reactive growth on shared-memory GPUs refuses cleanly intact when
+        // Q8_0 K+V plus live shared staging would breach the reserve.
+        if (!can_ssd_spill() && !layer_can_host_spill(layer) &&
+            layer_cells > 0 && layer.home_dev && !layer.home_is_host) {
+            size_t adm_free    = 0;
+            size_t adm_overage = 0;
+            if (llama_kv_dev_admission_headroom(layer.home_dev, &adm_free, &adm_overage)) {
+                const size_t gran_k = llama_kv_commit_granularity(layer.k_store.buf.get(), layer.home_realloc);
+                const size_t gran_v = llama_kv_commit_granularity(layer.v_store.buf.get(), layer.home_realloc);
+                const size_t new_k  = gran_k > 0
+                    ? store_q8_backing_bytes(layer.k_store.buft, k_ne0, layer_cells, layer.home_realloc, gran_k)
+                    : k_row_q8 * size_t(layer_cells);
+                const size_t new_v  = gran_v > 0
+                    ? store_q8_backing_bytes(layer.v_store.buft, v_ne0, layer_cells, layer.home_realloc, gran_v)
+                    : v_row_q8 * size_t(layer_cells);
+                const size_t new_total  = new_v > SIZE_MAX - new_k ? SIZE_MAX : new_k + new_v;
+                const size_t staging    = layer_shared_staging_bytes(layer);
+                const size_t step1_need = staging > SIZE_MAX - new_total ? SIZE_MAX : new_total + staging;
+                if (adm_overage > 0 || adm_free < step1_need) {
+                    const size_t saved       = layer_releasable_f16_device_bytes(layer);
+                    const size_t pending_rot = pending_attn_rot_bytes_for_pool(layer.home_dev, layer_is_shared(layer));
+                    if (!layer_can_convert_resident(layer, adm_free, adm_overage, saved, pending_rot)) {
+                        LLAMA_LOG_WARN("%s: insufficient device headroom for in-place Q8_0 conversion of layer %zu; keeping resident F16 intact\n",
+                                       __func__, idx);
+                        continue;
+                    }
+                }
+            }
+        }
+
         std::vector<ggml_fp16_t> orig_k_f16;
         std::vector<ggml_fp16_t> orig_v_f16;
         std::vector<uint8_t> host_k_q8(k_row_q8 * layer_cells);
@@ -3127,7 +3160,11 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
         }
 
         // Emergency last-resort preservation: place the already-quantized Q8_0 tensors in host RAM
-        // (via host_buft) so physical device commitment failure NEVER drops live KV state or throws.
+        // (using host_buft, or a growable CPU buffer type when host spill was disabled on a
+        // shared-GPU-only configuration) so a device commit failure NEVER drops live KV or throws.
+        if (!spill_budget->host_buft) {
+            spill_budget->host_buft = llama_kv_growable_buft(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        }
         if (spill_budget->host_buft &&
             make_q8_store(fb_host_k, k_home_buft, k_ne0, k_name, true) &&
             make_q8_store(fb_host_v, v_home_buft, v_ne0, v_name, true)) {
