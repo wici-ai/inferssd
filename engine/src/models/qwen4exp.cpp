@@ -53,14 +53,8 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(
         ggml_tensor * both = build_lora_mm(w_down_inject, xn);
         const int64_t rank = hparams.hc_low_rank;
         lo = ggml_view_2d(ctx0, both, rank, nt, both->nb[1], 0);
-        if (!ggml_is_contiguous(lo)) {
-            lo = ggml_cont(ctx0, lo);
-        }
         if (inject) {
             *inject = ggml_view_2d(ctx0, both, hc, nt, both->nb[1], rank * both->nb[0]);
-            if (!ggml_is_contiguous(*inject)) {
-                *inject = ggml_cont(ctx0, *inject);
-            }
         }
     } else {
         lo = build_lora_mm(w_down, xn);
@@ -68,7 +62,11 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(
             *inject = build_lora_mm(w_inject, xn);
         }
     }
-    lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
+    ggml_tensor * lo_scaled = ggml_scale(ctx0, lo, 1.0f / (float) hc);
+    if (!ggml_is_contiguous(lo) && !fused_supported(lo_scaled, il)) {
+        lo_scaled = ggml_scale(ctx0, ggml_cont(ctx0, lo), 1.0f / (float) hc);
+    }
+    lo = ggml_silu(ctx0, lo_scaled);
     ggml_tensor * gate = build_lora_mm(w_up, lo);
     cb(gate, "hc_gate", il);
 
@@ -116,8 +114,11 @@ ggml_tensor * llm_build_qwen4exp::build_hc_combine(
     const int64_t nt = residual->ne[2];
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
-    ggml_tensor * w = ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f / (float) hc));
-    w = ggml_scale(ctx0, w, 2.0f);
+    ggml_tensor * w_scaled = ggml_scale(ctx0, inject, 1.0f / (float) hc);
+    if (!ggml_is_contiguous(inject) && !fused_supported(w_scaled, il)) {
+        w_scaled = ggml_scale(ctx0, ggml_cont(ctx0, inject), 1.0f / (float) hc);
+    }
+    ggml_tensor * w = ggml_scale(ctx0, ggml_sigmoid(ctx0, w_scaled), 2.0f);
 
     ggml_tensor * cur = nullptr;
     if (cparams.ssd_hc_fused && il >= 0) {
