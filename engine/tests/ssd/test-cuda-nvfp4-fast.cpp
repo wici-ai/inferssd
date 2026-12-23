@@ -5,6 +5,7 @@
 //   - F3: 2D (>= 4 K-blocks) and Stream-K (>= 16 K-blocks) targets suitable for compute-sanitizer --tool racecheck
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
 
@@ -415,6 +416,307 @@ static bool run_f7_prec_api_and_mxfp4_q8_case(ggml_backend_t dev, ggml_backend_t
     return true;
 }
 
+
+// F8: MXFP4 with GGML_PREC_Q8 must retain F32 accumulation/output range (no FP16 overflow at 131072)
+// for both dense MUL_MAT and indexed MUL_MAT_ID.
+static bool run_f8_mxfp4_q8_range_case(ggml_backend_t dev) {
+    constexpr int64_t K = 4096;
+    constexpr int64_t M = 256;
+    constexpr int64_t N = 32;
+    constexpr float expected = float(K) * 4.0f * 8.0f; // 131072.0f (> FP16 max 65504)
+
+    std::vector<float> a_f32((size_t) M * K, 4.0f);
+    std::vector<uint8_t> a_mx(ggml_row_size(GGML_TYPE_MXFP4, K) * (size_t) M);
+    ggml_quantize_chunk(GGML_TYPE_MXFP4, a_f32.data(), a_mx.data(), 0, M, K, nullptr);
+    std::vector<float> b_f32((size_t) N * K, 8.0f);
+
+    // 1) Dense MUL_MAT
+    {
+        ggml_init_params ip{ 16 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_MXFP4, K, M);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,   K, N);
+        ggml_tensor * c = ggml_mul_mat(ctx, a, b);
+        if (!ggml_prec_set_src(c, GGML_PREC_Q8, 1)) {
+            fprintf(stderr, "FAIL F8 dense: ggml_prec_set_src failed\n");
+            ggml_free(ctx);
+            return false;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, dev);
+        ggml_backend_tensor_set(a, a_mx.data(),  0, a_mx.size());
+        ggml_backend_tensor_set(b, b_f32.data(), 0, b_f32.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, c);
+        if (dev->iface.graph_reserve && !dev->iface.graph_reserve(dev, &gf, 1)) {
+            fprintf(stderr, "FAIL F8 dense: graph_reserve failed\n");
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return false;
+        }
+        ggml_backend_graph_compute(dev, gf);
+        ggml_backend_synchronize(dev);
+        std::vector<float> got((size_t) M * N);
+        ggml_backend_tensor_get(c, got.data(), 0, got.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+
+        double err2 = 0.0, ref2 = 0.0;
+        for (float v : got) {
+            if (!std::isfinite(v)) {
+                fprintf(stderr, "FAIL F8 dense: non-finite output %g (expected %.1f)\n", v, expected);
+                return false;
+            }
+            const double d = (double) v - (double) expected;
+            err2 += d * d;
+            ref2 += (double) expected * (double) expected;
+        }
+        const double nmse = err2 / ref2;
+        if (nmse > 5e-4) {
+            fprintf(stderr, "FAIL F8 dense: nmse=%.6e (got[0]=%.1f expected=%.1f)\n", nmse, got[0], expected);
+            return false;
+        }
+    }
+
+    // 2) Indexed MUL_MAT_ID (2 experts, 2 active experts, 32 tokens)
+    {
+        constexpr int64_t E = 2;
+        std::vector<uint8_t> a_mx_e(a_mx.size() * (size_t) E);
+        for (int64_t e = 0; e < E; ++e) {
+            memcpy(a_mx_e.data() + (size_t) e * a_mx.size(), a_mx.data(), a_mx.size());
+        }
+        std::vector<int32_t> ids_data((size_t) (2 * N));
+        for (int64_t t = 0; t < N; ++t) {
+            ids_data[(size_t) (2 * t + 0)] = 0;
+            ids_data[(size_t) (2 * t + 1)] = 1;
+        }
+        ggml_init_params ip{ 16 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, K, M, E);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   K, 1, N);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   2, N);
+        ggml_tensor * c   = ggml_mul_mat_id(ctx, a, b, ids);
+        if (!ggml_prec_set_src(c, GGML_PREC_Q8, 1)) {
+            fprintf(stderr, "FAIL F8 mul_mat_id: ggml_prec_set_src failed\n");
+            ggml_free(ctx);
+            return false;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, dev);
+        ggml_backend_tensor_set(a,   a_mx_e.data(),   0, a_mx_e.size());
+        ggml_backend_tensor_set(b,   b_f32.data(),    0, b_f32.size() * sizeof(float));
+        ggml_backend_tensor_set(ids, ids_data.data(), 0, ids_data.size() * sizeof(int32_t));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, c);
+        if (dev->iface.graph_reserve && !dev->iface.graph_reserve(dev, &gf, 1)) {
+            fprintf(stderr, "FAIL F8 mul_mat_id: graph_reserve failed\n");
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return false;
+        }
+        ggml_backend_graph_compute(dev, gf);
+        ggml_backend_synchronize(dev);
+        std::vector<float> got((size_t) M * 2 * N);
+        ggml_backend_tensor_get(c, got.data(), 0, got.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+
+        double err2 = 0.0, ref2 = 0.0;
+        for (float v : got) {
+            if (!std::isfinite(v)) {
+                fprintf(stderr, "FAIL F8 mul_mat_id: non-finite output %g (expected %.1f)\n", v, expected);
+                return false;
+            }
+            const double d = (double) v - (double) expected;
+            err2 += d * d;
+            ref2 += (double) expected * (double) expected;
+        }
+        const double nmse = err2 / ref2;
+        if (nmse > 5e-4) {
+            fprintf(stderr, "FAIL F8 mul_mat_id: nmse=%.6e (got[0]=%.1f expected=%.1f)\n", nmse, got[0], expected);
+            return false;
+        }
+    }
+
+    printf("PASS F8: MXFP4 GGML_PREC_Q8 dense & indexed finite range (expected=%.1f, nmse < 5e-4)\n", expected);
+    return true;
+}
+
+// F9: Indexed MUL_MAT_ID with a padded src1 view [2048, 2, 32] of [2048, 3, 32] (distinct poison
+// rows in slot 2) and MXFP4 + GGML_PREC_Q8 must preserve token stride nb12/nb11 and match CPU.
+static bool run_f9_mxfp4_q8_padded_mmid_case(ggml_backend_t dev, ggml_backend_t cpu) {
+    constexpr int64_t K = 2048;
+    constexpr int64_t M = 128;
+    constexpr int64_t E = 2;
+    constexpr int64_t N = 32;
+
+    uint32_t rng = 0x9E3779B9u;
+    auto next_u = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return ((float) (rng >> 8) * (1.0f / 8388608.0f)) - 1.0f;
+    };
+
+    std::vector<float> a_f32((size_t) E * M * K);
+    for (float & v : a_f32) { v = next_u(); }
+    std::vector<uint8_t> a_mx(ggml_row_size(GGML_TYPE_MXFP4, K) * (size_t) (E * M));
+    ggml_quantize_chunk(GGML_TYPE_MXFP4, a_f32.data(), a_mx.data(), 0, E * M, K, nullptr);
+
+    // Base [K, 3, N]: slots 0 and 1 hold distinct token-dependent values; slot 2 holds large poison values!
+    std::vector<float> b_full((size_t) N * 3 * K);
+    for (int64_t t = 0; t < N; ++t) {
+        for (int64_t s = 0; s < 3; ++s) {
+            float * row = b_full.data() + ((size_t) t * 3 + (size_t) s) * (size_t) K;
+            if (s == 2) {
+                for (int64_t k = 0; k < K; ++k) { row[k] = 100.0f * (float) (t + 1); }
+            } else {
+                for (int64_t k = 0; k < K; ++k) { row[k] = next_u(); }
+            }
+        }
+    }
+    std::vector<int32_t> ids_data((size_t) (2 * N));
+    for (int64_t t = 0; t < N; ++t) {
+        ids_data[(size_t) (2 * t + 0)] = 0;
+        ids_data[(size_t) (2 * t + 1)] = 1;
+    }
+
+    auto run_one = [&](ggml_backend_t bkend, std::vector<float> & out) -> bool {
+        ggml_init_params ip{ 16 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a      = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, K, M, E);
+        ggml_tensor * b_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   K, 3, N);
+        ggml_tensor * b_view = ggml_view_3d(ctx, b_base, K, 2, N, b_base->nb[1], b_base->nb[2], 0);
+        ggml_tensor * ids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   2, N);
+        ggml_tensor * c      = ggml_mul_mat_id(ctx, a, b_view, ids);
+        if (!ggml_prec_set_src(c, GGML_PREC_Q8, 1)) {
+            ggml_free(ctx);
+            return false;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bkend);
+        ggml_backend_tensor_set(a,      a_mx.data(),     0, a_mx.size());
+        ggml_backend_tensor_set(b_base, b_full.data(),   0, b_full.size() * sizeof(float));
+        ggml_backend_tensor_set(ids,    ids_data.data(), 0, ids_data.size() * sizeof(int32_t));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, c);
+        if (bkend->iface.graph_reserve && !bkend->iface.graph_reserve(bkend, &gf, 1)) {
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return false;
+        }
+        ggml_backend_graph_compute(bkend, gf);
+        ggml_backend_synchronize(bkend);
+        out.resize((size_t) M * 2 * N);
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return true;
+    };
+
+    std::vector<float> ref, got;
+    if (!run_one(cpu, ref) || !run_one(dev, got)) {
+        fprintf(stderr, "FAIL F9: execution failed\n");
+        return false;
+    }
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = (double) got[i] - (double) ref[i];
+        err2 += d * d;
+        ref2 += (double) ref[i] * (double) ref[i];
+    }
+    const double nmse = ref2 > 0.0 ? err2 / ref2 : err2;
+    if (!std::isfinite(nmse) || nmse > 5e-4) {
+        fprintf(stderr, "FAIL F9: padded MUL_MAT_ID [2048,2,32] of [2048,3,32] nmse=%.6e (limit 5e-4)\n", nmse);
+        return false;
+    }
+    printf("PASS F9: MXFP4 GGML_PREC_Q8 padded MUL_MAT_ID [2048,2,32] of [2048,3,32] nmse=%.6e (< 5e-4)\n", nmse);
+    return true;
+}
+
+// F10: Indexed MUL_MAT_ID reservation on MXFP4 [4096, 4096, 4] x F32 [4096, 2, 32] with GGML_PREC_Q8
+// must reserve the full fallback pool + cuBLAS workspace during graph_reserve so graph_compute
+// performs zero additional VRAM/pool allocation.
+static bool run_f10_mxfp4_q8_mmid_reserve_case() {
+    ggml_backend_t dev = ggml_backend_cuda_init(0);
+    if (!dev) {
+        return true;
+    }
+    constexpr int64_t K = 4096;
+    constexpr int64_t M = 4096;
+    constexpr int64_t E = 4;
+    constexpr int64_t N = 32;
+
+    ggml_init_params ip{ 16 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, K, M, E);
+    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   K, 2, N);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   2, N);
+    ggml_tensor * c   = ggml_mul_mat_id(ctx, a, b, ids);
+    if (!ggml_prec_set_src(c, GGML_PREC_Q8, 1)) {
+        fprintf(stderr, "FAIL F10: ggml_prec_set_src failed\n");
+        ggml_free(ctx);
+        ggml_backend_free(dev);
+        return false;
+    }
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, dev);
+    if (!buf) {
+        fprintf(stderr, "FAIL F10: alloc_ctx_tensors failed\n");
+        ggml_free(ctx);
+        ggml_backend_free(dev);
+        return false;
+    }
+    ggml_backend_buffer_clear(buf, 0);
+    std::vector<int32_t> ids_data((size_t) (2 * N));
+    for (int64_t t = 0; t < N; ++t) {
+        ids_data[(size_t) (2 * t + 0)] = 0;
+        ids_data[(size_t) (2 * t + 1)] = 1;
+    }
+    ggml_backend_tensor_set(ids, ids_data.data(), 0, ids_data.size() * sizeof(int32_t));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, c);
+
+    // Enable pool_hold if supported so graph_reserve prepares cuBLAS + full scratch upfront.
+    auto hold = reinterpret_cast<void (*)(ggml_backend_t, bool)>(
+        ggml_backend_reg_get_proc_address(ggml_backend_cuda_reg(), "ggml_backend_pool_hold"));
+    if (hold) {
+        hold(dev, true);
+    }
+
+    bool ok = true;
+    if (dev->iface.graph_reserve && !dev->iface.graph_reserve(dev, &gf, 1)) {
+        fprintf(stderr, "FAIL F10: graph_reserve failed\n");
+        ok = false;
+    }
+    ggml_backend_synchronize(dev);
+
+    size_t free_after_reserve = 0, total_mem = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(dev), &free_after_reserve, &total_mem);
+
+    if (ok && ggml_backend_graph_compute(dev, gf) != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "FAIL F10: graph_compute failed\n");
+        ok = false;
+    }
+    ggml_backend_synchronize(dev);
+
+    size_t free_after_compute = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(dev), &free_after_compute, &total_mem);
+
+    // Allow <= 2 MiB driver jitter, while catching a 30-64 MiB unreserved cuBLAS weight buffer or handle!
+    const size_t vram_drop = free_after_reserve > free_after_compute ? (free_after_reserve - free_after_compute) : 0;
+    if (ok && vram_drop > (size_t(2) << 20)) {
+        fprintf(stderr, "FAIL F10: execution allocated %.2f MiB beyond graph_reserve (reserve missed cuBLAS/pool)\n",
+                double(vram_drop) / (1024.0 * 1024.0));
+        ok = false;
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(dev);
+    if (ok) {
+        printf("PASS F10: MXFP4 [4096,4096,4] x [4096,2,32] GGML_PREC_Q8 fit within graph_reserve (exec VRAM delta=%.2f MiB)\n",
+               double(vram_drop) / (1024.0 * 1024.0));
+    }
+    return ok;
+}
+
 int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ggml_backend_t dev = ggml_backend_cuda_init(0);
@@ -442,6 +744,9 @@ int main() {
     ok &= run_broadcast_prec_case(dev, GGML_PREC_Q4,      bw_fp4);
     // F7: API rejection & MXFP4 GGML_PREC_Q8 precision execution
     ok &= run_f7_prec_api_and_mxfp4_q8_case(dev, cpu);
+    ok &= run_f8_mxfp4_q8_range_case(dev);
+    ok &= run_f9_mxfp4_q8_padded_mmid_case(dev, cpu);
+    ok &= run_f10_mxfp4_q8_mmid_reserve_case();
 
     ggml_backend_free(dev);
     ggml_backend_free(cpu);

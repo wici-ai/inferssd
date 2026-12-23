@@ -1519,8 +1519,9 @@ extern "C" {
 
     // set/get the minimum activation precision that the implementation may internally convert
     // src[idx] to for MUL_MAT / MUL_MAT_ID (op_params[2 + idx]).
+    // Precondition: 0 <= idx < GGML_MAX_SRC (asserted).
     // Supported scope: idx == 1 (activations) with prec in {GGML_PREC_DEFAULT, GGML_PREC_Q8, GGML_PREC_Q4}.
-    // Returns false without modifying op_params for unsupported ops, indices, or precision levels.
+    // Returns false without modifying op_params for unsupported ops, valid in-range indices != 1, or unsupported precisions.
     GGML_API bool ggml_prec_set_src(
             struct ggml_tensor * a,
             enum ggml_prec       prec,

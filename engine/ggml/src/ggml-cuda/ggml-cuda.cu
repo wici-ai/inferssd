@@ -2518,6 +2518,7 @@ static void ggml_cuda_op_mul_mat_cublas(
 
     const bool use_fp16 =
         src0->type != GGML_TYPE_NVFP4 &&
+        !(src0->type == GGML_TYPE_MXFP4 && ggml_prec_get_src(dst, 1) == GGML_PREC_Q8) &&
         (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) &&
         ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] &&
@@ -3453,6 +3454,14 @@ static bool ggml_cuda_mmf_layout_supported(const ggml_tensor * src0, const ggml_
            src1->nb[2] % y_unit == 0 && src1->nb[3] % y_unit == 0;
 }
 
+static bool ggml_cuda_should_use_mmq_for_op(
+        const ggml_tensor * src0, const ggml_tensor * dst, int cc, int64_t ncols, int64_t n_experts) {
+    const ggml_prec prec_src1 = dst ? ggml_prec_get_src(dst, 1) : GGML_PREC_DEFAULT;
+    const bool allow_q4_act   = (prec_src1 == GGML_PREC_DEFAULT || prec_src1 == GGML_PREC_Q4);
+    return ggml_cuda_should_use_mmq(src0->type, cc, ncols, n_experts) &&
+           (allow_q4_act || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4));
+}
+
 static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const bool split = src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft);
@@ -3470,9 +3479,6 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
         && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
-    const ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
-    const bool allow_q4_act   = (prec_src1 == GGML_PREC_DEFAULT || prec_src1 == GGML_PREC_Q4);
-
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
@@ -3489,7 +3495,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
 
             const int cc            = ggml_cuda_info().devices[id].cc;
             const int warp_size     = ggml_cuda_info().devices[id].warp_size;
-            use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0) && (allow_q4_act || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4));
+            use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq_for_op(src0, dst, cc, src1->ne[1], /*n_experts=*/0);
             use_mul_mat_f           = use_mul_mat_f             && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id=*/false);
             use_mul_mat_vec_f       = use_mul_mat_vec_f         && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, src1->nb, src1->ne[1], src0->data, src1->data);
             any_gpus_with_slow_fp16 = any_gpus_with_slow_fp16   || !fast_fp16_hardware_available(cc);
@@ -3497,7 +3503,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     } else {
         const int cc            = ggml_cuda_info().devices[ctx.device].cc;
         const int warp_size     = ggml_cuda_info().devices[ctx.device].warp_size;
-        use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0) && (allow_q4_act || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4));
+        use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq_for_op(src0, dst, cc, src1->ne[1], /*n_experts=*/0);
         use_mul_mat_f           = use_mul_mat_f             && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id=*/false);
         use_mul_mat_vec_f       = use_mul_mat_vec_f         && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, src1->nb, src1->ne[1], src0->data, src1->data);
         any_gpus_with_slow_fp16 = any_gpus_with_slow_fp16   || !fast_fp16_hardware_available(cc);
@@ -3636,6 +3642,7 @@ static size_t ggml_cuda_op_mul_mat_cublas_pool_size(const ggml_tensor * src0, co
         (GGML_CUDA_CC_IS_MTHREADS(cc) && cc >= GGML_CUDA_CC_QY2);
     const bool use_fp16 =
         src0->type != GGML_TYPE_NVFP4 &&
+        !(src0->type == GGML_TYPE_MXFP4 && ggml_prec_get_src(dst, 1) == GGML_PREC_Q8) &&
         (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) &&
         ggml_is_contiguous(src0) &&
         dst->op_params[0] == GGML_PREC_DEFAULT;
@@ -3762,10 +3769,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-        const ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
-        const bool allow_q4_act   = (prec_src1 == GGML_PREC_DEFAULT || prec_src1 == GGML_PREC_Q4);
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02) &&
-            (allow_q4_act || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4))) {
+        if (ggml_cuda_should_use_mmq_for_op(src0, dst, cc, ne12, /*n_experts=*/ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
             return;
         }
@@ -3808,6 +3812,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    GGML_ASSERT(nb12 % nb11 == 0);
+    const int64_t s12 = nb12 / nb11;
     for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
@@ -3815,7 +3821,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 assert(expert_to_use >= 0 && expert_to_use < ne02);
                 if (expert_to_use == i02) {
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
+                    ids_to_sorted_host.push_back(i12*s12 + iex % ne11);
                     tokens_per_expert[i02]++;
                     break;
                 }
@@ -3916,7 +3922,7 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
                 return 0;
             }
         }
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+        if (ggml_cuda_should_use_mmq_for_op(src0, dst, cc, ne12, /*n_experts=*/ne02)) {
             return ggml_cuda_mul_mat_q_pool_size(src0, src1, ids, dst);
         }
         if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
@@ -3965,6 +3971,8 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
     dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
     dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
     dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
+    dst_slice.op     = GGML_OP_MUL_MAT;
+    memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
 
     return size + ggml_cuda_mul_mat_pool_size(ctx, &src0_slice, &src1_slice, &dst_slice, needs_cublas);
 }
