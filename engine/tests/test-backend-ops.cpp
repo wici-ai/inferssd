@@ -11190,6 +11190,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // exactly two dispatches; two sequences; the vector gate.
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1300, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 1300, 1, 2, true));
+    // A four-column CUDA dispatch can hand its state to a single-column tail.
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 513, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 513, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 1024, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 700, 2));

@@ -1,5 +1,8 @@
 #include "gated_delta_net.cuh"
 
+#include <array>
+#include <atomic>
+
 // planes_t: the state after token t into plane n_tokens - 1 - t of `planes` (strides sp1 from a plane to the next, sp2
 // from a sequence to the next, in floats), and dst holds the attention output alone
 template <int S_v, bool KDA, bool planes_t>
@@ -164,7 +167,6 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
-
 // 4-column-per-warp F32 Gated Delta Net kernel for S_v == 128, !KDA, warp_size == 32.
 // Processes 4 state columns per warp (8 cols/CTA with 2 warps/CTA), cutting q/k/g/beta
 // global reads and expf 4x while preserving the exact element-to-lane mapping (r * 32 + lane)
@@ -177,8 +179,8 @@ gated_delta_net_cuda_128_4col(
         const float * __restrict__ v,
         const float * __restrict__ g,
         const float * __restrict__ beta,
-        const float * __restrict__ curr_state,
-        float *       __restrict__ dst,
+        const float * curr_state, // later dispatches read the state in dst or planes
+        float *       dst,
         int64_t       H,
         int64_t       n_tokens,
         int64_t       t_begin,
@@ -196,7 +198,7 @@ gated_delta_net_cuda_128_4col(
         const uint3   neqk1_magic,
         const uint3   rq3_magic,
         float         scale,
-        float *       __restrict__ planes,
+        float *       planes,
         int64_t       sp1,
         int64_t       sp2) {
     constexpr int S_v  = 128;
@@ -211,11 +213,9 @@ gated_delta_net_cuda_128_4col(
     const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
     const uint32_t iq3 = fastdiv(sequence, rq3_magic);
 
-    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
-    float *       attn_data        = dst + (sequence * n_tokens * H + h_idx) * S_v + t_begin * S_v * H;
-    const int64_t state_offset     = (sequence * H + h_idx) * S_v * S_v;
-    float *       state_out_v      = dst + attn_score_elems + state_offset;
-    const float * state_in_v       = curr_state + (planes_t && t_begin > 0 ? sequence * sp2 + h_idx * S_v * S_v : state_offset);
+    float *       attn_data    = dst + (sequence * n_tokens * H + h_idx) * S_v + t_begin * S_v * H;
+    const int64_t state_offset = (sequence * H + h_idx) * S_v * S_v;
+    const float * state_in_v   = curr_state + (planes_t && t_begin > 0 ? sequence * sp2 + h_idx * S_v * S_v : state_offset);
 
     float s_shard[COLS][R];
 #pragma unroll
@@ -303,6 +303,7 @@ gated_delta_net_cuda_128_4col(
     }
 
     if constexpr (!planes_t) {
+        float * state_out_v = dst + S_v * H * n_tokens * n_seqs + state_offset;
 #pragma unroll
         for (int c = 0; c < COLS; ++c) {
 #pragma unroll
@@ -325,15 +326,14 @@ static void launch_gated_delta_net(
         int64_t neqk1, int64_t rq3,
         float scale, float * planes_d, int64_t sp1, int64_t sp2, cudaStream_t stream) {
     //TODO: Add chunked kernel for even faster pre-fill
-    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const int dev_id    = ggml_cuda_get_device();
+    const int warp_size = ggml_cuda_info().devices[dev_id].warp_size;
     const int num_warps = 4;
     dim3      grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
     dim3      block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
 
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
-
-    int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
     // at most GGML_GATED_DELTA_NET_TOKENS_PER_DISPATCH tokens a launch; a launch after the first starts from the state
     // the one before wrote to dst (with planes, to the plane of its last token), which the stream orders before it
@@ -363,23 +363,22 @@ static void launch_gated_delta_net(
             }
             case 128: {
                 if constexpr (!KDA) {
-                    const int dev_id = ggml_cuda_get_device();
-                    const int nsm    = ggml_cuda_info().devices[dev_id].nsm;
+                    const int nsm = ggml_cuda_info().devices[dev_id].nsm;
                     // Query how many 1-col blocks fit simultaneously in one full GPU wave.
                     // When the 1-col grid (H * n_seqs * 32 blocks) fits inside a single wave,
                     // each warp finishes 1 column in parallel; switching to 4 columns/warp
                     // serializes 4 columns per warp and loses ~8-10%. Once 1-col spills beyond
                     // one wave (grid_1col > max_blocks_1col * nsm), 4-col keeps work in fewer
                     // waves while cutting q/k/g/beta loads and expf 4x.
-                    static int max_blocks_1col_cache[GGML_CUDA_MAX_DEVICES] = {};
-                    int max_blocks_1col = max_blocks_1col_cache[dev_id];
+                    static std::array<std::atomic<int>, GGML_CUDA_MAX_DEVICES> max_blocks_1col_cache = {};
+                    int max_blocks_1col = max_blocks_1col_cache[dev_id].load(std::memory_order_relaxed);
                     if (max_blocks_1col == 0) {
                         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                             &max_blocks_1col,
                             gated_delta_net_cuda<128, false, planes_t>,
                             block_dims.x * block_dims.y * block_dims.z, 0));
-                        max_blocks_1col_cache[dev_id] = max_blocks_1col > 0 ? max_blocks_1col : 1;
-                        max_blocks_1col = max_blocks_1col_cache[dev_id];
+                        max_blocks_1col = max_blocks_1col > 0 ? max_blocks_1col : 1;
+                        max_blocks_1col_cache[dev_id].store(max_blocks_1col, std::memory_order_relaxed);
                     }
                     const int64_t chunk_tokens = t1 - t0;
                     const int64_t grid_1col    = H * n_seqs * (int64_t) grid_dims.z;
