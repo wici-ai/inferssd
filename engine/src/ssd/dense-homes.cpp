@@ -1,6 +1,7 @@
 #include "dense-homes.h"
 #include "llama-impl.h"
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/gpu/shared-memory.h"
 
 #include <algorithm>
 #include <cstring>
@@ -21,6 +22,12 @@ bool llama_ssd_device_streams(ggml_backend_dev_t dev) {
 
 llama_dense_homes::~llama_dense_homes() {
     for (auto & l : layers) {
+        if (l.copy || l.pinned) {
+            for (auto & m : l.matrices) {
+                m.tensor->buffer = m.host_buffer;
+                m.tensor->data = m.host_data;
+            }
+        }
         if (l.copy) {
             ggml_backend_buffer_free(l.copy);
         }
@@ -105,6 +112,18 @@ size_t llama_dense_homes::held_bytes() const {
     return bytes;
 }
 
+size_t llama_dense_homes::held_unified_bytes() const {
+    if (!dev || !ssd::gpu::shares_host_memory(dev)) {
+        return 0;
+    }
+    size_t bytes = 0;
+    for (size_t i = 0; i < n_held; ++i) {
+        const layer & l = layers[order[i]];
+        bytes += l.copy ? ggml_backend_buffer_get_size(l.copy) : l.host_bytes;
+    }
+    return bytes;
+}
+
 size_t llama_dense_homes::streamed_bytes() const {
     size_t bytes = 0;
     for (size_t i = n_held; i < order.size(); ++i) {
@@ -122,6 +141,9 @@ size_t llama_dense_homes::pinned_bytes() const {
 }
 
 size_t llama_dense_homes::pin_bytes(const layer & l) const {
+    if (!dev || ssd::gpu::shares_host_memory(dev)) {
+        return 0;
+    }
     ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
     if (!buft) {
         return 0;
@@ -135,6 +157,9 @@ size_t llama_dense_homes::pin_bytes(const layer & l) const {
 }
 
 llama_dense_homes::layer * llama_dense_homes::next_to_pin() {
+    if (!dev || ssd::gpu::shares_host_memory(dev)) {
+        return nullptr;
+    }
     for (size_t i = order.size(); i > n_held; --i) {
         layer & l = layers[order[i - 1]];
         if (!l.pinned) {
@@ -174,7 +199,29 @@ bool llama_dense_homes::pin_next() {
         }
     }
     l->pinned = pinned;
+    ++generation_;
     return true;
+}
+
+size_t llama_dense_homes::unpin(size_t bytes) {
+    size_t freed = 0;
+    for (size_t i = n_held; i < order.size() && freed < bytes; ++i) {
+        layer & l = layers[order[i]];
+        if (!l.pinned) {
+            continue;
+        }
+        freed += ggml_backend_buffer_get_size(l.pinned);
+        for (auto & m : l.matrices) {
+            m.tensor->buffer = m.host_buffer;
+            m.tensor->data = m.host_data;
+        }
+        ggml_backend_buffer_free(l.pinned);
+        l.pinned = nullptr;
+    }
+    if (freed > 0) {
+        ++generation_;
+    }
+    return freed;
 }
 
 size_t llama_dense_homes::next_bytes() const {
@@ -189,6 +236,21 @@ size_t llama_dense_homes::device_bytes(const layer & l) const {
         bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, m.tensor), align);
     }
     return bytes;
+}
+
+size_t llama_dense_homes::plan_hold(size_t budget) const {
+    if (!dev) {
+        return 0;
+    }
+    size_t planned = 0;
+    for (size_t i = n_held; i < order.size(); ++i) {
+        const size_t bytes = device_bytes(layers[order[i]]);
+        if (bytes > budget - planned) {
+            break;
+        }
+        planned += bytes;
+    }
+    return planned;
 }
 
 size_t llama_dense_homes::hold(size_t budget) {
@@ -251,10 +313,16 @@ size_t llama_dense_homes::hold(size_t budget) {
         held += bytes;
         ++n_held;
     }
+    if (held > 0) {
+        ++generation_;
+    }
     return held;
 }
 
-size_t llama_dense_homes::give_back(size_t bytes) {
+size_t llama_dense_homes::give_back(size_t bytes, bool unified_only) {
+    if (unified_only && (!dev || !ssd::gpu::shares_host_memory(dev))) {
+        return 0;
+    }
     size_t given = 0;
     while (n_held > 0 && given < bytes) {
         layer & l = layers[order[n_held - 1]];
@@ -266,6 +334,9 @@ size_t llama_dense_homes::give_back(size_t bytes) {
         ggml_backend_buffer_free(l.copy);
         l.copy = nullptr;
         --n_held;
+    }
+    if (given > 0) {
+        ++generation_;
     }
     return given;
 }

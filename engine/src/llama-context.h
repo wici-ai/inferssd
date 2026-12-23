@@ -482,9 +482,18 @@ private:
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
     void hold_dense_layers();
-    bool give_dense_layers(size_t bytes);
+    bool give_dense_layers(size_t bytes, bool unified_only = false, bool allow_pin = true);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
+    // releases pinned host copies of streamed dense layers under host memory pressure (reclaimer callback)
+    bool unpin_dense_layers(size_t bytes);
+    uint64_t dense_homes_generation() const;
+    void publish_homes_device_held() noexcept;
+    // Shared host memory governance for both MoE (via cpu_sink_runtime) and Dense (via ssd_runtime->host).
+    bool has_ssd_host() const noexcept;
+    bool make_host_room(uint64_t host_bytes, uint64_t device_bytes = 0);
+    ssd::result<ssd::host::allocation_ticket> take_host_room(
+        uint64_t host_bytes, uint64_t device_bytes = 0, uint64_t pages = UINT64_MAX);
     // Deferred routed-expert layers elastically homed on the GPU (llama_expert_homes): held while
     // GPU/host memory has room, evicted from the tail when KV growth or a large compute graph
     // needs memory, and re-promoted when memory frees again.
@@ -499,6 +508,8 @@ private:
     int decode_batch(const llama_batch & batch_inp, bool & refit_pass);
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
+    bool dense_homes_bound = false;
+    bool dense_reclaimer_registered = false;
     bool expert_homes_bound = false;
     bool expert_homes_plain_target_fits = false;
     bool vram_tier_reserved = false;

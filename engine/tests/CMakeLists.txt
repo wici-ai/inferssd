@@ -1649,6 +1649,14 @@ target_link_libraries(test-ssd-expert-homes PRIVATE ggml-base ggml-ssd Threads::
 add_test(NAME ssd_expert_homes COMMAND test-ssd-expert-homes)
 set_tests_properties(ssd_expert_homes PROPERTIES LABELS main)
 inferssd_ci_test(test-ssd-expert-homes ssd_expert_homes)
+
+add_executable(test-ssd-dense-homes ssd/test-ssd-dense-homes.cpp ../src/ssd/dense-homes.cpp ../src/llama-impl.cpp)
+target_compile_features(test-ssd-dense-homes PRIVATE cxx_std_17)
+target_include_directories(test-ssd-dense-homes PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-ssd-dense-homes PRIVATE ggml-base ggml-ssd Threads::Threads)
+add_test(NAME ssd_dense_homes COMMAND test-ssd-dense-homes)
+set_tests_properties(ssd_dense_homes PROPERTIES LABELS main)
+inferssd_ci_test(test-ssd-dense-homes ssd_dense_homes)
 inferssd_ci_test(test-llama-file-direct test-llama-file-direct)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -1770,7 +1778,7 @@ endif()
 
 # unit: model-free tests that require neither a GPU nor cgroup setup.
 # Keep this list explicit: other synthetic tests may still require Linux I/O facilities.
-foreach(unit_test ssd_prefill_cost test-reasoning-budget
+foreach(unit_test ssd_prefill_cost ssd_dense_homes test-reasoning-budget
                   test-ssd-dense-fit
                   test-server-runtime-routing test-server-reasoning-effort
                   test-dsv41-engram

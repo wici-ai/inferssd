@@ -50,28 +50,39 @@ public:
 
     bool empty() const { return layers.empty(); }
     ggml_backend_dev_t device() const { return dev; }
+    // monotonic counter bumped whenever held or pinned tensor bindings change
+    uint64_t generation() const noexcept { return generation_; }
     // the bytes of the largest matrix, and of a copy of it at 16 bits
     size_t largest() const;
     size_t largest_f16() const;
     // the bytes the device holds and those it streams
     size_t held_bytes() const;
+    // held device bytes residing on a unified-memory GPU sharing host DRAM
+    size_t held_unified_bytes() const;
     size_t streamed_bytes() const;
     // the device bytes the next layer to hold takes, 0 when the device holds every layer
     size_t next_bytes() const;
     // the host bytes of the streamed layers' pinned copies, and those the next copy takes (0: every streamed layer has
-    // one, or the GPU has no pinned host memory)
+    // one, or the GPU has no pinned host memory / shares host memory)
     size_t pinned_bytes() const;
     size_t next_pin_bytes() const;
 
+    // returns how many device bytes hold(budget) would allocate without mutating state
+    size_t plan_hold(size_t budget) const;
     // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
     // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
     size_t hold(size_t budget);
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();
+    // releases pinned host copies of streamed layers, closest to `n_held` first (reverse of pin_next), until at least
+    // `bytes` of pinned host memory are freed, restoring tensors to their original host buffers. Any queued work or
+    // stream plan referencing the pinned copies must be drained before calling.
+    size_t unpin(size_t bytes);
     // gives back held layers, the last held first, until `bytes` of device memory are free again: the bytes given
-    // back. The work queued on the device must be complete.
-    size_t give_back(size_t bytes);
+    // back. When `unified_only` is true, only evicts if `dev` shares host memory. The work queued on the device must
+    // be complete.
+    size_t give_back(size_t bytes, bool unified_only = false);
 
 private:
     struct matrix {
@@ -90,6 +101,7 @@ private:
     std::vector<layer> layers;     // by layer index
     std::vector<size_t> order;     // indices into layers, the order they are held in
     size_t n_held = 0;             // a prefix of order
+    uint64_t generation_ = 0;
     std::function<void(const void *, size_t)> drop_pages;
     std::vector<file> files_;
 
