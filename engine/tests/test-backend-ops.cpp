@@ -6780,6 +6780,19 @@ struct test_lightning_indexer : public test_case {
     test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
         : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
 
+    double err(const float * a, const float * b, size_t n) override {
+        // The comparator already checked infinity positions and signs. Exclude masked scores
+        // from NMSE so that (-inf) - (-inf) cannot hide errors in the visible scores.
+        std::vector<float> visible_a, visible_b;
+        for (size_t i = 0; i < n; ++i) {
+            if (!isinf_or_max(a[i])) {
+                visible_a.push_back(a[i]);
+                visible_b.push_back(b[i]);
+            }
+        }
+        return visible_a.empty() ? 0.0 : nmse(visible_a.data(), visible_b.data(), visible_a.size());
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
         ggml_set_param(q);
@@ -6807,6 +6820,14 @@ struct test_lightning_indexer : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+                if ((nb == 8 || nb == 12) && kv >= 36) {
+                    // The random mask generates no blocks on these small fixtures. Mask one whole
+                    // 32-key tile and one thread's four keys in the next tile of the first mask.
+                    const std::vector<ggml_fp16_t> masked(36, ggml_fp32_to_fp16(-INFINITY));
+                    for (int64_t row = 0; row < nb; ++row) {
+                        ggml_backend_tensor_set(t, masked.data(), row * t->nb[1], masked.size() * sizeof(ggml_fp16_t));
+                    }
+                }
             } else {
                 init_tensor_uniform(t);
             }

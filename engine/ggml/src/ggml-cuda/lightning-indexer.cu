@@ -339,8 +339,7 @@ static __global__ void lightning_indexer_tile_kernel(
 }
 
 // Small-batch tiled kernel: 64 threads (8x8) compute an 8-token x 32-key tile (1x4 outputs per thread).
-// Loads the entire n_embd <= 128 Q row once per head (no d0 chunk loop) and quadruples Y-grid blocks
-// for small-batch / occupancy-starved dispatches.
+// Staging the full Q row replaces ceil(n_embd / 32) pairs of barriers per head with one pair.
 template <int K_TYPE>
 static __global__ void lightning_indexer_tile8_kernel(
         const char * __restrict__ q,
@@ -504,9 +503,8 @@ static void lightning_indexer_cuda_launch(ggml_backend_cuda_context & ctx, ggml_
     const int64_t n_t_blk_32 = (n_tokens + 31) / 32;
     const int64_t blocks_32  = n_kv_blk * n_t_blk_32 * n_stream;
     const int     nsm        = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-    // Use 8-token tiles when n_tokens == 8 (zero extra K-tile reloads vs 32-token tiles while
-    // eliminating 75% Q padding and 4x head syncs), or when 32-token tiles fill <= half an SM
-    // wave (2 * blocks_32 <= nsm) for n_tokens <= 64.
+    // At exactly 8 tokens we skip 24 padded rows without reloading K. For batches up to 64 tokens,
+    // split each 32-row tile into up to four blocks when the original grid fills at most half an SM wave.
     const bool use_tile8 = use_tile && (n_tokens == 8 || (n_tokens <= 64 && 2 * blocks_32 <= (int64_t) nsm));
 
     if (use_tile8) {
