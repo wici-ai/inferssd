@@ -69,6 +69,7 @@ static __global__ void k_set_rows_quant(const float * __restrict__ src0,
     GGML_UNUSED(ne13);
 }
 
+#if !defined(GGML_USE_HIP)
 template <typename idx_t>
 static __global__ void k_set_rows_q8_0_warp(
         const float * __restrict__ src0,
@@ -129,6 +130,7 @@ static __global__ void k_set_rows_q8_0_warp(
         quantize_f32_q8_0_block_warp(src_block, dst_block, lane);
     }
 }
+#endif // !defined(GGML_USE_HIP)
 
 // Template dispatch function for quantized set_rows
 template<typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*)>
@@ -154,6 +156,10 @@ static void set_rows_cuda_quant(
     const int64_t s3  = nb3;
 
     if (ne_total > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
+#if !defined(GGML_USE_HIP)
+        // On HIP/ROCm, the per-thread 256-blocks/workgroup kernel already saturates L1/memory bandwidth
+        // with 32x fewer workgroups and no cross-lane shuffles; restrict warp-parallel SET_ROWS to CUDA
+        // while keeping the shared warp quantizer active for CPY on both CUDA and HIP.
         if constexpr (std::is_same_v<block_type, block_q8_0> && qk == QK8_0) {
             const int64_t n_blks_0 = ne00 / QK8_0;
             constexpr int warps_per_cta = 8; // 256 threads (multiple of both wave32 and wave64)
@@ -171,6 +177,7 @@ static void set_rows_cuda_quant(
                 n_blks_0_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd, use_fastdiv);
             return;
         }
+#endif // !defined(GGML_USE_HIP)
 
         const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
         const dim3 block_size(CUDA_SET_ROWS_BLOCK_SIZE);
