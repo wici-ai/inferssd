@@ -732,6 +732,7 @@ struct llama_model {
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
+    struct ggml_tensor * output_s        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
     // External MTP assistant projections (e.g. gemma4-assistant).

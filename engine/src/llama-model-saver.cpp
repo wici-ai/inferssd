@@ -29,6 +29,7 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_COHERE2:
         case LLM_ARCH_OLMO2:
         case LLM_ARCH_MUSE_SPARK:
+        case LLM_ARCH_MUSE_GLIMMER:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load

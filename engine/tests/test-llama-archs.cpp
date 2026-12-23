@@ -410,7 +410,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_NORM_BEFORE_RESIDUAL,             true);
         ms.add_kv(LLM_KV_NORM_BEFORE_FC,                   true);
     } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 ||
-            arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH ||
+            arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_HY_V4_FLASH ||
             arch == LLM_ARCH_FLINT || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_BEAM) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_block);

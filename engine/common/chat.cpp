@@ -2231,7 +2231,8 @@ static common_chat_specialized_kind common_chat_detect_specialized_template(
         return common_chat_specialized_kind::ministral_3;
     }
 
-    if (src.find("to=commentary") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
+    if ((src.find("to=commentary") != std::string::npos || src.find("<atem:function_calls>") != std::string::npos) &&
+        src.find("<|eom|>") != std::string::npos) {
         return common_chat_specialized_kind::muse;
     }
 

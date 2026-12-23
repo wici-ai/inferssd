@@ -652,6 +652,10 @@ struct llm_build_muse_spark : public llm_graph_context {
     llm_build_muse_spark(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_muse_glimmer : public llm_graph_context {
+    llm_build_muse_glimmer(const llama_model & model, const llm_graph_params & params);
+};
+
 struct llm_build_olmoe : public llm_graph_context {
     llm_build_olmoe(const llama_model & model, const llm_graph_params & params);
 };

@@ -178,6 +178,7 @@ enum llm_arch {
     LLM_ARCH_EAGLE3 = 163,
     LLM_ARCH_GEMMA4_ASSISTANT = 164,
     LLM_ARCH_NEMOCHONK = 165,
+    LLM_ARCH_MUSE_GLIMMER = 166,
 };
 
 enum llm_kv {
