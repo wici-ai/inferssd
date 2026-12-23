@@ -142,12 +142,13 @@ void run_suite_for_device(const std::filesystem::path & model_path, int32_t n_gp
     llama_model * model = llama_model_load_from_file(model_path.string().c_str(), mparams);
     GGML_ASSERT(model != nullptr);
 
-    auto make_ctx = [&]() {
+    auto make_ctx = [&](bool unified = false) {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx     = 128;
         cparams.n_batch   = 32;
         cparams.n_ubatch  = 32;
         cparams.n_seq_max = 4;
+        cparams.kv_unified = unified;
         cparams.n_threads = 2;
         cparams.n_threads_batch = 2;
         llama_context * ctx = llama_init_from_model(model, cparams);
@@ -429,8 +430,35 @@ void run_suite_for_device(const std::filesystem::path & model_path, int32_t n_gp
         llama_free(ctx_ref);
     }
 
+    // 7. A shared prefix row uses its first sequence's sampler even when the other
+    // sequence has a different backend chain and neither needs raw logits.
+    {
+        llama_context * ctx_ref = make_ctx(true);
+        llama_context * ctx_mix = make_ctx(true);
+        llama_sampler * greedy = make_greedy_chain();
+        llama_sampler * dist = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(dist, llama_sampler_init_dist(42));
+        GGML_ASSERT(llama_set_sampler(ctx_mix, 0, greedy));
+        GGML_ASSERT(llama_set_sampler(ctx_mix, 1, dist));
+
+        llama_batch batch = llama_batch_init(1, 0, 2);
+        common_batch_add(batch, 11, 0, { 0, 1 }, true);
+        GGML_ASSERT(llama_decode(ctx_ref, batch) == 0);
+        GGML_ASSERT(llama_decode(ctx_mix, batch) == 0);
+        GGML_ASSERT(llama_get_sampled_token_ith(ctx_mix, 0) ==
+                    common_sampler_argmax(llama_get_logits_ith(ctx_ref, 0), kVocab));
+
+        llama_batch_free(batch);
+        llama_set_sampler(ctx_mix, 0, nullptr);
+        llama_set_sampler(ctx_mix, 1, nullptr);
+        llama_sampler_free(greedy);
+        llama_sampler_free(dist);
+        llama_free(ctx_mix);
+        llama_free(ctx_ref);
+    }
+
     llama_model_free(model);
-    std::printf("[%s] PASS (multi-row, mixed-batch, graph-reuse, multi-slot-greedy, non-greedy-reject, mixed-chains)\n", label);
+    std::printf("[%s] PASS (multi-row, mixed-batch, graph-reuse, multi-slot-greedy, non-greedy-reject, mixed-chains, shared-row)\n", label);
 }
 
 } // namespace

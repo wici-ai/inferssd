@@ -6157,9 +6157,8 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                         backend_s, res->t_sampled_all, sampling.sampled.data + n_outputs_prev,
                         0, n_outputs * sizeof(llama_token));
                 } else {
-                    // Mixed batch: only populate rows whose sequences all use pure backend +greedy,
-                    // leaving CPU-sampled or non-greedy backend rows as LLAMA_TOKEN_NULL (the latter
-                    // are filled by the per-sequence copy block below).
+                    // A shared row has one sampler, keyed by its first sequence just as in
+                    // build_sampling() and build_seq_to_output_row(). Copy only greedy runs.
                     std::fill_n(sampling.sampled.data + n_outputs_prev, n_outputs, LLAMA_TOKEN_NULL);
                     int32_t out_row = 0;
                     int32_t run_begin = -1;
@@ -6177,14 +6176,8 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                         if (!ubatch.output[i]) {
                             continue;
                         }
-                        bool all_pure_greedy = ubatch.n_seq_id[i] > 0;
-                        for (int32_t j = 0; j < ubatch.n_seq_id[i] && all_pure_greedy; ++j) {
-                            const auto it_s = sampling.samplers.find(ubatch.seq_id[i][j]);
-                            if (it_s == sampling.samplers.end() || !llama_sampler_is_pure_greedy(it_s->second)) {
-                                all_pure_greedy = false;
-                            }
-                        }
-                        if (all_pure_greedy) {
+                        const auto it = sampling.samplers.find(ubatch.seq_id[i][0]);
+                        if (it != sampling.samplers.end() && llama_sampler_is_pure_greedy(it->second)) {
                             if (run_begin < 0) {
                                 run_begin = out_row;
                             }
@@ -8172,7 +8165,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.samplers    =*/ sampling.samplers,
+        /*.samplers    =*/ gtype == LLM_GRAPH_TYPE_DECODER_MTP ? decltype(sampling.samplers){} : sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cpu_sink_decode =*/ cpu_sink_enabled && cpu_sink_decode_active,
         /*.cpu_sink_prefill =*/ cpu_sink_enabled && !cpu_sink_decode_active,

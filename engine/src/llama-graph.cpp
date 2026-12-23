@@ -1670,6 +1670,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             ggml_set_output(t_layer_inp[il]);
         }
     }
+    if (t_sampled_all != nullptr) {
+        ggml_set_output(t_sampled_all);
+    }
     for (auto & [seq_id, t] : t_sampled) {
         if (t != nullptr) {
             ggml_set_output(t);
