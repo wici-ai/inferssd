@@ -197,7 +197,7 @@ int main() {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         const char * reg_name  = reg ? ggml_backend_reg_name(reg) : nullptr;
-        if (reg_name && std::strcmp(reg_name, "Metal") == 0) {
+        if (reg_name && std::strcmp(reg_name, "MTL") == 0) {
             check_metal_backend(dev);
             ++metal_devs;
         }
