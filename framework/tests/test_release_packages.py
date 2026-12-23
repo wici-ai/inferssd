@@ -852,6 +852,30 @@ def test_ci_manifest_relativizes_partitions_and_executes(tmp_path):
     assert rc == 0
     assert mod._needs_serial({"labels": ["ci"], "command": ["@BUILD@/bin/test-qwen4-dspark"]}, True)
     assert mod._needs_serial(
+        {
+            "name": "test-inkling2-rel-bias-chunk",
+            "labels": ["ci"],
+            "command": ["@BUILD@/bin/test-llama-archs", "--inkling2-rel-bias-chunk", "-s", "42"],
+        },
+        True,
+    )
+    assert not mod._needs_serial(
+        {
+            "name": "test-inkling2-rel-bias-chunk",
+            "labels": ["ci"],
+            "command": ["@BUILD@/bin/test-llama-archs", "--inkling2-rel-bias-chunk", "-s", "42"],
+        },
+        False,
+    )
+    assert not mod._needs_serial(
+        {
+            "name": "test-dsa-tiled-select",
+            "labels": ["ci", "unit"],
+            "command": ["@BUILD@/bin/test-llama-archs", "--dsa-tiled-select", "-s", "42"],
+        },
+        True,
+    )
+    assert mod._needs_serial(
         {"labels": ["ci"], "run_serial": True, "command": ["@BUILD@/bin/test-graph-lane"]}, False
     )
     assert mod._needs_serial(

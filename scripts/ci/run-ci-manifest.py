@@ -44,6 +44,13 @@ GPU_TEST_BINARIES = frozenset({
     "test-vulkan-vram-tier",
 })
 
+# Individual tests within multi-test binaries (such as test-llama-archs) that
+# initialize Metal/GPU backends and must also run serially when --serial-gpu is
+# enabled, without serializing pure-CPU cases in the same executable.
+GPU_TEST_NAMES = frozenset({
+    "test-inkling2-rel-bias-chunk",
+})
+
 _PYTHON_BASENAME = re.compile(r"^python(\d+(\.\d+)*)?(\.exe)?$", re.IGNORECASE)
 
 
@@ -81,6 +88,9 @@ def estimate(name: str) -> int:
         "kv_range_mask": 18,
         "test-cpu-softplus": 15,
         "test-gemma4-shared-kv": 14,
+        "test-inkling2-rel-bias-chunk": 14,
+        "test-dsa-tiled-select": 24,
+        "test-kpool-tiled-select": 10,
         "test-llama-archs-nextn": 28,
         "test-llama-archs-keep-at": 20,
         "test-server-adaptive-prefill": 17,
@@ -246,6 +256,8 @@ def _needs_serial(entry: dict, serial_gpu: bool) -> bool:
         return True
     if not serial_gpu:
         return False
+    if name in GPU_TEST_NAMES:
+        return True
     cmd0 = entry["command"][0] if entry.get("command") else ""
     stem = Path(cmd0.replace("\\", "/")).stem.lower()
     return stem in GPU_TEST_BINARIES
