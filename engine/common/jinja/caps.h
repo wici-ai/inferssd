@@ -20,6 +20,9 @@ struct caps {
 
     bool supports_object_arguments = false;
 
+    // renders two user messages in a row without raising (Mistral's templates raise unless user and assistant alternate)
+    bool supports_consecutive_user_messages = true;
+
     // renders a second system message after the first without raising (Qwen3.5, Apertus and Mistral's templates raise)
     bool supports_multiple_system_messages = true;
 

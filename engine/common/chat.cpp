@@ -2018,6 +2018,50 @@ static void system_message_not_supported(json & messages) {
     }
 }
 
+// Mistral's templates raise unless user and assistant messages alternate, and clients send user messages in a row:
+// Codex the project's instructions (AGENTS.md) and the user's words, Claude Code its system reminders. As Mistral's
+// tokenizer library does (InstructRequestNormalizer._aggregate_messages in mistral-common), consecutive user
+// messages become one, the text of one message joined to the next by a blank line.
+static void merge_consecutive_user_messages(json & messages) {
+    const auto parts_of = [](const json & content) {
+        if (content.is_array()) {
+            return content;
+        }
+        json parts = json::array();
+        if (content.is_string() && !content.get_ref<const std::string &>().empty()) {
+            parts.push_back({ { "type", "text" }, { "text", content } });
+        }
+        return parts;
+    };
+    json merged = json::array();
+    for (auto & message : messages) {
+        if (merged.empty() || merged.back().value("role", "") != "user" || message.value("role", "") != "user") {
+            merged.push_back(std::move(message));
+            continue;
+        }
+        json &     content = merged.back()["content"];
+        const json next    = message.contains("content") ? message.at("content") : json();
+        if (!content.is_array() && !next.is_array()) {
+            const std::string first  = content.is_string() ? content.get<std::string>() : "";
+            const std::string second = next.is_string() ? next.get<std::string>() : "";
+            content = first + (first.empty() || second.empty() ? "" : "\n\n") + second;
+            continue;
+        }
+        // a blank line goes before the next message's first part when both it and the part before it are text
+        json parts      = parts_of(content);
+        bool after_text = !parts.empty() && parts.back().value("type", "") == "text";
+        for (json part : parts_of(next)) {
+            if (after_text && part.value("type", "") == "text" && part.contains("text") && part.at("text").is_string()) {
+                part["text"] = "\n\n" + part.at("text").get<std::string>();
+            }
+            after_text = false;
+            parts.push_back(std::move(part));
+        }
+        content = std::move(parts);
+    }
+    messages = std::move(merged);
+}
+
 // Mistral's templates raise unless a tool call ID is 9 characters long. As vLLM does for Mistral models
 // (truncate_tool_call_ids in vllm/tokenizers/mistral.py), a longer ID keeps its last 9 characters, in the assistant's
 // tool calls and in the tool messages alike: a call and its result keep one ID, and a conversation renders the same on
@@ -2444,6 +2488,10 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
 
     if (tmpl.original_caps().supports_object_arguments) {
         workaround::func_args_not_string(params.messages);
+    }
+
+    if (!tmpl.original_caps().supports_consecutive_user_messages) {
+        workaround::merge_consecutive_user_messages(params.messages);
     }
 
     if (!tmpl.original_caps().supports_long_tool_call_ids) {

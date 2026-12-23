@@ -2032,6 +2032,54 @@ static void test_long_tool_call_ids() {
     }
 }
 
+// Mistral's templates raise unless user and assistant messages alternate. Consecutive user messages become one, as
+// Mistral's tokenizer library makes them, the text of one joined to the next by a blank line.
+static void test_consecutive_user_messages() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto message = [](const char * role, const std::string & text) {
+        common_chat_msg msg;
+        msg.role    = role;
+        msg.content = text;
+        return msg;
+    };
+    for (const char * path : { "models/templates/Mistral-Small-3.2-24B-Instruct-2506.jinja",
+                               "models/templates/mistralai-Mistral-Nemo-Instruct-2407.jinja",
+                               "models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja" }) {
+        auto tmpls = read_templates(path);
+        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_consecutive_user_messages"));
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message("user", "Read AGENTS.md."), message("user", "Run the tests."),
+                            message("assistant", "Done."), message("user", "Thanks.") };
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+        assert_equals(true, prompt.find("[INST]Read AGENTS.md.\n\nRun the tests.[/INST]") != std::string::npos);
+        assert_equals(true, prompt.find("[INST]Thanks.[/INST]") != std::string::npos);
+    }
+
+    // a message of parts joins as parts, the blank line opening the next message's text; a template that takes user
+    // messages in a row renders them as sent
+    const std::string body =
+        "{%- set first = m.content[0] -%}<{{ m.role }}>"
+        "{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for part in m.content -%}{{ part.text }}|{%- endfor -%}{%- endif -%}"
+        "{%- endfor -%}";
+    common_chat_templates_ptr alternating(common_chat_templates_init(nullptr,
+        "{%- for m in messages -%}"
+        "{%- if loop.index0 > 0 and m.role == messages[loop.index0 - 1].role -%}"
+        "{{ raise_exception('Conversation roles must alternate') }}{%- endif -%}" + body));
+    common_chat_templates_ptr any_order(common_chat_templates_init(nullptr, "{%- for m in messages -%}" + body));
+    assert_equals(false, common_chat_templates_get_caps(alternating.get()).at("supports_consecutive_user_messages"));
+    assert_equals(true, common_chat_templates_get_caps(any_order.get()).at("supports_consecutive_user_messages"));
+    common_chat_templates_inputs inputs;
+    inputs.add_generation_prompt = false;
+    common_chat_msg parts = message("user", "");
+    parts.content_parts   = { { "text", "Read AGENTS.md." } };
+    inputs.messages       = { parts, message("user", "Run the tests.") };
+    assert_equals(std::string("<user>Read AGENTS.md.|\n\nRun the tests.|"),
+                  common_chat_templates_apply(alternating.get(), inputs).prompt);
+    assert_equals(std::string("<user>Read AGENTS.md.|<user>Run the tests."),
+                  common_chat_templates_apply(any_order.get(), inputs).prompt);
+}
+
 static void test_muse_spark_peg_parsers(bool detailed_debug) {
     // Exercise prompt rendering as well as output parsing: the old capability
     // detector cannot discover these features through Muse's Jinja macros.
@@ -5665,19 +5713,15 @@ static void test_prompt_only() {
 // and its output to /v1/responses. This catches Jinja errors and unparseable grammars without a model, including
 // regressions on the 524288-character limit in Claude Code's Workflow schema. Skip templates without tool support.
 //
-// The pairs below fail today, each for the reason given, and are to be fixed: each must still fail with its reason,
-// so that another failure does not hide behind it, and a pair that passes must be removed from the list.
+// A pair that fails is listed below with its reason until it is fixed: it must still fail with that reason, so that
+// another failure does not hide behind it, and a pair that passes must be removed from the list.
 struct known_trace_failure {
     const char * template_file;
     const char * client;
     const char * reason;  // a part of the error the pair gives
 };
 
-static const known_trace_failure known_trace_failures[] = {
-    { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Codex CLI", "conversation roles must alternate" },
-    { "mistralai-Ministral-3-14B-Reasoning-2512.jinja", "Codex CLI", "conversation roles must alternate" },
-    { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Codex CLI", "conversation roles must alternate" },
-};
+static const std::vector<known_trace_failure> known_trace_failures = {};
 
 // Templates left out of this test, with the reason, to be fixed: Reka-Edge takes about 15 s to render each trace on
 // a fast x86-64 CPU (most templates take under 0.3 s), which would add half a minute to every CI run.
@@ -5779,7 +5823,7 @@ static void test_bundled_templates_take_client_traces() {
             known += expected != nullptr;
         }
     }
-    if (known != std::size(known_trace_failures)) {
+    if (known != known_trace_failures.size()) {
         throw std::runtime_error("a pair in known_trace_failures names no template with tools in models/templates");
     }
     std::cout << "[chat] Checked " << with_tools << " templates against Claude Code and Codex CLI traces, "
@@ -5868,6 +5912,7 @@ int main(int argc, char ** argv) {
         test_responses_user_context();
         test_anthropic_system_messages();
         test_long_tool_call_ids();
+        test_consecutive_user_messages();
         test_reka_edge_common_path();
         test_inkling_media_blocks();
         test_deepseek_v41_media_blocks();

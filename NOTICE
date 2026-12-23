@@ -264,6 +264,15 @@ there are licensed under Apache-2.0.
    1d6fc7f9a8b5. Copyright contributors to the vLLM project.
    Licensed under the Apache License, Version 2.0 (see LICENSE).
 
+11. mistral-common
+   https://github.com/mistralai/mistral-common
+   The merging of consecutive user messages for chat templates that need
+   user and assistant messages to alternate (merge_consecutive_user_messages
+   in engine/common/chat.cpp) follows InstructRequestNormalizer in
+   src/mistral_common/protocol/instruct/normalize.py, revision
+   4d2914305baa. Copyright Mistral AI.
+   Licensed under the Apache License, Version 2.0 (see LICENSE).
+
 Historical note: reference float math
 -------------------------------------
 
