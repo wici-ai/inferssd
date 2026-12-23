@@ -10968,13 +10968,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                             }
                                         }
                                     }
-                                    // GQA-16 128x128 F16 long-context shapes exercising MMA ncols2=16 (ncols1=1,2,4)
-                                    if (hsk == 128 && hsv == 128 && nh == 4 && nr3 == 1 && mask && !sinks && max_bias == 0.0f && logit_softcap == 0.0f) {
-                                        for (int nb16 : { 1, 2, 4 }) {
-                                            test_cases.emplace_back(new test_flash_attn_ext(
-                                                        128, 128, 2, {16, 1}, 8192, nb16, true, false, 0.0f, 0.0f, GGML_PREC_DEFAULT, GGML_TYPE_F16, {0, 2, 1, 3}));
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -10983,6 +10976,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    // GQA-16 decode and two-row verification at the MMA ncols2=16 threshold (4 * 8192).
+    // Keep the smaller two-row grid and wider query as ncols2=8 controls.
+    for (int nb : { 1, 2, 4 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(
+                    128, 128, 2, {16, 1}, 8192, nb, true, false, 0.0f, 0.0f, GGML_PREC_DEFAULT, GGML_TYPE_F16, {0, 2, 1, 3}));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(
+                128, 128, 4, {16, 1}, 8192, 2, true, false, 0.0f, 0.0f, GGML_PREC_DEFAULT, GGML_TYPE_F16, {0, 2, 1, 3}));
 
     // Multi-range flash attention cases (nb >= 2 * VK_FA_ROW_GRANULE = 128)
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 192, true,  false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16));
