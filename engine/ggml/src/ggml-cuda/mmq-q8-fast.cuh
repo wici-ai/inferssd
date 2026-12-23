@@ -422,11 +422,40 @@ static __global__ void q8_0_gemm_fast_sk2_fixup(
     const int t_beg = (int) (((int64_t) cid * total_tiles) / n_ctas);
     const int t_end = (int) (((int64_t) (cid + 1) * total_tiles) / n_ctas);
     if (t_beg >= t_end) { return; }
+
     const int m_tile = t_beg / n_kb128;
     const int kb_beg = t_beg - m_tile * n_kb128;
     if (kb_beg == 0) { return; }
-    const float * fx = tmp_fixup + (size_t) cid * (BM * BN);
+
+    // Unique deterministic reduction owner for m_tile (matching mul_mat_q_stream_k_fixup):
+    // only the CTA whose interval reaches or crosses the end of m_tile reduces all fixup
+    // partials for m_tile in ascending CTA / K-chunk order.
+    const int tile_end = (m_tile + 1) * n_kb128;
+    if (t_end < tile_end) { return; }
+
+    // Because mmq_make_launch_plan enters stream-K only when nty64 >= nsm (nty >= nsm/2)
+    // and n_kb128 >= 4, total_tiles >= 2*nsm > n_ctas, so every CTA in [c_first, cid] is non-empty.
+    // Still handle total_tiles < n_ctas defensively outside the inner element loop.
+    int c_first = cid;
+    while (c_first > 0) {
+        const int prev_beg = (int) (((int64_t) (c_first - 1) * total_tiles) / n_ctas);
+        const int prev_end = (int) (((int64_t) c_first * total_tiles) / n_ctas);
+        if (prev_beg >= prev_end) {
+            --c_first;
+            continue;
+        }
+        const int prev_tile = prev_beg / n_kb128;
+        const int prev_kb   = prev_beg - prev_tile * n_kb128;
+        if (prev_tile == m_tile && prev_kb != 0) {
+            --c_first;
+        } else {
+            break;
+        }
+    }
+    const bool all_nonempty = (total_tiles >= n_ctas);
+
     const int m0 = m_tile * BM;
+    const size_t slot_elems = (size_t) BM * (size_t) BN;
     if (m0 + BM <= M && (((uintptr_t) D) & 15u) == 0u && (d_col_stride & 3) == 0 && (m0 & 3) == 0) {
         constexpr int BM4 = BM / 4;
         const int total_v4 = BM4 * N;
@@ -434,15 +463,48 @@ static __global__ void q8_0_gemm_fast_sk2_fixup(
             const int c  = idx / BM4;
             const int r4 = idx - c * BM4;
             float4 * dst4 = reinterpret_cast<float4 *>(D + (int64_t) c * d_col_stride + m0) + r4;
-            const float4 a = *dst4;
-            const float4 b = reinterpret_cast<const float4 *>(fx + (size_t) c * BM)[r4];
-            __stcs(dst4, make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w));
+            float4 acc = *dst4;
+            if (all_nonempty) {
+                for (int k_cid = c_first; k_cid <= cid; ++k_cid) {
+                    const float * fx = tmp_fixup + (size_t) k_cid * slot_elems;
+                    const float4 b = reinterpret_cast<const float4 *>(fx + (size_t) c * BM)[r4];
+                    acc.x += b.x;
+                    acc.y += b.y;
+                    acc.z += b.z;
+                    acc.w += b.w;
+                }
+            } else {
+                for (int k_cid = c_first; k_cid <= cid; ++k_cid) {
+                    const int kb0 = (int) (((int64_t) k_cid * total_tiles) / n_ctas);
+                    const int kb1 = (int) (((int64_t) (k_cid + 1) * total_tiles) / n_ctas);
+                    if (kb0 >= kb1) { continue; }
+                    const float * fx = tmp_fixup + (size_t) k_cid * slot_elems;
+                    const float4 b = reinterpret_cast<const float4 *>(fx + (size_t) c * BM)[r4];
+                    acc.x += b.x;
+                    acc.y += b.y;
+                    acc.z += b.z;
+                    acc.w += b.w;
+                }
+            }
+            __stcs(dst4, acc);
         }
     } else {
         const int total_elems = BM * N;
         for (int idx = threadIdx.x; idx < total_elems; idx += blockDim.x) {
             const int c = idx / BM, r = idx - c * BM, gr = m0 + r;
-            if (gr < M) { D[(int64_t) c * d_col_stride + gr] += fx[(size_t) c * BM + r]; }
+            if (gr < M) {
+                float acc = D[(int64_t) c * d_col_stride + gr];
+                for (int k_cid = c_first; k_cid <= cid; ++k_cid) {
+                    if (!all_nonempty) {
+                        const int kb0 = (int) (((int64_t) k_cid * total_tiles) / n_ctas);
+                        const int kb1 = (int) (((int64_t) (k_cid + 1) * total_tiles) / n_ctas);
+                        if (kb0 >= kb1) { continue; }
+                    }
+                    const float * fx = tmp_fixup + (size_t) k_cid * slot_elems;
+                    acc += fx[(size_t) c * BM + r];
+                }
+                D[(int64_t) c * d_col_stride + gr] = acc;
+            }
         }
     }
 }

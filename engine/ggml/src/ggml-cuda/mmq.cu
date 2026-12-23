@@ -143,7 +143,7 @@ size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor
         mmq_use_stream_k(cc),
         ids != nullptr,
         src0->data,
-        nullptr, // src1_q8_1 is allocated from ctx.pool() (256-byte aligned)
+        nullptr, // src1_q8_1 is allocated from ctx.pool() (128-byte aligned (ggml_cuda_pool_alloc_size))
     };
     const size_t plan_scratch = ggml_cuda_mul_mat_q_scratch_pool_size_switch_type(src0->type, id, plan_in);
     const size_t scratch = (ids != nullptr || src0->data == nullptr)
