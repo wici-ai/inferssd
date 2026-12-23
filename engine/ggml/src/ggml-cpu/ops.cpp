@@ -5223,6 +5223,8 @@ static void ggml_compute_forward_get_rows_q(
     int64_t ir0, ir1;
     ggml_get_rows_thread_range(nr, params->ith, params->nth, &ir0, &ir1);
 
+    const void * prev_src = nullptr;
+    const float * prev_dst = nullptr;
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
@@ -5231,9 +5233,15 @@ static void ggml_compute_forward_get_rows_q(
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
-        dequantize_row_q(
-                (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
-                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
+        const void * cur_src = (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03);
+        float *      cur_dst = (float *)      ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3);
+        if (cur_src == prev_src && prev_dst != nullptr) {
+            memcpy(cur_dst, prev_dst, (size_t) nc * sizeof(float));
+        } else {
+            dequantize_row_q(cur_src, cur_dst, nc);
+            prev_src = cur_src;
+            prev_dst = cur_dst;
+        }
     }
 }
 
