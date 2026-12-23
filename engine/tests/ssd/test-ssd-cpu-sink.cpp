@@ -6175,6 +6175,9 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
     {
         scoped_fixture_input lookahead_on(inputs, "prefill_lookahead", "1");
         scoped_fixture_input drive(inputs, "place_costs", "drive_gbps=1000");
+        // Fix the planner's inter-layer window so wait_lookahead_idle() read durations and live OS disk
+        // latency calibration never feed back into pass_windows_us and change steady_reads across passes.
+        scoped_fixture_input lookahead_win(inputs, "lookahead_windows_us", "500000");
         fixture mix;
         mix.latent = 256; mix.hidden = 256; mix.experts = 24;
         mix.layer_ids = { 1, 2, 3, 4, 5, 6 };
@@ -6269,9 +6272,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                     if (gap) {
                         require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
                                 "prefill_admit_with_lookahead_preserves_valid_bytes: warm lookahead timed out");
-                        if (li + 1 < mix.layer_ids.size()) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                        }
                     }
                 }
                 log = capture.read();
@@ -6375,9 +6375,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                         cold_max_ram = std::max(cold_max_ram, st.ram_experts);
                         require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
                                 "prefill_admit_with_lookahead_preserves_valid_bytes: cold lookahead timed out");
-                        if (li + 1 < mix.layer_ids.size()) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                        }
                     }
                 }
                 const std::string log = capture.read();
@@ -6493,9 +6490,8 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                 }
             }
 
-            // Pre-allocate pass output buffers and start a fresh prefill pass (clearing Pass 0's un-slept windows)
-            // before pinning host headroom so Pass 1..3 all wait for every planned lookahead read to land cleanly
-            // across deterministic inter-layer windows instead of racing a wall-clock sleep under I/O jitter.
+            // Pre-allocate pass output buffers and start a fresh prefill pass before pinning host headroom so
+            // Pass 1..3 wait for every planned lookahead read to land cleanly against the fixed planner window.
             std::vector<std::vector<float>> outs(full.layer_ids.size());
             for (auto & o : outs) { o.assign(full_x.size(), 0.0f); }
             begin_cache(sink.get(), 91, 3, true);
@@ -6555,9 +6551,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                     pass_max_ram = std::max(pass_max_ram, st.ram_experts);
                     require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
                             "constrained_full_cache: lookahead worker timed out");
-                    if (li + 1 < full.layer_ids.size()) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                    }
                 }
                 const std::string log = capture.read();
                 const uint64_t borrowed = sum_lookahead_field(log, "borrowed");
