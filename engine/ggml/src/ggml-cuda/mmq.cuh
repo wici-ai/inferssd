@@ -4334,6 +4334,7 @@ struct mmq_args {
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     bool use_stream_k; int64_t ncols_max;
     bool nvfp4_fast_act = false;
+    enum ggml_prec prec_src1 = GGML_PREC_DEFAULT;
 };
 
 template<ggml_type type>
@@ -4379,6 +4380,7 @@ struct mmq_plan_input {
     const void * x;
     const void * y;
     bool    nvfp4_act_eligible = false;
+    enum ggml_prec prec_src1 = GGML_PREC_DEFAULT;
 };
 
 struct mmq_launch_plan {
@@ -4551,14 +4553,21 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     if constexpr (type == GGML_TYPE_NVFP4) {
         const int64_t n_eff64 = in.ncols_dst * in.nchannels_y * in.nsamples_y;
+        // Gate native W4A4 activations on per-op/model precision metadata (general.tensor_extra.prec_a4)
+        // and upstream few-row default (W4A8 for dense N <= 24 unless GGML_PREC_Q4 is requested).
+        const bool nvfp4_prec_ok =
+            (in.prec_src1 == GGML_PREC_Q4) ||
+            (in.prec_src1 == GGML_PREC_DEFAULT && n_eff64 > 24);
         const bool nvfp4_fast_eligible =
             blackwell_mma_available(cc) &&
             !in.has_ids &&
             in.nvfp4_act_eligible &&
+            nvfp4_prec_ok &&
             in.nchannels_x == 1 && in.nsamples_x == 1 &&
             in.ncols_x >= 256 && in.ncols_x <= INT_MAX && (in.ncols_x % 256) == 0 &&
             in.nrows_x >= 1   && in.nrows_x <= INT_MAX &&
             n_eff64 >= 1 && n_eff64 <= 65535 &&
+            (in.stride_row_x_bytes % (int64_t) sizeof(block_nvfp4)) == 0 &&
             (in.stride_row_x_bytes & 15) == 0 &&
             (in.x == nullptr || (((uintptr_t) in.x) & 15u) == 0u);
 
@@ -4632,7 +4641,7 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
                         (k_blocks256 <= 4) ||
                         (total_tiles >= target_blocks) ||
                         (k_blocks256 < 16 && total_tiles * 2 > nsm) ||
-                        (k_blocks256 < 32 && total_tiles >= nsm && eff_pct >= 90);
+                        (k_blocks256 < 32 && eff_pct >= 90);
 
                     if (use_2d) {
                         plan.mode          = MMQ_LAUNCH_NVFP4_FAST_2D;
@@ -4682,8 +4691,11 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         args.x,
         args.y,
         args.nvfp4_fast_act,
+        args.prec_src1,
     };
     const mmq_launch_plan plan = mmq_make_launch_plan<type, mmq_x>(id, plan_in);
+    GGML_ASSERT(!args.nvfp4_fast_act ||
+        plan.mode == MMQ_LAUNCH_NVFP4_FAST_2D || plan.mode == MMQ_LAUNCH_NVFP4_FAST_STREAM_K);
 
     const int mmq_y = plan.mmq_y;
     const dim3 block_dims(warp_size, nwarps, 1);
@@ -4940,7 +4952,7 @@ void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 
 // the most that ggml_cuda_mul_mat_q takes from the memory pool
-size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids);
+size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst = nullptr);
 
 // the most that the stream-k fixup of a quantized matrix multiplication takes from the memory pool
 size_t ggml_cuda_mul_mat_q_fixup_pool_size();

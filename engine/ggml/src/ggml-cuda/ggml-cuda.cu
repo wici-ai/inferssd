@@ -3707,7 +3707,7 @@ static size_t ggml_cuda_mul_mat_pool_size(
         case GGML_CUDA_MUL_MAT_VEC_Q:
             return ggml_cuda_mul_mat_vec_q_pool_size(src1);
         case GGML_CUDA_MUL_MAT_Q:
-            return ggml_cuda_mul_mat_q_pool_size(src0, src1, nullptr);
+            return ggml_cuda_mul_mat_q_pool_size(src0, src1, nullptr, dst);
         case GGML_CUDA_MUL_MAT_BATCHED_CUBLAS:
             return ggml_cuda_mul_mat_batched_cublas_pool_size(src0, src1, dst);
         case GGML_CUDA_MUL_MAT_OP_VEC_F:
@@ -3909,7 +3909,7 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
             }
         }
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
-            return ggml_cuda_mul_mat_q_pool_size(src0, src1, ids);
+            return ggml_cuda_mul_mat_q_pool_size(src0, src1, ids, dst);
         }
         if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             const int64_t ne_get_rows = ne12*ids->ne[0];

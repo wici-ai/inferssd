@@ -1812,6 +1812,12 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     const auto mul_mat = [&](ggml_tensor * weight, ggml_tensor * input) {
         ggml_tensor * product = ggml_mul_mat(ctx0, weight, input);
         ggml_mul_mat_set_prec(product, prec);
+        if (model_ref) {
+            const enum ggml_prec prec_src1 = model_ref->get_tensor_prec_src1(weight);
+            if (prec_src1 != GGML_PREC_DEFAULT) {
+                ggml_prec_set_src(product, prec_src1, 1);
+            }
+        }
         return product;
     };
     ggml_tensor * res = mul_mat(w, cur);
@@ -1843,6 +1849,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids) const {
     ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur, ids);
+    if (model_ref) {
+        const enum ggml_prec prec_src1 = model_ref->get_tensor_prec_src1(w);
+        if (prec_src1 != GGML_PREC_DEFAULT) {
+            ggml_prec_set_src(res, prec_src1, 1);
+        }
+    }
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {

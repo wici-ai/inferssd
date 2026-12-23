@@ -885,6 +885,14 @@ struct llama_model {
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
+    // per-weight src1 activation precision constraints from general.tensor_extra.prec_a4
+    std::unordered_map<const struct ggml_tensor *, enum ggml_prec> prec_src1;
+
+    enum ggml_prec get_tensor_prec_src1(const struct ggml_tensor * w) const {
+        const auto it = prec_src1.find(w);
+        return it != prec_src1.end() ? it->second : GGML_PREC_DEFAULT;
+    }
+
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 

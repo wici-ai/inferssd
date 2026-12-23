@@ -95,30 +95,60 @@ static __global__ void quantize_nvfp4_fast_kernel(
     }
     __syncthreads();
 
-    const float alpha       = s_wmax[0];
-    const float inv_alpha_6 = (alpha > 0.0f) ? (1.0f / (6.0f * alpha)) : 0.0f;
+    const float alpha     = s_wmax[0];
+    const float inv_alpha = (alpha > 0.0f) ? (1.0f / alpha) : 0.0f;
 
     // Pass 2: 16 half-warps quantize 16 sub-blocks (= 256 elements = 1 block_nvfp4_4) per iteration
+    // using the upstream 5-candidate squared-error UE4M3 scale search ({0, -1, +1, -2, +2}).
     const int hw      = tid >> 4;  // 0..15
     const int lane16  = tid & 15;  // 0..15
     const int blk_idx = hw >> 2;   // 0..3
     const int sub_idx = hw & 3;    // 0..3
 
     for (int kb = 0; kb < K_blocks256; ++kb) {
-        const int k   = kb * 256 + hw * 16 + lane16;
-        const float v = x_col[k];
+        const int k       = kb * 256 + hw * 16 + lane16;
+        const float v     = x_col[k];
+        const float v_nrm = v * inv_alpha;
+        const float abs_v = fabsf(v_nrm);
 
-        float smax = fabsf(v);
-        smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, 8, 16));
-        smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, 4, 16));
-        smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, 2, 16));
-        smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, 1, 16));
+        float amax_sub = abs_v;
+        amax_sub = fmaxf(amax_sub, __shfl_xor_sync(0xffffffffu, amax_sub, 8, 16));
+        amax_sub = fmaxf(amax_sub, __shfl_xor_sync(0xffffffffu, amax_sub, 4, 16));
+        amax_sub = fmaxf(amax_sub, __shfl_xor_sync(0xffffffffu, amax_sub, 2, 16));
+        amax_sub = fmaxf(amax_sub, __shfl_xor_sync(0xffffffffu, amax_sub, 1, 16));
 
-        const float s_rel = fminf(smax * inv_alpha_6, 448.0f);
-        const __nv_fp8_storage_t ue_raw = __nv_cvt_float_to_fp8(s_rel, __NV_SATFINITE, __NV_E4M3);
-        const uint8_t ue = ((ue_raw & 0x7fu) == 0x7fu) ? 0x7eu : static_cast<uint8_t>(ue_raw & 0x7fu);
-        const float d_q  = __half2float(__nv_cvt_fp8_to_halfraw(ue, __NV_E4M3));
-        const float inv_d = (d_q > 0.0f && alpha > 0.0f) ? __frcp_rn(d_q * alpha) : 0.0f;
+        const float s_rel = fminf(amax_sub / 6.0f, 448.0f);
+        const __nv_fp8_storage_t first_raw = __nv_cvt_float_to_fp8(s_rel, __NV_SATFINITE, __NV_E4M3);
+        const int first_code = ((first_raw & 0x7fu) == 0x7fu) ? 0x7e : static_cast<int>(first_raw & 0x7fu);
+
+        static constexpr int test_offsets[5] = { 0, -1, 1, -2, 2 };
+        uint8_t ue   = static_cast<uint8_t>(first_code);
+        float   d_q  = __half2float(__nv_cvt_fp8_to_halfraw(ue, __NV_E4M3));
+        float   best_err = 0.0f;
+
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            const int tc = first_code + test_offsets[i];
+            const bool valid = (i == 0) || (tc >= 0 && tc <= 0x7e);
+            const uint8_t cand_ue = static_cast<uint8_t>(valid ? tc : first_code);
+            const float cand_d   = __half2float(__nv_cvt_fp8_to_halfraw(cand_ue, __NV_E4M3));
+            const float cand_inv = (cand_d > 0.0f) ? (1.0f / cand_d) : 0.0f;
+            const __nv_fp4_storage_t q_raw = __nv_cvt_float_to_fp4(abs_v * cand_inv, __NV_E2M1, cudaRoundNearest);
+            const float dq   = __half2float(static_cast<__half>(__nv_cvt_fp4_to_halfraw(q_raw, __NV_E2M1)));
+            const float diff = abs_v - dq * cand_d;
+            float sq = diff * diff;
+            sq += __shfl_xor_sync(0xffffffffu, sq, 8, 16);
+            sq += __shfl_xor_sync(0xffffffffu, sq, 4, 16);
+            sq += __shfl_xor_sync(0xffffffffu, sq, 2, 16);
+            sq += __shfl_xor_sync(0xffffffffu, sq, 1, 16);
+            if (i == 0 || (valid && sq < best_err)) {
+                best_err = sq;
+                ue       = cand_ue;
+                d_q      = cand_d;
+            }
+        }
+
+        const float inv_d = (d_q > 0.0f && alpha > 0.0f) ? (inv_alpha / d_q) : 0.0f;
         const float sv    = v * inv_d;
 
         const float v0 = sv;
@@ -297,6 +327,9 @@ void nvfp4_gemm_fast_kernel(
                     }
                 }
             }
+            // Ensure all warps finish reading sW[cur]/sY[cur] before the next iteration
+            // or next Stream-K tile overwrites that shared-memory stage via cp.async.
+            __syncthreads();
         }
 
         const bool to_fixup = STREAM_K && (kb_start > 0);

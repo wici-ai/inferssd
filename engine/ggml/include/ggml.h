@@ -438,6 +438,10 @@ extern "C" {
     enum ggml_prec {
         GGML_PREC_DEFAULT =  0, // stored as ggml_tensor.op_params, 0 by default
         GGML_PREC_F32     = 10,
+        GGML_PREC_BF16    = 15,
+        GGML_PREC_F16     = 20,
+        GGML_PREC_Q8      = 30,
+        GGML_PREC_Q4      = 40,
     };
 
     // op hint
@@ -1512,6 +1516,17 @@ extern "C" {
     GGML_API bool ggml_prec_set_acc(
             struct ggml_tensor * a,
             enum ggml_prec       prec);
+
+    // set/get the minimum precision that the implementation may internally convert src[idx] to
+    // for MUL_MAT / MUL_MAT_ID (op_params[2 + idx]); returns false / GGML_PREC_DEFAULT if unsupported
+    GGML_API bool ggml_prec_set_src(
+            struct ggml_tensor * a,
+            enum ggml_prec       prec,
+            int                  idx);
+
+    GGML_API enum ggml_prec ggml_prec_get_src(
+            const struct ggml_tensor * a,
+            int                        idx);
 
     // change the hint of a matrix multiplication (op_params[1])
     // note: currently informational only, the kernels do not read it

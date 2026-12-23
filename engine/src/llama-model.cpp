@@ -13355,6 +13355,39 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // load per-tensor activation precision constraints (general.tensor_extra.prec_a4 = false -> GGML_PREC_Q8)
+    {
+        std::vector<std::string> extra_names;
+        if (ml.get_arr(LLM_KV_GENERAL_TENSOR_EXTRA_NAME, extra_names, false)) {
+            const gguf_context * ctx = ml.metadata;
+            const std::string key = ml.llm_kv(LLM_KV_GENERAL_TENSOR_EXTRA_PREC_A4);
+            const int kid = gguf_find_key(ctx, key.c_str());
+            if (kid >= 0) {
+                if (gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx, kid) != GGUF_TYPE_BOOL) {
+                    throw std::runtime_error(format("%s must be a bool array", key.c_str()));
+                }
+                const size_t n_values = gguf_get_arr_n(ctx, kid);
+                if (n_values != extra_names.size()) {
+                    throw std::runtime_error(format(
+                        "%s tensor/value length mismatch (%zu vs %zu)",
+                        key.c_str(), extra_names.size(), n_values));
+                }
+                const int8_t * values = (const int8_t *) gguf_get_arr_data(ctx, kid);
+                std::unordered_set<std::string> no_a4;
+                for (size_t i = 0; i < n_values; ++i) {
+                    if (values[i] == 0) {
+                        no_a4.insert(extra_names[i]);
+                    }
+                }
+                for (const auto & [name, w] : tensors_by_name) {
+                    if (no_a4.count(name)) {
+                        prec_src1.emplace(w, GGML_PREC_Q8);
+                    }
+                }
+            }
+        }
+    }
+
     // homed layers are read where they go (into the GPU, a pinned copy, or from the drive): no file read ahead
     ml.init_mappings(!defer_expert_mmap && ml.homed_matrices.empty(), use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());

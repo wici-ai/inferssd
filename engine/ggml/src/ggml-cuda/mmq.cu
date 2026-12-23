@@ -122,6 +122,7 @@ static bool mmq_nvfp4_fast_tensors_compatible(const ggml_tensor * src0, const gg
     }
     if (src0->ne[0] != src1->ne[0] ||
         src0->nb[0] != sizeof(block_nvfp4) ||
+        (src0->nb[1] % sizeof(block_nvfp4)) != 0 ||
         src1->nb[0] != sizeof(float) ||
         (src1->nb[1] % sizeof(float)) != 0 ||
         (dst && (dst->nb[0] != sizeof(float) || (dst->nb[1] % sizeof(float)) != 0))) {
@@ -164,15 +165,16 @@ static mmq_plan_input mmq_build_plan_input(
         src0->data,
         nullptr, // activation buffer is allocated from ctx.pool() (128-byte aligned)
         !ids && mmq_nvfp4_fast_tensors_compatible(src0, src1, dst),
+        dst ? ggml_prec_get_src(dst, 1) : GGML_PREC_DEFAULT,
     };
 }
 
-size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids) {
+size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
     const int     id          = ggml_cuda_get_device();
     const int     cc          = ggml_cuda_info().devices[id].cc;
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
 
-    const mmq_plan_input plan_in = mmq_build_plan_input(cc, src0, src1, ids, nullptr);
+    const mmq_plan_input plan_in = mmq_build_plan_input(cc, src0, src1, ids, dst);
 
     if (!ids && src0->type == GGML_TYPE_NVFP4) {
         const mmq_launch_plan plan = mul_mat_q_plan<GGML_TYPE_NVFP4>(id, plan_in);
@@ -270,7 +272,7 @@ void ggml_cuda_mul_mat_q(
                 ne00, ne01, ne1, s01, ne11, s1,
                 ne02, ne12, s02, 0, s2,
                 ne03, ne13, s03, 0, s3,
-                use_stream_k, ne1, /*nvfp4_fast_act=*/true};
+                use_stream_k, ne1, /*nvfp4_fast_act=*/true, plan_in.prec_src1};
             mul_mat_q_case<GGML_TYPE_NVFP4>(ctx, args, stream);
             CUDA_CHECK(cudaGetLastError());
             return;
