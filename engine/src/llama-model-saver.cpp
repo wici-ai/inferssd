@@ -29,7 +29,6 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
         case LLM_ARCH_COHERE2:
         case LLM_ARCH_OLMO2:
         case LLM_ARCH_MUSE_SPARK:
-        case LLM_ARCH_MUSE_GLIMMER:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
@@ -305,7 +304,7 @@ void llama_model_saver::add_kv_from_model() {
         }
     } else {
         add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
-        if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_GRANITE_SWA) {
+        if (model->arch == LLM_ARCH_COHERE2MOE || model->arch == LLM_ARCH_DOTS3NOTE || model->arch == LLM_ARCH_GRANITE_SWA || model->arch == LLM_ARCH_MUSE_GLIMMER) {
             add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
                     std::vector<uint32_t>(hparams.swa_layers.begin(), hparams.swa_layers.begin() + hparams.n_layer));
         }
@@ -574,6 +573,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_res_query);
     add_tensor(model->output);
     add_tensor(model->output_b);
+    add_tensor(model->output_s);
     add_tensor(model->output_norm_enc);
     add_tensor(model->fc);
     add_tensor(model->d2t);

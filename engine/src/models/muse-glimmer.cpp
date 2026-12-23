@@ -43,30 +43,14 @@ llm_build_muse_glimmer::llm_build_muse_glimmer(const llama_model & model, const 
             ggml_tensor * attn_inp = cur;
             const bool crop_last_layer = (il == n_layer - 1 && inp_out_ids != nullptr);
 
-            // Emit Q, K, V (and gate when not cropped on the final layer) consecutively so backends
-            // can fuse all projections sharing attn_inp into a single GEMM launch.
-            ggml_tensor * Qproj = build_lora_mm(model.layers[il].wq, attn_inp, model.layers[il].wq_s);
-            cb(Qproj, "Qcur", il);
-            ggml_tensor * Kproj = build_lora_mm(model.layers[il].wk, attn_inp, model.layers[il].wk_s);
-            cb(Kproj, "Kcur", il);
-            ggml_tensor * Vproj = build_lora_mm(model.layers[il].wv, attn_inp, model.layers[il].wv_s);
-            cb(Vproj, "Vcur", il);
+            auto [Qcur, Kcur, Vcur] = build_qkv(
+                    model.layers[il], attn_inp, n_embd_head, n_head, n_head_kv, il);
+
             ggml_tensor * gate = nullptr;
             if (!crop_last_layer) {
                 gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
                 cb(gate, "attn_gate_proj", il);
             }
-
-            ggml_build_forward_expand(gf, Qproj);
-            ggml_build_forward_expand(gf, Kproj);
-            ggml_build_forward_expand(gf, Vproj);
-            if (gate) {
-                ggml_build_forward_expand(gf, gate);
-            }
-
-            ggml_tensor * Qcur = ggml_reshape_3d(ctx0, Qproj, n_embd_head, n_head,    n_tokens);
-            ggml_tensor * Kcur = ggml_reshape_3d(ctx0, Kproj, n_embd_head, n_head_kv, n_tokens);
-            ggml_tensor * Vcur = ggml_reshape_3d(ctx0, Vproj, n_embd_head, n_head_kv, n_tokens);
 
             // QK-norm: attn_q_norm absorbs qk_scale_factor; attn_k_norm is identity.
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);

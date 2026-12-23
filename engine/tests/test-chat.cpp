@@ -1964,6 +1964,46 @@ static void test_muse_spark_peg_parsers(bool detailed_debug) {
             assert_equals(true, prompt.find(expected) != std::string::npos);
         }
     }
+    // Muse templates that use <atem:function_calls> + <|eom|> without to=commentary.
+    {
+        const std::string tmpl =
+            R"({% for m in messages %}<|start|>{{ m.role }}<|message|>)"
+            R"({% if m.role == "assistant" and m.tool_calls %}<atem:function_calls>{% for tc in m.tool_calls %})"
+            R"(<atem:invoke name="{{ tc.function.name }}">{% for k, v in tc.function.arguments|items %}<atem:parameter name="{{ k }}">{{ v }}</atem:parameter>{% endfor %}</atem:invoke>)"
+            R"({% endfor %}</atem:function_calls>{% else %}{{ m.content }}{% endif %}<|eom|>{% endfor %})"
+            R"({% if add_generation_prompt %}<|start|>assistant<|message|>{% endif %})";
+        common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, tmpl));
+
+        common_chat_templates_inputs inputs;
+        common_chat_msg user;
+        user.role = "user";
+        user.content = "Check weather.";
+        common_chat_msg call;
+        call.role = "assistant";
+        call.tool_calls = { { "get_weather", "{\"city\":\"Paris\"}", "call_1" } };
+        common_chat_msg reply;
+        reply.role = "tool";
+        reply.content = "Sunny";
+        reply.tool_call_id = "call_1";
+        inputs.messages = { user, call, reply };
+        inputs.tools = { { "get_weather", "Get weather", "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}" } };
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_PEG_NATIVE, params.format);
+        assert_equals(true, params.prompt.find("<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke>") != std::string::npos);
+
+        test_peg_parser(tmpls.get(), [&](peg_test_case & tc) {
+            tc.params.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            tc.params.tools = { { "get_weather", "Get weather", R"({"type":"object","properties":{"city":{"type":"string"}}})" } };
+            tc.input =
+                " to=get_weather<|message|>"
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"get_weather\">\n"
+                "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls><|eom|>";
+            tc.expect = simple_assist_msg("", "", "get_weather", R"({"city":"Paris"})");
+        }, detailed_debug);
+    }
     // K3 GGUFs use XTML control tokens around ordinary text tag names.
     {
         const std::string tmpl =

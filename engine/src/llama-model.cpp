@@ -2130,8 +2130,11 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
 
                 hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
-                hparams.set_swa_pattern(4);
-                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block(), false);
+                if (!ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, false)) {
+                    uint32_t n_pattern = 4;
+                    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, n_pattern, false);
+                    hparams.set_swa_pattern(n_pattern, /* dense_first = */ false);
+                }
                 for (uint32_t i = 0; i < hparams.n_layer; ++i) {
                     hparams.rope_pattern[i] = hparams.swa_layers[i] ? 1u : 0u;
                 }
@@ -7780,6 +7783,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
                     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
                     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+                    output_s    = create_tensor(tn(LLM_TENSOR_OUTPUT,      "scale"),  {1}, TENSOR_NOT_REQUIRED);
 
                     for (int i = 0; i < n_layer; ++i) {
                         auto & layer = layers[i];
@@ -13283,9 +13287,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             if (!layer.ssm_beta_in_s && layer.ssm_beta) {
                 layer.ssm_beta_in_s = create_tensor(tn(LLM_TENSOR_SSM_BETA, "input_scale", i), {1}, TENSOR_NOT_REQUIRED);
             }
-        }
-        if (!output_s && output) {
-            output_s = create_tensor(tn(LLM_TENSOR_OUTPUT, "scale"), {1}, TENSOR_NOT_REQUIRED);
         }
         if (arch == LLM_ARCH_INKLING2_LOOP) {
             // share physical weights across repeated core passes; each cache slot keeps its own KV and conv state

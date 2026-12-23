@@ -19,7 +19,8 @@ void configure_muse_caps(common_chat_template * default_template, common_chat_te
         if (!tmpl) {
             continue;
         }
-        if ((tmpl->source().find("to=commentary") != std::string::npos &&
+        if (((tmpl->source().find("to=commentary") != std::string::npos ||
+                tmpl->source().find("<atem:function_calls>") != std::string::npos) &&
                 tmpl->source().find("<|eom|>") != std::string::npos) ||
             is_inkling_template(tmpl->source())) {
             // Macro-heavy Muse and Inkling templates defeat this fork's dynamic capability

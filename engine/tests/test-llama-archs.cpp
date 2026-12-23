@@ -4816,6 +4816,293 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
 // blk.<i>.ffn_gate_up_exps.scale and blk.<i>.ffn_down_exps.scale): verifies all tensors load,
 // scales affect the model graph output, and the native SSD deferred-expert path (prefill + decode)
 // matches the non-deferred reference graph.
+
+static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+    struct restore_log {
+        user_data_t & ud;
+        ~restore_log() { llama_log_set(ud.callback, ud.user_data); }
+    } restore{ud};
+
+    const std::vector<llama_token> tokens = get_tokens(12, 128, seed);
+    std::vector<std::string> cleanup_paths;
+    struct remove_files {
+        std::vector<std::string> & paths;
+        ~remove_files() {
+            for (const auto & path : paths) { std::remove(path.c_str()); }
+        }
+    } cleanup{ cleanup_paths };
+
+    auto load_cpu_model = [](const std::string & path) -> llama_model_ptr {
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t no_devices[] = { nullptr };
+        mparams.devices = no_devices;
+        mparams.use_mmap = false;
+        return llama_model_ptr(llama_model_load_from_file(path.c_str(), mparams));
+    };
+
+    auto eval_logits = [&](llama_model * m) -> std::vector<float> {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 128;
+        cparams.n_batch = 32;
+        cparams.n_threads = 4;
+        cparams.n_threads_batch = 4;
+        llama_context_ptr ctx(llama_init_from_model(m, cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to init context for muse-glimmer contract test");
+        }
+        return get_logits(m, ctx.get(), tokens, false);
+    };
+
+    // Base Muse Glimmer virtual fixture with 4 layers so period-4 has a global layer at il=3.
+    gguf_context_ptr base_kv = get_gguf_ctx(LLM_ARCH_MUSE_GLIMMER, /* moe */ false);
+    const uint32_t base_pat[4] = { 1, 1, 1, 0 };
+    gguf_set_val_u32(base_kv.get(), "muse-glimmer.block_count", 4);
+    gguf_set_arr_data(base_kv.get(), "muse-glimmer.attention.sliding_window_pattern", GGUF_TYPE_UINT32, base_pat, 4);
+    // Clear final softcap so output.scale tests exact multiplicative scaling.
+    gguf_set_val_f32(base_kv.get(), "muse-glimmer.final_logit_softcapping", 0.0f);
+    auto base = get_model_and_ctx(base_kv.get(), nullptr, seed, {});
+    const llama_model * base_model = base.first.get();
+    const int n_layer = (int) base_model->hparams.n_layer;
+    GGML_ASSERT(n_layer == 4);
+
+    auto write_filtered_gguf = [&](const std::string & path,
+                                   const gguf_context * kv_in,
+                                   const std::function<bool(const std::string &)> & skip_tensor,
+                                   const std::vector<const ggml_tensor *> & extra_tensors) {
+        cleanup_paths.push_back(path);
+        gguf_context_ptr out(gguf_init_empty());
+        gguf_set_kv(out.get(), kv_in);
+        for (const auto & named : base_model->tensors_by_name) {
+            if (!skip_tensor(named.first) && gguf_find_tensor(out.get(), named.first.c_str()) < 0) {
+                gguf_add_tensor(out.get(), named.second);
+            }
+        }
+        for (const ggml_tensor * t : extra_tensors) {
+            if (gguf_find_tensor(out.get(), t->name) < 0) {
+                gguf_add_tensor(out.get(), t);
+            }
+        }
+        if (!gguf_write_to_file(out.get(), path.c_str(), false)) {
+            throw std::runtime_error("failed to write " + path);
+        }
+    };
+
+    // --- Contract 1 (F1): Separate Q/K/V + nonzero biases == Merged attn_qkv + nonzero bias ---
+    {
+        const int64_t n_embd = base_model->hparams.n_embd;
+        const int64_t n_q    = base_model->hparams.n_embd_head_k() * base_model->hparams.n_head(0);
+        const int64_t n_kv   = base_model->hparams.n_embd_head_k() * base_model->hparams.n_head_kv(0);
+        const int64_t n_qkv  = n_q + 2 * n_kv;
+        const size_t  alloc  = size_t(n_layer) * (size_t(n_embd * n_qkv + 2 * n_qkv) * sizeof(float) + 16 * (ggml_tensor_overhead() + GGML_MEM_ALIGN)) + (1 << 20);
+        ggml_context_ptr gctx(ggml_init({ alloc, nullptr, false }));
+
+        std::vector<const ggml_tensor *> sep_extras;
+        std::vector<const ggml_tensor *> merged_extras;
+        for (int il = 0; il < n_layer; ++il) {
+            const auto & layer = base_model->layers[il];
+            GGML_ASSERT(layer.wq && layer.wk && layer.wv);
+            GGML_ASSERT(layer.wq->type == GGML_TYPE_F32 && layer.wk->type == GGML_TYPE_F32 && layer.wv->type == GGML_TYPE_F32);
+
+            ggml_tensor * bq = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, n_q);
+            ggml_tensor * bk = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, n_kv);
+            ggml_tensor * bv = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, n_kv);
+            ggml_format_name(bq, "blk.%d.attn_q.bias", il);
+            ggml_format_name(bk, "blk.%d.attn_k.bias", il);
+            ggml_format_name(bv, "blk.%d.attn_v.bias", il);
+            for (int64_t j = 0; j < n_q;  ++j) { static_cast<float *>(bq->data)[j] = 0.05f * float((j + il) % 7 - 3); }
+            for (int64_t j = 0; j < n_kv; ++j) { static_cast<float *>(bk->data)[j] = 0.04f * float((j + il) % 5 - 2); }
+            for (int64_t j = 0; j < n_kv; ++j) { static_cast<float *>(bv->data)[j] = 0.03f * float((j + il) % 9 - 4); }
+            sep_extras.push_back(bq);
+            sep_extras.push_back(bk);
+            sep_extras.push_back(bv);
+
+            ggml_tensor * wqkv = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, n_embd, n_qkv);
+            ggml_tensor * bqkv = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, n_qkv);
+            ggml_format_name(wqkv, "blk.%d.attn_qkv.weight", il);
+            ggml_format_name(bqkv, "blk.%d.attn_qkv.bias",   il);
+            float * wd = static_cast<float *>(wqkv->data);
+            memcpy(wd,                          layer.wq->data, size_t(n_embd * n_q)  * sizeof(float));
+            memcpy(wd + n_embd * n_q,           layer.wk->data, size_t(n_embd * n_kv) * sizeof(float));
+            memcpy(wd + n_embd * (n_q + n_kv),  layer.wv->data, size_t(n_embd * n_kv) * sizeof(float));
+            float * bd = static_cast<float *>(bqkv->data);
+            memcpy(bd,                bq->data, size_t(n_q)  * sizeof(float));
+            memcpy(bd + n_q,          bk->data, size_t(n_kv) * sizeof(float));
+            memcpy(bd + n_q + n_kv,   bv->data, size_t(n_kv) * sizeof(float));
+            merged_extras.push_back(wqkv);
+            merged_extras.push_back(bqkv);
+        }
+
+        const std::string p_sep    = "test-muse-glimmer-qkv-sep.gguf";
+        const std::string p_merged = "test-muse-glimmer-qkv-merged.gguf";
+        write_filtered_gguf(p_sep, base_kv.get(), [](const std::string & name) {
+            return name == "output.scale" || name.find(".attn_qkv.") != std::string::npos ||
+                   name.find(".attn_q.bias") != std::string::npos ||
+                   name.find(".attn_k.bias") != std::string::npos ||
+                   name.find(".attn_v.bias") != std::string::npos;
+        }, sep_extras);
+        write_filtered_gguf(p_merged, base_kv.get(), [](const std::string & name) {
+            return name == "output.scale" ||
+                   name.find(".attn_q.") != std::string::npos ||
+                   name.find(".attn_k.") != std::string::npos ||
+                   name.find(".attn_v.") != std::string::npos ||
+                   name.find(".attn_qkv.") != std::string::npos;
+        }, merged_extras);
+
+        auto m_sep    = load_cpu_model(p_sep);
+        auto m_merged = load_cpu_model(p_merged);
+        GGML_ASSERT(m_sep && m_merged);
+        GGML_ASSERT(m_merged->layers[0].wqkv != nullptr && m_merged->layers[0].wqkv_b != nullptr);
+        GGML_ASSERT(m_sep->layers[0].wq != nullptr && m_sep->layers[0].wq_b != nullptr);
+        const auto l_sep    = eval_logits(m_sep.get());
+        const auto l_merged = eval_logits(m_merged.get());
+        const double err    = nmse(l_sep, l_merged);
+        printf("muse-glimmer F1 merged vs separate QKV+bias NMSE = %.3e\n", err);
+        if (err > 1e-6) {
+            fprintf(stderr, "FAIL: merged vs separate QKV+bias NMSE %.3e > 1e-6\n", err);
+            return 1;
+        }
+    }
+
+    // --- Contract 2 (F2): Scalar period 4 == explicit [1,1,1,0] == omitted default ---
+    {
+        const uint32_t pat[4] = { 1, 1, 1, 0 };
+        gguf_context_ptr kv_omit(gguf_init_empty());
+        gguf_set_kv(kv_omit.get(), base_kv.get());
+        gguf_remove_key(kv_omit.get(), "muse-glimmer.attention.sliding_window_pattern");
+
+        gguf_context_ptr kv_scalar(gguf_init_empty());
+        gguf_set_kv(kv_scalar.get(), kv_omit.get());
+        gguf_set_val_u32(kv_scalar.get(), "muse-glimmer.attention.sliding_window_pattern", 4);
+
+        gguf_context_ptr kv_arr(gguf_init_empty());
+        gguf_set_kv(kv_arr.get(), kv_omit.get());
+        gguf_set_arr_data(kv_arr.get(), "muse-glimmer.attention.sliding_window_pattern", GGUF_TYPE_UINT32, pat, 4);
+
+        auto skip_out_s = [](const std::string & name) { return name == "output.scale"; };
+        const std::string p_omit   = "test-muse-glimmer-swa-omit.gguf";
+        const std::string p_scalar = "test-muse-glimmer-swa-scalar.gguf";
+        const std::string p_arr    = "test-muse-glimmer-swa-arr.gguf";
+        write_filtered_gguf(p_omit,   kv_omit.get(),   skip_out_s, {});
+        write_filtered_gguf(p_scalar, kv_scalar.get(), skip_out_s, {});
+        write_filtered_gguf(p_arr,    kv_arr.get(),    skip_out_s, {});
+
+        auto m_omit   = load_cpu_model(p_omit);
+        auto m_scalar = load_cpu_model(p_scalar);
+        auto m_arr    = load_cpu_model(p_arr);
+        GGML_ASSERT(m_omit && m_scalar && m_arr);
+        for (int il = 0; il < 4; ++il) {
+            const bool expect_swa = (il < 3);
+            GGML_ASSERT(m_omit->hparams.is_swa(il)   == expect_swa);
+            GGML_ASSERT(m_scalar->hparams.is_swa(il) == expect_swa);
+            GGML_ASSERT(m_arr->hparams.is_swa(il)    == expect_swa);
+            GGML_ASSERT(m_scalar->hparams.rope_pattern[il] == (expect_swa ? 1u : 0u));
+        }
+        const auto l_omit   = eval_logits(m_omit.get());
+        const auto l_scalar = eval_logits(m_scalar.get());
+        const auto l_arr    = eval_logits(m_arr.get());
+        GGML_ASSERT(l_omit == l_scalar && l_scalar == l_arr);
+        printf("muse-glimmer F2 scalar-4 == explicit [1,1,1,0] == omitted OK\n");
+    }
+
+    // --- Contract 3 (F3) & 4 (F4): Scoped output.scale + saver roundtrip on nondefault pattern ---
+    {
+        const uint32_t nondefault_pat[4] = { 1, 0, 1, 0 };
+        gguf_context_ptr kv_nd(gguf_init_empty());
+        gguf_set_kv(kv_nd.get(), base_kv.get());
+        gguf_remove_key(kv_nd.get(), "muse-glimmer.attention.sliding_window_pattern");
+        gguf_set_arr_data(kv_nd.get(), "muse-glimmer.attention.sliding_window_pattern", GGUF_TYPE_UINT32, nondefault_pat, 4);
+
+        ggml_context_ptr sctx(ggml_init({ 1024 + ggml_tensor_overhead() * 4, nullptr, false }));
+        ggml_tensor * out_s = ggml_new_tensor_1d(sctx.get(), GGML_TYPE_F32, 1);
+        ggml_set_name(out_s, "output.scale");
+        static_cast<float *>(out_s->data)[0] = 2.0f;
+
+        auto skip_out_s = [](const std::string & name) { return name == "output.scale"; };
+        const std::string p_plain  = "test-muse-glimmer-scale-plain.gguf";
+        const std::string p_scaled = "test-muse-glimmer-scale-2x.gguf";
+        const std::string p_saved  = "test-muse-glimmer-scale-saved.gguf";
+        write_filtered_gguf(p_plain,  kv_nd.get(), skip_out_s, {});
+        write_filtered_gguf(p_scaled, kv_nd.get(), skip_out_s, { out_s });
+
+        auto m_plain  = load_cpu_model(p_plain);
+        auto m_scaled = load_cpu_model(p_scaled);
+        GGML_ASSERT(m_plain && m_scaled);
+        GGML_ASSERT(m_plain->output_s == nullptr && m_scaled->output_s != nullptr);
+
+        const auto l_plain  = eval_logits(m_plain.get());
+        const auto l_scaled = eval_logits(m_scaled.get());
+        GGML_ASSERT(l_plain.size() == l_scaled.size());
+        double max_rel = 0.0;
+        for (size_t j = 0; j < l_plain.size(); ++j) {
+            const double diff = std::abs(double(l_scaled[j]) - 2.0 * double(l_plain[j]));
+            const double denom = std::max(1.0, std::abs(2.0 * double(l_plain[j])));
+            max_rel = std::max(max_rel, diff / denom);
+        }
+        printf("muse-glimmer F3 output.scale=2.0 max_rel_err = %.3e\n", max_rel);
+        if (max_rel > 1e-5) {
+            fprintf(stderr, "FAIL: output.scale=2.0 max_rel_err %.3e > 1e-5\n", max_rel);
+            return 1;
+        }
+
+        // F4: Save via llama_model_saver and reload; verify identical pattern + output_s + logits.
+        GGML_ASSERT(llama_model_saver_supports_arch(LLM_ARCH_MUSE_GLIMMER));
+        cleanup_paths.push_back(p_saved);
+        {
+            llama_model_saver ms(m_scaled.get());
+            ms.add_kv_from_model();
+            ms.add_tensors_from_model();
+            ms.save(p_saved);
+        }
+        auto m_rt = load_cpu_model(p_saved);
+        GGML_ASSERT(m_rt != nullptr);
+        GGML_ASSERT(m_rt->output_s != nullptr);
+        for (int il = 0; il < 4; ++il) {
+            GGML_ASSERT(m_rt->hparams.is_swa(il) == (nondefault_pat[il] != 0));
+            GGML_ASSERT(m_rt->hparams.rope_pattern[il] == nondefault_pat[il]);
+        }
+        const auto l_rt = eval_logits(m_rt.get());
+        GGML_ASSERT(l_rt == l_scaled);
+        printf("muse-glimmer F4 saver roundtrip (nondefault pattern + output.scale) OK\n");
+
+        // F3 negative check: adding output.scale to a Llama GGUF must still fail load.
+        gguf_context_ptr llama_kv = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        auto llama_base = get_model_and_ctx(llama_kv.get(), nullptr, seed, {});
+        const std::string p_llama_bad = "test-llama-unexpected-output-scale.gguf";
+        cleanup_paths.push_back(p_llama_bad);
+        {
+            gguf_context_ptr out(gguf_init_empty());
+            gguf_set_kv(out.get(), llama_kv.get());
+            for (const auto & named : llama_base.first->tensors_by_name) {
+                if (gguf_find_tensor(out.get(), named.first.c_str()) < 0) {
+                    gguf_add_tensor(out.get(), named.second);
+                }
+            }
+            gguf_add_tensor(out.get(), out_s);
+            if (!gguf_write_to_file(out.get(), p_llama_bad.c_str(), false)) {
+                throw std::runtime_error("failed to write " + p_llama_bad);
+            }
+        }
+        auto m_llama_bad = load_cpu_model(p_llama_bad);
+        GGML_ASSERT(m_llama_bad == nullptr);
+        printf("muse-glimmer F3 non-glimmer unexpected output.scale rejection OK\n");
+    }
+
+    return 0;
+}
+
 static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         ggml_log_callback callback;
@@ -6981,6 +7268,7 @@ int main(int argc, char ** argv) {
     bool dump_ops = false;
     bool spec_drafts = false;
     bool inkling2_exps_scale = false;
+    bool muse_glimmer_contracts = false;
     bool inkling2_rel_bias_chunk = false;
     bool long_context_graph = false;
     bool kpool_tiled_select = false;
@@ -7038,6 +7326,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--inkling2-exps-scale") == 0) {
             inkling2_exps_scale = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--muse-glimmer-contracts") == 0) {
+            muse_glimmer_contracts = true;
             continue;
         }
         if (strcmp(argv[i], "--inkling2-rel-bias-chunk") == 0) {
@@ -7132,6 +7424,9 @@ int main(int argc, char ** argv) {
         }
         if (inkling2_exps_scale) {
             return test_inkling2_exps_scale(seed, log_level);
+        }
+        if (muse_glimmer_contracts) {
+            return test_muse_glimmer_contracts(seed, log_level);
         }
         if (inkling2_rel_bias_chunk) {
             return test_inkling2_rel_bias_chunk(seed, log_level);
