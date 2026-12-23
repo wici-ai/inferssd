@@ -609,12 +609,15 @@ static void test_failed_reserve_does_not_alloc_stale_buffers() {
             ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
             ggml_tensor * x2 = ggml_scale(ctx, x1, 3.0f);
             assign_names(ctx);
+            ggml_set_output(x1); // Otherwise x2 can reuse x1 in place across the two host buffer types.
             ggml_set_output(x2);
             ggml_build_forward_expand(graph, x2);
 
             int leaf_ids[1] = { 0 };
             int node_ids[2] = { 0, 1 };
             GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(backend_a.context->allocated_total() == 16);
+            GGML_ASSERT(backend_b.context->allocated_total() == 16);
             GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
             check_all_allocated(graph);
         }
@@ -627,18 +630,30 @@ static void test_failed_reserve_does_not_alloc_stale_buffers() {
             ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
             ggml_tensor * x2 = ggml_scale(ctx, x1, 3.0f);
             assign_names(ctx);
+            ggml_set_output(x1);
             ggml_set_output(x2);
             ggml_build_forward_expand(graph, x2);
 
             int leaf_ids[1] = { 0 };
             int node_ids[2] = { 0, 1 };
+
+            // A probe updates the plan while both old buffers are still present and too small.
+            size_t sizes[2];
+            ggml_gallocr_probe_n_size(galloc.get(), graph, node_ids, leaf_ids, sizes, nullptr);
+            GGML_ASSERT(sizes[0] == 64 && sizes[1] == 64);
+            GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph));
+
             GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(backend_a.context->allocated_total() == 0);
+            GGML_ASSERT(backend_b.context->allocated_total() == 16);
             // Must detect uncommitted/undersized buffers and return false cleanly (no crash/assert).
             GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph));
 
             // Once memory is available again, reserving and allocating the same graph succeeds.
             backend_a.context->fail_above = SIZE_MAX;
             GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(backend_a.context->allocated_total() == 64);
+            GGML_ASSERT(backend_b.context->allocated_total() == 64);
             GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
             check_all_allocated(graph);
         }
@@ -654,6 +669,7 @@ static void test_failed_reserve_does_not_alloc_stale_buffers() {
             ggml_backend_buffer_type buft{};
             ggml_backend_t           cpu = nullptr;
             size_t                   fail_above = SIZE_MAX;
+            bool                     allocation_failed = false;
         } st{};
 
         st.cpu = ggml_backend_cpu_init();
@@ -684,6 +700,7 @@ static void test_failed_reserve_does_not_alloc_stale_buffers() {
             /* .alloc_buffer   = */ [](ggml_backend_buffer_type_t bt, size_t sz) -> ggml_backend_buffer_t {
                 auto * s = static_cast<failing_gpu_state *>(bt->context);
                 if (sz > s->fail_above) {
+                    s->allocation_failed = true;
                     return nullptr;
                 }
                 const size_t n = std::max<size_t>(sz, 64);
@@ -775,6 +792,7 @@ static void test_failed_reserve_does_not_alloc_stale_buffers() {
             ggml_backend_sched_set_tensor_backend(sched, x1, &st.be);
             ggml_backend_sched_set_tensor_backend(sched, x2, st.cpu);
             GGML_ASSERT(!ggml_backend_sched_alloc_graph(sched, graph));
+            GGML_ASSERT(st.allocation_failed);
         }
 
         ggml_backend_sched_free(sched);
