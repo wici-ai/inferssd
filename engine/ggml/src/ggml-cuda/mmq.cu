@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "mmq-q8-fast.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -98,7 +99,9 @@ size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor
     }
     size += ggml_cuda_pool_alloc_size(rows * ne10_padded * sizeof(block_q8_1) / QK8_1 +
                                       get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq));
-    return size + ggml_cuda_mul_mat_q_fixup_pool_size();
+    const size_t scratch = std::max(ggml_cuda_mul_mat_q_fixup_pool_size(),
+                                    ggml_cuda_q8_fast::q8_0_fast_scratch_pool_size(src0, src1, ids));
+    return size + scratch;
 }
 
 void ggml_cuda_mul_mat_q(
@@ -179,6 +182,13 @@ void ggml_cuda_mul_mat_q(
                                 :
                                 ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
         const int64_t s13 = ne12*s12;
+
+        if (!use_native_mxfp4 &&
+            ggml_cuda_q8_fast::try_launch_q8_0_fast(
+                ctx, src0, src0_d, src1_q8_1.ptr, dst_d,
+                ne00, ne01, ne11, ne02, ne12, ne03, ne13, s1, stream)) {
+            return;
+        }
 
         const mmq_args args = {
             src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, nullptr, dst_d,
