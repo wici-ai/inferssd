@@ -15,6 +15,7 @@ from inferssd.diffusion.command import add_diffusion_command
 from inferssd.diffusion.command import run as run_diffusion
 from inferssd.machine.command import add_command as add_profile_command
 from inferssd.machine.command import run as run_profile
+from inferssd.remote.box_server import add_box_serve_command, run_box_serve
 from inferssd.version import line, report
 
 
@@ -45,6 +46,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     add_app_commands(commands)
     add_profile_command(commands)
     add_diffusion_command(commands)
+    add_box_serve_command(commands)
     args = parser.parse_args(argv)
     if args.command == "profile":
         try:
@@ -54,6 +56,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "diffusion":
         try:
             return run_diffusion(args)
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.error(str(error))
+    if args.command == "box-serve":
+        try:
+            return run_box_serve(args)
         except (OSError, ValueError, RuntimeError) as error:
             parser.error(str(error))
     try:
