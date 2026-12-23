@@ -222,11 +222,15 @@ static inline bool bin_bcast_vec4_fits_device(const int device, const size_t wor
     if (device < 0) {
         return true;
     }
-    const auto & info = ggml_cuda_info().devices[device];
-    // On integrated/unified-memory GPUs, float4 wins while the working set stays comfortably
-    // L2-resident (<= half L2 capacity), whereas larger streaming tensors that spill L2 into
-    // unified DRAM are already memory-fabric saturated by the standard 128-thread path.
-    return !info.integrated || (info.l2_cache_size > 0 && working_bytes <= (size_t) info.l2_cache_size / 2);
+    // The integrated flag in ggml_cuda_info is disabled for buffer placement.
+    // Use the backend's cached unified-memory query for kernel selection.
+    if (!ggml_backend_cuda_device_is_unified(device)) {
+        return true;
+    }
+    // Leave half of L2 for other users on unified memory. In GB10 measurements
+    // float4 won at 8-9 MiB but regressed at 24 and 64 MiB.
+    const int l2_cache_size = ggml_cuda_info().devices[device].l2_cache_size;
+    return l2_cache_size > 0 && working_bytes <= (size_t) l2_cache_size / 2;
 }
 
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
