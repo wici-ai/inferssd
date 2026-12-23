@@ -2463,11 +2463,14 @@ struct expert_cache {
         for (const auto & l : layers) {
             // a slot of another layer holds the borrower's expert only when it is as large as the borrower's own
             if (l.id == calling || l.id == layer_id || (allocation != global && l.stride < borrower->stride)) { continue; }
-            find_backups(l, size_t(&l - layers.data()));
+            const size_t donor_index = size_t(&l - layers.data());
+            find_backups(l, donor_index);
             const uint64_t donor_stride = allocation != global ? l.stride : 0;
             for (size_t i = l.begin; i < l.begin + l.count; ++i) {
                 const auto & e = entries[i];
                 if (!lendable_now(e)) { continue; }
+                // Global ranges overlap. Only the entry's own layer can classify it as a backup or finished.
+                if (allocation == global && e.valid && e.layer_index != donor_index) { continue; }
                 const bool backup = e.valid && backup_slots[i - l.begin] != 0;
                 if (e.valid && !backup && l.id >= calling) { continue; }
                 const int rank = !e.valid ? 0 : backup ? 1 : 2;

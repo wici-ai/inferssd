@@ -5635,8 +5635,8 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                 std::snprintf(b6_cost, sizeof(b6_cost), "drive_gbps=%.9f", b6_gbps);
                 scoped_fixture_input b6_drive(inputs, "place_costs", b6_cost);
 
-                // Calibrate q_0 = 0.75 (3/4 token match) over cached experts {0, 1, 2} so zero demand SSD reads
-                // overwrite drive_gbps, then route measured passes to all 12 experts (6 cached {0..5}, 6 misses {6..11}).
+                // Calibrate q_0 = 0.75 (3/4 token match) over cached experts {0, 1, 2, 3} without demand SSD reads
+                // changing drive_gbps, then route the measured full pass to all 12 experts (6 cached, 6 misses).
                 constexpr int b6_tokens = 12, b6_nslots = 1;
                 std::vector<int32_t> b6_all(b6_tokens), b6_cached(b6_tokens, 0), b6_cal_hint(b6_tokens), b6_cal_act(b6_tokens);
                 for (int t = 0; t < b6_tokens; ++t) {
@@ -5813,8 +5813,8 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
 // 3. Grouped prefill admission never evicts unique non-backup valid decode entries when a layer's quota is full.
 // 4. With no free host-ledger headroom, grouped prefill skips fresh admission cleanly with zero commit or reclaim.
 // 5. Partial headroom admits only the fresh slots that fit without over-committing or reclaiming.
-// 6. With both cache_prefill_admit=1 and prefill_lookahead=1 on a mixed-stride multi-layer model, lookahead never
-//    evicts unique valid RAM entries of other layers while still borrowing empty slots on a cold cache.
+// 6. On a mixed-stride model, lookahead uses free staging and empty slots before borrowing unique entries
+//    from finished layers within the measured budget.
 static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth) {
     const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU_CLAMP, 0.0f, 0.0f, 10.0f, nullptr, 0.0f };
     scoped_fixture_input policy_env(inputs, "cache_policy", "count_decay2");
@@ -6067,9 +6067,8 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
     // (a) Warm cache with free headroom: valid_bytes never drops below initial valid_bytes across layers or after
     //     decode begin (0 unique valid entries borrowed), while bounded transient staging still lands lookahead hits.
     // (b) Cold cache (valid_bytes == 0): lookahead still borrows empty rank-0 slots and lands hits > quota.
-    // (c) Constrained full cache (< 1 staging slot of free headroom): lookahead borrows 0 unique valid entries,
-    //     uses bounded transient staging (at most one average layer's share, no further drain after warmup)
-    //     to keep overlapping lookahead reads > quota, and releases staging on decode begin so cache slots regrow.
+    // (c) Constrained full cache (< 1 staging slot of free headroom) reuses finished-layer slots without
+    //     reclaiming cache pages for staging.
     {
         scoped_fixture_input lookahead_on(inputs, "prefill_lookahead", "1");
         scoped_fixture_input drive(inputs, "place_costs", "drive_gbps=1000");
@@ -6124,6 +6123,9 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
         //     slot while measuring prediction rates, then run aggressive lookahead passes and decode begin without
         //     losing any valid_bytes while still landing lookahead hits via transient staging.
         {
+            // The sink takes its ledger inputs at creation. Share the pressure probe's frozen room from the start.
+            scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
+            scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
             auto sink = make_sink(inputs, mix, threads, depth);
             configure_cache(sink.get(), mix_budget, mix.layer_ids, mix_quota);
             begin_cache(sink.get(), 81, 1);
@@ -6199,8 +6201,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
             // forces lookahead_staging_discard_idle to shed only enough tail slots to recover headroom without
             // shrinking persistent cache or wiping the front staging slots.
             {
-                scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
-                scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
                 probe_ledger probe;
                 inputs.configure(probe, false);
                 const uint64_t mix_max_stride = *std::max_element(mix_strides.begin(), mix_strides.end());

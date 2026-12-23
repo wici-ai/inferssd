@@ -171,6 +171,24 @@ int main() {
         c.tier_held = nullptr;
     }
     {
+        // In a global allocation each layer sees every slot. Only layer 1 has finished when layer 2 plans layer 3.
+        auto shared = configuration;
+        shared.cache_allocation = "global";
+        sink_cache c(shared); c.prefill_read = true;
+        const int32_t ids[] = { 1, 2, 3, 4 };
+        const uint64_t reads[] = { 4096, 4096, 4096 };
+        c.configure(4 * 12288, ids, 4, 1, reads, 16);
+        require(c.geometry(1) && c.entries.size() == 4);
+        std::vector<char> arena(size_t(c.offsets.back())); c.arena = arena.data();
+        arena_guard clear_arena{ c.arena };
+        for (size_t i = 0; i < c.entries.size(); ++i) {
+            auto & x = c.entries[i];
+            x.layer_index = i; x.id = int32_t(i); x.valid = x.resident = x.enabled = true;
+        }
+        const auto donors = c.lendable(3, 2);
+        require(donors.costless == 0 && donors.order == std::vector<size_t>({ 0 }));
+    }
+    {
         // Four layers of two slots, the call for layer 2 planning layer 3's read-ahead: it may borrow no slot of either
         // layer, and never unique valid entries of unreached layers (layer 4). Empty slots (rank 0) and redundant VRAM
         // backups (rank 1, colder first) come in the `costless` prefix, followed by finished layer 1's coldest unique
@@ -394,8 +412,7 @@ int main() {
             require(m.empty_slots(0) == 0 && m.empty_slots(24576) == 0);
             m.entries[1].valid = false; m.entries[1].id = -1; // one S-stride empty slot
             require(m.empty_slots(0) == 1 && m.empty_slots(12288) == 1 && m.empty_slots(24576) == 0);
-            // When layer 5 (2S) is already behind us (planning layer 4 from calling layer 3 with no future 2S layer),
-            // S-stride donors cover all remaining layers and precede larger 2S donors.
+            // With layer 5 reduced to S, S-stride donors cover all remaining layers and precede larger 2S donors.
             m.layers[4].stride = 12288;
             m.entries[1].valid = true; m.entries[1].id = 11;
             const auto r2_small = m.lendable(4, 3);

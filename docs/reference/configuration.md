@@ -156,20 +156,20 @@ GPU; all other backends keep staging slots pageable and commit/populate newly
 admitted slots lazily on the I/O thread only when their reads are actually
 issued. Staging slots are recycled across layers, shed incrementally from the
 tail under host pressure before persistent cache is shrunk, and released when
-decode begins. When free headroom cannot cover the plan (for example on a full
-constrained cache or when a long prompt's gap exceeds 256 MiB), and at least
-four active cache layers exist with at least one measured gap in the pass, the
-read-ahead borrows the coldest unique valid entries of layers this pass has
-already finished rather than discarding and repopulating cache pages. Unique
-entries of layers the pass has yet to reach are never borrowed. Across
-mixed-stride layers, finished-layer borrowing prefers slots large enough for all
-remaining layers in the pass so one shared empty pool serves every stride class.
-The simultaneously empty, lent, and staging slots are capped at two layers'
-worth of the pass's lower-median idle window so warmup spikes do not inflate the
-pool; once borrowed, those empty resident slots cycle across subsequent layers
-and refill naturally during prefill admission or decode without page-discard or
-regrow overhead. A borrowed or staged slot serves one layer's read and is then
-recycled. Reads into the layer's own slots stay cached.
+decode begins.
+
+If free headroom or the staging limit leaves the plan short, the read-ahead
+may borrow the coldest unique entries from finished layers. This requires at
+least four active cache layers and one measured gap in the pass. Unique entries
+of unreached layers are never borrowed. For mixed strides, the planner prefers
+donors large enough for every remaining layer so later layers can reuse them.
+For each plan, the planner estimates how many reads pay off in the lower
+median of the gaps observed so far. It doubles that count to cover the current
+and next layers, then subtracts compatible empty and lent slots and all resident
+or in-flight staging slots. Only the remaining allowance can fund new loans of
+unique entries. Each borrowed slot returns empty after use and can refill during
+prefill admission or decode without discarding and repopulating its pages.
+Reads into the layer's own slots stay cached.
 The planner stops issuing reads when the next layer's call starts. A reserved
 slot keeps its original entry unless a read into it was issued. Lookahead
 requires a RAM cache that the prompt pass reads. `0` disables it for A/B timing.

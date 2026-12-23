@@ -863,18 +863,14 @@ struct ssd_cpu_sink {
     // of a layer's own reads (io_end) to the first read of the next layer's call, while the call finishes its compute
     // and the GPU computes the next layer's attention and router. The call for layer L plans the next layer's experts
     // that its predicted routes name and that neither the GPU tier nor the RAM cache holds, each while its read pays
-    // by the decode prefetch's rule (lookahead_plan_next): each takes a slot of the RAM cache for that layer, as the
-    // decode prefetch does, else one another layer lends
-    // (prefetch_borrow), and once L's own reads are over the I/O thread reads them into those slots through the ring
-    // (lookahead_run): reads moved earlier, none added. The call for L + 1 stops it before its prepare, waits for the
-    // reads in flight and publishes what landed (lookahead_handover), and its prefill read of the RAM cache takes them
-    // as hits. The read-ahead holds no memory of its own: what it read into the layer's own slots stays cached, what
-    // the next layer did not use is the coldest of what the cache holds, and a lent slot goes back empty after the
-    // call. A slot of the cache's budget that has no pages yet (fresh: every slot before the first decode token on
-    // unified memory beside a GPU tier, where the load step leaves the RAM cache to decode, and slots the cache enabled
-    // since) gets them as a decode admission's first touch does, the room taken from the host ledger by the plan and
-    // the pages touched by the I/O thread before its read. A plan holds every read that pays, and the window decides
-    // how many are read: a slot's entry goes only once a read into it is issued.
+    // by the decode prefetch's rule (lookahead_plan_next). Each takes a slot of that layer, a loan from another
+    // layer (prefetch_borrow), or a transient staging slot. Once L's own reads finish, the I/O thread reads
+    // the predicted experts through the ring (lookahead_run). The call for L + 1 stops new reads, waits for
+    // those in flight and publishes what landed (lookahead_handover) before preparing its cache hits.
+    // Reads into the layer's own slots stay cached. Lent slots return empty and transient staging slots
+    // can be reused after the call. For a fresh cache slot the plan reserves room in the host ledger as a decode
+    // admission does, and the I/O thread touches the pages before its read. The window decides how many reads
+    // are issued. A slot loses its entry only when the read is issued.
     struct lookahead_state {
         bool enabled = false;
         uint64_t fail_every = 0, completions = 0; // explicit fixture fault injection: every n-th completion fails
@@ -4785,9 +4781,8 @@ struct ssd_cpu_sink {
             resolved_list.push_back(rc);
         }
         const size_t best_possible = ssd::place::best_read_run(all_worths);
-        // Steady-state reads a typical (lower-median) observed idle window pays for. Using the lower median prevents
-        // an isolated warmup spike (e.g. layer 0 -> 1) from inflating the destructive-borrow pool, and requiring at
-        // least one observed window keeps unmeasured layers (e.g. layer 0 of a follow-up turn) from over-borrowing.
+        // Only measured gaps fund loans of unique entries. Once two or more gaps are available, the lower
+        // median keeps a single long warmup gap from setting the budget.
         size_t steady_reads = 0;
         if (!window_samples.empty() && best_possible > 0) {
             std::vector<double> sorted_w(window_samples.begin(), window_samples.end());
@@ -4842,11 +4837,9 @@ struct ssd_cpu_sink {
             plan.resize(from);
             worths.resize(from);
         };
-        // Phase 1: zero-cache-loss slots in strict priority order: the target layer's own slots (up to `max_fresh`
-        // fresh slots), costless cross-layer loans (empty slots and VRAM backups), and already-resident free staging
-        // slots. Free-headroom staging growth and bounded destructive borrowing (finished layers only) run in Phase 2
-        // after persistent fresh-slot room is settled, so free headroom always preserves warm cache entries first and
-        // full constrained caches reuse resident finished-layer slots without discard/fault churn.
+        // Phase 1 uses the target layer's own slots (including up to `max_fresh` fresh slots), then empty slots
+        // and VRAM backups of other layers, then resident free staging slots. Phase 2 waits for the persistent
+        // cache reservations before growing staging or borrowing unique entries from finished layers.
         auto make = [&](size_t max_fresh) {
             plan.clear();
             worths.clear();
