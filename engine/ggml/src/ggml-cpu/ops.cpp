@@ -4917,7 +4917,9 @@ static void ggml_compute_forward_scale_f32(
 
     const ggml_tensor * src0 = dst->src[0];
 
-    GGML_ASSERT(ggml_is_contiguous(src0));
+    const bool src0_strided_2d = !ggml_is_contiguous(src0) &&
+        src0->nb[0] == sizeof(float) && src0->ne[2] == 1 && src0->ne[3] == 1;
+    GGML_ASSERT(ggml_is_contiguous(src0) || (src0_strided_2d && dst->data != src0->data));
     GGML_ASSERT(ggml_is_contiguous(dst));
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
 
@@ -4957,7 +4959,7 @@ static void ggml_compute_forward_scale_f32(
         for (int i1 = ir0; i1 < ir1; i1++) {
             ggml_vec_mad1_f32(nc,
                 (float *) ((char *) dst->data  + i1*nb1),
-                (float *) ((char *) src0->data + i1*nb1),
+                (float *) ((char *) src0->data + i1*nb01),
                 s, b);
         }
     }

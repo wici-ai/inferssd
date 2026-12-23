@@ -3407,6 +3407,39 @@ struct test_scale : public test_case {
 };
 
 // GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE
+struct test_scale_strided_2d : public test_case {
+    const int64_t ne0_full;
+    const int64_t ne0_view;
+    const int64_t ne0_off;
+    const int64_t ne1;
+    const float   scale;
+    const float   bias;
+    const int     fuse_mode; // 0: scale only, 1: scale+silu, 2: scale+sigmoid+scale
+
+    std::string vars() override {
+        return VARS_TO_STR7(ne0_full, ne0_view, ne0_off, ne1, scale, bias, fuse_mode);
+    }
+
+    test_scale_strided_2d(int64_t ne0_full, int64_t ne0_view, int64_t ne0_off, int64_t ne1,
+            float scale, float bias, int fuse_mode)
+        : ne0_full(ne0_full), ne0_view(ne0_view), ne0_off(ne0_off), ne1(ne1),
+          scale(scale), bias(bias), fuse_mode(fuse_mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0_full, ne1);
+        ggml_set_param(base);
+        ggml_set_name(base, "base");
+        ggml_tensor * view = ggml_view_2d(ctx, base, ne0_view, ne1, base->nb[1], ne0_off * base->nb[0]);
+        ggml_tensor * out = ggml_scale_bias(ctx, view, scale, bias);
+        if (fuse_mode == 1) {
+            out = ggml_silu(ctx, out);
+        } else if (fuse_mode == 2) {
+            out = ggml_scale(ctx, ggml_sigmoid(ctx, out), 2.0f);
+        }
+        return out;
+    }
+};
+
 struct test_softcap : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -9925,6 +9958,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f));
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, true)); // inplace test
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {100, 10, 10, 10}, 2.0f, 1.0f));
+    // 2D strided SCALE and fused SCALE+UNARY(/SCALE) coverage (e.g. hyper-connection lo/inject slices)
+    test_cases.emplace_back(new test_scale_strided_2d(260, 256,   0,  64, 0.25f, 0.0f, 0));
+    test_cases.emplace_back(new test_scale_strided_2d(260,   4, 256,  64, 0.25f, 0.5f, 0));
+    test_cases.emplace_back(new test_scale_strided_2d(260, 256,   0, 512, 0.25f, 0.0f, 1));
+    test_cases.emplace_back(new test_scale_strided_2d(260,   4, 256, 512, 0.25f, 0.0f, 2));
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
     test_cases.emplace_back(new test_silu_back());
 

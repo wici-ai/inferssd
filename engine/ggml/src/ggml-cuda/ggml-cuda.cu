@@ -5159,17 +5159,22 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             (scale2->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
             return false;
         }
+        const bool raw_ok = ggml_is_contiguous(raw) ||
+            (raw->nb[0] == sizeof(float) && (raw->nb[1] % sizeof(float)) == 0 && raw->ne[2] == 1 && raw->ne[3] == 1);
         if (!ggml_are_same_shape(raw, scale1) ||
             !ggml_are_same_shape(scale1, unary) ||
             !ggml_are_same_shape(unary, scale2) ||
-            !ggml_is_contiguous(raw) || !ggml_is_contiguous(scale1) ||
+            !raw_ok || !ggml_is_contiguous(scale1) ||
             !ggml_is_contiguous(unary) || !ggml_is_contiguous(scale2)) {
             return false;
         }
         if (ggml_get_op_params_f32(scale1, 1) != 0.0f || ggml_get_op_params_f32(scale2, 1) != 0.0f) {
             return false;
         }
-        if (ggml_cuda_tensors_overlap_bytes(hc_post, ggml_nbytes(hc_post), raw, ggml_nbytes(raw))) {
+        const size_t raw_span = ggml_is_contiguous(raw)
+            ? ggml_nbytes(raw)
+            : (raw->ne[1] > 0 ? (size_t) (raw->ne[1] - 1) * raw->nb[1] + (size_t) raw->ne[0] * sizeof(float) : 0);
+        if (ggml_cuda_tensors_overlap_bytes(hc_post, ggml_nbytes(hc_post), raw, raw_span)) {
             return false;
         }
         return true;
@@ -5440,22 +5445,29 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (scale2 && ((unary->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || unary->view_src != nullptr)) {
             return false;
         }
+        const bool src0_cont = ggml_is_contiguous(src0);
+        const bool src0_2d   = !src0_cont &&
+            src0->nb[0] == sizeof(float) && (src0->nb[1] % sizeof(float)) == 0 &&
+            src0->ne[2] == 1 && src0->ne[3] == 1;
         if (!ggml_are_same_shape(src0, scale1) ||
-            !ggml_is_contiguous(src0) || !ggml_is_contiguous(scale1) || !ggml_is_contiguous(unary) ||
+            (!src0_cont && !src0_2d) || !ggml_is_contiguous(scale1) || !ggml_is_contiguous(unary) ||
             (scale2 && !ggml_is_contiguous(scale2))) {
             return false;
         }
         if (ggml_get_op_params_f32(scale1, 1) != 0.0f || (scale2 && ggml_get_op_params_f32(scale2, 1) != 0.0f)) {
             return false;
         }
-        // Exact in-place (dst == src0) or disjoint ranges are safe for elementwise fusion;
-        // reject partially overlapping buffers.
+        // Exact in-place (dst == src0 when contiguous) or disjoint ranges are safe for elementwise fusion;
+        // reject partially overlapping buffers (and any overlap for strided 2D src0).
         const uintptr_t src_start = (uintptr_t) src0->data;
         const uintptr_t dst_start = (uintptr_t) dst->data;
-        const size_t nbytes = ggml_nbytes(src0);
-        if (src_start != dst_start && nbytes > 0) {
-            const uintptr_t src_end = src_start + nbytes;
-            const uintptr_t dst_end = dst_start + nbytes;
+        const size_t src_span = src0_cont
+            ? ggml_nbytes(src0)
+            : (src0->ne[1] > 0 ? (size_t) (src0->ne[1] - 1) * src0->nb[1] + (size_t) src0->ne[0] * sizeof(float) : 0);
+        const size_t dst_span = ggml_nbytes(dst);
+        if ((!src0_cont || src_start != dst_start) && src_span > 0 && dst_span > 0) {
+            const uintptr_t src_end = src_start + src_span;
+            const uintptr_t dst_end = dst_start + dst_span;
             if (src_start < dst_end && dst_start < src_end) {
                 return false;
             }
@@ -7529,7 +7541,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
+            return true;
         case GGML_OP_SCALE:
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                (ggml_is_contiguous(op->src[0]) ||
+                 (ggml_is_contiguous(op) &&
+                  op->src[0]->nb[0] == sizeof(float) &&
+                  (op->src[0]->nb[1] % sizeof(float)) == 0 &&
+                  op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1));
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_SIN:

@@ -49,16 +49,24 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(
     cb(xn, "hc_norm", il);
 
     ggml_tensor * lo;
+    ggml_tensor * lo_scaled = nullptr;
     if (w_down_inject) {
         ggml_tensor * both = build_lora_mm(w_down_inject, xn);
         const int64_t rank = hparams.hc_low_rank;
         lo = ggml_view_2d(ctx0, both, rank, nt, both->nb[1], 0);
+        bool allow_strided = false;
         if (!ggml_is_contiguous(lo)) {
-            lo = ggml_cont(ctx0, lo);
+            ggml_tensor * probe = ggml_scale(ctx0, lo, 1.0f / (float) hc);
+            if (fused_supported(probe, il)) {
+                lo_scaled = probe;
+                allow_strided = true;
+            } else {
+                lo = ggml_cont(ctx0, lo);
+            }
         }
         if (inject) {
             *inject = ggml_view_2d(ctx0, both, hc, nt, both->nb[1], rank * both->nb[0]);
-            if (!ggml_is_contiguous(*inject)) {
+            if (!allow_strided && !ggml_is_contiguous(*inject)) {
                 *inject = ggml_cont(ctx0, *inject);
             }
         }
@@ -68,7 +76,7 @@ ggml_tensor * llm_build_qwen4exp::build_hc_mix(
             *inject = build_lora_mm(w_inject, xn);
         }
     }
-    lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
+    lo = ggml_silu(ctx0, lo_scaled ? lo_scaled : ggml_scale(ctx0, lo, 1.0f / (float) hc));
     ggml_tensor * gate = build_lora_mm(w_up, lo);
     cb(gate, "hc_gate", il);
 
