@@ -2979,7 +2979,6 @@ std::vector<llama_tokens> common_speculative_draft_batch(
 
     for (auto & impl : spec->impls) {
         if (impl->draft_batch(params, reqs, out)) {
-            spec->curr_impl = impl.get();
             return out;
         }
     }
@@ -3191,6 +3190,14 @@ int32_t common_speculative_n_min(const common_speculative * spec, const common_p
     }
 
     return n_min;
+}
+
+int32_t common_speculative_curr_n_min(const common_speculative * spec, const common_params_speculative & params) {
+    if (spec == nullptr || spec->curr_impl == nullptr) {
+        return 0;
+    }
+
+    return spec->curr_impl->n_min(params);
 }
 
 static void common_speculative_adapt_add(

@@ -1188,6 +1188,85 @@ streamed_completion run_streamed_completion(
     }
 }
 
+struct concurrent_stream_req {
+    common_params_speculative spec;
+    llama_tokens              prompt;
+    int                       n_predict = 12;
+    int                       id_slot   = -1;
+};
+
+struct concurrent_stream_res {
+    bool                 ok = false;
+    llama_tokens         tokens;
+    std::vector<int64_t> emit_seq;
+    int32_t              draft_n = 0;
+    int32_t              draft_n_accepted = 0;
+};
+
+// Posts all requests through one server_response_reader so partial/final responses are observed
+// on a single thread in exact server queue_results FIFO emission order (no client thread races).
+std::vector<concurrent_stream_res> run_concurrent_streamed_tasks(
+        server_context & server,
+        const std::vector<concurrent_stream_req> & reqs) {
+    std::vector<concurrent_stream_res> out(reqs.size());
+    auto reader = server.get_response_reader();
+    std::vector<server_task> tasks;
+    tasks.reserve(reqs.size());
+    std::unordered_map<int, size_t> id_to_idx;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const auto & r = reqs[i];
+        server_task t(SERVER_TASK_TYPE_COMPLETION);
+        t.id = reader.get_new_id();
+        t.id_slot = r.id_slot;
+        id_to_idx[t.id] = i;
+        t.tokens = server_tokens(r.prompt, false);
+        t.params.n_predict = r.n_predict;
+        t.params.stream = true;
+        t.params.return_tokens = true;
+        t.params.sampling.temp = 0.0f;
+        t.params.sampling.ignore_eos = true;
+        t.params.sampling.logit_bias.push_back({ kEosToken, -INFINITY });
+        t.params.speculative = r.spec;
+        tasks.push_back(std::move(t));
+    }
+    reader.post_tasks(std::move(tasks));
+
+    int64_t seq = 0;
+    size_t finished = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (finished < reqs.size()) {
+        auto res = reader.next([&] { return std::chrono::steady_clock::now() >= deadline; });
+        if (!res || res->is_error()) {
+            return out;
+        }
+        const auto it = id_to_idx.find(res->id);
+        if (it == id_to_idx.end()) {
+            return out;
+        }
+        const size_t idx = it->second;
+        if (const auto * partial = dynamic_cast<const server_task_result_cmpl_partial *>(res.get())) {
+            for (llama_token tok : partial->tokens) {
+                out[idx].tokens.push_back(tok);
+                out[idx].emit_seq.push_back(seq++);
+            }
+            continue;
+        }
+        if (const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(res.get())) {
+            if (out[idx].tokens.empty() && !done->tokens.empty()) {
+                for (llama_token tok : done->tokens) {
+                    out[idx].tokens.push_back(tok);
+                    out[idx].emit_seq.push_back(seq++);
+                }
+            }
+            out[idx].draft_n          = done->timings.draft_n;
+            out[idx].draft_n_accepted = done->timings.draft_n_accepted;
+            out[idx].ok               = true;
+            ++finished;
+        }
+    }
+    return out;
+}
+
 bool test_server_shared_paired_scheduling(
         const char * label,
         const std::filesystem::path & tgt_path,
@@ -1257,12 +1336,120 @@ bool test_server_shared_paired_scheduling(
         }
     }
 
-    // F2: Plain request (speculative.n_max=0) alongside paired peer (n_max=3) must both make progress
-    // before either finishes (no starvation in either direction).
+    // F1b + F5: Simultaneous owner (slot 0) 4-token ngram-simple hit alongside peer (slot 1)
+    // shorter 2-token DFlash2 fallback (-np 2, n_batch=16):
+    // - F1: slot 0's selected ngram-simple n_min=4 must be preserved so slot 1's 2-token paired
+    //       draft cannot shrink slot 0's 4-token hit to 2 tokens.
+    // - F5: slot 1's shared paired draft_batch must not overwrite slot 0's curr_impl, so slot 0
+    //       records zero paired adaptive samples while slot 1 records paired adaptive samples.
     {
+        llama_tokens prompt_hit;
+        prompt_hit.reserve(69);
+        prompt_hit.push_back(kMaskToken);
+        for (int32_t tok = 0; tok < kVocab; ++tok) { prompt_hit.push_back(tok); }
+        prompt_hit.push_back(1);
+        prompt_hit.push_back(2);
+        prompt_hit.push_back(3);
+        prompt_hit.push_back(4);
+        const int n_pred_f15 = 24;
+        const auto ref_hit  = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_hit, n_pred_f15 } }).front();
+        const auto ref_peer = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_b,   n_pred_f15 } }).front();
+        if (!ref_hit.ok || !ref_peer.ok || (int) ref_hit.tokens.size() != n_pred_f15 || ref_peer.tokens.size() < 12) {
+            std::fprintf(stderr, "[%s] F1b/F5 plain reference failed (hit=%d/%zu peer=%d/%zu)\n", label, ref_hit.ok ? 1 : 0, ref_hit.tokens.size(), ref_peer.ok ? 1 : 0, ref_peer.tokens.size());
+            return false;
+        }
+
         common_params sp = make_server_params(tgt_path, ngl);
         sp.n_parallel = 2;
         sp.n_ctx      = 512;
+        sp.n_batch    = 16;
+        sp.n_ubatch   = 16;
+        sp.speculative.type                = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+        sp.speculative.ngram_simple.size_n = 1;
+        sp.speculative.ngram_simple.size_m = 4;
+        sp.speculative.draft.mparams.path  = dft_path.string();
+        sp.speculative.draft.n_gpu_layers  = ngl;
+        sp.speculative.draft.n_max         = 4;
+        sp.speculative.draft.n_min         = 0;
+        sp.speculative.draft.p_min         = 0.0f;
+
+        server_runner srv(sp);
+        if (!srv.loaded) {
+            std::fprintf(stderr, "[%s] F1b/F5 failed to load server\n", label);
+            return false;
+        }
+
+        auto spec_owner = sp.speculative;
+        spec_owner.draft.n_max          = 4;
+        spec_owner.draft.n_min          = 0;
+        spec_owner.draft.p_min          = 1.0f; // prevent tail DFlash2 fallback while keeping chain n_min=0
+        spec_owner.draft.p_min_explicit = true;
+
+        auto spec_peer = sp.speculative;
+        spec_peer.ngram_simple.size_n  = 64; // force miss on short prompt_b -> paired fallback
+        spec_peer.draft.n_max          = 2;
+        spec_peer.draft.n_min          = 0;
+        spec_peer.draft.p_min          = 0.0f;
+        spec_peer.draft.p_min_explicit = true;
+
+        const auto res = run_concurrent_streamed_tasks(srv.server, {
+            { spec_owner, prompt_hit, n_pred_f15, /*id_slot=*/0 },
+            { spec_peer,  prompt_b,   n_pred_f15, /*id_slot=*/1 },
+        });
+        if (res.size() != 2 || !res[0].ok || !res[1].ok ||
+                res[0].tokens != ref_hit.tokens || res[1].tokens != ref_peer.tokens) {
+            std::fprintf(stderr, "[%s] F1b/F5 parity mismatch (s0=%d/%zu s1=%d/%zu)\n",
+                    label, res[0].ok ? 1 : 0, res[0].tokens.size(), res[1].ok ? 1 : 0, res[1].tokens.size());
+            return false;
+        }
+        // Verify slot 0 kept exact full 4-token ngram-simple drafts (never shrunk to peer width 2).
+        const auto solo_hit = run_concurrent_streamed_tasks(srv.server, {
+            { spec_owner, prompt_hit, n_pred_f15, /*id_slot=*/0 },
+        }).front();
+        if (!solo_hit.ok || solo_hit.draft_n < 40 || (res[0].draft_n % 4) != 0 || res[0].draft_n != solo_hit.draft_n) {
+            std::fprintf(stderr, "[%s] F1b ngram-simple 4-token hits were shrunk or lost: concurrent draft_n=%d solo draft_n=%d\n",
+                    label, res[0].draft_n, solo_hit.draft_n);
+            return false;
+        }
+        if (res[1].draft_n <= 0) {
+            std::fprintf(stderr, "[%s] F1b/F5 peer did not run paired fallback: draft_n=%d\n", label, res[1].draft_n);
+            return false;
+        }
+        const auto * adapt0 = srv.server.get_speculative_adapt(0);
+        const auto * adapt1 = srv.server.get_speculative_adapt(1);
+        int adapt0_len4 = (adapt0 && adapt0->c_len.size() > 4) ? adapt0->c_len[4] : 0;
+        int adapt1_samples = 0;
+        if (adapt1) { for (int c : adapt1->c_len) { adapt1_samples += c; } }
+        if (adapt0_len4 != 0 || adapt1_samples <= 0) {
+            std::fprintf(stderr, "[%s] F5 owner curr_impl clobbered by peer paired fallback: adapt0_len4=%d adapt1_samples=%d\n",
+                    label, adapt0_len4, adapt1_samples);
+            return false;
+        }
+    }
+
+    // F2: Three concurrent slots (slot 0 plain n_max=0, slots 1 & 2 fixed n_min=n_max=3, p_min=0)
+    // with n_batch=n_ubatch=6 (only one 4-row speculative block fits per batch). Independent plain
+    // and spec round-robin cursors must advance all three streams beyond their prompts while all
+    // three remain active, observed via one single-threaded server_response_reader (FIFO order).
+    {
+        const llama_tokens prompt_c = { 3, 9, 15, 21, 27, 33 };
+        const int n_pred_f2 = 18;
+        const auto ref_a2 = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_a, n_pred_f2 } }).front();
+        const auto ref_b2 = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_b, n_pred_f2 } }).front();
+        const auto ref_c2 = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_c, n_pred_f2 } }).front();
+        if (!ref_a2.ok || !ref_b2.ok || !ref_c2.ok ||
+                ref_a2.tokens.size() < 10 ||
+                ref_b2.tokens.size() < 10 ||
+                ref_c2.tokens.size() < 10) {
+            std::fprintf(stderr, "[%s] F2 plain references failed\n", label);
+            return false;
+        }
+
+        common_params sp = make_server_params(tgt_path, ngl);
+        sp.n_parallel = 3;
+        sp.n_ctx      = 768;
+        sp.n_batch    = 6;
+        sp.n_ubatch   = 6;
         sp.speculative.type               = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
         sp.speculative.draft.mparams.path = dft_path.string();
         sp.speculative.draft.n_gpu_layers = ngl;
@@ -1272,44 +1459,49 @@ bool test_server_shared_paired_scheduling(
 
         server_runner srv(sp);
         if (!srv.loaded) {
-            std::fprintf(stderr, "[%s] F2 failed to load server\n", label);
+            std::fprintf(stderr, "[%s] F2 failed to load 3-slot server\n", label);
             return false;
         }
         auto spec_plain = sp.speculative;
         spec_plain.draft.n_max = 0;
 
-        auto spec_paired = sp.speculative;
-        spec_paired.draft.n_max          = 3;
-        spec_paired.draft.p_min          = 0.0f;
-        spec_paired.draft.p_min_explicit = true;
+        auto spec_fixed = sp.speculative;
+        spec_fixed.draft.n_max          = 3;
+        spec_fixed.draft.n_min          = 3;
+        spec_fixed.draft.p_min          = 0.0f;
+        spec_fixed.draft.p_min_explicit = true;
 
-        std::atomic<int64_t> seq{0};
-        streamed_completion sa, sb;
-        std::thread ta([&] { sa = run_streamed_completion(srv.server, spec_plain,  prompt_a, n_predict, seq); });
-        std::thread tb([&] { sb = run_streamed_completion(srv.server, spec_paired, prompt_b, n_predict, seq); });
-        ta.join();
-        tb.join();
-
-        if (!sa.ok || !sb.ok || sa.tokens != ref_a.tokens || sb.tokens != ref_b.tokens) {
-            std::fprintf(stderr, "[%s] F2 fairness parity mismatch\n", label);
+        const auto res = run_concurrent_streamed_tasks(srv.server, {
+            { spec_plain, prompt_a, n_pred_f2, /*id_slot=*/0 },
+            { spec_fixed, prompt_b, n_pred_f2, /*id_slot=*/1 },
+            { spec_fixed, prompt_c, n_pred_f2, /*id_slot=*/2 },
+        });
+        if (res.size() != 3 || !res[0].ok || !res[1].ok || !res[2].ok ||
+                res[0].tokens != ref_a2.tokens || res[1].tokens != ref_b2.tokens || res[2].tokens != ref_c2.tokens) {
+            std::fprintf(stderr, "[%s] F2 3-slot fairness parity mismatch\n", label);
             return false;
         }
-        // Verify interleaved progress: neither request's first token appeared only after the other's last token.
-        if (sa.emit_seq.empty() || sb.emit_seq.empty() ||
-                sa.emit_seq.front() > sb.emit_seq.back() || sb.emit_seq.front() > sa.emit_seq.back()) {
-            std::fprintf(stderr, "[%s] F2 starvation detected: a=[%lld..%lld] b=[%lld..%lld]\n",
-                    label,
-                    (long long) (sa.emit_seq.empty() ? -1 : sa.emit_seq.front()),
-                    (long long) (sa.emit_seq.empty() ? -1 : sa.emit_seq.back()),
-                    (long long) (sb.emit_seq.empty() ? -1 : sb.emit_seq.front()),
-                    (long long) (sb.emit_seq.empty() ? -1 : sb.emit_seq.back()));
-            return false;
+        // Every stream must advance multiple tokens beyond its prompt before any stream completes.
+        const int64_t earliest_finish = std::min({ res[0].emit_seq.back(), res[1].emit_seq.back(), res[2].emit_seq.back() });
+        for (size_t i = 0; i < 3; ++i) {
+            if (res[i].emit_seq.size() < 4 || res[i].emit_seq[3] >= earliest_finish) {
+                std::fprintf(stderr, "[%s] F2 slot %zu starved: s0=[%lld..%lld] s1=[%lld..%lld] s2=[%lld..%lld] (tok3=%lld >= earliest_finish=%lld)\n",
+                        label, i,
+                        (long long) res[0].emit_seq.front(), (long long) res[0].emit_seq.back(),
+                        (long long) res[1].emit_seq.front(), (long long) res[1].emit_seq.back(),
+                        (long long) res[2].emit_seq.front(), (long long) res[2].emit_seq.back(),
+                        (long long) (res[i].emit_seq.size() >= 4 ? res[i].emit_seq[3] : -1),
+                        (long long) earliest_finish);
+                return false;
+            }
         }
     }
 
     // F3: Outside shared paired mode (ngram-simple only on a standard KV-cache model,
-    // cont_batching=true, -np 2), a second prompt arriving during sustained ngram-simple hits
-    // must be admitted immediately and advance before the first finishes.
+    // cont_batching=true, -np 2), a second prompt arriving mid-generation during sustained
+    // ngram-simple hits must be admitted immediately rather than starved.
+    // Task A runs with n_predict=-1 (ctx_shift=true) until Task B finishes on the same single
+    // client thread, making mid-generation arrival and starvation detection 100% deterministic.
     {
         const auto kv_tgt_path = tgt_path.parent_path() / "tiny-llama-f3.gguf";
         {
@@ -1368,106 +1560,111 @@ bool test_server_shared_paired_scheduling(
             return false;
         }
 
-        // Short repeating prompt A (16 tokens) finishes prefill in batch 1 and immediately enters
-        // sustained 4-token ngram_simple drafting; longer prompt B (96 tokens, > n_batch=32) still
-        // has 80 prompt tokens remaining when slot 0 starts drafting, making prompt admission under
-        // sustained ngram drafting completely deterministic with zero OS thread-timing dependence.
         const llama_tokens prompt_ngram = { 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8 };
-        llama_tokens prompt_b_long;
-        prompt_b_long.reserve(96);
-        for (int i = 0; i < 96; ++i) {
-            prompt_b_long.push_back((llama_token) (1 + ((i + 3) & 7)));
-        }
-        const int n_pred_long = 120;
-        const server_completion ref_ng   = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_ngram,  n_pred_long);
-        const server_completion ref_b_kv = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_b_long, n_predict);
-        if (!ref_ng.ok || !ref_b_kv.ok || (int) ref_ng.tokens.size() != n_pred_long || (int) ref_b_kv.tokens.size() != n_predict) {
+        const server_completion ref_ng   = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_ngram, 32);
+        const server_completion ref_b_kv = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_b,     n_predict);
+        if (!ref_ng.ok || !ref_b_kv.ok || ref_ng.tokens.size() != 32 || (int) ref_b_kv.tokens.size() != n_predict) {
             std::fprintf(stderr, "[%s] F3 plain kv reference failed\n", label);
             return false;
         }
 
         common_params ng = make_server_params(kv_tgt_path, ngl);
-        ng.n_parallel = 2;
-        ng.n_ctx      = 512;
-        ng.n_batch    = 32;
-        ng.n_ubatch   = 32;
+        ng.n_parallel    = 2;
+        ng.n_ctx         = 1024;
+        ng.ctx_shift     = true;
         ng.cont_batching = true;
-        ng.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+        ng.speculative.type                = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
         ng.speculative.ngram_simple.size_n = 1;
         ng.speculative.ngram_simple.size_m = 4;
-        ng.speculative.draft.n_max = 4;
-        ng.speculative.draft.n_min = 0;
+        ng.speculative.draft.n_max         = 4;
+        ng.speculative.draft.n_min         = 0;
 
         server_runner srv(ng);
         if (!srv.loaded) {
             std::fprintf(stderr, "[%s] F3 failed to load ngram server\n", label);
             return false;
         }
-        std::atomic<int64_t> seq{0};
-        streamed_completion sa, sb;
-        auto post_stream_task = [&](const llama_tokens & prompt, int n_pred) {
-            auto reader = srv.server.get_response_reader();
-            server_task task(SERVER_TASK_TYPE_COMPLETION);
-            task.id = reader.get_new_id();
-            task.tokens = server_tokens(prompt, false);
-            task.params.n_predict = n_pred;
-            task.params.stream = true;
-            task.params.return_tokens = true;
-            task.params.sampling.temp = 0.0f;
-            task.params.sampling.ignore_eos = true;
-            task.params.speculative = ng.speculative;
-            reader.post_task(std::move(task));
-            return reader;
-        };
-        auto drain_stream_task = [&](auto & reader, streamed_completion & out) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-            while (true) {
-                auto res = reader.next([&] { return std::chrono::steady_clock::now() >= deadline; });
-                if (!res || res->is_error()) {
-                    return;
-                }
-                if (const auto * partial = dynamic_cast<const server_task_result_cmpl_partial *>(res.get())) {
-                    for (llama_token tok : partial->tokens) {
-                        out.tokens.push_back(tok);
-                        out.emit_seq.push_back(seq.fetch_add(1, std::memory_order_relaxed));
-                    }
-                    continue;
-                }
-                if (const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(res.get())) {
-                    if (out.tokens.empty() && !done->tokens.empty()) {
-                        for (llama_token tok : done->tokens) {
-                            out.tokens.push_back(tok);
-                            out.emit_seq.push_back(seq.fetch_add(1, std::memory_order_relaxed));
-                        }
-                    }
-                    out.ok = true;
-                    return;
+
+        // Start Task A with unbounded generation so it is guaranteed to still be actively
+        // drafting with ngram-simple when Task B arrives mid-generation.
+        auto reader_a = srv.server.get_response_reader();
+        server_task task_a(SERVER_TASK_TYPE_COMPLETION);
+        task_a.id = reader_a.get_new_id();
+        task_a.tokens = server_tokens(prompt_ngram, false);
+        task_a.params.n_predict = -1;
+        task_a.params.stream = true;
+        task_a.params.return_tokens = true;
+        task_a.params.sampling.temp = 0.0f;
+        task_a.params.sampling.ignore_eos = true;
+        task_a.params.speculative = ng.speculative;
+        reader_a.post_task(std::move(task_a));
+
+        llama_tokens sa_prefix;
+        const auto deadline_a = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (sa_prefix.empty()) {
+            auto res = reader_a.next([&] { return std::chrono::steady_clock::now() >= deadline_a; });
+            if (!res || res->is_error()) {
+                std::fprintf(stderr, "[%s] F3 task A failed before emitting first token\n", label);
+                return false;
+            }
+            if (const auto * partial = dynamic_cast<const server_task_result_cmpl_partial *>(res.get())) {
+                for (llama_token tok : partial->tokens) {
+                    sa_prefix.push_back(tok);
                 }
             }
-        };
-        auto reader_a = post_stream_task(prompt_ngram,  n_pred_long);
-        auto reader_b = post_stream_task(prompt_b_long, n_predict);
-        std::thread ta([&] { drain_stream_task(reader_a, sa); });
-        std::thread tb([&] { drain_stream_task(reader_b, sb); });
-        ta.join();
-        tb.join();
-
-        if (!sa.ok || !sb.ok || sa.tokens != ref_ng.tokens || sb.tokens != ref_b_kv.tokens) {
-            size_t da = 0; while (da < sa.tokens.size() && da < ref_ng.tokens.size() && sa.tokens[da] == ref_ng.tokens[da]) ++da;
-            size_t db = 0; while (db < sb.tokens.size() && db < ref_b_kv.tokens.size() && sb.tokens[db] == ref_b_kv.tokens[db]) ++db;
-            std::fprintf(stderr, "[%s] F3 ngram cont_batching parity mismatch (sa=%d/%zu diff@%zu got=%d want=%d, sb=%d/%zu diff@%zu got=%d want=%d)\n",
-                    label,
-                    sa.ok ? 1 : 0, sa.tokens.size(), da, da < sa.tokens.size() ? sa.tokens[da] : -1, da < ref_ng.tokens.size() ? ref_ng.tokens[da] : -1,
-                    sb.ok ? 1 : 0, sb.tokens.size(), db, db < sb.tokens.size() ? sb.tokens[db] : -1, db < ref_b_kv.tokens.size() ? ref_b_kv.tokens[db] : -1);
-            return false;
         }
-        if (sa.emit_seq.empty() || sb.emit_seq.empty() || sb.emit_seq.front() > sa.emit_seq.back()) {
-            std::fprintf(stderr, "[%s] F3 waiting prompt starved behind sustained ngram drafting: a=[%lld..%lld] b=[%lld..%lld]\n",
-                    label,
-                    (long long) (sa.emit_seq.empty() ? -1 : sa.emit_seq.front()),
-                    (long long) (sa.emit_seq.empty() ? -1 : sa.emit_seq.back()),
-                    (long long) (sb.emit_seq.empty() ? -1 : sb.emit_seq.front()),
-                    (long long) (sb.emit_seq.empty() ? -1 : sb.emit_seq.back()));
+
+        // Now post Task B mid-generation on the same single thread and require it to complete
+        // while Task A is still running unbounded ngram-simple drafting.
+        auto reader_b = srv.server.get_response_reader();
+        server_task task_b(SERVER_TASK_TYPE_COMPLETION);
+        task_b.id = reader_b.get_new_id();
+        task_b.tokens = server_tokens(prompt_b, false);
+        task_b.params.n_predict = n_predict;
+        task_b.params.stream = true;
+        task_b.params.return_tokens = true;
+        task_b.params.sampling.temp = 0.0f;
+        task_b.params.sampling.ignore_eos = true;
+        task_b.params.speculative = ng.speculative;
+        reader_b.post_task(std::move(task_b));
+
+        llama_tokens sb_tokens;
+        bool sb_ok = false;
+        const auto deadline_b = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!sb_ok) {
+            auto res = reader_b.next([&] { return std::chrono::steady_clock::now() >= deadline_b; });
+            if (!res || res->is_error()) {
+                reader_a.stop();
+                std::fprintf(stderr, "[%s] F3 mid-generation prompt B starved behind unbounded ngram drafting\n", label);
+                return false;
+            }
+            if (const auto * partial = dynamic_cast<const server_task_result_cmpl_partial *>(res.get())) {
+                for (llama_token tok : partial->tokens) {
+                    sb_tokens.push_back(tok);
+                }
+                continue;
+            }
+            if (const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(res.get())) {
+                if (sb_tokens.empty() && !done->tokens.empty()) {
+                    sb_tokens = done->tokens;
+                }
+                sb_ok = true;
+            }
+        }
+
+        // Cancel unbounded Task A after Task B finished, and verify parity of Task B and Task A's prefix.
+        reader_a.stop();
+        const size_t check_n = std::min(sa_prefix.size(), ref_ng.tokens.size());
+        bool prefix_ok = check_n > 0;
+        for (size_t i = 0; i < check_n; ++i) {
+            if (sa_prefix[i] != ref_ng.tokens[i]) {
+                prefix_ok = false;
+                break;
+            }
+        }
+        if (!sb_ok || sb_tokens != ref_b_kv.tokens || !prefix_ok) {
+            std::fprintf(stderr, "[%s] F3 mid-generation parity mismatch (sb=%d/%zu prefix_ok=%d)\n",
+                    label, sb_ok ? 1 : 0, sb_tokens.size(), prefix_ok ? 1 : 0);
             return false;
         }
     }
@@ -1510,7 +1707,7 @@ bool test_server_shared_paired_scheduling(
         }
     }
 
-    std::printf("PASS %s (F1 mixed-pmin/small-batch, F2 plain-vs-paired fairness, F3 ngram cont-batching, F4 full-ckpt replay)\n", label);
+    std::printf("PASS %s (F1 mixed-pmin/ngram-nmin, F2 3-slot independent-rr, F3 mid-gen ngram, F4 full-ckpt, F5 owner-impl)\n", label);
     return true;
 }
 

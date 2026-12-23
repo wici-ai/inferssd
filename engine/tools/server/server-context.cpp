@@ -291,6 +291,7 @@ struct server_slot {
     bool         spec_predrafted        = false;
     llama_tokens spec_predraft_tokens;
     int          spec_predraft_len      = 0;
+    int32_t      spec_predraft_n_min    = 0;
     int64_t      spec_predraft_start_us = 0;
     double       spec_predraft_ms       = 0.0;
 
@@ -553,6 +554,7 @@ struct server_slot {
             spec_predrafted = false;
             spec_predraft_tokens.clear();
             spec_predraft_len = 0;
+            spec_predraft_n_min = 0;
             spec_predraft_start_us = 0;
             spec_predraft_ms = 0.0;
             spec_ckpt.clear();
@@ -719,11 +721,12 @@ struct server_slot {
                     // Shared batched drafting already finalized this turn's decision (possibly empty).
                     spec_draft           = std::move(spec_predraft_tokens);
                     spec_draft_len       = spec_predraft_len;
-                    t_spec_step_start_us = spec_predraft_start_us;
                     t_spec_draft_ms      = spec_predraft_ms;
+                    t_spec_step_start_us = ggml_time_us() - (int64_t) (t_spec_draft_ms * 1e3);
                     spec_predrafted      = false;
                     spec_predraft_tokens.clear();
                     spec_predraft_len      = 0;
+                    spec_predraft_n_min    = 0;
                     spec_predraft_start_us = 0;
                     spec_predraft_ms       = 0.0;
                 } else {
@@ -766,7 +769,13 @@ struct server_slot {
 
             GGML_ASSERT(spec_draft.size() <= (size_t) n_draft_max);
         } else {
-            spec_draft_len = 0;
+            spec_draft_len         = 0;
+            spec_predrafted        = false;
+            spec_predraft_tokens.clear();
+            spec_predraft_len      = 0;
+            spec_predraft_n_min    = 0;
+            spec_predraft_start_us = 0;
+            spec_predraft_ms       = 0.0;
         }
 
         if (spec_draft.empty()) {
@@ -1204,7 +1213,8 @@ private:
     common_speculative * shared_paired_owner = nullptr;
     bool spec_interleave_prefill = false;
     bool spec_prefer_plain       = false;
-    int  spec_rr_cursor          = 0;
+    int  spec_rr_cursor_plain    = 0;
+    int  spec_rr_cursor_spec     = 0;
 
     bool add_bos_token = true;
 
@@ -4216,6 +4226,11 @@ private:
                         infos[i].n_min    = (int32_t) s->spec_draft.size();
                         continue;
                     }
+                    if (s->spec_predrafted) {
+                        infos[i].width = 1 + (int32_t) s->spec_predraft_tokens.size();
+                        infos[i].n_min = s->spec_predraft_tokens.empty() ? 0 : s->spec_predraft_n_min;
+                        continue;
+                    }
 
                     const bool defer_first = s->n_decoded == 1 && s->task && s->task->params.stream && s->n_sent_text == 0;
                     const int32_t n_draft_max = defer_first ? 0 : s->get_n_draft_max();
@@ -4249,13 +4264,15 @@ private:
                         if ((int32_t) np_draft.size() > n_draft_cap) {
                             np_draft.resize((size_t) n_draft_cap);
                         }
+                        const int32_t np_n_min    = common_speculative_curr_n_min(s->spec.get(), params_spec);
                         s->spec_predrafted        = true;
                         s->spec_predraft_tokens   = std::move(np_draft);
                         s->spec_predraft_len      = chosen_len >= 0 ? chosen_len : (int) s->spec_predraft_tokens.size();
+                        s->spec_predraft_n_min    = np_n_min;
                         s->spec_predraft_start_us = t_np_start;
                         s->spec_predraft_ms       = np_ms;
                         infos[i].width = 1 + (int32_t) s->spec_predraft_tokens.size();
-                        infos[i].n_min = common_speculative_n_min(s->spec.get(), params_spec);
+                        infos[i].n_min = np_n_min;
                     } else if (try_paired && paired_len > 0 && paired_len >= paired_n_min) {
                         common_speculative_batch_req req;
                         req.seq_id         = s->id;
@@ -4298,12 +4315,15 @@ private:
                         if (k < drafts.size() && !drafts[k].empty() && (int32_t) drafts[k].size() >= paired_reqs[k].n_min) {
                             s->spec_predraft_tokens   = std::move(drafts[k]);
                             s->spec_predraft_len      = paired_chosen_lens[k];
+                            s->spec_predraft_n_min    = paired_reqs[k].n_min;
                             s->spec_predraft_start_us = t_draft_start;
                             s->spec_predraft_ms       = draft_ms;
                             common_speculative_select_paired_impl(s->spec.get());
                             infos[gi].width = 1 + (int32_t) s->spec_predraft_tokens.size();
+                            infos[gi].n_min = paired_reqs[k].n_min;
                         } else {
                             s->spec_predraft_tokens.clear();
+                            s->spec_predraft_n_min = 0;
                             infos[gi].width = 1;
                             infos[gi].n_min = 0;
                             if (s->spec_adaptive && paired_chosen_lens[k] > 0) {
@@ -4333,9 +4353,9 @@ private:
                 }
 
                 const int n_slots = (int) slots.size();
-                auto pick_pivot_pos = [&](const std::vector<size_t> & grp) -> size_t {
+                auto pick_pivot_pos = [&](const std::vector<size_t> & grp, int cursor) -> size_t {
                     for (size_t p = 0; p < grp.size(); ++p) {
-                        if (infos[grp[p]].slot->id >= spec_rr_cursor) {
+                        if (infos[grp[p]].slot->id >= cursor) {
                             return p;
                         }
                     }
@@ -4343,17 +4363,19 @@ private:
                 };
 
                 if (run_plain) {
-                    const size_t piv = pick_pivot_pos(plain_group);
+                    const size_t piv = pick_pivot_pos(plain_group, spec_rr_cursor_plain);
                     const size_t cap = std::min<size_t>(plain_group.size(), (size_t) max_b);
+                    int last_plain_id = infos[plain_group[piv]].slot->id;
                     for (size_t k = 0; k < cap; ++k) {
                         const auto & info = infos[plain_group[(piv + k) % plain_group.size()]];
                         shared_admitted[(size_t) info.slot->id] = 1;
+                        last_plain_id = info.slot->id;
                     }
-                    spec_rr_cursor = (infos[plain_group[piv]].slot->id + 1) % std::max(1, n_slots);
+                    spec_rr_cursor_plain = (last_plain_id + 1) % std::max(1, n_slots);
                 } else if (!spec_group.empty()) {
-                    const size_t piv   = pick_pivot_pos(spec_group);
+                    const size_t piv   = pick_pivot_pos(spec_group, spec_rr_cursor_spec);
                     const auto & pinfo = infos[spec_group[piv]];
-                    spec_rr_cursor     = (pinfo.slot->id + 1) % std::max(1, n_slots);
+                    spec_rr_cursor_spec = (pinfo.slot->id + 1) % std::max(1, n_slots);
 
                     int32_t target_w = std::min<int32_t>(pinfo.width, max_b);
                     if (!pinfo.is_retry) {
@@ -4402,15 +4424,7 @@ private:
                     defer_prompts_for_shared_spec = admitted_cnt > 0;
                 }
 
-                for (auto * s : gen_slots) {
-                    if (!shared_admitted[(size_t) s->id]) {
-                        s->spec_predrafted = false;
-                        s->spec_predraft_tokens.clear();
-                        s->spec_predraft_len      = 0;
-                        s->spec_predraft_start_us = 0;
-                        s->spec_predraft_ms       = 0.0;
-                    }
-                }
+
             }
         }
 
