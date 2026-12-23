@@ -153,6 +153,13 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
     }
 }
 
+// fastdiv adds the high product to the dividend in uint32_t before shifting.
+// Keep one carry bit free. Each positive block dimension (including the
+// broadcast index dimensions in SET_ROWS) is bounded by the block count.
+static inline bool q8_0_can_use_fastdiv(int64_t num_blocks) {
+    return num_blocks <= INT32_MAX;
+}
+
 static __device__ __forceinline__ void quantize_f32_q8_0_block_warp(
         const float * __restrict__ x, block_q8_0 * __restrict__ y, const int lane) {
     const float v    = x[lane];

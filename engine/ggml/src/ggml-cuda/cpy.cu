@@ -275,7 +275,6 @@ static void ggml_cpy_f32_q8_0_cuda(
 
     GGML_ASSERT(ne % QK8_0 == 0);
     const int64_t num_blocks = ne / QK8_0;
-    GGML_ASSERT(num_blocks < UINT_MAX);
     if (num_blocks > 0 &&
             nb00 == (int64_t) sizeof(float) && nb10 == (int64_t) sizeof(block_q8_0) &&
             ne00 > 0 && ne01 > 0 && ne02 > 0 &&
@@ -284,16 +283,16 @@ static void ggml_cpy_f32_q8_0_cuda(
         constexpr int warps_per_cta = 8; // 256 threads (multiple of both wave32 and wave64)
         const dim3 block_dims(QK8_0, warps_per_cta, 1);
         const int grid_x = (int) std::min<int64_t>((num_blocks + warps_per_cta - 1) / warps_per_cta, 65535);
-        const bool use_fastdiv = num_blocks <= UINT32_MAX &&
-            n_blks_0 <= UINT32_MAX && ne01 <= UINT32_MAX && ne02 <= UINT32_MAX;
-        const uint3 n_blks_0_fd = use_fastdiv ? init_fastdiv_values((uint32_t) n_blks_0) : make_uint3(0, 0, 0);
-        const uint3 ne01_fd     = use_fastdiv ? init_fastdiv_values((uint32_t) ne01)     : make_uint3(0, 0, 0);
-        const uint3 ne02_fd     = use_fastdiv ? init_fastdiv_values((uint32_t) ne02)     : make_uint3(0, 0, 0);
+        const bool use_fastdiv = q8_0_can_use_fastdiv(num_blocks);
+        const uint3 n_blks_0_fd = use_fastdiv ? init_fastdiv_values(n_blks_0) : make_uint3(0, 0, 0);
+        const uint3 ne01_fd     = use_fastdiv ? init_fastdiv_values(ne01)     : make_uint3(0, 0, 0);
+        const uint3 ne02_fd     = use_fastdiv ? init_fastdiv_values(ne02)     : make_uint3(0, 0, 0);
         cpy_f32_q8_0_warp_kernel<<<dim3(grid_x, 1, 1), block_dims, 0, stream>>>(
             cx, cdst, num_blocks, n_blks_0, ne01, ne02, nb01, nb02, nb03, nb11, nb12, nb13,
             n_blks_0_fd, ne01_fd, ne02_fd, use_fastdiv);
         return;
     }
+    GGML_ASSERT(num_blocks < UINT_MAX);
     cpy_f32_q<cpy_blck_f32_q8_0, QK8_0><<<num_blocks, 1, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
