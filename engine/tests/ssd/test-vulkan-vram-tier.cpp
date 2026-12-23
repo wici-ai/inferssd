@@ -1445,13 +1445,19 @@ int main() {
                     probe_bytes / 1048576.0, free_after_grow / 1048576.0, slots_before, slots_after, slots_regrown);
             }
 
-            // 11d: Sub-free allocation violating prefill headroom (Issue #804):
+            // 11d: Sub-free allocation violating prefill headroom (Issue #804 & F10):
             // Sizes the probe directly against the selected DEVICE_LOCAL heap so the allocation
             // has zero raw deficit on that heap (excluding any secondary BAR aperture) yet would
             // drain it below watermark_low_mib (256 MiB) unless elastic blocks are reclaimed.
+            // Checks both:
+            //   1. Immediate shrink during allocation covers the shortfall WITHOUT over-reclaiming
+            //      past the blocks needed (catches budget-coupled lag loops such as RADV BO cache).
+            //   2. Separate phase_complete(false) boundary calls with no new allocation do NOT
+            //      reclaim additional blocks even if reported free space remains lagged.
             const size_t low = rec_opts.low_mib << 20;
             uint64_t slot_bytes = 0;
             for (const auto & role : big_layout.formats.front().role) { slot_bytes += role.bytes; }
+            const size_t block_bytes_11d = 16 * size_t(slot_bytes);
 
             const size_t free_before_sub = query_heap_free();
             int slots_before_sub = 0;
@@ -1479,10 +1485,28 @@ int main() {
                         fail(err);
                     }
                     const size_t free_after_sub = query_heap_free();
-                    if (!(slots_after_sub < slots_before_sub)) {
+                    const size_t expected_reclaim = low - (free_before_sub - sub_bytes);
+                    const uint64_t immediate_reclaimed_bytes = slots_after_sub < slots_before_sub
+                        ? uint64_t(slots_before_sub - slots_after_sub) * slot_bytes : 0;
+                    // reclaim_one aligns requested up by 2 MiB and stops at the first block count
+                    // whose cumulative bytes cover shortfall, so total reclaimed bytes must stay
+                    // strictly below (expected_reclaim + 2 MiB + one full block).
+                    const uint64_t max_immediate_bytes = expected_reclaim + (2ull << 20) + block_bytes_11d;
+                    if (!(slots_after_sub < slots_before_sub) ||
+                        immediate_reclaimed_bytes < expected_reclaim) {
                         ggml_backend_buffer_free(sub_buf);
                         provider->api->destroy(rtier);
-                        fail("armed Vulkan sub-free alloc drained headroom without reclaiming elastic slots");
+                        fail("armed Vulkan sub-free alloc did not immediately reclaim needed headroom");
+                    }
+                    if (immediate_reclaimed_bytes >= max_immediate_bytes) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        std::fprintf(stderr,
+                            "proactive_headroom_reclaim over-reclaimed %d -> %d slots (%.0f MiB for %.0f MiB deficit, max %.0f MiB)\n",
+                            slots_before_sub, slots_after_sub,
+                            immediate_reclaimed_bytes / 1048576.0, expected_reclaim / 1048576.0,
+                            max_immediate_bytes / 1048576.0);
+                        fail("armed Vulkan sub-free alloc over-reclaimed beyond needed blocks");
                     }
                     if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
                         ggml_backend_buffer_free(sub_buf);
@@ -1496,52 +1520,135 @@ int main() {
                         fail(err);
                     }
                     const size_t free_after_disarm = query_heap_free();
-                    const size_t expected_reclaim = low - (free_before_sub - sub_bytes);
-                    if (slots_after_disarm >= slots_before_sub ||
-                        uint64_t(slots_before_sub - slots_after_disarm) * slot_bytes < expected_reclaim) {
+                    if (slots_after_disarm != slots_after_sub) {
                         ggml_backend_buffer_free(sub_buf);
                         provider->api->destroy(rtier);
-                        fail("Vulkan proactive headroom reclaim did not restore fixture prefill headroom target");
+                        std::fprintf(stderr,
+                            "phase_complete(false) drained extra slots without new pressure (%d -> %d)\n",
+                            slots_after_sub, slots_after_disarm);
+                        fail("Vulkan phase_complete(false) drained extra blocks after headroom was already reclaimed");
                     }
+                    if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    int slots_after_repeat = 0;
+                    if (provider->elastic->preload_slots(rtier, &slots_after_repeat, err, sizeof(err))) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        fail(err);
+                    }
+                    if (slots_after_repeat != slots_after_disarm) {
+                        ggml_backend_buffer_free(sub_buf);
+                        provider->api->destroy(rtier);
+                        std::fprintf(stderr,
+                            "repeated phase_complete(false) drained slots on stale report (%d -> %d)\n",
+                            slots_after_disarm, slots_after_repeat);
+                        fail("repeated Vulkan phase_complete(false) drained blocks without new pressure");
+                    }
+                    std::printf("  PASS proactive_headroom_reclaim (sub=%.0f MiB, free %.0f -> %.0f -> %.0f MiB, slots %d -> %d -> %d)\n",
+                        sub_bytes / 1048576.0, free_before_sub / 1048576.0,
+                        free_after_sub / 1048576.0, free_after_disarm / 1048576.0,
+                        slots_before_sub, slots_after_sub, slots_after_disarm);
+
+                    // 11e: Simulate genuine new lazy scratch growth between layers while disarmed.
+                    // Runs in the same disarmed prefill phase right after 11d so it verifies BOTH:
+                    //   - immediate-telemetry drivers (Windows WDDM), where free_after_disarm >= low;
+                    //   - lagged/budget-coupled drivers (Linux RADV), where free_after_disarm < low
+                    //     while uncredited reclaimed bytes hold effective free space >= low.
+                    const size_t baseline_after_sub = free_before_sub - sub_bytes;
+                    const size_t observed_credit = free_after_disarm > baseline_after_sub
+                        ? free_after_disarm - baseline_after_sub : 0;
+                    const size_t est_uncredited = (free_after_disarm < low && immediate_reclaimed_bytes > observed_credit)
+                        ? size_t(immediate_reclaimed_bytes - observed_credit) : 0;
+                    const size_t eff_before_scratch = free_after_disarm + est_uncredited;
+                    const size_t target_after_scratch = low * 3 / 4;
+                    if (slots_after_disarm > 32 && eff_before_scratch > target_after_scratch) {
+                        const size_t scratch_bytes =
+                            ((eff_before_scratch - target_after_scratch) / (1ull << 20)) * (1ull << 20);
+                        if (scratch_bytes >= (16ull << 20) && scratch_bytes <= buft_max) {
+                            ggml_backend_buffer_t scratch = ggml_backend_buft_alloc_buffer(dev_buft, scratch_bytes);
+                            if (!scratch) {
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail("Vulkan inter-layer scratch allocation failed");
+                            }
+                            int slots_after_scratch = 0;
+                            if (provider->elastic->preload_slots(rtier, &slots_after_scratch, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            const size_t pressured = query_heap_free();
+                            if (slots_after_scratch != slots_after_disarm) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail("disarmed inter-layer scratch allocation unexpectedly reclaimed elastic slots");
+                            }
+                            if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            int slots_after_layer = 0;
+                            if (provider->elastic->preload_slots(rtier, &slots_after_layer, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            const size_t restored = query_heap_free();
+                            const size_t expected_layer_shortfall =
+                                low > (eff_before_scratch - scratch_bytes) ? low - (eff_before_scratch - scratch_bytes) : 0;
+                            const uint64_t layer_reclaimed_bytes = slots_after_layer < slots_after_disarm
+                                ? uint64_t(slots_after_disarm - slots_after_layer) * slot_bytes : 0;
+                            if (slots_after_layer >= slots_after_disarm ||
+                                layer_reclaimed_bytes < expected_layer_shortfall ||
+                                layer_reclaimed_bytes >= expected_layer_shortfall + block_bytes_11d) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                std::fprintf(stderr,
+                                    "inter_layer_headroom reclaimed %d -> %d slots (%.0f MiB for %.0f MiB shortfall)\n",
+                                    slots_after_disarm, slots_after_layer,
+                                    layer_reclaimed_bytes / 1048576.0, expected_layer_shortfall / 1048576.0);
+                                fail("Vulkan layer boundary did not restore bounded prefill headroom");
+                            }
+                            // Follow-up layer boundary with no further allocation must not drain more slots.
+                            if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            int slots_after_layer_repeat = 0;
+                            if (provider->elastic->preload_slots(rtier, &slots_after_layer_repeat, err, sizeof(err))) {
+                                ggml_backend_buffer_free(scratch);
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail(err);
+                            }
+                            ggml_backend_buffer_free(scratch);
+                            if (slots_after_layer_repeat != slots_after_layer) {
+                                ggml_backend_buffer_free(sub_buf);
+                                provider->api->destroy(rtier);
+                                fail("follow-up Vulkan layer boundary drained extra blocks without new pressure");
+                            }
+                            std::printf("  PASS inter_layer_headroom (scratch=%.0f MiB, free %.0f -> %.0f MiB, slots %d -> %d -> %d)\n",
+                                scratch_bytes / 1048576.0, pressured / 1048576.0, restored / 1048576.0,
+                                slots_after_disarm, slots_after_layer, slots_after_layer_repeat);
+                        }
+                    }
+
                     ggml_backend_buffer_free(sub_buf);
                     if (provider->elastic->phase_complete(rtier, 1, err, sizeof(err))) {
                         provider->api->destroy(rtier);
                         fail(err);
                     }
-                    std::printf("  PASS proactive_headroom_reclaim (sub=%.0f MiB, free %.0f -> %.0f -> %.0f MiB, slots %d -> %d)\n",
-                        sub_bytes / 1048576.0, free_before_sub / 1048576.0,
-                        free_after_sub / 1048576.0, free_after_disarm / 1048576.0,
-                        slots_before_sub, slots_after_disarm);
-                }
-            }
-
-            // 11e: Simulate lazy scratch growth between layers. Once disarmed, only the
-            // next phase_complete(false) can restore prefill headroom (watermark_low_mib).
-            if (provider->api->begin(rtier, 3, 0, 0, err, sizeof(err)) ||
-                provider->elastic->phase_complete(rtier, 0, err, sizeof(err))) { fail(err); }
-            const size_t target = low * 3 / 4;
-            const size_t available = query_heap_free();
-            int before = 0, after = 0;
-            if (provider->elastic->preload_slots(rtier, &before, err, sizeof(err))) { fail(err); }
-            if (before > 32 && available < low) {
-                provider->api->destroy(rtier);
-                fail("Vulkan prefill phase_complete(false) left selected heap below prefill headroom");
-            }
-            if (before > 32 && available >= low && available - target <= buft_max) {
-                ggml_backend_buffer_t scratch = ggml_backend_buft_alloc_buffer(dev_buft, available - target);
-                if (!scratch) { fail("Vulkan inter-layer scratch allocation failed"); }
-                const size_t pressured = query_heap_free();
-                if (provider->elastic->phase_complete(rtier, 0, err, sizeof(err)) ||
-                    provider->elastic->preload_slots(rtier, &after, err, sizeof(err))) { fail(err); }
-                const size_t restored = query_heap_free();
-                ggml_backend_buffer_free(scratch);
-                if (pressured < low) {
-                    // Heap telemetry can lag vkFreeMemory. Count the uniform expert bytes returned.
-                    if (after >= before || uint64_t(before - after) * slot_bytes < low - pressured) {
-                        fail("Vulkan layer boundary did not restore prefill headroom");
-                    }
-                    std::printf("  PASS inter_layer_headroom (free %.0f -> %.0f MiB, slots %d -> %d)\n",
-                        pressured / 1048576.0, restored / 1048576.0, before, after);
                 }
             }
             provider->api->destroy(rtier);

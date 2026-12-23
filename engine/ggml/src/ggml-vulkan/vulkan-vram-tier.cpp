@@ -190,6 +190,9 @@ struct vk_tier {
     uint64_t base_blocks_reclaimed = 0, compaction_moves = 0;
     uint64_t phase_reactive_start = 0, phase_base_reclaimed_start = 0, phase_reclaim_requests = 0;
     size_t   phase_slots_before = 0, phase_free_before = 0, prompt_slots_before = 0;
+    size_t   uncredited_reclaim_bytes = 0;
+    uint64_t uncredited_last_budget = 0, uncredited_last_usage = 0;
+    bool     uncredited_have_sample = false;
 
     bool   watermark = true;
     size_t watermark_low_mib = 64, watermark_high_mib = 192;
@@ -836,8 +839,8 @@ struct vk_tier {
         return static_cast<vk_tier *>(userdata)->reclaim_one(requested, freed);
     }
 
-    static size_t oom_reclaim_headroom_thunk(void * userdata) {
-        return static_cast<vk_tier *>(userdata)->oom_reclaimer_headroom();
+    static size_t oom_reclaim_headroom_thunk(void * userdata, size_t * out_uncredited_bytes) {
+        return static_cast<vk_tier *>(userdata)->oom_reclaimer_headroom(out_uncredited_bytes);
     }
 
     // Headroom kept free on the primary discrete Vulkan DEVICE_LOCAL heap across prefill
@@ -849,9 +852,108 @@ struct vk_tier {
         return watermark_low_mib << 20;
     }
 
-    size_t oom_reclaimer_headroom() {
+    bool primary_heap_budget(uint64_t * budget_bytes, uint64_t * usage_bytes) const {
+        return device >= 0 && vk_device_primary_heap_budget(device, budget_bytes, usage_bytes);
+    }
+
+    // Requires lifecycle_mutex.
+    void clear_uncredited_reclaim() {
+        uncredited_reclaim_bytes = 0;
+        uncredited_last_budget   = 0;
+        uncredited_last_usage    = 0;
+        uncredited_have_sample   = false;
+    }
+
+    // Requires lifecycle_mutex. Reconciles previously uncredited released bytes against live
+    // primary-heap (budget, usage) telemetry so driver catch-up retires credit without double-
+    // counting, genuine new pressure (including allocations while raw free is clamped at 0)
+    // reduces effective free space, and stale/budget-coupled reports do not trigger repeat drains.
+    size_t query_effective_free_bytes(size_t * out_raw_free = nullptr) {
+        uint64_t cur_budget = 0, cur_usage = 0;
+        if (!primary_heap_budget(&cur_budget, &cur_usage)) {
+            size_t free_b = 0, total_b = 0;
+            mem_info(&free_b, &total_b);
+            if (out_raw_free) { *out_raw_free = free_b; }
+            return free_b;
+        }
+        const uint64_t cur_raw_free = cur_budget > cur_usage ? cur_budget - cur_usage : 0;
+        if (out_raw_free) {
+            *out_raw_free = static_cast<size_t>(std::min<uint64_t>(cur_raw_free, SIZE_MAX));
+        }
+        if (uncredited_reclaim_bytes > 0 && uncredited_have_sample) {
+            uncredited_reclaim_bytes = ssd::gpu::vk_heap_reconcile_uncredited_bytes(
+                uncredited_last_budget, uncredited_last_usage,
+                cur_budget, cur_usage, uncredited_reclaim_bytes);
+        }
+        uncredited_last_budget = cur_budget;
+        uncredited_last_usage  = cur_usage;
+        uncredited_have_sample = true;
+        const uint64_t eff_budget = ssd::gpu::vk_heap_effective_budget(cur_budget, uncredited_reclaim_bytes);
+        const uint64_t eff_free   = eff_budget > cur_usage ? eff_budget - cur_usage : 0;
+        return static_cast<size_t>(std::min<uint64_t>(eff_free, SIZE_MAX));
+    }
+
+    // Requires lifecycle_mutex.
+    void record_reclaim_telemetry(bool had_before, uint64_t prev_budget, uint64_t prev_usage,
+                                  size_t freed_bytes) {
+        if (!had_before || freed_bytes == 0) { return; }
+        uint64_t cur_budget = 0, cur_usage = 0;
+        if (!primary_heap_budget(&cur_budget, &cur_usage)) { return; }
+        const size_t step_uncredited = ssd::gpu::vk_heap_uncredited_freed_bytes(
+            prev_budget, prev_usage, cur_budget, cur_usage, freed_bytes);
+        if (step_uncredited > 0) {
+            uncredited_reclaim_bytes = uncredited_reclaim_bytes > SIZE_MAX - step_uncredited
+                ? SIZE_MAX
+                : uncredited_reclaim_bytes + step_uncredited;
+        } else if (uncredited_reclaim_bytes > 0) {
+            const uint64_t prev_raw_free = prev_budget > prev_usage ? prev_budget - prev_usage : 0;
+            const uint64_t cur_raw_free  = cur_budget > cur_usage ? cur_budget - cur_usage : 0;
+            if (cur_raw_free > prev_raw_free) {
+                const uint64_t gain = cur_raw_free - prev_raw_free;
+                if (gain > freed_bytes) {
+                    const uint64_t catchup = gain - freed_bytes;
+                    uncredited_reclaim_bytes = catchup >= uncredited_reclaim_bytes
+                        ? 0
+                        : uncredited_reclaim_bytes - static_cast<size_t>(catchup);
+                }
+            }
+        }
+        uncredited_last_budget = cur_budget;
+        uncredited_last_usage  = cur_usage;
+        uncredited_have_sample = true;
+    }
+
+    // Requires lifecycle_mutex.
+    void reclaim_to_effective_floor(size_t floor, const char * reason) {
+        size_t eff_free = query_effective_free_bytes();
+        while (eff_free < floor && blocks.size() > 1) {
+            const size_t shortfall = floor - eff_free;
+            const size_t n = blocks_for_shortfall(shortfall, blocks.size() - 1);
+            uint64_t prev_budget = 0, prev_usage = 0;
+            const bool had_before = primary_heap_budget(&prev_budget, &prev_usage);
+            const uint64_t cap_before = capacity_bytes;
+            if (!free_last_blocks(n, reason, false)) { break; }
+            const size_t freed = capacity_bytes < cap_before ? size_t(cap_before - capacity_bytes) : 0;
+            record_reclaim_telemetry(had_before, prev_budget, prev_usage, freed);
+            const size_t next_eff_free = query_effective_free_bytes();
+            if (next_eff_free <= eff_free && freed >= shortfall) {
+                break;
+            }
+            eff_free = next_eff_free;
+        }
+    }
+
+    size_t oom_reclaimer_headroom(size_t * out_uncredited_bytes) {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        if (!elastic_active || poisoned || !reclaimer_armed || blocks.size() <= 1 || busy()) {
+        if (out_uncredited_bytes) { *out_uncredited_bytes = 0; }
+        if (!elastic_active || poisoned) {
+            return 0;
+        }
+        if (out_uncredited_bytes && uncredited_reclaim_bytes > 0) {
+            (void) query_effective_free_bytes();
+            *out_uncredited_bytes = uncredited_reclaim_bytes;
+        }
+        if (!reclaimer_armed || blocks.size() <= 1 || busy()) {
             return 0;
         }
         return prefill_headroom_bytes();
@@ -1094,6 +1196,7 @@ struct vk_tier {
         decode_growth_done = false;
         base_slots = max_slots = 0;
         prompt_slots_before = 0;
+        clear_uncredited_reclaim();
         slot_locations.clear();
         slot_is_regrown.clear();
         capacity_bytes = 0;
@@ -1147,10 +1250,15 @@ struct vk_tier {
         }
         ++phase_reclaim_requests;
         size_t n_blocks = 1;
-        if (requested > 0 && !blocks.empty()) {
-            size_t free_bytes = 0, total = 0;
-            mem_info(&free_bytes, &total);
+        if (requested == 0) {
+            // Forced single-block reclaim after an actual vkAllocateMemory OOM: invalidate any
+            // previously uncredited telemetry credit that failed to satisfy the driver.
+            clear_uncredited_reclaim();
+        } else if (!blocks.empty()) {
+            size_t raw_free = 0, total = 0;
+            mem_info(&raw_free, &total);
             if (total > 0) {
+                const size_t free_bytes = query_effective_free_bytes();
                 const size_t reserve = prefill_headroom_bytes();
                 constexpr size_t vk_page_bytes = size_t(2) << 20;
                 const size_t raw_shortfall = ssd::gpu::vk_reclaim_shortfall_bytes(
@@ -1167,9 +1275,12 @@ struct vk_tier {
                 if (n_blocks == 0) { return 0; }
             }
         }
+        uint64_t prev_budget = 0, prev_usage = 0;
+        const bool had_before = primary_heap_budget(&prev_budget, &prev_usage);
         const uint64_t before = capacity_bytes;
         if (!reclaim_last_blocks(n_blocks, "oom", true)) { return 0; }
         *freed = size_t(before - capacity_bytes);
+        record_reclaim_telemetry(had_before, prev_budget, prev_usage, *freed);
         GGML_LOG_INFO("[ssd_vram_elastic] event=reactive_reclaim status=pass generation=%llu "
             "request_bytes=%zu freed_bytes=%zu below_base=%d\n",
             (unsigned long long) phase_generation, requested, *freed,
@@ -1268,6 +1379,7 @@ struct vk_tier {
             throw std::runtime_error("elastic Vulkan VRAM decode grow is not quiescent");
         }
         growth_deferred = false;
+        clear_uncredited_reclaim();
         size_t free_bytes = 0, total = 0;
         mem_info(&free_bytes, &total);
         const uint64_t safety = uint64_t(elastic_safety_blocks) * uint64_t(block_slots) * uint64_t(stride) +
@@ -1482,22 +1594,9 @@ struct vk_tier {
         if (!elastic_active) { return; }
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         if (!quiescent()) { return; }
-        size_t free_bytes = 0, total = 0;
-        mem_info(&free_bytes, &total);
         const size_t low = prefill_headroom_bytes();
         const size_t floor = need > SIZE_MAX - low ? SIZE_MAX : need + low;
-        while (free_bytes < floor && blocks.size() > 1) {
-            const size_t prev_free = free_bytes;
-            const size_t shortfall = floor - free_bytes;
-            const size_t n = blocks_for_shortfall(shortfall, blocks.size() - 1);
-            const uint64_t cap_before = capacity_bytes;
-            if (!free_last_blocks(n, reason, false)) { break; }
-            mem_info(&free_bytes, &total);
-            if (free_bytes <= prev_free && capacity_bytes < cap_before &&
-                    (cap_before - capacity_bytes) >= shortfall) {
-                break;
-            }
-        }
+        reclaim_to_effective_floor(floor, reason);
     }
 
     void reserve_prefill_buffers(int ntokens) {
@@ -3600,31 +3699,20 @@ struct vk_tier {
         init_deferred = false;
         if (decode && table) { publish_seeds(); }
         if (!elastic_active) { return; }
+        if (decode) { clear_uncredited_reclaim(); }
         if (decode && adopt_next_decode && !have_token) { decode_growth_done = false; }
         if (decode && !decode_growth_done) {
             grow_decode_locked();
         } else {
-            size_t free_bytes = 0, total = 0;
-            mem_info(&free_bytes, &total);
             // Demand-driven reclaims during prefill graph reservation or per-layer Vulkan
             // scratch/pipeline growth can drop free VRAM below watermark_low_mib, causing
             // WDDM/RADV to page compute buffers into host memory. Restore prefill headroom
-            // before prefill compute runs.
+            // before prefill compute runs while crediting already-released uncredited bytes.
             if (!decode && watermark && quiescent()) {
-                const size_t headroom = prefill_headroom_bytes();
-                while (free_bytes < headroom && blocks.size() > 1) {
-                    const size_t prev_free = free_bytes;
-                    const size_t shortfall = headroom - free_bytes;
-                    const size_t n = blocks_for_shortfall(shortfall, blocks.size() - 1);
-                    const uint64_t cap_before = capacity_bytes;
-                    if (!free_last_blocks(n, "prefill_headroom", false)) { break; }
-                    mem_info(&free_bytes, &total);
-                    if (free_bytes <= prev_free && capacity_bytes < cap_before &&
-                            (cap_before - capacity_bytes) >= shortfall) {
-                        break;
-                    }
-                }
+                reclaim_to_effective_floor(prefill_headroom_bytes(), "prefill_headroom");
             }
+            size_t free_bytes = 0, total = 0;
+            mem_info(&free_bytes, &total);
             GGML_LOG_INFO("[ssd_vram_elastic] event=prefill_disarmed generation=%llu policy=%s "
                 "free_before=%zu free_after=%zu slots_before=%zu slots_after=%zu "
                 "actual_reactive_blocks=%llu base_blocks_reclaimed=%llu allocation_retries=%llu blocks=%zu\n",
@@ -3661,6 +3749,7 @@ struct vk_tier {
             decode_growth_done = false;
             base_slots = max_slots = 0;
             prompt_slots_before = 0;
+            clear_uncredited_reclaim();
             slot_locations.clear();
             slot_is_regrown.clear();
             prepare_admission_kind.clear();

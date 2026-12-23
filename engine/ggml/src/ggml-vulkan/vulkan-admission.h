@@ -46,6 +46,75 @@ namespace ssd { namespace gpu {
     return vk_heap_budget_deficit(heap_budget, heap_usage, target);
 }
 
+// Computes how many of `freed_bytes` just released by a reclaimer did NOT translate into
+// increased primary-heap headroom because VK_EXT_memory_budget telemetry lagged vkFreeMemory:
+// - Frozen telemetry: neither heapUsage nor heapBudget changed despite freeing bytes.
+// - Budget-coupled lag (e.g. RADV BO cache): heapUsage dropped, but heapBudget dropped alongside
+//   it because kernel VRAM usage still counts cached freed BOs, leaving (budget - usage) flat.
+// Genuine concurrent allocations within the process raise or hold heapUsage while heapBudget
+// stays unchanged, returning 0 so admission continues reclaiming for real new pressure.
+[[nodiscard]] inline size_t vk_heap_uncredited_freed_bytes(
+        uint64_t prev_budget,
+        uint64_t prev_usage,
+        uint64_t cur_budget,
+        uint64_t cur_usage,
+        size_t   freed_bytes) noexcept {
+    if (freed_bytes == 0) {
+        return 0;
+    }
+    if (cur_usage == prev_usage && cur_budget == prev_budget) {
+        return freed_bytes;
+    }
+    if (cur_usage < prev_usage && cur_budget < prev_budget) {
+        const uint64_t usage_drop  = prev_usage - cur_usage;
+        const uint64_t budget_drop = prev_budget - cur_budget;
+        const uint64_t coupled     = std::min<uint64_t>(usage_drop, budget_drop);
+        return static_cast<size_t>(std::min<uint64_t>(coupled, uint64_t(freed_bytes)));
+    }
+    return 0;
+}
+
+// Effective heap budget after crediting `uncredited_freed` bytes already released on this heap
+// that driver VK_EXT_memory_budget telemetry has not yet reflected in (heapBudget - heapUsage).
+[[nodiscard]] inline uint64_t vk_heap_effective_budget(
+        uint64_t heap_budget,
+        size_t   uncredited_freed) noexcept {
+    const uint64_t add = static_cast<uint64_t>(uncredited_freed);
+    return heap_budget > UINT64_MAX - add ? UINT64_MAX : heap_budget + add;
+}
+
+// Reconciles previously uncredited freed bytes against fresh primary-heap (budget, usage)
+// telemetry between calls:
+// - Driver catch-up (cur_raw_free > prev_raw_free): retire the newly visible free bytes so
+//   freed space is never double-counted.
+// - Budget-coupled allocation consuming cached freed BOs (cur_usage > prev_usage and
+//   cur_budget > prev_budget, e.g. RADV BO cache): retire min(usage_rise, budget_rise) so
+//   genuine new allocations satisfied from cached BOs reduce effective free space accurately.
+[[nodiscard]] inline size_t vk_heap_reconcile_uncredited_bytes(
+        uint64_t prev_budget,
+        uint64_t prev_usage,
+        uint64_t cur_budget,
+        uint64_t cur_usage,
+        size_t   uncredited_bytes) noexcept {
+    if (uncredited_bytes == 0) {
+        return 0;
+    }
+    uint64_t retire = 0;
+    const uint64_t prev_raw_free = prev_budget > prev_usage ? prev_budget - prev_usage : 0;
+    const uint64_t cur_raw_free  = cur_budget > cur_usage ? cur_budget - cur_usage : 0;
+    if (cur_raw_free > prev_raw_free) {
+        retire += cur_raw_free - prev_raw_free;
+    }
+    if (cur_usage > prev_usage && cur_budget > prev_budget) {
+        const uint64_t coupled_alloc = std::min<uint64_t>(
+            cur_usage - prev_usage, cur_budget - prev_budget);
+        retire = retire > UINT64_MAX - coupled_alloc ? UINT64_MAX : retire + coupled_alloc;
+    }
+    return retire >= uint64_t(uncredited_bytes)
+        ? 0
+        : uncredited_bytes - static_cast<size_t>(retire);
+}
+
 // Request size passed to the Vulkan OOM reclaimer callback.
 // The callback deducts live free bytes (clamped at 0) and adds its low watermark:
 // - when usage <= budget, pass need_bytes directly so live free space is not subtracted twice;

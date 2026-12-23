@@ -4855,6 +4855,61 @@ bool test_vulkan_admission_and_vmm_rounding(
                      reclaim_ok == 0 && reclaim_ov == 432 * MiB &&
                      reclaim_sat == SIZE_MAX - 1024 * MiB,
                      "10k-reclaim: vk_heap_reclaim_deficit protects headroom without tightening strict deficit") && ok;
+
+        // 2c. Lagged / budget-coupled VK_EXT_memory_budget accounting (F10, e.g. Linux RADV BO cache):
+        //     - Accurate driver (usage drops, budget unchanged) -> 0 uncredited bytes.
+        //     - Frozen telemetry (usage and budget both unchanged) -> full freed bytes credited.
+        //     - Budget-coupled lag (usage and budget drop together, keeping free flat) -> coupled drop credited,
+        //       dropping effective reclaim deficit to 0 once freed bytes cover the shortfall.
+        //     - Genuine concurrent allocation in-process (usage rises or drops less than freed with flat budget)
+        //       -> 0 uncredited bytes, so admission continues reclaiming for real new pressure.
+        //     - External process pressure during budget-coupled lag (budget drops more than usage)
+        //       -> credits only our own freed bytes while preserving the external deficit increase.
+        const size_t uncred_accurate = ssd::gpu::vk_heap_uncredited_freed_bytes(
+            32555 * MiB, 32028 * MiB, 32555 * MiB, 31824 * MiB, 204 * MiB);
+        const size_t uncred_frozen = ssd::gpu::vk_heap_uncredited_freed_bytes(
+            32555 * MiB, 32028 * MiB, 32555 * MiB, 32028 * MiB, 204 * MiB);
+        const size_t uncred_radv = ssd::gpu::vk_heap_uncredited_freed_bytes(
+            32555 * MiB, 32028 * MiB, 32351 * MiB, 31824 * MiB, 204 * MiB);
+        const size_t uncred_partial = ssd::gpu::vk_heap_uncredited_freed_bytes(
+            32555 * MiB, 32028 * MiB, 32247 * MiB, 31620 * MiB, 408 * MiB);
+        const size_t uncred_concurrent = ssd::gpu::vk_heap_uncredited_freed_bytes(
+            32555 * MiB, 32028 * MiB, 32555 * MiB, 32124 * MiB, 204 * MiB);
+        const size_t uncred_external = ssd::gpu::vk_heap_uncredited_freed_bytes(
+            32555 * MiB, 32028 * MiB, 32051 * MiB, 31824 * MiB, 204 * MiB);
+        const uint64_t eff_radv_b = ssd::gpu::vk_heap_effective_budget(32351 * MiB, uncred_radv);
+        const size_t eff_radv_def = ssd::gpu::vk_heap_reclaim_deficit(eff_radv_b, 31824 * MiB, 462 * MiB, 256 * MiB);
+        const uint64_t eff_ext_b  = ssd::gpu::vk_heap_effective_budget(32051 * MiB, uncred_external);
+        const size_t eff_ext_def  = ssd::gpu::vk_heap_reclaim_deficit(eff_ext_b, 31824 * MiB, 462 * MiB, 256 * MiB);
+        ok = require(uncred_accurate == 0 &&
+                     uncred_frozen == 204 * MiB &&
+                     uncred_radv == 204 * MiB &&
+                     uncred_partial == 308 * MiB &&
+                     uncred_concurrent == 0 &&
+                     uncred_external == 204 * MiB &&
+                     eff_radv_def == 0 &&
+                     eff_ext_def == 287 * MiB,
+                     "10k-reclaim: vk_heap_uncredited_freed_bytes bounds lagged/coupled reclaim while preserving real pressure") && ok;
+
+        // 2d. Reconciling uncredited bytes between calls:
+        //     - Allocation satisfied from cached BOs (usage +77, budget +77, raw free flat at 65)
+        //       retires 77 MiB of credit so effective free drops by exact 77 MiB.
+        //     - Driver catch-up (raw free rises +200, usage unchanged) retires 200 MiB (no double-count).
+        //     - Combined allocation (+77 from BO cache) + catch-up (+123 flushed) retires 200 MiB.
+        //     - Direct kernel allocation (usage +77, budget flat, raw free drops -77) retires 0 credit.
+        const size_t rec_bo_alloc = ssd::gpu::vk_heap_reconcile_uncredited_bytes(
+            32351 * MiB, 32286 * MiB, 32428 * MiB, 32363 * MiB, 204 * MiB);
+        const size_t rec_catchup = ssd::gpu::vk_heap_reconcile_uncredited_bytes(
+            1000 * MiB, 900 * MiB, 1200 * MiB, 900 * MiB, 500 * MiB);
+        const size_t rec_both = ssd::gpu::vk_heap_reconcile_uncredited_bytes(
+            1000 * MiB, 900 * MiB, 1200 * MiB, 977 * MiB, 500 * MiB);
+        const size_t rec_kernel = ssd::gpu::vk_heap_reconcile_uncredited_bytes(
+            1000 * MiB, 900 * MiB, 1000 * MiB, 977 * MiB, 500 * MiB);
+        ok = require(rec_bo_alloc == 127 * MiB &&
+                     rec_catchup == 300 * MiB &&
+                     rec_both == 300 * MiB &&
+                     rec_kernel == 500 * MiB,
+                     "10k-reclaim: vk_heap_reconcile_uncredited_bytes tracks BO-cache reuse and catch-up accurately") && ok;
     }
 
     // 3. F8: Exact production allocation sequence boundary (1024 tokens, width 4096, 256-byte alignment):

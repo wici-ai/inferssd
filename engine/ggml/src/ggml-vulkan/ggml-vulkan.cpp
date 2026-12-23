@@ -340,7 +340,10 @@ static int ggml_vk_oom_reclaimer_invoke(size_t device, size_t requested_bytes, s
     return rc;
 }
 
-static size_t ggml_vk_oom_reclaimer_headroom(size_t device) {
+static size_t ggml_vk_oom_reclaimer_headroom(size_t device, size_t * out_uncredited_bytes = nullptr) {
+    if (out_uncredited_bytes) {
+        *out_uncredited_bytes = 0;
+    }
     if (g_vk_oom_reclaimer_active || g_vk_oom_reclaimer_suppressed || device >= GGML_VK_MAX_OOM_DEVICES) {
         return 0;
     }
@@ -359,7 +362,7 @@ static size_t ggml_vk_oom_reclaimer_headroom(size_t device) {
         active_guard() { g_vk_oom_reclaimer_active = true; }
         ~active_guard() { g_vk_oom_reclaimer_active = false; }
     } guard;
-    return cb(userdata);
+    return cb(userdata, out_uncredited_bytes);
 }
 
 struct vk_queue {
@@ -3242,32 +3245,32 @@ static bool ggml_vk_admit_device_local_alloc(
     // Elastic VRAM blocks live on the primary DEVICE_LOCAL heap; freeing them cannot
     // reclaim space on secondary small BAR heaps (e.g. 256 MiB host-visible aperture).
     size_t headroom_bytes = 0;
+    size_t tier_credit    = 0;
     if (is_primary_heap) {
         if (device_lock) {
             device_lock->unlock();
         }
-        headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx);
+        headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx, &tier_credit);
         if (device_lock) {
             device_lock->lock();
         }
     }
-    size_t strict_deficit  = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
-    size_t reclaim_deficit = is_primary_heap
-        ? ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes)
+    size_t local_uncredited = 0;
+    size_t effective_credit = is_primary_heap ? tier_credit : 0;
+    uint64_t eff_budget     = ssd::gpu::vk_heap_effective_budget(budget_bytes, effective_credit);
+    size_t strict_deficit   = ssd::gpu::vk_heap_budget_deficit(eff_budget, usage_bytes, need_bytes);
+    size_t reclaim_deficit  = is_primary_heap
+        ? ssd::gpu::vk_heap_reclaim_deficit(eff_budget, usage_bytes, need_bytes, headroom_bytes)
         : 0;
     if (reclaim_deficit == 0 && strict_deficit == 0) {
         return true;
     }
 
-    const size_t initial_strict_deficit  = strict_deficit;
-    const size_t initial_reclaim_deficit = reclaim_deficit;
-    size_t total_freed = 0;
-    bool budget_lagged = false;
     while (reclaim_deficit > 0) {
         const uint64_t prev_budget = budget_bytes;
         const uint64_t prev_usage  = usage_bytes;
         size_t freed = 0;
-        const size_t reclaim_req = ssd::gpu::vk_reclaim_request_bytes(budget_bytes, usage_bytes, need_bytes);
+        const size_t reclaim_req = ssd::gpu::vk_reclaim_request_bytes(eff_budget, usage_bytes, need_bytes);
         if (device_lock) {
             device_lock->unlock();
         }
@@ -3278,43 +3281,57 @@ static bool ggml_vk_admit_device_local_alloc(
         if (reclaimed <= 0 || freed == 0) {
             break;
         }
-        total_freed += freed;
         GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (deficit was %.2f MiB, headroom %.2f MiB)\n",
                       device->idx, freed / 1048576.0, need_bytes / 1048576.0,
                       reclaim_deficit / 1048576.0, headroom_bytes / 1048576.0);
         if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
             return true;
         }
-        // Refresh armed headroom on each iteration so soft reclamation stops once the tier
-        // reaches its final block (oom_reclaimer_headroom() returns 0), while hard raw
-        // shortfalls (strict_deficit > 0) can still reclaim the last block.
+        // Guard against drivers whose VK_EXT_memory_budget lags vkFreeMemory (either frozen
+        // counters or budget-coupled BO caches like RADV where heapBudget and heapUsage drop
+        // together while effective free space stays flat): credit uncredited freed bytes so
+        // repeated iterations do not drain the tier for the same deficit, while still letting
+        // genuine concurrent pressure raise usage or drop budget further.
+        const size_t step_uncredited = ssd::gpu::vk_heap_uncredited_freed_bytes(
+            prev_budget, prev_usage, budget_bytes, usage_bytes, freed);
+        if (step_uncredited > 0) {
+            local_uncredited = local_uncredited > SIZE_MAX - step_uncredited
+                ? SIZE_MAX
+                : local_uncredited + step_uncredited;
+        } else if (local_uncredited > 0) {
+            const uint64_t prev_raw_free = prev_budget > prev_usage ? prev_budget - prev_usage : 0;
+            const uint64_t cur_raw_free  = budget_bytes > usage_bytes ? budget_bytes - usage_bytes : 0;
+            if (cur_raw_free > prev_raw_free) {
+                const uint64_t gain = cur_raw_free - prev_raw_free;
+                if (gain > freed) {
+                    const uint64_t catchup = gain - freed;
+                    local_uncredited = catchup >= local_uncredited
+                        ? 0
+                        : local_uncredited - static_cast<size_t>(catchup);
+                }
+            }
+        }
+        // Refresh armed headroom and tier uncredited release credit on each iteration so soft
+        // reclamation stops once the tier reaches its final block (headroom returns 0), while
+        // hard raw shortfalls (strict_deficit > 0) can still reclaim the last block.
         if (is_primary_heap) {
             if (device_lock) {
                 device_lock->unlock();
             }
-            headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx);
+            headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx, &tier_credit);
             if (device_lock) {
                 device_lock->lock();
             }
         }
-        strict_deficit  = ssd::gpu::vk_heap_budget_deficit(budget_bytes, usage_bytes, need_bytes);
-        reclaim_deficit = is_primary_heap
-            ? ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes)
+        effective_credit = is_primary_heap ? std::max(local_uncredited, tier_credit) : 0;
+        eff_budget       = ssd::gpu::vk_heap_effective_budget(budget_bytes, effective_credit);
+        strict_deficit   = ssd::gpu::vk_heap_budget_deficit(eff_budget, usage_bytes, need_bytes);
+        reclaim_deficit  = is_primary_heap
+            ? ssd::gpu::vk_heap_reclaim_deficit(eff_budget, usage_bytes, need_bytes, headroom_bytes)
             : 0;
-        // Guard against drivers whose VK_EXT_memory_budget usage lags behind vkFreeMemory:
-        // if reported budget/usage are unchanged despite freeing bytes, stop once reclaimed
-        // bytes cover the full initial reclaim deficit (including headroom) and let vkAllocateMemory arbitrate.
-        if (usage_bytes == prev_usage && budget_bytes == prev_budget) {
-            budget_lagged = true;
-            if (total_freed >= initial_reclaim_deficit) {
-                return true;
-            }
-        } else {
-            budget_lagged = false;
-        }
     }
 
-    if (strict_deficit == 0 || (budget_lagged && total_freed >= initial_strict_deficit)) {
+    if (strict_deficit == 0) {
         return true;
     }
     if (strict_budget) {
@@ -3486,7 +3503,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             }
             if (last_err) {
                 size_t freed = 0;
-                if (requests_device_local && ggml_vk_oom_reclaimer_invoke(device->idx, mem_req.size, &freed) > 0 && freed > 0) {
+                if (requests_device_local &&
+                        ((ggml_vk_oom_reclaimer_invoke(device->idx, mem_req.size, &freed) > 0 && freed > 0) ||
+                         (ggml_vk_oom_reclaimer_invoke(device->idx, 0, &freed) > 0 && freed > 0))) {
                     GGML_LOG_WARN("ggml_vulkan: device %zu allocation of %.2f MiB OOM; reclaimer freed %.2f MiB, retrying\n",
                                   device->idx, mem_req.size / 1048576.0, freed / 1048576.0);
                     continue;
@@ -19575,12 +19594,14 @@ bool vk_device_is_rebar(int index) {
     return ggml_vk_get_device(static_cast<size_t>(index))->rebar;
 }
 
-bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * total_bytes) {
-    if (!free_bytes || !total_bytes || index < 0 || index >= ggml_backend_vk_get_device_count()) {
+static bool ggml_vk_query_primary_heap(
+        int index,
+        uint64_t * budget_bytes,
+        uint64_t * usage_bytes,
+        uint64_t * heap_size_bytes) {
+    if (index < 0 || index >= ggml_backend_vk_get_device_count()) {
         return false;
     }
-    *free_bytes  = 0;
-    *total_bytes = 0;
     const vk_device device = ggml_vk_get_device(static_cast<size_t>(index));
     if (!device || device->uma ||
         device->idx >= vk_instance.device_supports_membudget.size() ||
@@ -19603,10 +19624,32 @@ bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * tota
     if (!(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) || budget_props.heapBudget[heap_idx] == 0) {
         return false;
     }
+    if (budget_bytes)    { *budget_bytes    = budget_props.heapBudget[heap_idx]; }
+    if (usage_bytes)     { *usage_bytes     = budget_props.heapUsage[heap_idx]; }
+    if (heap_size_bytes) { *heap_size_bytes = heap.size; }
+    return true;
+}
 
-    const uint64_t budget = budget_props.heapBudget[heap_idx];
-    const uint64_t usage  = budget_props.heapUsage[heap_idx];
-    *total_bytes = static_cast<size_t>(std::min<uint64_t>(heap.size, SIZE_MAX));
+bool vk_device_primary_heap_budget(int index, uint64_t * budget_bytes, uint64_t * usage_bytes) {
+    if (!budget_bytes || !usage_bytes) {
+        return false;
+    }
+    *budget_bytes = 0;
+    *usage_bytes  = 0;
+    return ggml_vk_query_primary_heap(index, budget_bytes, usage_bytes, nullptr);
+}
+
+bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * total_bytes) {
+    if (!free_bytes || !total_bytes) {
+        return false;
+    }
+    *free_bytes  = 0;
+    *total_bytes = 0;
+    uint64_t budget = 0, usage = 0, heap_size = 0;
+    if (!ggml_vk_query_primary_heap(index, &budget, &usage, &heap_size)) {
+        return false;
+    }
+    *total_bytes = static_cast<size_t>(std::min<uint64_t>(heap_size, SIZE_MAX));
     *free_bytes  = budget > usage
         ? static_cast<size_t>(std::min<uint64_t>(budget - usage, SIZE_MAX))
         : 0;
