@@ -13,6 +13,7 @@
 #include "chat.h"
 #include "common.h"
 #include "ggml.h"
+#include "ggml-cpp.h"
 #include "inferssd/chat-templates.h"
 #include "log.h"
 
@@ -1883,6 +1884,39 @@ static void test_responses_user_context() {
                             std::string::npos);
     assert_equals(true, prompt_of("models/templates/unsloth-Qwen3.6-35B-A3B.jinja", true)
                                 .find("You are Codex.\n<app-context>\nDisplay mode.</app-context>") != std::string::npos);
+
+    // A GGUF can give tool requests a different template. Only the selected one decides whether to join.
+    std::string vocab = "models/ggml-vocab-llama-spm.gguf";
+    if (!std::filesystem::exists(vocab)) {
+        vocab = "../" + vocab;
+    }
+    gguf_context_ptr meta(gguf_init_from_file(vocab.c_str(), { true, nullptr }));
+    assert_equals(true, meta != nullptr);
+    const std::string single = read_file("models/templates/Qwen3.5-4B.jinja");
+    const std::string multiple = read_file("models/templates/unsloth-Qwen3.6-35B-A3B.jinja");
+    for (bool tool_takes_two : { false, true }) {
+        gguf_set_val_str(meta.get(), "tokenizer.chat_template", (tool_takes_two ? single : multiple).c_str());
+        gguf_set_val_str(meta.get(), "tokenizer.chat_template.tool_use", (tool_takes_two ? multiple : single).c_str());
+        auto params = llama_model_default_params();
+        params.vocab_only = true;
+        params.n_gpu_layers = 0;
+        llama_model_ptr model(llama_model_init_from_user(meta.get(), nullptr, nullptr, params));
+        assert_equals(true, model != nullptr);
+        server_chat_params opt{};
+        opt.use_jinja = true;
+        opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.tmpls = common_chat_templates_init(model.get(), "");
+        for (bool with_tools : { false, true }) {
+            json request = body;
+            if (!with_tools) {
+                request.erase("tools");
+            }
+            std::vector<raw_buffer> files;
+            const auto prompt = oaicompat_chat_params_parse(request, opt, files).at("prompt").get<std::string>();
+            const std::string separator = with_tools == tool_takes_two ? "\n" : "\n\n";
+            assert_equals(true, prompt.find("You are Codex." + separator + "<app-context>") != std::string::npos);
+        }
+    }
 }
 
 // Claude Code puts system messages in the conversation too, such as its system reminders after the user's message.

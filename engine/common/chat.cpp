@@ -643,6 +643,10 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
     return asr_preset;
 }
 
+const common_chat_template & inferssd::chat::select_template(const common_chat_templates * tmpls, bool has_tools) {
+    return has_tools && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+}
+
 std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant) {
     if (!variant.empty()) {
         if (variant == "tool_use") {
@@ -2444,8 +2448,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
-    const auto & tmpl =
-        params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+    const auto & tmpl = inferssd::chat::select_template(tmpls, !inputs.tools.empty());
     const auto & src        = tmpl.source();
     if (inferssd::chat::is_inkling_template(src)) {
         // renders the media marker parts as text parts, so this call does not come back here

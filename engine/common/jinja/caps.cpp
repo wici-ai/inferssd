@@ -226,72 +226,76 @@ caps caps_get(jinja::program & prog) {
         }
     );
 
+    // Keep the conversation identical across the argument and ID probes except for the value being tested.
+    const json object_args = {{"arg", "value"}};
+    const json string_args = R"({"arg": "value"})";
+    const auto single_call = [](const char * id, const json & args) {
+        // messages
+        return json::array({
+            {
+                {"role", "user"},
+                {"content", "User message"},
+            },
+            {
+                {"role", "assistant"},
+                {"content", ""}, // Some templates expect content to be empty with tool calls
+                {"tool_calls", json::array({
+                    {
+                        {"id", id},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", "tool1"},
+                            {"arguments", args}
+                        }}
+                    }
+                })}
+            },
+            {
+                {"role", "tool"},
+                {"content", "Tool response"},
+                {"tool_call_id", id}
+            },
+            {
+                {"role", "assistant"},
+                {"content", "The tool response was 'tool response'"}
+            },
+            {
+                {"role", "user"},
+                {"content", "User message"},
+            },
+        });
+    };
+    const auto single_tool = []() {
+        // tools
+        return json::array({
+            {
+                {"name", "tool"},
+                {"type", "function"},
+                {"function", {
+                    {"name", "tool1"},
+                    {"description", "Tool description"},
+                    {"parameters", {
+                        {"type", "object"},
+                        {"properties", {
+                            {"arg", {
+                                {"type", "string"},
+                                {"description", "Arg description"},
+                            }},
+                        }},
+                        {"required", json::array({ "arg" })},
+                    }},
+                }},
+            },
+        });
+    };
+
     JJ_DEBUG("%s\n", ">>> Running capability check: single tool with object arguments support");
 
     // case: tools support: single call with object arguments
     caps_try_execute(
         prog,
-        [&]() {
-            // messages
-            return json::array({
-                {
-                    {"role", "user"},
-                    {"content", "User message"},
-                },
-                {
-                    {"role", "assistant"},
-                    {"content", ""}, // Some templates expect content to be empty with tool calls
-                    {"tool_calls", json::array({
-                        {
-                            {"id", "call00001"},
-                            {"type", "function"},
-                            {"function", {
-                                {"name", "tool1"},
-                                {"arguments", {
-                                    {"arg", "value"}
-                                }}
-                            }}
-                        }
-                    })}
-                },
-                {
-                    {"role", "tool"},
-                    {"content", "Tool response"},
-                    {"tool_call_id", "call00001"}
-                },
-                {
-                    {"role", "assistant"},
-                    {"content", "The tool response was 'tool response'"}
-                },
-                {
-                    {"role", "user"},
-                    {"content", "User message"},
-                },
-            });
-        },
-        [&]() {
-            // tools
-            return json::array({
-                {
-                    {"name", "tool"},
-                    {"type", "function"},
-                    {"function", {
-                        {"name", "tool1"},
-                        {"description", "Tool description"},
-                        {"parameters", {
-                            {"type", "object"},
-                            {"properties", {
-                                {"arg", {
-                                    {"type", "string"},
-                                    {"description", "Arg description"},
-                                }},
-                            }},
-                            {"required", json::array({ "arg" })},
-                        }},
-                    }},
-                },
-            });
-        },
+        [&]() { return single_call("call00001", object_args); },
+        single_tool,
         [&](bool success, value & messages, value & tools) {
             if (!success) {
                 return; // Nothing can be inferred
@@ -304,7 +308,7 @@ caps caps_get(jinja::program & prog) {
                 result.supports_tools = false;
             }
 
-            auto & tool_calls = messages->at(1)->at("tool_calls");;
+            auto & tool_calls = messages->at(1)->at("tool_calls");
             caps_print_stats(tool_calls, "messages[1].tool_calls");
             if (!tool_calls->stats.used) {
                 result.supports_tool_calls = false;
@@ -325,65 +329,8 @@ caps caps_get(jinja::program & prog) {
         // case: tools support: single call with string arguments
         caps_try_execute(
             prog,
-            [&]() {
-                // messages
-                return json::array({
-                    {
-                        {"role", "user"},
-                        {"content", "User message"},
-                    },
-                    {
-                        {"role", "assistant"},
-                        {"content", ""}, // Some templates expect content to be empty with tool calls
-                        {"tool_calls", json::array({
-                            {
-                                {"id", "call00001"},
-                                {"type", "function"},
-                                {"function", {
-                                    {"name", "tool1"},
-                                    {"arguments", R"({"arg": "value"})"}
-                                }}
-                            }
-                        })}
-                    },
-                    {
-                        {"role", "tool"},
-                        {"content", "Tool response"},
-                        {"tool_call_id", "call00001"}
-                    },
-                    {
-                        {"role", "assistant"},
-                        {"content", "The tool response was 'tool response'"}
-                    },
-                    {
-                        {"role", "user"},
-                        {"content", "User message"},
-                    },
-                });
-            },
-            [&]() {
-                // tools
-                return json::array({
-                    {
-                        {"name", "tool"},
-                        {"type", "function"},
-                        {"function", {
-                            {"name", "tool1"},
-                            {"description", "Tool description"},
-                            {"parameters", {
-                                {"type", "object"},
-                                {"properties", {
-                                    {"arg", {
-                                        {"type", "string"},
-                                        {"description", "Arg description"},
-                                    }},
-                                }},
-                                {"required", json::array({ "arg" })},
-                            }},
-                        }},
-                    },
-                });
-            },
+            [&]() { return single_call("call00001", string_args); },
+            single_tool,
             [&](bool success, value & messages, value & tools) {
                 if (!success) {
                     result.supports_tool_calls = false;
@@ -415,70 +362,8 @@ caps caps_get(jinja::program & prog) {
         // one of 9 characters
         caps_try_execute(
             prog,
-            [&]() {
-                json args = json(R"({"arg": "value"})");
-                if (result.supports_object_arguments) {
-                    args = json{{"arg", "value"}};
-                }
-
-                // messages
-                return json::array({
-                    {
-                        {"role", "user"},
-                        {"content", "User message"},
-                    },
-                    {
-                        {"role", "assistant"},
-                        {"content", ""}, // Some templates expect content to be empty with tool calls
-                        {"tool_calls", json::array({
-                            {
-                                {"id", "call000001"},
-                                {"type", "function"},
-                                {"function", {
-                                    {"name", "tool1"},
-                                    {"arguments", args}
-                                }}
-                            }
-                        })}
-                    },
-                    {
-                        {"role", "tool"},
-                        {"content", "Tool response"},
-                        {"tool_call_id", "call000001"}
-                    },
-                    {
-                        {"role", "assistant"},
-                        {"content", "The tool response was 'tool response'"}
-                    },
-                    {
-                        {"role", "user"},
-                        {"content", "User message"},
-                    },
-                });
-            },
-            [&]() {
-                // tools
-                return json::array({
-                    {
-                        {"name", "tool"},
-                        {"type", "function"},
-                        {"function", {
-                            {"name", "tool1"},
-                            {"description", "Tool description"},
-                            {"parameters", {
-                                {"type", "object"},
-                                {"properties", {
-                                    {"arg", {
-                                        {"type", "string"},
-                                        {"description", "Arg description"},
-                                    }},
-                                }},
-                                {"required", json::array({ "arg" })},
-                            }},
-                        }},
-                    },
-                });
-            },
+            [&]() { return single_call("call000001", result.supports_object_arguments ? object_args : string_args); },
+            single_tool,
             [&](bool success, value &, value &) {
                 if (!success) {
                     result.supports_long_tool_call_ids = false;

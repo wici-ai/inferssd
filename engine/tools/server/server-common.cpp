@@ -8,6 +8,7 @@
 #include "base64.hpp"
 
 #include "server-common.h"
+#include "inferssd/chat-templates.h"
 #include "inferssd/identifiers.h"
 
 #include <algorithm>
@@ -1511,8 +1512,9 @@ json oaicompat_chat_params_parse(
     // A template that raises on a second system message (Qwen3.5, Apertus, Mistral's) takes the two leading ones as
     // one, their texts joined by a blank line, as CC Switch's Codex proxy sends them (collapse_system_messages_to_head)
     // and as the conversion did before it cut off the user's context (responses_collapse_system_messages).
-    if (user_context_system && body.contains("messages") && body.at("messages").is_array() &&
-            !common_chat_templates_get_caps(opt.tmpls.get()).at("supports_multiple_system_messages")) {
+    const bool has_tools = body.contains("tools") && body.at("tools").is_array() && !body.at("tools").empty();
+    if (user_context_system && opt.use_jinja && body.contains("messages") && body.at("messages").is_array() &&
+            !inferssd::chat::select_template(opt.tmpls.get(), has_tools).caps.supports_multiple_system_messages) {
         json & messages = body.at("messages");
         const auto system_text = [&](size_t i) {
             return messages.size() > i && json_value(messages[i], "role", std::string()) == "system" &&
@@ -1624,7 +1626,6 @@ json oaicompat_chat_params_parse(
     }
 
     auto tools = json_value(body, "tools", json());
-    auto has_tools = tools.is_array() && !tools.empty();
     // the tools the user's context offers (SERVER_CONTEXT_TOOLS), apart from those the template offers
     json context_tools = json::array();
     if (has_tools && !context_tool_names.empty()) {
