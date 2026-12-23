@@ -7214,6 +7214,44 @@ static bool llama_sched_runs_on_host(ggml_backend_sched_t sched, ggml_tensor * n
     return type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL;
 }
 
+static bool llama_dev_is_host(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return true;
+    }
+    const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+    return type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL;
+}
+
+// Parse the "-<il>" layer suffix attached by graph_get_cb() (ignoring any derived ggml
+// suffix such as " (permuted)" or " (cont)"), or -1 for non-layer nodes.
+static int llama_node_layer_index(const char * name, uint32_t n_layer) {
+    if (!name) {
+        return -1;
+    }
+    const char * end = std::strchr(name, ' ');
+    if (!end) {
+        end = name + std::strlen(name);
+    }
+    const char * dash = end;
+    while (dash > name && *(dash - 1) != '-') {
+        --dash;
+    }
+    if (dash == name || dash == end) {
+        return -1;
+    }
+    uint64_t val = 0;
+    for (const char * p = dash; p < end; ++p) {
+        if (*p < '0' || *p > '9') {
+            return -1;
+        }
+        val = val * 10 + uint64_t(*p - '0');
+        if (val >= n_layer) {
+            return -1;
+        }
+    }
+    return int(val);
+}
+
 // Whether node (or its view source) is a shrinking row gather over a host-mapped SSD KV cache,
 // which ggml_backend_sched_backend_id_from_cur intentionally places on the host.
 static bool llama_is_spilled_kv_gather(const ggml_tensor * node) {
@@ -7232,11 +7270,36 @@ void llama_context::record_decode_gpu_nodes(ggml_cgraph * graph) {
     if (decode_gpu_nodes_valid || mtp_draft || !graph || !sched) {
         return;
     }
+    // Only guard ops belonging to GPU-assigned layers/output (including streamed dense/expert
+    // homes). Host-assigned layers from partial offload (-ngl < n_layer) or non-streamed host
+    // weights may legitimately switch between opportunistic op_offload at bs=1 and host BLAS/CPU
+    // accelerators at bs>=32 without representing a GPU kernel fallback.
+    const auto node_is_host_assigned = [&](const ggml_tensor * node) -> bool {
+        const int il = llama_node_layer_index(node->name, model.hparams.n_layer_all());
+        if (il >= 0 && llama_dev_is_host(model.dev_layer(il))) {
+            return true;
+        }
+        if (il < 0 && llama_dev_is_host(model.dev_output()) &&
+                (std::strcmp(node->name, "result_output") == 0 || std::strcmp(node->name, "result_norm") == 0)) {
+            return true;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = node->src[s];
+            if (!src) { continue; }
+            const ggml_tensor * w = src->view_src ? src->view_src : src;
+            if (w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                    ggml_backend_buffer_is_host(w->buffer) &&
+                    !(ssd_runtime && ssd_runtime->stream.is_streaming())) {
+                return true;
+            }
+        }
+        return false;
+    };
     std::unordered_set<std::string> gpu, host;
     const int n_nodes = ggml_graph_n_nodes(graph);
     for (int i = 0; i < n_nodes; ++i) {
         ggml_tensor * node = ggml_graph_node(graph, i);
-        if (llama_node_name_is_given(node->name)) {
+        if (llama_node_name_is_given(node->name) && !node_is_host_assigned(node)) {
             (llama_sched_runs_on_host(sched.get(), node) ? host : gpu).insert(node->name);
         }
     }

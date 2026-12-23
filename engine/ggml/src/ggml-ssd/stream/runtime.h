@@ -18,6 +18,7 @@ public:
     void attach(ggml_backend_sched_t scheduler);
     // whether the weights in host memory stream to the GPU (the default) or keep the scheduler's own rule
     void set_streaming(bool streaming) noexcept { streaming_ = streaming; }
+    bool is_streaming() const noexcept { return streaming_ && services_.gpu && services_.gpu_transport; }
     // the device bytes of the ring for streamed weights whose largest has `largest` bytes, at most
     static uint64_t ring_bytes_for(uint64_t largest) { return ring_weights * largest; }
     // the device bytes of the ring now

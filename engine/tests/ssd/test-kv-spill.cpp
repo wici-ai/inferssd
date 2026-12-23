@@ -4608,24 +4608,29 @@ static bool test_multi_gpu_dense_homes_guard(const std::filesystem::path & direc
     return ok;
 }
 
-// Test 15: End-to-end dense SSD governance regressions (F4–F8, N1):
-// 15a (F4): Shared-memory KV growth and SSD->RESIDENT moves pass disjoint (host, device) bytes
-//           so unified admission does not double-charge, while preserving real realloc overlap.
-// 15b (F5 + N1): Transport-less shared-memory GPU configures unified host admission (enforcing
-//           host budget on device-only growth) while discrete GPU prices device-only growth at 0,
-//           and cancelled probes do not inflate committed_grants.
-// 15c (F6): CPU split followed by streamed GPU weights under host pressure reserves CPU scratch
-//           at the safe pre-execution boundary and protects the active graph during execution.
-// 15d (F7): Two live contexts sharing one model with llama_dense_homes: destroying A preserves B's
-//           held weights, peer mutation invalidates B's cached graph via dense_homes_gen, and
-//           destroying the last consumer frees all held/pinned copies.
-// 15e (F8): Refused hold_dense_layers() promotion after ring release invalidates cached graphs so
-//           an immediate same-shape decode rebuilds its stream ring cleanly.
+// Test 15: End-to-end dense SSD governance regressions (F4–F16, N1–N4):
+// gov-a (F4): Shared-memory KV growth and SSD->RESIDENT moves pass disjoint (host, device) bytes
+//             so unified admission does not double-charge, while preserving real realloc overlap.
+// gov-b (F5 + N1): Transport-less shared-memory GPU configures unified host admission (enforcing
+//                  host budget on device-only growth) while discrete GPU prices device-only growth at 0,
+//                  and cancelled probes do not inflate committed_grants.
+// gov-c (F6): CPU split followed by streamed GPU weights under host pressure reserves CPU scratch
+//             at the safe pre-execution boundary and protects the active graph during execution.
+// gov-d (F7 + F16 + N4): Two live contexts sharing one model with llama_dense_homes: destroying A
+//             preserves B's held weights, peer mutation invalidates B's cached graph via dense_homes_gen,
+//             async sole-consumer drain blocks late-attaching peers, overlapping reclaim + decode stays
+//             synchronized, and destroying the last consumer frees all held/pinned copies.
+// gov-e (F8): Refused hold_dense_layers() promotion after ring release invalidates cached graphs so
+//             an immediate same-shape decode rebuilds its stream ring cleanly.
+// gov-f / gov-g (F11 / F13): Failed context construction rollback and publisher handoff.
+// gov-h (F15): Partial-offload Dense SSD with a host ACCEL (BLAS-like min_batch=32) backend allows
+//              host-assigned layers to move to ACCEL/CPU at bs>=32 while still refusing genuine
+//              GPU-layer fallback on GPU-assigned layers.
 static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const std::filesystem::path & directory) {
     bool ok = true;
     constexpr size_t MiB = size_t(1) << 20;
 
-    // --- 15a (F4): Disjoint physical (host, device) KV admission on shared-memory GPU ---
+    // --- gov-a (F4): Disjoint physical (host, device) KV admission on shared-memory GPU ---
     {
         auto make_shared_kv_model = []() {
             auto m = std::make_unique<llama_model>(llama_model_default_params());
@@ -4640,7 +4645,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         const size_t delta_bytes = row_bytes * grow; // 16 * 256 = 4,096 B
         const size_t limit_1_5x  = delta_bytes + delta_bytes / 2; // 6,144 B: fits 1x, rejects 2x!
 
-        // 15a-1: Growable shared-memory GPU (in-place VMM growth) + SSD->RESIDENT move.
+        // gov-a-1: Growable shared-memory GPU (in-place VMM growth) + SSD->RESIDENT move.
         fake_fit_gpu shared_vmm("FakeSharedVMM", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 64 * MiB);
         auto m1 = make_shared_kv_model();
         llama_kv_cache kv(*m1, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
@@ -4666,25 +4671,25 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         budget->device_shared[&shared_vmm.device] = true;
         budget->host_limit = SIZE_MAX;
         budget->synchronize = [](int32_t) {};
-        ok = require(kv.set_kv_spill(budget), "15a-1: shared VMM spill budget accepted") && ok;
+        ok = require(kv.set_kv_spill(budget), "gov-a-1: shared VMM spill budget accepted") && ok;
 
         // Grow 16 -> 32: physical delta is 4,096 B; limit is 6,144 B (1.5x). Must NOT double-charge!
         ok = require(kv.grow_cells(2 * grow) && last_host == 0 && last_dev == delta_bytes,
-                     "15a-1: shared KV grow passed disjoint (0, delta) and succeeded under 1.5x limit") && ok;
+                     "gov-a-1: shared KV grow passed disjoint (0, delta) and succeeded under 1.5x limit") && ok;
 
         // Force spill to SSD at 48 cells (exceeds device_limit = 32 cells), then trim back to 16 cells
         // (moves layer SSD -> RESIDENT, requiring 4,096 B under 6,144 B limit).
         budget->device_limit[&shared_vmm.device] = delta_bytes; // only 16 cells fit resident
         ok = require(kv.grow_cells(3 * grow) && kv.get_layer_tier(0) == llama_kv_cache::kv_tier::SSD,
-                     "15a-1: shared KV spilled layer to SSD when resident limit exceeded") && ok;
+                     "gov-a-1: shared KV spilled layer to SSD when resident limit exceeded") && ok;
         last_host = SIZE_MAX;
         last_dev  = SIZE_MAX;
         kv.trim_cells(grow);
         ok = require(kv.get_layer_tier(0) == llama_kv_cache::kv_tier::RESIDENT &&
                      last_host == 0 && last_dev == delta_bytes,
-                     "15a-1: shared KV SSD->RESIDENT move passed disjoint (0, layer) and succeeded under 1.5x limit") && ok;
+                     "gov-a-1: shared KV SSD->RESIDENT move passed disjoint (0, layer) and succeeded under 1.5x limit") && ok;
 
-        // 15a-2: Realloc-backed shared-memory GPU (no growable buft) MUST preserve real reallocation overlap!
+        // gov-a-2: Realloc-backed shared-memory GPU (no growable buft) MUST preserve real reallocation overlap!
         struct fake_realloc_shared_gpu : fake_fit_gpu {
             static void * no_growable_proc(ggml_backend_reg_t, const char *) { return nullptr; }
             fake_realloc_shared_gpu()
@@ -4709,13 +4714,13 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         // Realloc 16 -> 32 holds old 16-cell buffer (4,096 B) while allocating new 32-cell buffer (8,192 B),
         // so peak = 4,096 delta + 4,096 old = 8,192 B: must refuse under 1.5x (6,144 B) and succeed under 2.5x!
         ok = require(!kv_re.grow_cells(2 * grow) && re_host == 0 && re_dev == 2 * delta_bytes,
-                     "15a-2: realloc shared KV preserves overlap (2x peak) and refuses under 1.5x limit") && ok;
+                     "gov-a-2: realloc shared KV preserves overlap (2x peak) and refuses under 1.5x limit") && ok;
         re_limit = 2 * delta_bytes + delta_bytes / 2;
         ok = require(kv_re.grow_cells(2 * grow) && kv_re.get_size() == 2 * grow,
-                     "15a-2: realloc shared KV succeeds once limit covers real overlap (2.5x)") && ok;
+                     "gov-a-2: realloc shared KV succeeds once limit covers real overlap (2.5x)") && ok;
     }
 
-    // --- 15b (F5 + N1): Transport-less shared-memory GPU carries unified topology into host admission ---
+    // --- gov-b (F5 + N1): Transport-less shared-memory GPU carries unified topology into host admission ---
     {
         fake_fit_gpu shared_no_transport("FakeSharedNoTransport", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 64 * MiB);
         fake_fit_gpu discrete_no_transport("FakeDiscreteNoTransport", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 64 * MiB);
@@ -4727,7 +4732,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
             llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
             llama_ssd_options_free);
-        ok = require(opts != nullptr, "15b: created SSD options with host.headroom_mib") && ok;
+        ok = require(opts != nullptr, "gov-b: created SSD options with host.headroom_mib") && ok;
 
         size_t cpu_free = 0, cpu_total = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(cpu), &cpu_free, &cpu_total);
@@ -4737,7 +4742,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         const auto get_api = reinterpret_cast<ssd::cpu::get_api_v2>(
             ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_ssd_api_v2"));
         const auto * api = get_api ? get_api() : nullptr;
-        ok = require(ssd::cpu::valid(api), "15b: valid CPU SSD API table") && ok;
+        ok = require(ssd::cpu::valid(api), "gov-b: valid CPU SSD API table") && ok;
 
         if (opts && ssd::cpu::valid(api)) {
             // Shared-memory GPU without transport: device-only growth MUST be priced against host budget.
@@ -4746,27 +4751,27 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                 ggml_backend_ptr b(ggml_backend_dev_init(&shared_no_transport.device, nullptr));
                 sctx.attach_backend(b.get(), LLAMA_SPLIT_MODE_NONE);
                 ok = require(sctx.services.device_shares_host_memory && !sctx.services.gpu_transport,
-                             "15b: transport-less IGPU records device_shares_host_memory without transport") && ok;
+                             "gov-b: transport-less IGPU records device_shares_host_memory without transport") && ok;
                 ok = require(api->cache_make_room(nullptr, &sctx.settings, &sctx.services, 0, 0),
-                             "15b: configured host budget for transport-less IGPU") && ok;
+                             "gov-b: configured host budget for transport-less IGPU") && ok;
                 const auto st = sctx.host->state();
                 ok = require(st && st.value.configured && st.value.unified,
-                             "15b: host client configured as unified for transport-less IGPU") && ok;
+                             "gov-b: host client configured as unified for transport-less IGPU") && ok;
                 const auto dram = sctx.host->dram_bytes(0, oversized_device_bytes);
                 ok = require(dram && dram.value == oversized_device_bytes,
-                             "15b: transport-less IGPU prices device-only growth into host DRAM") && ok;
+                             "gov-b: transport-less IGPU prices device-only growth into host DRAM") && ok;
                 {
                     const auto refused = sctx.host->try_take_free(0, oversized_device_bytes, ssd::host::requester::gpu_tier);
                     ok = require(!refused,
-                                 "15b: oversized device-only growth refused against host budget on transport-less IGPU") && ok;
+                                 "gov-b: oversized device-only growth refused against host budget on transport-less IGPU") && ok;
                 }
                 // N1: compatibility probe does not inflate granted counter.
                 const uint64_t grants_before = sctx.host->state().value.granted;
                 ok = require(api->cache_make_room(nullptr, &sctx.settings, &sctx.services, 16 * MiB, 0),
-                             "15b (N1): compatibility probe succeeded") && ok;
+                             "gov-b (N1): compatibility probe succeeded") && ok;
                 const auto st_after = sctx.host->state();
                 ok = require(st_after && st_after.value.granted == grants_before,
-                             "15b (N1): compatibility probe does not inflate granted counter") && ok;
+                             "gov-b (N1): compatibility probe does not inflate granted counter") && ok;
             }
             // Discrete GPU control without transport: device-only growth is NOT charged to host budget.
             {
@@ -4774,29 +4779,29 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                 ggml_backend_ptr b(ggml_backend_dev_init(&discrete_no_transport.device, nullptr));
                 sctx.attach_backend(b.get(), LLAMA_SPLIT_MODE_NONE);
                 ok = require(!sctx.services.device_shares_host_memory && !sctx.services.gpu_transport,
-                             "15b control: transport-less discrete GPU does not set device_shares_host_memory") && ok;
+                             "gov-b control: transport-less discrete GPU does not set device_shares_host_memory") && ok;
                 ok = require(api->cache_make_room(nullptr, &sctx.settings, &sctx.services, 0, 0),
-                             "15b control: configured host budget for discrete GPU") && ok;
+                             "gov-b control: configured host budget for discrete GPU") && ok;
                 const auto st = sctx.host->state();
                 ok = require(st && st.value.configured && !st.value.unified,
-                             "15b control: host client configured as non-unified for discrete GPU") && ok;
+                             "gov-b control: host client configured as non-unified for discrete GPU") && ok;
                 const auto dram = sctx.host->dram_bytes(0, oversized_device_bytes);
                 ok = require(dram && dram.value == 0,
-                             "15b control: discrete GPU prices device-only growth at 0 in host DRAM") && ok;
+                             "gov-b control: discrete GPU prices device-only growth at 0 in host DRAM") && ok;
                 auto admitted = sctx.host->try_take_free(0, oversized_device_bytes, ssd::host::requester::gpu_tier);
-                ok = require(bool(admitted), "15b control: discrete GPU device-only growth admitted at 0 host cost") && ok;
+                ok = require(bool(admitted), "gov-b control: discrete GPU device-only growth admitted at 0 host cost") && ok;
             }
         }
     }
 
-    // Shared streaming fake GPU helper for 15c (F6), 15d (F7), and 15e (F8).
+    // Shared streaming fake GPU helper for gov-c..gov-g.
     struct gov_streaming_gpu : fake_fit_gpu {
         int ordinal = 0;
         bool unified_flag = false;
         bool has_host_buft_flag = false;
         bool fail_empty_stream_use = true;
-        int stream_use_calls = 0;
-        int stream_use_empty_failures = 0;
+        std::atomic<int> stream_use_calls{ 0 };
+        std::atomic<int> stream_use_empty_failures{ 0 };
         std::function<void(size_t & free_bytes)> on_memory_query;
         std::function<bool(const ggml_tensor * op)> on_supports_op;
         ggml_backend_buffer_type pin_buft{};
@@ -4806,7 +4811,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             std::condition_variable cv;
             bool armed = false;
             bool worker_started = false;
-            bool sync_entered = false;
+            bool sync_joining = false;
             bool release_worker = false;
             std::function<void()> on_worker_resume;
         };
@@ -4819,13 +4824,18 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             std::thread worker;
             ggml_status last_status = GGML_STATUS_SUCCESS;
 
-            void join_worker() {
+            void join_worker(bool notify_sync) {
                 std::thread t;
                 {
                     std::lock_guard<std::mutex> lk(work_mtx);
                     t = std::move(worker);
                 }
                 if (t.joinable()) {
+                    if (notify_sync && owner->async_ctrl) {
+                        std::lock_guard<std::mutex> lk(owner->async_ctrl->mtx);
+                        owner->async_ctrl->sync_joining = true;
+                        owner->async_ctrl->cv.notify_all();
+                    }
                     t.join();
                 }
             }
@@ -4836,26 +4846,19 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         }
         static void async_free(ggml_backend_t b) {
             auto * st = static_cast<async_backend_state *>(b->context);
-            st->join_worker();
+            st->join_worker(/*notify_sync=*/false);
             ggml_backend_free(st->inner);
             delete st;
             delete b;
         }
         static void async_synchronize(ggml_backend_t b) {
             auto * st = static_cast<async_backend_state *>(b->context);
-            if (st->owner->async_ctrl) {
-                std::lock_guard<std::mutex> lk(st->owner->async_ctrl->mtx);
-                if (st->owner->async_ctrl->worker_started) {
-                    st->owner->async_ctrl->sync_entered = true;
-                    st->owner->async_ctrl->cv.notify_all();
-                }
-            }
-            st->join_worker();
+            st->join_worker(/*notify_sync=*/true);
             ggml_backend_synchronize(st->inner);
         }
         static enum ggml_status async_graph_compute(ggml_backend_t b, struct ggml_cgraph * cgraph) {
             auto * st = static_cast<async_backend_state *>(b->context);
-            st->join_worker();
+            st->join_worker(/*notify_sync=*/false);
             auto * ctrl = st->owner->async_ctrl;
             bool run_async = false;
             if (ctrl) {
@@ -4933,9 +4936,9 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         }
         static bool transport_stream_use(void * ptr, size_t idx, void *, bool * ahead) noexcept {
             auto * st = static_cast<dummy_transport_state *>(ptr);
-            if (st->owner) { ++st->owner->stream_use_calls; }
+            if (st->owner) { st->owner->stream_use_calls.fetch_add(1, std::memory_order_relaxed); }
             if (idx >= st->items.size()) {
-                if (st->owner) { ++st->owner->stream_use_empty_failures; }
+                if (st->owner) { st->owner->stream_use_empty_failures.fetch_add(1, std::memory_order_relaxed); }
                 return false;
             }
             const auto & item = st->items[idx];
@@ -5107,14 +5110,16 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                 // ggml_backend_sched_reserve_cpu_work at the safe boundary) and decode again.
                 llama_token t1[4] = { 1, 2, 3, 4 };
                 ok = require(llama_decode(ctx.get(), llama_batch_get_one(t1, 4)) == 0 &&
-                             sgpu.stream_use_calls > 0 && sgpu.stream_use_empty_failures == 0,
+                             sgpu.stream_use_calls.load(std::memory_order_acquire) > 0 &&
+                             sgpu.stream_use_empty_failures.load(std::memory_order_acquire) == 0,
                              "gov-c: initial CPU split + streamed GPU weights decode succeeded") && ok;
 
                 llama_set_n_threads(ctx.get(), 4, 4);
-                const int uses_before = sgpu.stream_use_calls;
+                const int uses_before = sgpu.stream_use_calls.load(std::memory_order_acquire);
                 llama_token t2[4] = { 5, 6, 7, 8 };
                 ok = require(llama_decode(ctx.get(), llama_batch_get_one(t2, 4)) == 0 &&
-                             sgpu.stream_use_calls > uses_before && sgpu.stream_use_empty_failures == 0,
+                             sgpu.stream_use_calls.load(std::memory_order_acquire) > uses_before &&
+                             sgpu.stream_use_empty_failures.load(std::memory_order_acquire) == 0,
                              "gov-c: subsequent decode with grown CPU threads reserved scratch safely before streamed splits") && ok;
             }
         }
@@ -5260,9 +5265,10 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                                  "gov-c-grown: configured 1 TiB host-pressure peer") && ok;
 
                     llama_set_n_threads(ctx.get(), 16, 16);
-                    const int uses_before = sgpu.stream_use_calls;
+                    const int uses_before = sgpu.stream_use_calls.load(std::memory_order_acquire);
                     ok = require(run_tok(2, 1) == 0 && model->dense_homes()->held_bytes() == 0 &&
-                                 sgpu.stream_use_calls > uses_before && sgpu.stream_use_empty_failures == 0,
+                                 sgpu.stream_use_calls.load(std::memory_order_acquire) > uses_before &&
+                                 sgpu.stream_use_empty_failures.load(std::memory_order_acquire) == 0,
                                  "gov-c-grown (F6): early-split dense reclaim deferred reset until traversal exited and rebuilt cleanly") && ok;
                 }
                 llama_set_sampler(ctx.get(), 0, nullptr);
@@ -5327,10 +5333,11 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                                  model->dense_homes()->held_bytes() == 0,
                                  "gov-d: evicted dense_homes while context B remained live") && ok;
                 }
-                const int uses_before = sgpu.stream_use_calls;
+                const int uses_before = sgpu.stream_use_calls.load(std::memory_order_acquire);
                 llama_token toks3[4] = { 9, 10, 11, 12 };
                 ok = require(llama_decode(ctx_b.get(), llama_batch_get_one(toks3, 4)) == 0 &&
-                             sgpu.stream_use_calls > uses_before && sgpu.stream_use_empty_failures == 0,
+                             sgpu.stream_use_calls.load(std::memory_order_acquire) > uses_before &&
+                             sgpu.stream_use_empty_failures.load(std::memory_order_acquire) == 0,
                              "gov-d: context B invalidated cached graph via dense_homes_gen and streamed cleanly") && ok;
 
                 // Destroying the last consumer frees all held/pinned copies.
@@ -5510,11 +5517,10 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                     std::unique_lock<std::mutex> lk(attach_mtx);
                     attach_cv.wait(lk, [&]() { return peer_attached_done; });
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 bool sync_seen = false;
                 {
-                    std::lock_guard<std::mutex> lk(actrl.mtx);
-                    sync_seen = actrl.sync_entered;
+                    std::unique_lock<std::mutex> lk(actrl.mtx);
+                    sync_seen = actrl.cv.wait_for(lk, std::chrono::seconds(5), [&]() { return actrl.sync_joining; });
                 }
                 ok = require(peer_attached_ok.load(std::memory_order_acquire) &&
                              model->dense_homes()->consumer_count() == 2 &&
@@ -5657,7 +5663,8 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             if (ctx) {
                 llama_token t1[4] = { 1, 2, 3, 4 };
                 ok = require(llama_decode(ctx.get(), llama_batch_get_one(t1, 4)) == 0 &&
-                             sgpu.stream_use_calls > 0 && sgpu.stream_use_empty_failures == 0,
+                             sgpu.stream_use_calls.load(std::memory_order_acquire) > 0 &&
+                             sgpu.stream_use_empty_failures.load(std::memory_order_acquire) == 0,
                              "gov-e: initial decode allocated stream ring and cached graph") && ok;
 
                 // Trigger hold_dense_layers() via llama_ssd_prefill_phase(true, 1) -> fit_prefill_cells():
@@ -5675,10 +5682,11 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                              "gov-e: hold_dense_layers() released ring then returned refused with 0 held") && ok;
 
                 // Immediately run same-shape decode: must NOT reuse the ringless graph; must rebuild ring!
-                const int uses_before = sgpu.stream_use_calls;
+                const int uses_before = sgpu.stream_use_calls.load(std::memory_order_acquire);
                 llama_token t2[4] = { 5, 6, 7, 8 };
                 ok = require(llama_decode(ctx.get(), llama_batch_get_one(t2, 4)) == 0 &&
-                             sgpu.stream_use_calls > uses_before && sgpu.stream_use_empty_failures == 0,
+                             sgpu.stream_use_calls.load(std::memory_order_acquire) > uses_before &&
+                             sgpu.stream_use_empty_failures.load(std::memory_order_acquire) == 0,
                              "gov-e: same-shape decode after refused promotion rebuilt stream ring cleanly") && ok;
             }
         }
@@ -5812,6 +5820,155 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                 llama_token toks[4] = { 1, 2, 3, 4 };
                 ok = require(llama_decode(ctx_plain.get(), llama_batch_get_one(toks, 4)) == 0,
                              "gov-g: surviving non-SSD context A decoded cleanly after SSD peer detached") && ok;
+            }
+        }
+    }
+
+    // --- gov-h: Partial-offload Dense SSD with a host ACCEL (BLAS-like min_batch=32) backend ---
+    // Reproduces macOS Apple Accelerate BLAS + partial GPU offload on every OS: CPU layers 0..1
+    // may run via GPU op_offload at bs=1 while the ACCEL backend claims their host-mapped MUL_MATs
+    // at bs>=32. record_decode_gpu_nodes() must NOT treat host-assigned layers moving to ACCEL/CPU
+    // as a GPU fallback, while still refusing genuine GPU-layer fallback on GPU-assigned layers 2..3.
+    if (opts) {
+        struct mock_blas_accel {
+            std::string name = "FakeGovBLAS";
+            ggml_backend_dev_t cpu_dev = nullptr;
+            ggml_backend_reg_t cpu_reg = nullptr;
+            ggml_backend_reg reg{};
+            ggml_backend_device device{};
+            std::atomic<int> mul_mat_supported_hits{ 0 };
+
+            static mock_blas_accel * from_dev(ggml_backend_dev_t d) { return static_cast<mock_blas_accel *>(d->context); }
+            static mock_blas_accel * from_reg(ggml_backend_reg_t r) { return static_cast<mock_blas_accel *>(r->context); }
+            static const char * dev_name(ggml_backend_dev_t d) { return from_dev(d)->name.c_str(); }
+            static const char * dev_desc(ggml_backend_dev_t d) { return from_dev(d)->name.c_str(); }
+            static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_ACCEL; }
+            static void dev_memory(ggml_backend_dev_t, size_t * free, size_t * total) { *free = 0; *total = 0; }
+            static void dev_props(ggml_backend_dev_t d, ggml_backend_dev_props * p) {
+                *p = {};
+                p->name = dev_name(d);
+                p->description = dev_desc(d);
+                p->type = dev_type(d);
+            }
+            static ggml_backend_t dev_init_backend(ggml_backend_dev_t d, const char *) {
+                ggml_backend_t b = ggml_backend_cpu_init();
+                if (b) { b->device = d; }
+                return b;
+            }
+            static ggml_backend_buffer_type_t dev_get_buft(ggml_backend_dev_t) {
+                return ggml_backend_cpu_buffer_type();
+            }
+            static bool dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t b) {
+                return ggml_backend_buft_is_host(b);
+            }
+            static bool dev_supports_op(ggml_backend_dev_t d, const ggml_tensor * op) {
+                auto * self = from_dev(d);
+                if (op->op == GGML_OP_MUL_MAT && op->ne[1] >= 32) {
+                    self->mul_mat_supported_hits.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                return false;
+            }
+            static size_t reg_dev_count(ggml_backend_reg_t) { return 1; }
+            static ggml_backend_dev_t reg_dev_get(ggml_backend_reg_t r, size_t idx) {
+                return idx == 0 ? &from_reg(r)->device : nullptr;
+            }
+            static const char * reg_name(ggml_backend_reg_t r) { return from_reg(r)->name.c_str(); }
+            static void * reg_get_proc_address(ggml_backend_reg_t, const char *) { return nullptr; }
+
+            mock_blas_accel() {
+                cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+                reg = *cpu_reg;
+                reg.iface.get_name         = reg_name;
+                reg.iface.get_device_count = reg_dev_count;
+                reg.iface.get_device       = reg_dev_get;
+                reg.iface.get_proc_address = reg_get_proc_address;
+                reg.context                = this;
+
+                device = *cpu_dev;
+                device.reg                        = &reg;
+                device.context                    = this;
+                device.iface.get_name             = dev_name;
+                device.iface.get_description      = dev_desc;
+                device.iface.get_memory           = dev_memory;
+                device.iface.get_type             = dev_type;
+                device.iface.get_props            = dev_props;
+                device.iface.init_backend         = dev_init_backend;
+                device.iface.get_buffer_type      = dev_get_buft;
+                device.iface.get_host_buffer_type = nullptr;
+                device.iface.supports_buft        = dev_supports_buft;
+                device.iface.supports_op          = dev_supports_op;
+                device.iface.offload_op           = nullptr;
+                ggml_backend_register(&reg);
+            }
+            ~mock_blas_accel() {
+                ggml_backend_unload(&reg);
+            }
+        };
+        const bool had_native_accel = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_ACCEL) != nullptr;
+        mock_blas_accel accel;
+
+        struct non_stream_hook_gpu : fake_fit_gpu {
+            std::function<bool(const ggml_tensor *)> on_supports_op;
+            static bool supports_op_hook(ggml_backend_dev_t dev, const ggml_tensor * op) {
+                auto * self = static_cast<non_stream_hook_gpu *>(dev->context);
+                if (self->on_supports_op) {
+                    return self->on_supports_op(op);
+                }
+                return fake_fit_gpu::dev_supports_op(dev, op);
+            }
+            non_stream_hook_gpu(std::string nm, size_t free_b, size_t total_b)
+                : fake_fit_gpu(std::move(nm), GGML_BACKEND_DEVICE_TYPE_GPU, free_b, total_b) {
+                device.iface.supports_op = supports_op_hook;
+            }
+        } gpu("FakeGovPartialAccelGPU", 64 * MiB, 256 * MiB);
+
+        auto gguf = make_dense_gguf();
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &gpu.device, nullptr };
+        mp.devices      = devs;
+        mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+        mp.main_gpu     = 0;
+        mp.n_gpu_layers = 3; // layers 0..1 on CPU, layers 2..3 + output on GPU
+        mp.ssd_homes    = false;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+        ok = require(model != nullptr, "gov-h: partial-offload model loaded with GPU + ACCEL + CPU") && ok;
+        if (model) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 256;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            ok = require(ctx != nullptr && (had_native_accel || accel.mul_mat_supported_hits.load(std::memory_order_relaxed) > 0),
+                         "gov-h: partial-offload Dense SSD context initialized cleanly with ACCEL claiming bs>=32 host layers") && ok;
+            if (ctx) {
+                std::vector<llama_token> prompt32(32, 1);
+                ok = require(llama_decode(ctx.get(), llama_batch_get_one(prompt32.data(), 32)) == 0,
+                             "gov-h: 32-token prompt decoded cleanly across ACCEL host layers and GPU layers") && ok;
+
+                // Now verify a genuine GPU-layer fallback (GPU refusing MUL_MAT on GPU-assigned
+                // layer 2 at bs>=32) IS still caught and refused by reserve_compute_graph().
+                gpu.on_supports_op = [&](const ggml_tensor * op) -> bool {
+                    if (op && op->op == GGML_OP_MUL_MAT && op->ne[1] >= 32 &&
+                            op->name[0] != '\0' && std::strstr(op->name, "-2") != nullptr) {
+                        return false;
+                    }
+                    return fake_fit_gpu::dev_supports_op(&gpu.device, op);
+                };
+                llama_memory_clear(llama_get_memory(ctx.get()), true);
+                std::vector<llama_token> prompt40(40, 2);
+                const int rc_fallback = llama_decode(ctx.get(), llama_batch_get_one(prompt40.data(), 40));
+                gpu.on_supports_op = nullptr;
+                ok = require(rc_fallback != 0,
+                             "gov-h: genuine GPU-layer fallback to CPU/ACCEL during prompt is still refused") && ok;
             }
         }
     }
