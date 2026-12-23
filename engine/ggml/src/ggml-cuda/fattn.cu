@@ -93,7 +93,12 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     }
 
     if constexpr (DKQ == 128 && DV == 128) {
-        if (use_gqa_opt && gqa_ratio > 8 && gqa_ratio % 16 == 0) {
+        // ncols2=16 halves K/V traffic for GQA-16 decode (nb=1) and 2-row verification when
+        // KV volume is large enough to saturate SMs; wider query tiles (nb>=3, ncols=64) hit
+        // register/smem pressure and stay on ncols2=8.
+        const int64_t kv_work = K->ne[1] * K->ne[2] * K->ne[3];
+        if (use_gqa_opt && gqa_ratio > 8 && gqa_ratio % 16 == 0 &&
+            (Q->ne[1] == 1 || (Q->ne[1] == 2 && kv_work >= 32768))) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16>(ctx, dst);
             return;
         }
