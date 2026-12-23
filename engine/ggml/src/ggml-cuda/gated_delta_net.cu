@@ -164,6 +164,155 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
+
+// 4-column-per-warp F32 Gated Delta Net kernel for S_v == 128, !KDA, warp_size == 32.
+// Processes 4 state columns per warp (8 cols/CTA with 2 warps/CTA), cutting q/k/g/beta
+// global reads and expf 4x while preserving the exact element-to-lane mapping (r * 32 + lane)
+// and arithmetic order of gated_delta_net_cuda for bitwise-identical F32 outputs.
+template <bool planes_t>
+static __global__ void __launch_bounds__(64, 8)
+gated_delta_net_cuda_128_4col(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ g,
+        const float * __restrict__ beta,
+        const float * __restrict__ curr_state,
+        float *       __restrict__ dst,
+        int64_t       H,
+        int64_t       n_tokens,
+        int64_t       t_begin,
+        int64_t       t_end,
+        int64_t       n_seqs,
+        int64_t       sq1,
+        int64_t       sq2,
+        int64_t       sq3,
+        int64_t       sv1,
+        int64_t       sv2,
+        int64_t       sv3,
+        int64_t       sb1,
+        int64_t       sb2,
+        int64_t       sb3,
+        const uint3   neqk1_magic,
+        const uint3   rq3_magic,
+        float         scale,
+        float *       __restrict__ planes,
+        int64_t       sp1,
+        int64_t       sp2) {
+    constexpr int S_v  = 128;
+    constexpr int COLS = 4;
+    constexpr int R    = S_v / 32; // 4
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x;
+    const int      warp_id  = threadIdx.y;
+    const int      col0     = (blockIdx.z * blockDim.y + warp_id) * COLS;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
+    float *       attn_data        = dst + (sequence * n_tokens * H + h_idx) * S_v + t_begin * S_v * H;
+    const int64_t state_offset     = (sequence * H + h_idx) * S_v * S_v;
+    float *       state_out_v      = dst + attn_score_elems + state_offset;
+    const float * state_in_v       = curr_state + (planes_t && t_begin > 0 ? sequence * sp2 + h_idx * S_v * S_v : state_offset);
+
+    float s_shard[COLS][R];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            s_shard[c][r] = state_in_v[(col0 + c) * S_v + r * 32 + lane];
+        }
+    }
+
+    for (int t = (int) t_begin; t < (int) t_end; ++t) {
+        const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+
+        const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+        const float beta_val = beta[gb_offset];
+        const float g_val    = expf(g[gb_offset]);
+
+        float k_reg[R];
+        float q_reg[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int i = r * 32 + lane;
+            k_reg[r] = k_t[i];
+            q_reg[r] = q_t[i];
+        }
+
+        float kv[COLS];
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                kv_shard += s_shard[c][r] * k_reg[r];
+            }
+            kv[c] = kv_shard;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+                kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], off, 32);
+            }
+        }
+
+        float ap[COLS];
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+            const float delta_col = (v_t[col0 + c] - g_val * kv[c]) * beta_val;
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                s_shard[c][r] = g_val * s_shard[c][r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[c][r] * q_reg[r];
+            }
+            ap[c] = attn_partial;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+                ap[c] += __shfl_xor_sync(0xffffffffu, ap[c], off, 32);
+            }
+        }
+
+        if (lane == 0) {
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+                attn_data[col0 + c] = ap[c] * scale;
+            }
+        }
+        attn_data += S_v * H;
+
+        if constexpr (planes_t) {
+            float * plane_base = planes + (n_tokens - 1 - t) * sp1 + sequence * sp2 + h_idx * S_v * S_v;
+#pragma unroll
+            for (int c = 0; c < COLS; ++c) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    plane_base[(col0 + c) * S_v + r * 32 + lane] = s_shard[c][r];
+                }
+            }
+        }
+    }
+
+    if constexpr (!planes_t) {
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                state_out_v[(col0 + c) * S_v + r * 32 + lane] = s_shard[c][r];
+            }
+        }
+    }
+}
+
 template <bool KDA, bool planes_t>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -213,6 +362,28 @@ static void launch_gated_delta_net(
                 break;
             }
             case 128: {
+                if constexpr (!KDA) {
+                    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+                    constexpr int num_warps_4col = 2;
+                    const int64_t grid4_blocks = H * n_seqs * (128 / (num_warps_4col * 4));
+                    // Require n_tokens >= 8 (amortizes 4-col register footprint over multi-token
+                    // q/k/g/beta reuse without slowing single-token decode) and grid4_blocks >= 4 * nsm
+                    // (keeps all SMs saturated despite 4x fewer warps than the 1-col kernel).
+                    const bool use_4col =
+                        warp_size == 32 && WARP_SIZE == 32 &&
+                        n_tokens >= 8 &&
+                        grid4_blocks >= (int64_t) nsm * 4;
+                    if (use_4col) {
+                        const dim3 grid4(H, n_seqs, 128 / (num_warps_4col * 4));
+                        const dim3 block4(32, num_warps_4col, 1);
+                        gated_delta_net_cuda_128_4col<planes_t><<<grid4, block4, 0, stream>>>(
+                            q_d, k_d, v_d, g_d, b_d, state_d, dst_d,
+                            H, n_tokens, t0, t1, n_seqs,
+                            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                            neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
+                        break;
+                    }
+                }
                 gated_delta_net_cuda<128, KDA, planes_t><<<grid_dims, block_dims, 0, stream>>>(
                     q_d, k_d, v_d, g_d, b_d, state_d, dst_d, H,
                     n_tokens, t0, t1, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
