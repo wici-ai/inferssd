@@ -2000,7 +2000,7 @@ static void test_muse_spark_peg_parsers(bool detailed_debug) {
                 "<atem:invoke name=\"get_weather\">\n"
                 "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
                 "</atem:invoke>\n"
-                "</atem:function_calls><|eom|>";
+                "</atem:function_calls>";
             tc.expect = simple_assist_msg("", "", "get_weather", R"({"city":"Paris"})");
         }, detailed_debug);
     }
