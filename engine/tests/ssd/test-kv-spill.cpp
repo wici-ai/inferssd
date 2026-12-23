@@ -1629,7 +1629,9 @@ bool test_kv_backing_sparse_virtual(const std::filesystem::path & directory) {
 // Test 11c: unified multi-sequence llama_kv_cache selects sparse SSD backing vs eager single-sequence control.
 bool test_kv_cache_unified_sparse_backing(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
     bool ok = true;
-    const uint32_t large_size = 4096;
+    // APFS can fill holes up to 16 MiB on a small write. Space the eight K/V
+    // writes 32 MiB apart in both caches to leave measurable holes in sparse mode.
+    constexpr uint32_t large_size = (32u << 20) / (row * sizeof(float));
     const uint32_t small_grow = 16;
 
     auto make_budget = [&]() {
@@ -1687,8 +1689,9 @@ bool test_kv_cache_unified_sparse_backing(ggml_backend_t cpu, fake_gpu_growable 
                          "11c unified2: selects sparse SSD backing on POSIX") && ok;
 #endif
             if (kv_multi.ssd_backing_is_sparse()) {
-                ok = require(kv_multi.ssd_backing_allocated_bytes() < kv_multi.ssd_backing_size_bytes() / 2,
-                             "11c unified2: physical allocation stays below half virtual backing size") && ok;
+                const size_t allocated = kv_multi.ssd_backing_allocated_bytes();
+                ok = require(allocated > 0 && allocated < kv_multi.ssd_backing_size_bytes() / 2,
+                             "11c unified2: spilled data occupies less than half the backing file") && ok;
             }
             std::printf("kv_cache_ssd_mode[unified2]: size=%zu sparse=%d alloc=%zu\n",
                         kv_multi.ssd_backing_size_bytes(), kv_multi.ssd_backing_is_sparse() ? 1 : 0,
