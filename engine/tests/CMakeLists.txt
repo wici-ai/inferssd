@@ -1211,6 +1211,28 @@ if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
     endif()
 endif()
 
+# GPU regression test for strict-F32 CUDA/HIP Gated Delta Net rollback replay kernel.
+# Kept out of CTest so it never acquires a shared GPU on its own; run explicitly on an owned CUDA or HIP GPU:
+#   cmake --build <build-dir> --target test-cuda-gdn-replay && <build-dir>/bin/test-cuda-gdn-replay
+if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
+    add_executable(test-cuda-gdn-replay ssd/test-cuda-gdn-replay.cpp)
+    target_compile_features(test-cuda-gdn-replay PRIVATE cxx_std_17)
+    target_include_directories(test-cuda-gdn-replay PRIVATE ../ggml/src)
+    if (TARGET ssd-vram-tier-gpu)
+        get_target_property(gdn_replay_language ssd-vram-tier-gpu SSD_GPU_LANGUAGE)
+        if (gdn_replay_language STREQUAL "HIP")
+            get_target_property(CMAKE_HIP_ARCHITECTURES ssd-vram-tier-gpu SSD_GPU_ARCHITECTURES)
+            enable_language(HIP)
+            set_source_files_properties(ssd/test-cuda-gdn-replay.cpp PROPERTIES LANGUAGE HIP)
+        endif()
+        target_link_libraries(test-cuda-gdn-replay PRIVATE ggml ggml-cpu ssd-vram-tier-gpu)
+    elseif (GGML_CUDA)
+        target_link_libraries(test-cuda-gdn-replay PRIVATE ggml ggml-cpu ggml-cuda)
+    else()
+        target_link_libraries(test-cuda-gdn-replay PRIVATE ggml ggml-cpu ggml-hip)
+    endif()
+endif()
+
 if (GGML_CUDA AND GGML_CUDA_GRAPHS)
     find_package(CUDAToolkit REQUIRED)
     if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11.4)
