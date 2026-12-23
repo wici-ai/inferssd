@@ -329,7 +329,8 @@ void server_turn_memory_record(const common_chat_msg & msg, const std::string & 
 
 // A chat request field set by the conversion of a Responses request (server_chat_convert_responses_to_chatcmpl): the
 // second of its two leading system messages holds the user's context and the first the app's own text, so the
-// shared prefix ends with the first. oaicompat_chat_params_parse reads and removes it.
+// shared prefix ends with the first. oaicompat_chat_params_parse reads and removes it, and joins the two for a
+// template that raises on a second system message (supports_multiple_system_messages).
 inline constexpr const char * SERVER_USER_CONTEXT_SYSTEM_MESSAGE = "inferssd_user_context_system_message";
 
 // A chat request field set with SERVER_USER_CONTEXT_SYSTEM_MESSAGE: the number of characters at the end of the

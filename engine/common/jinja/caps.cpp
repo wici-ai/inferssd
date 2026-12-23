@@ -75,6 +75,7 @@ std::map<std::string, bool> caps::to_map() const {
         {"supports_system_role", supports_system_role},
         {"supports_preserve_reasoning", supports_preserve_reasoning},
         {"supports_object_arguments", supports_object_arguments},
+        {"supports_multiple_system_messages", supports_multiple_system_messages},
     };
 }
 
@@ -129,6 +130,8 @@ caps caps_get(jinja::program & prog) {
 
     JJ_DEBUG("%s\n", ">>> Running capability check: system prompt");
 
+    bool system_prompt_renders = false;
+
     // case: system prompt support
     caps_try_execute(
         prog,
@@ -149,11 +152,45 @@ caps caps_get(jinja::program & prog) {
             // tools
             return json::array();
         },
-        [&](bool, value & messages, value &) {
+        [&](bool success, value & messages, value &) {
             auto & content = messages->at(0)->at("content");
             caps_print_stats(content, "messages[0].content");
             if (!content->stats.used) {
                 result.supports_system_role = false;
+            }
+            system_prompt_renders = success;
+        }
+    );
+
+    JJ_DEBUG("%s\n", ">>> Running capability check: second system message");
+
+    // case: a second system message after the first, which the template raises on while it renders one
+    caps_try_execute(
+        prog,
+        [&]() {
+            // messages
+            return json::array({
+                {
+                    {"role", "system"},
+                    {"content", "System message"}
+                },
+                {
+                    {"role", "system"},
+                    {"content", "Second system message"}
+                },
+                {
+                    {"role", "user"},
+                    {"content", "User message"}
+                },
+            });
+        },
+        [&]() {
+            // tools
+            return json::array();
+        },
+        [&](bool success, value &, value &) {
+            if (system_prompt_renders && !success) {
+                result.supports_multiple_system_messages = false;
             }
         }
     );

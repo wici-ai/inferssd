@@ -1506,8 +1506,25 @@ json oaicompat_chat_params_parse(
     // environment block and the writable root of Codex that is its cwd, and stand-ins take the place of the
     // identifiers of the user and the session, so that the context an app starts every conversation with is the same
     // prompt (see inferssd/identifiers.h).
-    const bool user_context_system = json_value(body, SERVER_USER_CONTEXT_SYSTEM_MESSAGE, false);
+    bool user_context_system = json_value(body, SERVER_USER_CONTEXT_SYSTEM_MESSAGE, false);
     body.erase(SERVER_USER_CONTEXT_SYSTEM_MESSAGE);
+    // A template that raises on a second system message (Qwen3.5, Apertus, Mistral's) takes the two leading ones as
+    // one, their texts joined by a blank line, as CC Switch's Codex proxy sends them (collapse_system_messages_to_head)
+    // and as the conversion did before it cut off the user's context (responses_collapse_system_messages).
+    if (user_context_system && body.contains("messages") && body.at("messages").is_array() &&
+            !common_chat_templates_get_caps(opt.tmpls.get()).at("supports_multiple_system_messages")) {
+        json & messages = body.at("messages");
+        const auto system_text = [&](size_t i) {
+            return messages.size() > i && json_value(messages[i], "role", std::string()) == "system" &&
+                   messages[i].contains("content") && messages[i].at("content").is_string();
+        };
+        if (system_text(0) && system_text(1)) {
+            messages[0]["content"] = messages[0].at("content").get<std::string>() + "\n\n" +
+                                     messages[1].at("content").get<std::string>();
+            messages.erase(1);
+            user_context_system = false;
+        }
+    }
     size_t user_context_data_chars = user_context_system ? json_value(body, SERVER_USER_CONTEXT_DATA_CHARS, (size_t) 0) : 0;
     body.erase(SERVER_USER_CONTEXT_DATA_CHARS);
     const size_t user_context_mode_chars =

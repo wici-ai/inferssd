@@ -20,6 +20,9 @@ struct caps {
 
     bool supports_object_arguments = false;
 
+    // renders a second system message after the first without raising (Qwen3.5, Apertus and Mistral's templates raise)
+    bool supports_multiple_system_messages = true;
+
     // for reporting on server
     std::map<std::string, bool> to_map() const;
 

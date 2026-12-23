@@ -1857,6 +1857,32 @@ static void test_responses_user_context() {
         const size_t role = prompt.find("<multi_agent_role>Root.</multi_agent_role>");
         assert_equals(true, role != std::string::npos && context < role && role < env);
     }
+
+    // A template that raises on a second system message gets the two as one, joined by a blank line as CC Switch's
+    // Codex proxy sends them. Qwen3.6, which takes two and joins them with a line break itself, renders as before.
+    const auto prompt_of = [&](const char * path, bool multiple_system_messages) {
+        server_chat_params opt{};
+        opt.use_jinja        = true;
+        opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.tmpls            = read_templates(path);
+        opt.reasoning        = common_chat_templates_reasoning(opt.tmpls.get());
+        assert_equals(multiple_system_messages,
+                      common_chat_templates_get_caps(opt.tmpls.get()).at("supports_multiple_system_messages"));
+        json request = body;
+        std::vector<raw_buffer> files;
+        return oaicompat_chat_params_parse(request, opt, files).at("prompt").get<std::string>();
+    };
+    for (const char * path : { "models/templates/Qwen3.5-4B.jinja", "models/templates/bartowski-Qwen3.8-Flash-Next.jinja" }) {
+        const std::string prompt = prompt_of(path, false);
+        assert_equals((size_t)0, prompt.find("<|im_start|>system\n"));
+        assert_equals(std::string::npos, prompt.find("<|im_start|>system", 1));
+        assert_equals(true, prompt.find("You are Codex.\n\n<app-context>\nDisplay mode.</app-context>") != std::string::npos);
+    }
+    const std::string apertus = prompt_of("models/templates/Apertus-8B-Instruct.jinja", false);
+    assert_equals(true, apertus.find("<|system_start|>You are Codex.\n\n<app-context>\nDisplay mode.</app-context>") !=
+                            std::string::npos);
+    assert_equals(true, prompt_of("models/templates/unsloth-Qwen3.6-35B-A3B.jinja", true)
+                                .find("You are Codex.\n<app-context>\nDisplay mode.</app-context>") != std::string::npos);
 }
 
 // Claude Code puts system messages in the conversation too, such as its system reminders after the user's message.
@@ -5559,12 +5585,8 @@ struct known_trace_failure {
 };
 
 static const known_trace_failure known_trace_failures[] = {
-    { "Apertus-8B-Instruct.jinja", "Codex CLI", "Invalid message role" },
     { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
     { "Mistral-Small-3.2-24B-Instruct-2506.jinja", "Codex CLI", "conversation roles must alternate" },
-    { "Qwen-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
-    { "Qwen3.5-4B.jinja", "Codex CLI", "System message must be at the beginning" },
-    { "bartowski-Qwen3.8-Flash-Next.jinja", "Codex CLI", "System message must be at the beginning" },
     { "mistralai-Ministral-3-14B-Reasoning-2512.jinja", "Codex CLI", "conversation roles must alternate" },
     { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Claude Code", "Tool call IDs should be alphanumeric strings with length 9" },
     { "mistralai-Mistral-Nemo-Instruct-2407.jinja", "Codex CLI", "conversation roles must alternate" },

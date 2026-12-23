@@ -523,7 +523,8 @@ static std::vector<std::string> responses_move_context_data(std::vector<std::str
 //   put them first (Qwen3.6), so the parts that depend on the user come after the app's instructions and the tools
 //   either way, and the prompt of every user of the app starts with the same instructions and tools (see the shared
 //   prefix in oaicompat_chat_params_parse). Templates that take more than one system message take two (Qwen3.6
-//   drops a third);
+//   drops a third); those that raise on a second (Qwen3.5, Apertus, Mistral's) take them as one, joined by a blank
+//   line (oaicompat_chat_params_parse);
 // - a later one whose next message other than a system message is a user message becomes a user message where it
 //   stands, so the request sent before stays a prefix of this one;
 // - any other later one joins the user's context, so a tool-call loop stays one turn and the app's part is the same.

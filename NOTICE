@@ -187,8 +187,8 @@ source tree.
    template from https://huggingface.co/thinkingmachines/Inkling-2-Mini
    (revision b85c3cfa615f), released by Thinking Machines Lab under Apache-2.0.
 
-MIT permission notice for entries 1-5 and the MIT templates of entry 6
-----------------------------------------------------------------------
+MIT permission notice for entries 1-5 and 9 and the MIT templates of entry 6
+----------------------------------------------------------------------------
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -244,6 +244,17 @@ there are licensed under Apache-2.0.
    framework/tests/test_diffusion_*.py are adapted from ssdiffuse.
    Copyright 2026 Samuel Man Hin Yeung.
    Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+9. CC Switch
+   https://github.com/farion1231/cc-switch
+   The placement of system messages in the Responses and Anthropic Messages
+   conversions in engine/tools/server/server-chat.cpp, and the joining of
+   the leading ones in engine/tools/server/server-common.cpp, follow the
+   request transforms of CC Switch (collapse_system_messages_to_head in
+   src-tauri/src/proxy/providers/transform_codex_chat.rs and
+   demote_mid_conversation_system_messages in
+   src-tauri/src/proxy/providers/transform.rs, revision c8388dd25440).
+   Copyright (c) 2025 Jason Young. The MIT permission notice above applies.
 
 Historical note: reference float math
 -------------------------------------
