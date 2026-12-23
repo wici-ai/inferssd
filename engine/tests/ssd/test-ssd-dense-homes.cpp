@@ -585,14 +585,73 @@ void test_arbiter_reclaims_pinned_and_uma_dense_homes() {
         require(owner->state().value.granted == grants_before,
                 "N1 cancelled probe ticket must not inflate granted counter");
 
+        // F9 (mixed non-SSD + SSD + last detach accounting continuity):
+        // Attach non-SSD consumer A (can_publish=false) first, then SSD consumer B (can_publish=true).
+        // Verify B becomes publisher, publishes unified hold on partial hold, and keeps peer's
+        // arbiter debit active through the actual free on last-publisher detach.
+        require(bool(owner->set_homes_device_held(0)), "reset owner homes_device_held");
+        const uint64_t clean_surplus = peer->measure(0).value.surplus();
+        mock_gpu_state mgpu;
+        init_mock_gpu(mgpu, "MOCK_F9_MIXED", /*unified=*/true, /*has_host_buft=*/false);
+        host_tensor_fixture mfix(2, 1, 1024, 64);
+        llama_dense_homes mhomes;
+        for (int il = 0; il < 2; ++il) {
+            mhomes.add(il, &mgpu.dev, mfix.tensors[il]);
+        }
+        mhomes.finish();
+        const uint64_t sim_held_debit = 256 * MiB;
+        uint64_t id_owner = 0;
+        std::atomic<uint64_t> peer_surplus_during_detach{ UINT64_MAX };
+        const uint64_t id_plain = mhomes.attach_consumer({
+            [&]() {
+                // Runs on non-SSD peer A inside B's detach_consumer right BEFORE give_back frees
+                // the unified copies: B's debit must STILL be visible to peer on the arbiter!
+                peer_surplus_during_detach.store(peer->measure(0).value.surplus(), std::memory_order_release);
+            },
+            []() {},
+            /*can_publish=*/false,
+        });
+        id_owner = mhomes.attach_consumer({
+            []() {},
+            [&]() {
+                const uint64_t pub = (mhomes.is_publisher(id_owner) && mhomes.held_unified_bytes() > 0)
+                    ? sim_held_debit : 0;
+                (void) owner->set_homes_device_held(pub);
+            },
+            /*can_publish=*/true,
+        });
+        require(!mhomes.is_publisher(id_plain) && mhomes.is_publisher(id_owner),
+                "F9 arbiter: SSD consumer B must be publisher even when non-SSD A attached first");
+        {
+            llama_dense_homes::scoped_mutate guard(&mhomes, id_owner);
+            require(mhomes.hold(mhomes.next_bytes()) > 0, "F9 arbiter: partial unified hold succeeded");
+            mhomes.notify_publisher();
+        }
+        require(peer->measure(0).value.surplus() + sim_held_debit <= clean_surplus,
+                "F9 arbiter: peer sees owner's unified debit immediately after partial hold");
+        // Detach sole publisher B while non-SSD A stays alive: A's before_mutate must observe
+        // B's debit STILL active before give_back frees the unified copies!
+        (void) mhomes.detach_consumer(id_owner);
+        require(mhomes.held_unified_bytes() == 0,
+                "F9 arbiter: detach_consumer freed unified copies before returning");
+        require(peer_surplus_during_detach.load() + sim_held_debit <= clean_surplus,
+                "F9 arbiter: peer still observed unified debit through last-publisher detach free");
+        require(bool(owner->set_homes_device_held(0)), "clear owner debit after copies freed");
+        require(mhomes.detach_consumer(id_plain) == 0, "detaching remaining non-SSD A leaves 0");
+
         owner->close();
         peer->close();
     }
 }
 #endif
 
-// Consumer coordination unit test (F7 + F6): refcounted lifetimes, publisher handoff, peer
-// before_mutate invalidation, and begin_use/end_use mutual exclusion with prepare_mutate.
+// Consumer coordination unit test (F7 + F9):
+// - scoped_use / scoped_mutate mutual exclusion through peer callbacks AND actual buffer mutation
+// - barrier-synchronized reader-vs-mutator interleaving (paused after zero-use check)
+// - barrier-synchronized callback-vs-detach drain before target destruction
+// - writer-writer serialization across scoped_mutate
+// - publisher selection restricted to host-backed consumers (mixed non-SSD + SSD) and
+//   continuous unified accounting through last-publisher / last-consumer detach
 static void test_dense_homes_consumer_coordination() {
     mock_gpu_state gpu;
     init_mock_gpu(gpu, "MOCK_COORD_UMA", /*unified=*/true, /*has_host_buft=*/false);
@@ -604,39 +663,198 @@ static void test_dense_homes_consumer_coordination() {
     }
     homes.finish();
 
-    int mut_a = 0, mut_b = 0;
-    int pub_a = 0, pub_b = 0;
-    const uint64_t id_a = homes.attach_consumer({ [&]() { ++mut_a; }, [&]() { ++pub_a; } });
-    const uint64_t id_b = homes.attach_consumer({ [&]() { ++mut_b; }, [&]() { ++pub_b; } });
-    require(homes.consumer_count() == 2, "expected 2 attached consumers");
-    require(homes.is_publisher(id_a) && !homes.is_publisher(id_b), "first consumer should be publisher");
-
-    // prepare_mutate(A) notifies only peer B, not caller A.
-    homes.prepare_mutate(id_a);
-    require(mut_a == 0 && mut_b == 1, "prepare_mutate should notify peer B only");
-
-    // prepare_mutate waits until in-flight begin_use() completes.
-    homes.begin_use();
-    std::atomic<bool> mutate_done{ false };
-    std::thread waiter([&]() {
-        homes.prepare_mutate(id_b);
-        mutate_done.store(true);
+    // 1. Mixed consumers (F9): non-SSD consumer attaches first (can_publish=false), then SSD
+    //    consumer B (can_publish=true). Only B may become publisher.
+    std::atomic<int> mut_a{ 0 }, mut_b{ 0 }, pub_a{ 0 }, pub_b{ 0 };
+    const uint64_t id_a = homes.attach_consumer({
+        [&]() { ++mut_a; },
+        [&]() { ++pub_a; },
+        /*can_publish=*/false,
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
-    require(!mutate_done.load(), "prepare_mutate must wait while begin_use is active");
-    homes.end_use();
-    waiter.join();
-    require(mutate_done.load() && mut_a == 1, "prepare_mutate should complete and notify peer A after end_use");
+    require(homes.consumer_count() == 1 && !homes.is_publisher(id_a),
+            "non-SSD consumer (can_publish=false) must not become publisher");
 
-    // Detaching publisher A hands off publisher status to B and returns remaining == 1.
-    const size_t rem_after_a = homes.detach_consumer(id_a);
-    require(rem_after_a == 1, "expected 1 remaining consumer after detaching A");
-    require(!homes.is_publisher(id_a) && homes.is_publisher(id_b) && pub_b == 1,
-            "publisher role must hand off to surviving consumer B");
+    const uint64_t id_b = homes.attach_consumer({
+        [&]() { ++mut_b; },
+        [&]() { ++pub_b; },
+        /*can_publish=*/true,
+    });
+    require(homes.consumer_count() == 2 && !homes.is_publisher(id_a) && homes.is_publisher(id_b) && pub_b.load() == 1,
+            "first host-backed consumer B must become publisher and publish immediately");
 
-    // Detaching last consumer B returns remaining == 0.
+    // 2. Barrier test (F7 interleaving #1): pause mutator A inside scoped_mutate (both during
+    //    peer callback AND before actual homes.hold()), verify reader B calling scoped_use()
+    //    blocks until A completes the actual mutation and exits scoped_mutate.
+    {
+        std::mutex bmtx;
+        std::condition_variable bcv;
+        bool in_cb = false;
+        bool release_cb = false;
+        bool allow_hold_finish = false;
+
+        const uint64_t id_c = homes.attach_consumer({
+            [&]() {
+                std::unique_lock<std::mutex> lk(bmtx);
+                in_cb = true;
+                bcv.notify_all();
+                bcv.wait(lk, [&]() { return release_cb; });
+            },
+            []() {},
+            /*can_publish=*/false,
+        });
+
+        std::atomic<bool> hold_done{ false };
+        std::thread writer([&]() {
+            llama_dense_homes::scoped_mutate guard(&homes, id_a);
+            // Still under scoped_mutate: pause again before actual hold() to verify reader
+            // cannot sneak in between peer callback and buffer mutation.
+            {
+                std::unique_lock<std::mutex> lk(bmtx);
+                bcv.wait(lk, [&]() { return allow_hold_finish; });
+            }
+            const size_t h = homes.hold(SIZE_MAX);
+            require(h > 0, "writer hold under scoped_mutate must succeed");
+            hold_done.store(true, std::memory_order_release);
+        });
+
+        // Wait until writer is paused inside peer C's before_mutate callback.
+        {
+            std::unique_lock<std::mutex> lk(bmtx);
+            bcv.wait(lk, [&]() { return in_cb; });
+        }
+
+        // Launch a concurrent reader and a concurrent second writer: both must block!
+        std::atomic<bool> reader_entered{ false };
+        std::atomic<size_t> reader_observed_held{ 0 };
+        std::thread reader([&]() {
+            llama_dense_homes::scoped_use use(&homes);
+            reader_observed_held.store(homes.held_bytes(), std::memory_order_release);
+            reader_entered.store(true, std::memory_order_release);
+        });
+
+        std::atomic<bool> writer2_entered{ false };
+        std::thread writer2([&]() {
+            llama_dense_homes::scoped_mutate guard2(&homes, id_b);
+            writer2_entered.store(true, std::memory_order_release);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        require(!reader_entered.load(std::memory_order_acquire),
+                "F7: reader must block while mutator is in peer callback");
+        require(!writer2_entered.load(std::memory_order_acquire),
+                "F7: second writer must serialize behind active scoped_mutate");
+
+        // Release peer callback, keeping writer paused BEFORE actual hold(): reader & writer2
+        // must STILL stay blocked!
+        {
+            std::lock_guard<std::mutex> lk(bmtx);
+            release_cb = true;
+            bcv.notify_all();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        require(!reader_entered.load(std::memory_order_acquire) &&
+                !writer2_entered.load(std::memory_order_acquire),
+                "F7: reader and writer2 must stay blocked through actual buffer mutation");
+
+        // Let writer complete hold() and exit scoped_mutate.
+        {
+            std::lock_guard<std::mutex> lk(bmtx);
+            allow_hold_finish = true;
+            bcv.notify_all();
+        }
+        writer.join();
+        reader.join();
+        writer2.join();
+        require(hold_done.load() && reader_entered.load() && reader_observed_held.load() > 0 && writer2_entered.load(),
+                "F7: reader must observe completed buffer mutation after scoped_mutate exits");
+
+        require(homes.detach_consumer(id_c) == 2, "detaching temporary consumer C leaves A and B");
+    }
+
+    // 3. Barrier test (F7 interleaving #2): detach_consumer(D) must wait for an in-flight
+    //    before_mutate callback targeting D to finish before returning to D's destructor.
+    {
+        std::mutex dmtx;
+        std::condition_variable dcv;
+        bool cb_started = false;
+        bool allow_cb_exit = false;
+        std::atomic<bool> target_alive{ true };
+        std::atomic<bool> saw_alive_at_end{ false };
+
+        const uint64_t id_d = homes.attach_consumer({
+            [&]() {
+                {
+                    std::lock_guard<std::mutex> lk(dmtx);
+                    cb_started = true;
+                    dcv.notify_all();
+                }
+                {
+                    std::unique_lock<std::mutex> lk(dmtx);
+                    dcv.wait(lk, [&]() { return allow_cb_exit; });
+                }
+                saw_alive_at_end.store(target_alive.load(std::memory_order_acquire), std::memory_order_release);
+            },
+            []() {},
+            /*can_publish=*/false,
+        });
+
+        std::thread mutator([&]() {
+            llama_dense_homes::scoped_mutate guard(&homes, id_a);
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(dmtx);
+            dcv.wait(lk, [&]() { return cb_started; });
+        }
+
+        // Start detaching D while its before_mutate callback is in flight.
+        std::atomic<bool> detach_finished{ false };
+        std::thread detacher([&]() {
+            (void) homes.detach_consumer(id_d);
+            target_alive.store(false, std::memory_order_release);
+            detach_finished.store(true, std::memory_order_release);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        require(!detach_finished.load(std::memory_order_acquire) && target_alive.load(std::memory_order_acquire),
+                "F7: detach_consumer must drain in-flight callback before returning to destroy target");
+
+        {
+            std::lock_guard<std::mutex> lk(dmtx);
+            allow_cb_exit = true;
+            dcv.notify_all();
+        }
+        mutator.join();
+        detacher.join();
+        require(detach_finished.load() && saw_alive_at_end.load(),
+                "F7: target stayed alive through callback completion and detached cleanly");
+    }
+
+    // 4. Last-publisher detach with non-SSD peer remaining (F9):
+    //    B is the only host-backed publisher (A has can_publish=false) while unified layers are held.
+    //    Detaching B must keep B as publisher while freeing unified layers so unified copies never
+    //    outlive the last host-backed publisher's ledger debit.
+    require(homes.held_unified_bytes() > 0 && homes.is_publisher(id_b),
+            "F9 setup: unified layers held with B as sole publisher");
     const size_t rem_after_b = homes.detach_consumer(id_b);
-    require(rem_after_b == 0 && !homes.is_publisher(id_b), "expected 0 remaining consumers after detaching B");
+    require(rem_after_b == 1 && !homes.is_publisher(id_b) && !homes.is_publisher(id_a),
+            "F9: detaching sole publisher B leaves non-SSD A without promoting A to publisher");
+    require(homes.held_unified_bytes() == 0,
+            "F9: detaching last publisher freed unified copies before clearing its ledger debit");
+
+    // 5. Publisher handoff between two host-backed consumers, then last consumer detach frees all.
+    std::atomic<int> pub_e{ 0 }, pub_f{ 0 };
+    const uint64_t id_e = homes.attach_consumer({ []() {}, [&]() { ++pub_e; }, /*can_publish=*/true });
+    const uint64_t id_f = homes.attach_consumer({ []() {}, [&]() { ++pub_f; }, /*can_publish=*/true });
+    require(homes.is_publisher(id_e) && !homes.is_publisher(id_f), "E should be publisher over F");
+    require(homes.hold(SIZE_MAX) > 0, "re-hold unified layers for handoff check");
+    const int pub_f_before = pub_f.load();
+    require(homes.detach_consumer(id_e) == 2 && homes.is_publisher(id_f) && pub_f.load() == pub_f_before + 1,
+            "F9: publisher role must hand off to surviving host-backed consumer F and notify immediately");
+    require(homes.held_unified_bytes() > 0, "unified copies stay held while surviving publisher F lives");
+    require(homes.detach_consumer(id_a) == 1, "detaching non-SSD A leaves F");
+    require(homes.detach_consumer(id_f) == 0 && homes.held_bytes() == 0 && !homes.is_publisher(id_f),
+            "F9: last detach frees all held copies before caller clears its ledger debit");
 }
 
 } // namespace

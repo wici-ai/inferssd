@@ -489,6 +489,8 @@ private:
     bool unpin_dense_layers(size_t bytes);
     uint64_t dense_homes_generation() const;
     void publish_homes_device_held() noexcept;
+    void sync_dense_homes_peer_invalidation();
+    void teardown_dense_homes_and_reclaimers() noexcept;
     // Shared host memory governance for both MoE (via cpu_sink_runtime) and Dense (via ssd_runtime->host).
     bool has_ssd_host() const noexcept;
     bool make_host_room(uint64_t host_bytes, uint64_t device_bytes = 0);
@@ -509,8 +511,10 @@ private:
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
     uint64_t dense_homes_consumer_id = 0;
+    std::atomic<bool> dense_homes_peer_invalidated { false };
     bool dense_reclaimer_registered = false;
     bool in_graph_compute = false;
+    bool in_sched_scratch_reserve = false;
     bool expert_homes_bound = false;
     bool expert_homes_plain_target_fits = false;
     bool vram_tier_reserved = false;

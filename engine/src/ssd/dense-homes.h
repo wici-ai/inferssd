@@ -87,24 +87,87 @@ public:
     size_t give_back(size_t bytes, bool unified_only = false);
 
     // Multi-context consumer coordination: multiple llama_context instances may share one model's
-    // llama_dense_homes. Consumers register callbacks to drain/invalidate their schedulers and
-    // stream rings before another consumer mutates tensor bindings, coordinate in-flight compute
-    // usage, hand off unified-memory arbiter publication, and release model-owned buffers only
-    // when the last live consumer detaches.
+    // llama_dense_homes. Readers hold scoped_use across graph preparation/submission/compute;
+    // writers hold scoped_mutate across peer invalidation AND the actual buffer mutations;
+    // detach_consumer drains outstanding callbacks before destroying targets, hands off
+    // unified-memory publication only to host-backed publishers, and releases unified/model
+    // buffers while the last publisher's host ledger still accounts for them.
     struct consumer_callbacks {
         std::function<void()> before_mutate;
         std::function<void()> on_publish_change;
+        bool can_publish = false;
+    };
+    class scoped_use {
+    public:
+        scoped_use() = default;
+        explicit scoped_use(llama_dense_homes * h) { acquire(h); }
+        ~scoped_use() { reset(); }
+        scoped_use(const scoped_use &) = delete;
+        scoped_use & operator=(const scoped_use &) = delete;
+        scoped_use(scoped_use && other) noexcept : homes_(other.homes_) { other.homes_ = nullptr; }
+        scoped_use & operator=(scoped_use && other) noexcept {
+            if (this != &other) {
+                reset();
+                homes_ = other.homes_;
+                other.homes_ = nullptr;
+            }
+            return *this;
+        }
+        void acquire(llama_dense_homes * h) {
+            if (homes_ == h) { return; }
+            reset();
+            if (h) {
+                h->begin_use();
+                homes_ = h;
+            }
+        }
+        void reset() noexcept {
+            if (homes_) {
+                homes_->end_use();
+                homes_ = nullptr;
+            }
+        }
+        explicit operator bool() const noexcept { return homes_ != nullptr; }
+    private:
+        llama_dense_homes * homes_ = nullptr;
+    };
+    class scoped_mutate {
+    public:
+        scoped_mutate() = default;
+        scoped_mutate(llama_dense_homes * h, uint64_t caller_id) { acquire(h, caller_id); }
+        ~scoped_mutate() { reset(); }
+        scoped_mutate(const scoped_mutate &) = delete;
+        scoped_mutate & operator=(const scoped_mutate &) = delete;
+        void acquire(llama_dense_homes * h, uint64_t caller_id) {
+            if (homes_) { return; }
+            if (h) {
+                h->begin_mutate(caller_id);
+                homes_ = h;
+            }
+        }
+        void reset() noexcept {
+            if (homes_) {
+                homes_->end_mutate();
+                homes_ = nullptr;
+            }
+        }
+        explicit operator bool() const noexcept { return homes_ != nullptr; }
+    private:
+        llama_dense_homes * homes_ = nullptr;
     };
     uint64_t attach_consumer(consumer_callbacks cb);
-    // Detaches `id`, hands off unified-memory publication if `id` was the publisher, and returns
-    // the number of remaining live consumers.
+    // Drains in-flight callbacks targeting `id`, hands off publisher ownership to another
+    // host-backed consumer if one exists (or frees unified/all held copies while `id` still
+    // accounts for them when `id` is the last publisher/consumer), and returns the number of
+    // remaining live consumers.
     size_t detach_consumer(uint64_t id);
     size_t consumer_count() const;
     bool is_publisher(uint64_t id) const;
     void notify_publisher();
-    void prepare_mutate(uint64_t caller_id);
     void begin_use();
     void end_use();
+    void begin_mutate(uint64_t caller_id);
+    void end_mutate();
 
 private:
     struct matrix {
@@ -129,11 +192,15 @@ private:
 
     struct consumer_entry {
         uint64_t id = 0;
+        bool can_publish = false;
+        bool detaching = false;
+        size_t inflight_cbs = 0;
         consumer_callbacks cb;
     };
     mutable std::mutex coord_mutex_;
     std::condition_variable coord_cv_;
     size_t active_uses_ = 0;
+    bool mutating_ = false;
     uint64_t next_consumer_id_ = 1;
     uint64_t publisher_id_ = 0;
     std::vector<consumer_entry> consumers_;
