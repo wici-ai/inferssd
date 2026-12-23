@@ -309,27 +309,27 @@ static __global__ void mul_mat_vec_f(
             sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
             if constexpr (nwarps > 1) {
                 if (lane_id == 0) {
-                    buf_iw[warp_id * ncols_dst + j] = sumf[j];
+                    buf_iw[j * nwarps + warp_id] = sumf[j];
                 }
             }
         }
         if constexpr (nwarps > 1) {
             __syncthreads();
-            if (tid >= ncols_dst) {
+            // Reduce every column in parallel using 8-lane sub-warps (one conflict-free shared
+            // load + three XOR shuffles per lane instead of 8 serial shared loads per column).
+            // Matches warp_reduce_sum zero-padded XOR-butterfly order for every reachable nwarps (2..8).
+            static_assert(nwarps <= 8, "mul_mat_vec_f expects at most 8 warps per block");
+            constexpr int cols_per_warp = warp_size / 8;
+            if (warp_id * cols_per_warp >= ncols_dst) {
                 return;
             }
-            // Match warp_reduce_sum zero-padded XOR-butterfly order for every reachable nwarps (2..8)
-            // so all existing multi-column shapes stay bitwise identical to main.
-            static_assert(nwarps <= 8, "mul_mat_vec_f expects at most 8 warps per block");
-            const auto bw = [&](int w) -> float {
-                return (w < nwarps) ? buf_iw[w * ncols_dst + tid] : 0.0f;
-            };
-            const float s0 = bw(0) + bw(4);
-            const float s1 = bw(1) + bw(5);
-            const float s2 = bw(2) + bw(6);
-            const float s3 = bw(3) + bw(7);
-            const float acc = (s0 + s2) + (s1 + s3);
-            dst[tid*stride_col_dst + row] = acc;
+            const int col = tid / 8;
+            const int w   = tid % 8;
+            float val = (col < ncols_dst && w < nwarps) ? buf_iw[col * nwarps + w] : 0.0f;
+            val = warp_reduce_sum<8>(val);
+            if (col < ncols_dst && w == 0) {
+                dst[col*stride_col_dst + row] = val;
+            }
             return;
         }
         if (tid == 0) {
