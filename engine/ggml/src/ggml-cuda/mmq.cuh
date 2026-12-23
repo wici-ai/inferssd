@@ -4333,6 +4333,7 @@ struct mmq_args {
     int64_t nchannels_x; int64_t nchannels_y; int64_t stride_channel_x; int64_t stride_channel_y; int64_t stride_channel_dst;
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     bool use_stream_k; int64_t ncols_max;
+    bool nvfp4_fast_act = false;
 };
 
 template<ggml_type type>
@@ -4347,6 +4348,7 @@ static size_t mmq_get_nbytes_shared(const int mmq_x, const int mmq_y, const int 
 
 #include "mmq-q8-fast.cuh"
 #include "mmq-q4k-fast.cuh"
+#include "mmq-nvfp4-fast.cuh"
 
 static inline bool mmq_use_stream_k(const int cc) {
     return (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
@@ -4358,6 +4360,8 @@ enum mmq_launch_mode {
     MMQ_LAUNCH_STREAM_K,
     MMQ_LAUNCH_Q8_FAST_SPLIT_K,
     MMQ_LAUNCH_Q4_K_FAST_SPLIT_K,
+    MMQ_LAUNCH_NVFP4_FAST_2D,
+    MMQ_LAUNCH_NVFP4_FAST_STREAM_K,
 };
 
 struct mmq_plan_input {
@@ -4374,18 +4378,22 @@ struct mmq_plan_input {
     bool    has_ids;
     const void * x;
     const void * y;
+    bool    nvfp4_act_eligible = false;
 };
 
 struct mmq_launch_plan {
     mmq_launch_mode mode = MMQ_LAUNCH_XY_TILING;
     int    mmq_y = 0;
+    int    mmq_x = 0;
     int    nty = 0;
     int    ntx = 0;
     int    ntzw = 0;
+    int    n_eff = 0;
     int    grid_x = 0;
     int    split_k = 1;
     bool   fixup_needed = false;
     size_t smem_bytes = 0;
+    size_t act_pool_bytes = 0;
     size_t scratch_elems = 0;
     size_t scratch_pool_bytes = 0;
 };
@@ -4428,6 +4436,7 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
 
     mmq_launch_plan plan;
     plan.mmq_y      = mmq_y;
+    plan.mmq_x      = mmq_x;
     plan.nty        = (in.nrows_x   + mmq_y - 1) / mmq_y;
     plan.ntx        = (in.ncols_max + mmq_x - 1) / mmq_x;
     plan.ntzw       = in.nchannels_y * in.nsamples_y;
@@ -4539,6 +4548,110 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
             }
         }
     }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        const int64_t n_eff64 = in.ncols_dst * in.nchannels_y * in.nsamples_y;
+        const bool nvfp4_fast_eligible =
+            blackwell_mma_available(cc) &&
+            !in.has_ids &&
+            in.nvfp4_act_eligible &&
+            in.nchannels_x == 1 && in.nsamples_x == 1 &&
+            in.ncols_x >= 256 && in.ncols_x <= INT_MAX && (in.ncols_x % 256) == 0 &&
+            in.nrows_x >= 1   && in.nrows_x <= INT_MAX &&
+            n_eff64 >= 1 && n_eff64 <= 65535 &&
+            (in.stride_row_x_bytes & 15) == 0 &&
+            (in.x == nullptr || (((uintptr_t) in.x) & 15u) == 0u);
+
+        if (nvfp4_fast_eligible) {
+            const int     n_eff       = (int) n_eff64;
+            const int64_t k_blocks256 = in.ncols_x / 256;
+            const int64_t ntm64       = (in.nrows_x + 63) / 64;
+
+            // BM=128 halves B-tile bandwidth and tile count vs BM=64 (1 vs 2 blocks/SM).
+            // Use BM=128 whenever N > 160 (where BM=64 max BN=80 would double N-tiles), or for
+            // N in [64..160] once BM=64 overflows one SM wave (ntm64 > nsm) -- verified on SM120
+            // (nsm=82): BM=64 wins at M<=4096 (ntm64<=64) while BM=128 wins 1.06x-2.05x from
+            // M=6144 (ntm64=96) upward across N in {64, 80, 128, 160}.
+            bool use_bm128 = (n_eff > 160) ||
+                             (ntm64 > nsm && ((n_eff > 56 && n_eff <= 64) || (n_eff > 72 && n_eff <= 160)));
+            int bm = use_bm128 ? 128 : 64;
+            int bn = use_bm128 ? ggml_cuda_nvfp4_fast::nvfp4_fast_select_bn_bm128(n_eff)
+                               : ggml_cuda_nvfp4_fast::nvfp4_fast_select_bn_bm64(n_eff);
+            size_t smem = ggml_cuda_nvfp4_fast::nvfp4_fast_smem_bytes(bm, bn);
+            if (use_bm128 && smem > smpbo && n_eff <= 160) {
+                use_bm128 = false;
+                bm        = 64;
+                bn        = ggml_cuda_nvfp4_fast::nvfp4_fast_select_bn_bm64(n_eff);
+                smem      = ggml_cuda_nvfp4_fast::nvfp4_fast_smem_bytes(bm, bn);
+            }
+
+            const int64_t ntm = (in.nrows_x + bm - 1) / bm;
+            const int64_t ntn = (n_eff64 + bn - 1) / bn;
+            const int64_t total_tiles64 = ntm * ntn;
+            const bool grid_ok = smem <= smpbo &&
+                                 ntm <= 65535 && ntn <= 65535 &&
+                                 (use_bm128 ? (total_tiles64 * k_blocks256 <= INT_MAX)
+                                            : (total_tiles64 <= 65535 && total_tiles64 * k_blocks256 <= INT_MAX));
+
+            if (grid_ok) {
+                const int total_tiles = (int) total_tiles64;
+                plan.mmq_y          = bm;
+                plan.mmq_x          = bn;
+                plan.nty            = (int) ntm;
+                plan.ntx            = (int) ntn;
+                plan.ntzw           = 1;
+                plan.n_eff          = n_eff;
+                plan.smem_bytes     = smem;
+                plan.act_pool_bytes = ggml_cuda_pool_alloc_size(
+                    ggml_cuda_nvfp4_fast::nvfp4_fast_act_bytes(k_blocks256, n_eff));
+
+                if (use_bm128) {
+                    plan.mode          = MMQ_LAUNCH_NVFP4_FAST_2D;
+                    plan.grid_x        = total_tiles;
+                    plan.fixup_needed  = false;
+                    plan.scratch_elems = 0;
+                } else {
+                    // BM=64 uses __launch_bounds__(128, 2); derive resident CTA capacity from
+                    // hardware occupancy capped at 2 blocks/SM.
+                    const int mb_sm = std::min(2, ggml_cuda_nvfp4_fast::nvfp4_fast_bm64_max_blocks_per_sm(id, bn, smem));
+                    const int target_blocks = mb_sm * nsm;
+                    // 2-stage cp.async pipeline requires >= 2 K-blocks (512 elements) per CTA to
+                    // overlap prefetch and MMA (same invariant as Q8_0 fast sk_pipe above).
+                    const int max_splits_per_tile = std::max(1, (int) (k_blocks256 / 2));
+                    const int nwaves = (total_tiles + nsm - 1) / nsm;
+                    const int eff_pct = (100 * total_tiles) / (nsm * nwaves);
+
+                    // Stream-K adds a fixup kernel launch + partial accumulator write/read.
+                    // Measured on SM120 across BN={16,64}: 2D wins 28/28 at K<=1024 (Kb<=4);
+                    // at K=2048 (Kb=8) Stream-K wins only when 2D fills <= half an SM wave
+                    // (2*total_tiles <= nsm); at K=4096 (Kb=16) 2D wins once wave efficiency >= 90%
+                    // (matching standard MMQ wave-efficiency rule); at K>=8192 (Kb>=32)
+                    // Stream-K wins whenever total_tiles < target_blocks.
+                    const bool use_2d =
+                        !in.use_stream_k ||
+                        (k_blocks256 <= 4) ||
+                        (total_tiles >= target_blocks) ||
+                        (k_blocks256 < 16 && total_tiles * 2 > nsm) ||
+                        (k_blocks256 < 32 && total_tiles >= nsm && eff_pct >= 90);
+
+                    if (use_2d) {
+                        plan.mode          = MMQ_LAUNCH_NVFP4_FAST_2D;
+                        plan.grid_x        = total_tiles;
+                        plan.fixup_needed  = false;
+                        plan.scratch_elems = 0;
+                    } else {
+                        const int nblocks = (int) std::min<int64_t>(
+                            target_blocks, total_tiles64 * (int64_t) max_splits_per_tile);
+                        plan.mode          = MMQ_LAUNCH_NVFP4_FAST_STREAM_K;
+                        plan.grid_x        = nblocks;
+                        plan.fixup_needed  = true;
+                        plan.scratch_elems = (size_t) nblocks * (size_t) bm * (size_t) bn;
+                    }
+                }
+            }
+        }
+    }
+#endif // defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     if (plan.scratch_elems > 0) {
@@ -4568,6 +4681,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         args.ids_dst != nullptr || args.expert_bounds != nullptr || args.x_channel_ids != nullptr,
         args.x,
         args.y,
+        args.nvfp4_fast_act,
     };
     const mmq_launch_plan plan = mmq_make_launch_plan<type, mmq_x>(id, plan_in);
 
@@ -4640,6 +4754,19 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
             return;
         }
     }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        if (plan.mode == MMQ_LAUNCH_NVFP4_FAST_2D || plan.mode == MMQ_LAUNCH_NVFP4_FAST_STREAM_K) {
+            ggml_cuda_nvfp4_fast::launch_nvfp4_fast(
+                args.x, args.y, args.dst, tmp_fixup.ptr,
+                (int) args.nrows_x, plan.n_eff, (int) (args.ncols_x / 256),
+                plan_in.stride_row_x_bytes, args.nrows_dst,
+                plan.mmq_y, plan.mmq_x,
+                plan.mode == MMQ_LAUNCH_NVFP4_FAST_STREAM_K, plan.grid_x, stream);
+            return;
+        }
+    }
+#endif // defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     const int nbytes_shared = (int) plan.smem_bytes;
@@ -4737,7 +4864,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 }
 
 template <ggml_type type>
-size_t mul_mat_q_scratch_pool_size(const int id, const mmq_plan_input & in) {
+mmq_launch_plan mul_mat_q_plan(const int id, const mmq_plan_input & in) {
     const int    cc     = ggml_cuda_info().devices[id].cc;
     const size_t smpbo  = ggml_cuda_info().devices[id].smpbo;
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
@@ -4746,22 +4873,22 @@ size_t mul_mat_q_scratch_pool_size(const int id, const mmq_plan_input & in) {
     const int mmq_x_best = mmq_select_x<type>(in.ncols_max, cc, smpbo, warp_size, nwarps);
 
     switch (mmq_x_best) {
-        case   8: return mmq_make_launch_plan<type,   8>(id, in).scratch_pool_bytes;
-        case  16: return mmq_make_launch_plan<type,  16>(id, in).scratch_pool_bytes;
-        case  24: return mmq_make_launch_plan<type,  24>(id, in).scratch_pool_bytes;
-        case  32: return mmq_make_launch_plan<type,  32>(id, in).scratch_pool_bytes;
-        case  40: return mmq_make_launch_plan<type,  40>(id, in).scratch_pool_bytes;
-        case  48: return mmq_make_launch_plan<type,  48>(id, in).scratch_pool_bytes;
-        case  56: return mmq_make_launch_plan<type,  56>(id, in).scratch_pool_bytes;
-        case  64: return mmq_make_launch_plan<type,  64>(id, in).scratch_pool_bytes;
-        case  72: return mmq_make_launch_plan<type,  72>(id, in).scratch_pool_bytes;
-        case  80: return mmq_make_launch_plan<type,  80>(id, in).scratch_pool_bytes;
-        case  88: return mmq_make_launch_plan<type,  88>(id, in).scratch_pool_bytes;
-        case  96: return mmq_make_launch_plan<type,  96>(id, in).scratch_pool_bytes;
-        case 104: return mmq_make_launch_plan<type, 104>(id, in).scratch_pool_bytes;
-        case 112: return mmq_make_launch_plan<type, 112>(id, in).scratch_pool_bytes;
-        case 120: return mmq_make_launch_plan<type, 120>(id, in).scratch_pool_bytes;
-        case 128: return mmq_make_launch_plan<type, 128>(id, in).scratch_pool_bytes;
+        case   8: return mmq_make_launch_plan<type,   8>(id, in);
+        case  16: return mmq_make_launch_plan<type,  16>(id, in);
+        case  24: return mmq_make_launch_plan<type,  24>(id, in);
+        case  32: return mmq_make_launch_plan<type,  32>(id, in);
+        case  40: return mmq_make_launch_plan<type,  40>(id, in);
+        case  48: return mmq_make_launch_plan<type,  48>(id, in);
+        case  56: return mmq_make_launch_plan<type,  56>(id, in);
+        case  64: return mmq_make_launch_plan<type,  64>(id, in);
+        case  72: return mmq_make_launch_plan<type,  72>(id, in);
+        case  80: return mmq_make_launch_plan<type,  80>(id, in);
+        case  88: return mmq_make_launch_plan<type,  88>(id, in);
+        case  96: return mmq_make_launch_plan<type,  96>(id, in);
+        case 104: return mmq_make_launch_plan<type, 104>(id, in);
+        case 112: return mmq_make_launch_plan<type, 112>(id, in);
+        case 120: return mmq_make_launch_plan<type, 120>(id, in);
+        case 128: return mmq_make_launch_plan<type, 128>(id, in);
         default:
             fprintf(stderr, "mmq_x_best=%d\n", mmq_x_best);
             GGML_ABORT("fatal error");
@@ -4769,12 +4896,19 @@ size_t mul_mat_q_scratch_pool_size(const int id, const mmq_plan_input & in) {
     }
 }
 
+template <ggml_type type>
+size_t mul_mat_q_scratch_pool_size(const int id, const mmq_plan_input & in) {
+    return mul_mat_q_plan<type>(id, in).scratch_pool_bytes;
+}
+
 #define DECL_MMQ_CASE(type)                                                                                                      \
     template void mul_mat_q_case<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);             \
+    template mmq_launch_plan mul_mat_q_plan<type>(int id, const mmq_plan_input & in);                                            \
     template size_t mul_mat_q_scratch_pool_size<type>(int id, const mmq_plan_input & in)
 
 #define EXTERN_DECL_MMQ_CASE(type)                                                                                               \
     extern template void mul_mat_q_case<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);      \
+    extern template mmq_launch_plan mul_mat_q_plan<type>(int id, const mmq_plan_input & in);                                     \
     extern template size_t mul_mat_q_scratch_pool_size<type>(int id, const mmq_plan_input & in)
 
 EXTERN_DECL_MMQ_CASE(GGML_TYPE_Q1_0);

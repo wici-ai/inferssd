@@ -1,6 +1,5 @@
 #include "common.cuh"
 #include "mmq.cuh"
-#include "mmq-nvfp4-fast.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -116,22 +115,41 @@ static size_t ggml_cuda_mul_mat_q_scratch_pool_size_switch_type(
     }
 }
 
-size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids) {
-    const int     id          = ggml_cuda_get_device();
-    const int     cc          = ggml_cuda_info().devices[id].cc;
-    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-
-    size_t  size = 0;
-    int64_t rows = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    if (ids) {
-        rows = src1->ne[2] * ids->ne[0];
-        size += 2 * ggml_cuda_pool_alloc_size(rows * sizeof(int32_t)) +
-                ggml_cuda_pool_alloc_size((src0->ne[2] + 1) * sizeof(int32_t));
+static bool mmq_nvfp4_fast_tensors_compatible(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (!src0 || !src1 || src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 ||
+        (dst && dst->type != GGML_TYPE_F32)) {
+        return false;
     }
-    size += ggml_cuda_pool_alloc_size(rows * ne10_padded * sizeof(block_q8_1) / QK8_1 +
-                                      get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq));
+    if (src0->ne[0] != src1->ne[0] ||
+        src0->nb[0] != sizeof(block_nvfp4) ||
+        src1->nb[0] != sizeof(float) ||
+        (src1->nb[1] % sizeof(float)) != 0 ||
+        (dst && (dst->nb[0] != sizeof(float) || (dst->nb[1] % sizeof(float)) != 0))) {
+        return false;
+    }
+    if (src1->ne[2] != 1 || src1->ne[3] != 1) {
+        const int64_t s11 = (int64_t) (src1->nb[1] / sizeof(float));
+        if (s11 != src1->ne[0] ||
+            (int64_t) (src1->nb[2] / sizeof(float)) != src1->ne[1] * s11 ||
+            (int64_t) (src1->nb[3] / sizeof(float)) != src1->ne[2] * src1->ne[1] * s11) {
+            return false;
+        }
+        if (dst) {
+            const int64_t s1 = (int64_t) (dst->nb[1] / sizeof(float));
+            if (s1 != src0->ne[1] ||
+                dst->nb[2] != (size_t) src1->ne[1] * dst->nb[1] ||
+                dst->nb[3] != (size_t) src1->ne[2] * dst->nb[2]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
-    const mmq_plan_input plan_in = {
+static mmq_plan_input mmq_build_plan_input(
+        const int cc, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, const ggml_tensor * dst) {
+    return {
         src0->ne[0],
         src0->ne[1],
         ids ? ids->ne[0] : src1->ne[1],
@@ -144,16 +162,48 @@ size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor
         mmq_use_stream_k(cc),
         ids != nullptr,
         src0->data,
-        nullptr, // src1_q8_1 is allocated from ctx.pool() (128-byte aligned (ggml_cuda_pool_alloc_size))
+        nullptr, // activation buffer is allocated from ctx.pool() (128-byte aligned)
+        !ids && mmq_nvfp4_fast_tensors_compatible(src0, src1, dst),
     };
+}
+
+size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids) {
+    const int     id          = ggml_cuda_get_device();
+    const int     cc          = ggml_cuda_info().devices[id].cc;
+    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+
+    const mmq_plan_input plan_in = mmq_build_plan_input(cc, src0, src1, ids, nullptr);
+
+    if (!ids && src0->type == GGML_TYPE_NVFP4) {
+        const mmq_launch_plan plan = mul_mat_q_plan<GGML_TYPE_NVFP4>(id, plan_in);
+        if (plan.mode == MMQ_LAUNCH_NVFP4_FAST_2D || plan.mode == MMQ_LAUNCH_NVFP4_FAST_STREAM_K) {
+            const size_t nvfp4_bytes = plan.act_pool_bytes + plan.scratch_pool_bytes;
+            if (src0->data != nullptr && src1->ne[2] == 1 && src1->ne[3] == 1) {
+                return nvfp4_bytes;
+            }
+            const int64_t rows = src1->ne[1] * src1->ne[2] * src1->ne[3];
+            const size_t std_act = ggml_cuda_pool_alloc_size(
+                rows * ne10_padded * sizeof(block_q8_1) / QK8_1 +
+                get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq));
+            return std::max(nvfp4_bytes, std_act + ggml_cuda_mul_mat_q_fixup_pool_size());
+        }
+    }
+
+    size_t  size = 0;
+    int64_t rows = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (ids) {
+        rows = src1->ne[2] * ids->ne[0];
+        size += 2 * ggml_cuda_pool_alloc_size(rows * sizeof(int32_t)) +
+                ggml_cuda_pool_alloc_size((src0->ne[2] + 1) * sizeof(int32_t));
+    }
+    size += ggml_cuda_pool_alloc_size(rows * ne10_padded * sizeof(block_q8_1) / QK8_1 +
+                                      get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq));
+
     const size_t plan_scratch = ggml_cuda_mul_mat_q_scratch_pool_size_switch_type(src0->type, id, plan_in);
     const size_t scratch = (ids != nullptr || src0->data == nullptr)
         ? std::max(ggml_cuda_mul_mat_q_fixup_pool_size(), plan_scratch)
         : plan_scratch;
-    const size_t nvfp4_fast_bytes = (!ids && src0->type == GGML_TYPE_NVFP4)
-        ? ggml_cuda_nvfp4_fast::nvfp4_fast_pool_size(id, src0, src1)
-        : 0;
-    return std::max(size + scratch, nvfp4_fast_bytes);
+    return size + scratch;
 }
 
 void ggml_cuda_mul_mat_q(
@@ -203,10 +253,30 @@ void ggml_cuda_mul_mat_q(
     const bool use_stream_k = mmq_use_stream_k(cc);
 
     // TODO: tighter pool buffer size vs q8 path
-    if (!ids && src0->type == GGML_TYPE_NVFP4 &&
-        ggml_cuda_nvfp4_fast::try_mul_mat_nvfp4_fast(ctx, src0, src1, dst, stream)) {
-        return;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (!ids && src0->type == GGML_TYPE_NVFP4) {
+        const mmq_plan_input  plan_in = mmq_build_plan_input(cc, src0, src1, nullptr, dst);
+        const mmq_launch_plan plan    = mul_mat_q_plan<GGML_TYPE_NVFP4>(ctx.device, plan_in);
+        if (plan.mode == MMQ_LAUNCH_NVFP4_FAST_2D || plan.mode == MMQ_LAUNCH_NVFP4_FAST_STREAM_K) {
+            const int K_blocks256 = (int) (ne00 / 256);
+            const int64_t s11     = src1->nb[1] / ts_src1;
+            const size_t act_bytes = ggml_cuda_nvfp4_fast::nvfp4_fast_act_bytes(K_blocks256, plan.n_eff);
+            ggml_cuda_pool_alloc<char> act_buf(ctx.pool(), act_bytes);
+            ggml_cuda_nvfp4_fast::quantize_nvfp4_fast(src1_d, act_buf.get(), K_blocks256, plan.n_eff, s11, stream);
+            CUDA_CHECK(cudaGetLastError());
+
+            const mmq_args args = {
+                src0_d, src0->type, (const int *) act_buf.ptr, nullptr, nullptr, nullptr, dst_d,
+                ne00, ne01, ne1, s01, ne11, s1,
+                ne02, ne12, s02, 0, s2,
+                ne03, ne13, s03, 0, s3,
+                use_stream_k, ne1, /*nvfp4_fast_act=*/true};
+            mul_mat_q_case<GGML_TYPE_NVFP4>(ctx, args, stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
     }
+#endif
 
     const bool use_native_mxfp4 = blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4;
 
