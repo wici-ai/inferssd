@@ -4683,8 +4683,10 @@ struct ssd_cpu_sink {
     // already finished (`l.id < layer`), capped at one lower-median window's reads (`steady_reads`) per layer and two
     // layers' worth (`2 * steady_reads`) across compatible empty/lent and staging slots (unique entries of unreached
     // layers are never borrowed). Once two or more idle windows are observed in the pass, the overall plan length is
-    // also capped at `steady_reads + depth` (one steady window plus one ring wave of tail-drain backfill) so an
-    // outlier stall window cannot feed back and inflate plans far past what typical gaps can read.
+    // capped at `cap_reads + depth`, where `cap_reads` is the run that pays off in
+    // `min(p90_window, 2 * median_window)`: recurring bimodal heavy-layer gaps can plan up to twice the steady gap
+    // plus one ring wave of tail-drain backfill (using zero-loss own/staging slots while destructive borrowing stays
+    // anchored to `steady_reads`), whereas isolated outlier stalls cannot feed back and inflate plans.
     // The fresh slots' room comes from the host ledger as a decode admission's does (sink_cache::take_fresh), for the
     // plan at once; a ledger without it leaves the plan the one made without fresh slots. Phase 2 (free-headroom
     // staging growth and bounded finished-layer borrowing) runs after fresh-slot room is settled so transient slots
@@ -4783,29 +4785,41 @@ struct ssd_cpu_sink {
             resolved_list.push_back(rc);
         }
         size_t best_possible = ssd::place::best_read_run(all_worths);
-        // Only measured gaps fund loans of unique entries. Once two or more gaps are available, the lower
-        // median keeps a single long warmup gap or OS I/O stall from setting the borrow budget or creating a
-        // feedback loop that inflates plans beyond what steady gaps plus one ring wave of tail drain can read.
+        // Only measured gaps fund loans of unique entries. Use the lower median for `steady_reads` (which anchors
+        // destructive borrowing). With two or more samples, cap the overall plan at `cap_reads + depth` using
+        // `min(p90_window, 2 * median_window)` so recurring bimodal heavy-layer gaps still fill zero-loss slots while
+        // isolated outlier stalls or OS I/O pauses cannot trigger an unbounded planning feedback loop.
         size_t steady_reads = 0;
         if (!window_samples.empty() && best_possible > 0) {
             std::vector<double> sorted_w(window_samples.begin(), window_samples.end());
             const size_t mid = (sorted_w.size() - 1) / 2;
             std::nth_element(sorted_w.begin(), sorted_w.begin() + ptrdiff_t(mid), sorted_w.end());
-            const std::vector<std::pair<double, double>> median_window = { { sorted_w[mid], 1.0 } };
-            std::vector<double> median_worths;
-            median_worths.reserve(best_possible);
-            for (size_t j = 0; j < best_possible; ++j) {
-                const auto & rc = resolved_list[j];
-                const double mb = double(rc.role[0].nbytes + rc.role[1].nbytes + rc.role[2].nbytes) / 1e6;
-                const double read_us = mb * drive_us_per_mb;
-                const double w = !(read_us > 0) ? rc.gain
-                    : ssd::place::prefetch_read_value(rc.gain, j + 1 > depth ? double(j + 1 - depth) * read_us : 0.0,
-                        double(j) * read_us, read_us, median_window);
-                median_worths.push_back(w);
-            }
-            steady_reads = std::min(best_possible, ssd::place::best_read_run(median_worths));
+            const double median_w = sorted_w[mid];
+            auto reads_for_window = [&](double w_us) -> size_t {
+                const std::vector<std::pair<double, double>> single_window = { { w_us, 1.0 } };
+                std::vector<double> single_worths;
+                single_worths.reserve(best_possible);
+                for (size_t j = 0; j < best_possible; ++j) {
+                    const auto & rc = resolved_list[j];
+                    const double mb = double(rc.role[0].nbytes + rc.role[1].nbytes + rc.role[2].nbytes) / 1e6;
+                    const double read_us = mb * drive_us_per_mb;
+                    const double w = !(read_us > 0) ? rc.gain
+                        : ssd::place::prefetch_read_value(rc.gain, j + 1 > depth ? double(j + 1 - depth) * read_us : 0.0,
+                            double(j) * read_us, read_us, single_window);
+                    single_worths.push_back(w);
+                }
+                return std::min(best_possible, ssd::place::best_read_run(single_worths));
+            };
+            steady_reads = reads_for_window(median_w);
             if (window_samples.size() >= 2) {
-                best_possible = std::min(best_possible, steady_reads + depth);
+                const size_t p90_idx = ((sorted_w.size() - 1) * 9) / 10;
+                if (p90_idx > mid) {
+                    std::nth_element(sorted_w.begin() + ptrdiff_t(mid), sorted_w.begin() + ptrdiff_t(p90_idx),
+                        sorted_w.end());
+                }
+                const double cap_w = std::min(sorted_w[p90_idx], 2.0 * median_w);
+                const size_t cap_reads = cap_w > median_w ? reads_for_window(cap_w) : steady_reads;
+                best_possible = std::min(best_possible, cap_reads + depth);
             }
         }
         std::vector<sink_lookahead_read> plan;

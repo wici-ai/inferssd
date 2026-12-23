@@ -165,14 +165,16 @@ of unreached layers are never borrowed. For mixed strides, the planner prefers
 donors large enough for every remaining layer so later layers can reuse them.
 For each plan, the planner estimates how many reads pay off in the lower
 median of the gaps observed so far. Once two or more gaps are observed, the
-plan length is capped at that steady count plus one I/O ring wave so an
-outlier stall gap cannot feed back and over-plan later layers. For loans of
-unique entries from finished layers, the planner doubles the steady count to
-cover the current and next layers, subtracts compatible empty and lent slots
-and all resident or in-flight staging slots, and caps each individual layer's
-new loans at the single-layer steady count so one layer cannot starve the
-next. Each borrowed slot returns empty after use and can refill during
-prefill admission or decode without discarding and repopulating its pages.
+plan length is capped at the count that pays off in
+`min(p90_gap, 2 * median_gap)` plus one I/O ring wave so recurring heavy-layer
+gaps can still use zero-loss slots while isolated outlier stalls cannot feed
+back and over-plan later layers. For loans of unique entries from finished
+layers, the planner doubles the steady count to cover the current and next
+layers, subtracts compatible empty and lent slots and all resident or in-flight
+staging slots, and caps each individual layer's new loans at the single-layer
+steady count so one layer cannot starve the next. Each borrowed slot returns
+empty after use and can refill during prefill admission or decode without
+discarding and repopulating its pages.
 Reads into the layer's own slots stay cached.
 The planner stops issuing reads when the next layer's call starts. A reserved
 slot keeps its original entry unless a read into it was issued. Lookahead

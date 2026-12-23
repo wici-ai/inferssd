@@ -5825,6 +5825,83 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
                         (unsigned long long) l3_borrowed, (unsigned long long) emptied_slots,
                         (unsigned long long) cap_planned);
                 }
+
+                // (4) Recurring bimodal heavy-layer windows {15x8, 80x2} ms (n=10, p90=80 ms, median=15 ms,
+                // read_us=10 ms, depth=2): cap_w = min(p90, 2*median) = 30 ms => cap_reads=3, so own-slot plans reach
+                // cap_reads + depth = 5 (strictly above steady_reads + depth = 4, yet still capped below uncapped 6),
+                // while destructive borrowing remains anchored to steady_reads = 2 per layer (<= 4 emptied total).
+                {
+                    scoped_fixture_input bimodal_win(inputs, "lookahead_windows_us",
+                        "15000,15000,15000,15000,15000,15000,15000,15000,80000,80000");
+                    auto sink = make_sink(inputs, b6, threads, 2);
+                    prefill_ptr prefill(ssd_cpu_prefill_create(sink.get(), error, sizeof(error)), ssd_cpu_prefill_destroy);
+                    require(bool(prefill), error);
+                    auto run_b6 = [&](size_t li, const std::vector<int32_t> & routes, const std::vector<float> & in,
+                            std::vector<float> & out) {
+                        out.assign(in.size(), 0.0f);
+                        ssd_cpu_prefill_stats st = {};
+                        require(ssd_cpu_prefill_run_activation(prefill.get(), b6metas[li].layer, in.data(),
+                            routes.data(), b6_w.data(), b6_nslots, b6_tokens, &swiglu, out.data(), &st, error,
+                            sizeof(error)), std::string("lookahead_bimodal_p90_cap: ") + error);
+                        return st;
+                    };
+                    std::vector<std::vector<float>> outs(b6.layer_ids.size());
+                    for (auto & o : outs) { o.assign(b6_x.size(), 0.0f); }
+                    run_b6(0, b6_all, b6_x, outs[0]);
+                    configure_cache(sink.get(), b6_budget, b6.layer_ids, b6_quota);
+                    require(ssd_cpu_sink_vram_reserve(sink.get(), b6_nslots, error, sizeof(error)), error);
+                    require(ssd_cpu_sink_preload(sink.get(), error, sizeof(error)), error);
+                    std::vector<float> o1(b6_x.size(), 0.0f), o2(b6_x.size(), 0.0f);
+                    ssd_cpu_sink_prefill_hint(sink.get(), 2, b6_cal_hint.data(), b6_tokens, b6_nslots);
+                    run_b6(0, b6_cached, b6_x, o1);
+                    run_b6(1, b6_cal_act, o1, o2);
+                    probe_ledger probe;
+                    inputs.configure(probe, false);
+                    const uint64_t room = probe.measure(0, true).surplus();
+                    const uint64_t tiny = std::min(b6_stride / 4, uint64_t(256) << 10);
+                    require(room != UINT64_MAX && room > tiny, "lookahead_bimodal_p90_cap: no finite room");
+                    require(ssd_cpu_sink_cache_prefill_room(sink.get(), room - tiny, 0, 0),
+                            "lookahead_bimodal_p90_cap: prefill room hold failed");
+                    const uint64_t valid_start = cache_snapshot(sink.get()).valid_bytes;
+                    // Own-slot plan check: 6 unpredicted own slots on layer 2 -> next_planned must be 5 (cap_reads+depth),
+                    // not over-clipped to steady_reads+depth (4) and not uncapped (6).
+                    std::vector<int32_t> b6_misses(b6_tokens);
+                    for (int t = 0; t < b6_tokens; ++t) { b6_misses[size_t(t)] = 6 + (t % 6); }
+                    stderr_capture plan_cap;
+                    ssd_cpu_sink_prefill_hint(sink.get(), 2, b6_misses.data(), b6_tokens, b6_nslots);
+                    run_b6(0, b6_cached, b6_x, outs[0]);
+                    require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
+                            "lookahead_bimodal_p90_cap: own-slot worker timed out");
+                    const uint64_t bimodal_planned = field(plan_cap.read(), "[ssd_cpu_prefill_lookahead] layer=1 ",
+                        "next_planned");
+                    require(bimodal_planned == 5,
+                            "lookahead_bimodal_p90_cap: expected next_planned=5 (cap_reads=3 + depth=2), got " +
+                            std::to_string(bimodal_planned));
+                    // Destructive borrowing remains anchored to steady_reads = 2 per layer across a full pass.
+                    begin_cache(sink.get(), 97, 1, false);
+                    require(ssd_cpu_sink_preload(sink.get(), error, sizeof(error)), error);
+                    stderr_capture borrow_cap;
+                    for (size_t li = 0; li < b6.layer_ids.size(); ++li) {
+                        if (li + 1 < b6.layer_ids.size()) {
+                            ssd_cpu_sink_prefill_hint(sink.get(), b6.layer_ids[li + 1], b6_all.data(), b6_tokens, b6_nslots);
+                        }
+                        run_b6(li, b6_all, li == 0 ? b6_x : outs[li - 1], outs[li]);
+                        require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
+                                "lookahead_bimodal_p90_cap: pass worker timed out");
+                    }
+                    const std::string blog = borrow_cap.read();
+                    const uint64_t b_l2 = field(blog, "[ssd_cpu_prefill_lookahead] layer=2 ", "borrowed");
+                    const uint64_t b_l3 = field(blog, "[ssd_cpu_prefill_lookahead] layer=3 ", "borrowed");
+                    begin_cache(sink.get(), 97, 2, true);
+                    const uint64_t b_emptied = (valid_start - cache_snapshot(sink.get()).valid_bytes) / b6_stride;
+                    require(b_l2 == 2 && b_l3 == 2 && b_emptied <= 4,
+                            "lookahead_bimodal_p90_cap: destructive borrow drifted past steady_reads=2 (l2=" +
+                            std::to_string(b_l2) + ", l3=" + std::to_string(b_l3) + ", emptied=" +
+                            std::to_string(b_emptied) + ")");
+                    std::printf("case=lookahead_bimodal_p90_cap planned=%llu l2=%llu l3=%llu emptied=%llu status=PASS\n",
+                        (unsigned long long) bimodal_planned, (unsigned long long) b_l2,
+                        (unsigned long long) b_l3, (unsigned long long) b_emptied);
+                }
             }
         }
     }
