@@ -273,7 +273,7 @@ static bool top_k_warp(const float * src, int * dst, const int64_t ncols, const 
 // Fast exact 1-kernel block Top-K for small k (k <= 32) over large rows (ncols > 1024),
 // such as vocabulary-wide DFlash2 selector top-k. Uses 0 pool bytes, is 100% CUDA-graph
 // capturable, and matches StableSortPairsDescending (value DESC, index ASC on ties).
-static __device__ __forceinline__ float topk_ld_streaming(const float * ptr) {
+static __device__ __forceinline__ uint32_t topk_ld_streaming_u32(const uint32_t * ptr) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return *ptr;
 #else
@@ -281,14 +281,16 @@ static __device__ __forceinline__ float topk_ld_streaming(const float * ptr) {
 #endif
 }
 
-static __device__ __forceinline__ uint32_t topk_float_to_ordered_u32(float v) {
-    if (isnan(v)) {
-        return 0u;
+// Convert IEEE-754 float32 bits directly from uint32_t so nvcc --use_fast_math
+// never routes values through FTZ float instructions (preserving subnormals).
+static __device__ __forceinline__ uint32_t topk_u32_to_ordered_u32(uint32_t u) {
+    const uint32_t abs_u = u & 0x7fffffffu;
+    if (abs_u > 0x7f800000u) {
+        return 0u; // NaN ordered lowest
     }
-    if (v == 0.0f) {
-        return 0x80000000u;
+    if (abs_u == 0u) {
+        return 0x80000000u; // -0.0f and +0.0f compare equal
     }
-    const uint32_t u = __float_as_uint(v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -302,8 +304,8 @@ static __device__ __forceinline__ bool topk_pair_better(uint32_t ka, int ia, uin
 static __global__ void top_k_block_small_k_f32_i32_kernel(
         const float * __restrict__ src,
         int * __restrict__ dst,
-        const int ncols,
-        const int nrows,
+        const int64_t ncols,
+        const int64_t nrows,
         const int k) {
     constexpr int NTHREADS  = 1024;
     constexpr int NWARPS    = NTHREADS / WARP_SIZE;
@@ -323,8 +325,8 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
 
-    for (int row = blockIdx.x; row < nrows; row += gridDim.x) {
-        const float * row_x = src + size_t(row) * ncols;
+    for (int64_t row = blockIdx.x; row < nrows; row += gridDim.x) {
+        const uint32_t * row_u = reinterpret_cast<const uint32_t *>(src) + size_t(row) * ncols;
         int * row_dst       = dst + size_t(row) * k;
 
         // Exact 1-pass vectorized scan with zero shared-memory atomics:
@@ -354,8 +356,8 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
 
             // Coalesced stride-1024 streaming scan: adjacent token IDs map to distinct threads so
             // clustered vocabulary logits never collide in one thread's top-2 and trigger fallback.
-            for (int i = tid; i < ncols; i += NTHREADS) {
-                push_cand(topk_float_to_ordered_u32(topk_ld_streaming(row_x + i)), i);
+            for (int64_t i = tid; i < ncols; i += NTHREADS) {
+                push_cand(topk_u32_to_ordered_u32(topk_ld_streaming_u32(row_u + i)), (int) i);
             }
 
             cand_key[tid]            = k1;
@@ -415,8 +417,8 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
             }
             __syncthreads();
 
-            for (int i = tid; i < ncols; i += NTHREADS) {
-                const uint32_t key = topk_float_to_ordered_u32(row_x[i]);
+            for (int64_t i = tid; i < ncols; i += NTHREADS) {
+                const uint32_t key = topk_u32_to_ordered_u32(row_u[i]);
                 if ((key & prefix_mask) == prefix_val) {
                     atomicAdd(&hist[(key >> shift) & bmask], 1u);
                 }
@@ -466,13 +468,13 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
             const uint32_t total = s_total_cnt;
 
             if (out_pos + (int) total <= MAX_CAND) {
-                for (int i = tid; i < ncols; i += NTHREADS) {
-                    const uint32_t key = topk_float_to_ordered_u32(row_x[i]);
+                for (int64_t i = tid; i < ncols; i += NTHREADS) {
+                    const uint32_t key = topk_u32_to_ordered_u32(row_u[i]);
                     if ((key & prefix_mask) == prefix_val && ((key >> shift) & bmask) >= tb) {
                         const uint32_t p = atomicAdd(&s_cand_cnt, 1u);
                         if (p < MAX_CAND) {
                             cand_key[p] = key;
-                            cand_idx[p] = i;
+                            cand_idx[p] = (int) i;
                         }
                     }
                 }
@@ -481,13 +483,13 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
                 done_collect = true;
             } else {
                 if (above > 0u) {
-                    for (int i = tid; i < ncols; i += NTHREADS) {
-                        const uint32_t key = topk_float_to_ordered_u32(row_x[i]);
+                    for (int64_t i = tid; i < ncols; i += NTHREADS) {
+                        const uint32_t key = topk_u32_to_ordered_u32(row_u[i]);
                         if ((key & prefix_mask) == prefix_val && ((key >> shift) & bmask) > tb) {
                             const uint32_t p = atomicAdd(&s_cand_cnt, 1u);
                             if (p < MAX_CAND) {
                                 cand_key[p] = key;
-                                cand_idx[p] = i;
+                                cand_idx[p] = (int) i;
                             }
                         }
                     }
@@ -502,12 +504,13 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
 
         // Exact-tie fallback (>2048 elements with identical float32 bits): take smallest `need` indices
         if (!done_collect) {
+            __syncthreads();
             if (tid == 0) {
                 int rem = need;
-                for (int i = 0; i < ncols && rem > 0; ++i) {
-                    if (topk_float_to_ordered_u32(row_x[i]) == prefix_val) {
+                for (int64_t i = 0; i < ncols && rem > 0; ++i) {
+                    if (topk_u32_to_ordered_u32(row_u[i]) == prefix_val) {
                         cand_key[out_pos] = prefix_val;
-                        cand_idx[out_pos] = i;
+                        cand_idx[out_pos] = (int) i;
                         ++out_pos;
                         --rem;
                     }
@@ -556,12 +559,14 @@ static __global__ void top_k_block_small_k_f32_i32_kernel(
 static bool top_k_block_small_k(
         const float * src, int * dst, const int64_t ncols, const int64_t nrows,
         const int64_t k, cudaStream_t stream, bool launch = true) {
-    if (k <= 0 || k > 32 || ncols <= 1024 || ncols > INT_MAX) {
+    // Single-row TOP_K uses multi-block CUB radix sort across all SMs; this 1-CTA-per-row kernel
+    // targets batched rows (nrows >= 2) where segmented CUB sort serializes and allocates scratch.
+    if (k <= 0 || k > 32 || nrows < 2 || ncols <= 1024 || ncols > INT_MAX) {
         return false;
     }
     if (launch) {
         const int grid_x = (int) std::min<int64_t>(nrows, 65535);
-        top_k_block_small_k_f32_i32_kernel<<<grid_x, 1024, 0, stream>>>(src, dst, (int) ncols, (int) nrows, (int) k);
+        top_k_block_small_k_f32_i32_kernel<<<grid_x, 1024, 0, stream>>>(src, dst, ncols, nrows, (int) k);
     }
     return true;
 }
