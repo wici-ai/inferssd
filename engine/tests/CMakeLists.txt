@@ -1753,6 +1753,13 @@ if (GGML_VULKAN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(test-vulkan-keep-awake PRIVATE ggml)
 endif()
 
+# The Vulkan backend's graph optimizer keeps reads and writes of one tensor through views in order (an owned GPU; not in
+# ctest).
+if (GGML_VULKAN)
+    add_executable(test-vulkan-graph-order test-vulkan-graph-order.cpp)
+    target_link_libraries(test-vulkan-graph-order PRIVATE ggml)
+endif()
+
 # The legacy fixtures keep their Linux scope: they model Linux CUDA provider
 # publication with dlopen, O_DIRECT and raw descriptors.
 if(TARGET ggml-ssd-c0-store AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
