@@ -154,11 +154,92 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
     dst_row[i0] = (dst_t) result;
 }
 
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_cont_vec4(
+        const float4 * src0,
+        const float4 * src1,
+        float4 * dst,
+        const int64_t n4) {
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n4; idx += stride) {
+        const float4 a = src0[idx];
+        const float4 b = src1[idx];
+        dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+    }
+}
+
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_row_vec4(
+        const float4 * src0,
+        const float4 * src1,
+        float4 * dst,
+        const int64_t n4,
+        const int64_t ncols4,
+        const uint3 ncols4_fd,
+        const bool use_fastdiv) {
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n4; idx += stride) {
+        int64_t col4;
+        if (use_fastdiv) {
+            const uint32_t row = fastdiv((uint32_t) idx, ncols4_fd);
+            col4 = idx - (int64_t) row * ncols4;
+        } else {
+            const int64_t row = idx / ncols4;
+            col4 = idx - row * ncols4;
+        }
+        const float4 a = src0[idx];
+        const float4 b = src1[col4];
+        dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+    }
+}
+
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
 static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
                                   cudaStream_t stream, std::index_sequence<I...>) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if constexpr (sizeof...(I) == 1 &&
+                  std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+        if (src0_dd != nullptr && src1_dd != nullptr && dst_dd != nullptr &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            !ggml_is_permuted(src0) && !ggml_is_permuted(src1) && !ggml_is_permuted(dst) &&
+            (((uintptr_t) src0_dd) & 15u) == 0 && (((uintptr_t) src1_dd) & 15u) == 0 && (((uintptr_t) dst_dd) & 15u) == 0) {
+            constexpr int kBlock = 256;
+            if (ne00 == ne10 && ne01 == ne11 && ne02 == ne12 && ne03 == ne13 &&
+                ne00 == ne0  && ne01 == ne1  && ne02 == ne2  && ne03 == ne3) {
+                const int64_t n = ne0 * ne1 * ne2 * ne3;
+                if ((n & 3) == 0 && n > 0) {
+                    const int64_t n4 = n >> 2;
+                    const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
+                    k_bin_bcast_cont_vec4<bin_op><<<grid, kBlock, 0, stream>>>(
+                        reinterpret_cast<const float4 *>(src0_dd),
+                        reinterpret_cast<const float4 *>(src1_dd),
+                        reinterpret_cast<float4 *>(dst_dd),
+                        n4);
+                    return;
+                }
+            } else if (dst_dd != src1_dd &&
+                       ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
+                       ne10 == ne0 && ne11 == 1   && ne12 == 1   && ne13 == 1 &&
+                       (ne0 & 3) == 0 && ne0 > 0) {
+                const int64_t ncols4 = ne0 >> 2;
+                const int64_t nrows  = ne1 * ne2 * ne3;
+                const int64_t n4     = nrows * ncols4;
+                if (n4 > 0) {
+                    const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
+                    const bool use_fastdiv = n4 <= INT32_MAX && ncols4 <= INT32_MAX;
+                    const uint3 ncols4_fd = use_fastdiv ? init_fastdiv_values((uint32_t) ncols4) : make_uint3(0, 0, 0);
+                    k_bin_bcast_row_vec4<bin_op><<<grid, kBlock, 0, stream>>>(
+                        reinterpret_cast<const float4 *>(src0_dd),
+                        reinterpret_cast<const float4 *>(src1_dd),
+                        reinterpret_cast<float4 *>(dst_dd),
+                        n4, ncols4, ncols4_fd, use_fastdiv);
+                    return;
+                }
+            }
+        }
+    }
 
     int nr0 = ne10 / ne0;
     int nr1 = ne11 / ne1;
