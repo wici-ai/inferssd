@@ -16,7 +16,9 @@
 #include "llama-batch.h"
 #include "llama-context.h"
 #include "llama-cpp.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-kv-cache.h"
+#include "llama-memory-recurrent.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
 #include "llama-ssd.h"
@@ -56,6 +58,7 @@ bool require(bool ok, const char * what) {
 // (mirroring ROCm/HIP with GGML_HIP_NO_VMM=ON). Supports injecting allocation failures for OOM rollback tests.
 struct fake_non_vmm_gpu {
     std::string name;
+    std::string buft_name_str;
     int         fail_after_allocs     = -1; // when >= 0, fail alloc_buffer once count reaches this value
     int         alloc_count           = 0;
     bool        disable_memset_tensor = false;
@@ -87,6 +90,10 @@ struct fake_non_vmm_gpu {
     }
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t b) {
+        auto * self = from_buft(b);
+        return self ? self->buft_name_str.c_str() : "FakeNonVMMGPU";
+    }
 
     static void tracked_free_buffer(ggml_backend_buffer_t buf) {
         auto * self = from_buft(buf->buft);
@@ -167,13 +174,16 @@ struct fake_non_vmm_gpu {
         return nullptr;
     }
 
-    explicit fake_non_vmm_gpu(std::string dev_name_in) : name(std::move(dev_name_in)) {
+    explicit fake_non_vmm_gpu(std::string dev_name_in, std::string buft_name_in = {})
+        : name(std::move(dev_name_in)),
+          buft_name_str(buft_name_in.empty() ? name : std::move(buft_name_in)) {
         cpu_dev  = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         cpu_buft = ggml_backend_cpu_buffer_type();
 
         buft                    = *cpu_buft;
         buft.context            = this;
         buft.device             = &device;
+        buft.iface.get_name     = buft_name;
         buft.iface.is_host      = is_host_false;
         buft.iface.alloc_buffer = buft_alloc;
 
@@ -838,6 +848,91 @@ bool test_peak_memory_admission() {
     return ok;
 }
 
+// Group 9: Equal-name distinct buffer types must stay separate across model-loader, recurrent,
+// and DSV4 compressor ctx_map keys (no silent collapse into ggml_backend_cpu_buffer_type() or
+// another device's buffer when ggml_backend_buft_name() compares equal).
+bool test_equal_name_buffer_type_isolation() {
+    bool ok = true;
+
+    // Two distinct fake non-host GPUs that intentionally share the display name "CPU" with
+    // ggml_backend_cpu_buffer_type().
+    fake_non_vmm_gpu gpu0("FakeSameNameGPU0", "CPU");
+    fake_non_vmm_gpu gpu1("FakeSameNameGPU1", "CPU");
+
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(1024));
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(64));
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(2));
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(128));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+    llama_model_params mparams = llama_model_default_params();
+    ggml_backend_dev_t devs[3] = { &gpu0.device, &gpu1.device, nullptr };
+    const float splits[2]      = { 0.3f, 0.7f };
+    mparams.devices            = devs;
+    mparams.tensor_split       = splits;
+    mparams.split_mode         = LLAMA_SPLIT_MODE_LAYER;
+    mparams.n_gpu_layers       = 999;
+
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_init_from_user(gguf.get(), det_init_tensor, nullptr, mparams),
+        llama_model_free);
+    ok = require(model != nullptr, "9: loaded 2-layer model across two equal-name fake GPUs") && ok;
+    if (!model) {
+        return false;
+    }
+
+    // 9a. llama_model_loader::ctx_map keeps CPU input embeddings and each equal-name GPU separate.
+    ok = require(model->dev_layer(0) == &gpu0.device && model->dev_layer(1) == &gpu1.device,
+                 "9a: repeating layers assigned to gpu0 and gpu1") && ok;
+    ok = require(model->tok_embd != nullptr && model->tok_embd->buffer != nullptr &&
+                 ggml_backend_buffer_get_type(model->tok_embd->buffer) == ggml_backend_cpu_buffer_type(),
+                 "9a: tok_embd stayed in ggml_backend_cpu_buffer_type()") && ok;
+    ok = require(model->layers[0].ffn_gate != nullptr && model->layers[0].ffn_gate->buffer != nullptr &&
+                 ggml_backend_buffer_get_type(model->layers[0].ffn_gate->buffer) == &gpu0.buft &&
+                 !ggml_backend_buffer_is_host(model->layers[0].ffn_gate->buffer),
+                 "9a: layer 0 weights stayed in gpu0.buft instead of collapsing into CPU") && ok;
+    ok = require(model->layers[1].ffn_gate != nullptr && model->layers[1].ffn_gate->buffer != nullptr &&
+                 ggml_backend_buffer_get_type(model->layers[1].ffn_gate->buffer) == &gpu1.buft &&
+                 !ggml_backend_buffer_is_host(model->layers[1].ffn_gate->buffer),
+                 "9a: layer 1 weights stayed in gpu1.buft instead of collapsing into CPU or gpu0") && ok;
+
+    // 9b. llama_memory_recurrent ctx_map keeps equal-name GPU buffers distinct across layers.
+    model->hparams.recurrent_layer_arr[0] = true;
+    model->hparams.recurrent_layer_arr[1] = true;
+    model->hparams.ssm_d_conv             = 4;
+    model->hparams.ssm_d_inner            = 16;
+    model->hparams.ssm_d_state            = 8;
+    model->hparams.ssm_n_group            = 1;
+    {
+        llama_memory_recurrent rs(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*offload=*/true,
+                                  /*mem_size=*/4, /*n_seq_max=*/1, /*n_rs_seq=*/0, /*filter=*/nullptr);
+        const auto mb = rs.memory_breakdown();
+        ok = require(mb.count(&gpu0.buft) == 1 && mb.at(&gpu0.buft) > 0 &&
+                     mb.count(&gpu1.buft) == 1 && mb.at(&gpu1.buft) > 0,
+                     "9b: llama_memory_recurrent allocated separate buffers for equal-name gpu0 and gpu1") && ok;
+    }
+
+    // 9c. llama_dsv4_comp_state ctx_map keeps equal-name GPU buffers distinct across layers.
+    {
+        llama_dsv4_comp_state state(*model, /*offload=*/true, /*unified=*/true, /*n_seq_max=*/1,
+                                    /*ratio=*/16, /*overlap=*/false, /*state_size=*/16,
+                                    /*n_embd_state=*/64, /*n_rs_seq=*/0, "test", /*filter=*/nullptr);
+        const auto mb = state.memory_breakdown();
+        ok = require(mb.count(&gpu0.buft) == 1 && mb.at(&gpu0.buft) > 0 &&
+                     mb.count(&gpu1.buft) == 1 && mb.at(&gpu1.buft) > 0,
+                     "9c: llama_dsv4_comp_state allocated separate buffers for equal-name gpu0 and gpu1") && ok;
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -851,6 +946,7 @@ int main() {
     ok = test_end_to_end_context_above_32768() && ok;
     ok = test_no_memset_tensor_and_meta_eligibility() && ok;
     ok = test_peak_memory_admission() && ok;
+    ok = test_equal_name_buffer_type_isolation() && ok;
 
     llama_backend_free();
     if (!ok) {

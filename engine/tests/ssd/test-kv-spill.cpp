@@ -155,6 +155,8 @@ struct fake_gpu_growable {
     static size_t (*s_cpu_get_committed)(ggml_backend_buffer_t);
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t) { return "FakeGPU0"; }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t) { return "FakeGPU0_Growable"; }
     static ggml_backend_buffer_type_t get_buft(ggml_backend_dev_t) { return s_buft; }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
     static const char * dev_name(ggml_backend_dev_t) { return "FakeGPU0"; }
@@ -198,10 +200,12 @@ struct fake_gpu_growable {
             ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_get_committed"));
 
         buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.get_name = buft_name;
         buft.iface.is_host = is_host_false;
         buft.device = &device;
 
         growable_buft = *s_cpu_growable;
+        growable_buft.iface.get_name = growable_buft_name;
         growable_buft.iface.is_host = is_host_false;
         growable_buft.device = &device;
 
@@ -840,6 +844,7 @@ bool test_real_gpu_three_tier_and_graph(ggml_backend_t cpu, ggml_backend_dev_t g
 // with configurable reported free VRAM for end-to-end llama_context::fit_context tests.
 struct fake_fit_gpu {
     std::string name;
+    std::string growable_name;
     enum ggml_backend_dev_type type = GGML_BACKEND_DEVICE_TYPE_IGPU;
     size_t free_vram  = size_t(256) << 20;
     size_t total_vram = size_t(256) << 20;
@@ -859,6 +864,14 @@ struct fake_fit_gpu {
     static fake_fit_gpu * from_reg(ggml_backend_reg_t reg) { return static_cast<fake_fit_gpu *>(reg->context); }
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t b) {
+        auto * self = b && b->device ? from_dev(b->device) : nullptr;
+        return self ? self->name.c_str() : "FakeFitGPU";
+    }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t b) {
+        auto * self = b && b->device ? from_dev(b->device) : nullptr;
+        return self ? self->growable_name.c_str() : "FakeFitGPU_Growable";
+    }
     static const char * dev_name(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static const char * dev_desc(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t dev) { return from_dev(dev)->type; }
@@ -916,7 +929,7 @@ struct fake_fit_gpu {
     }
 
     fake_fit_gpu(std::string dev_name_in, enum ggml_backend_dev_type dev_type_in, size_t free_bytes, size_t total_bytes)
-        : name(std::move(dev_name_in)), type(dev_type_in), free_vram(free_bytes), total_vram(total_bytes) {
+        : name(std::move(dev_name_in)), growable_name(name + "_Growable"), type(dev_type_in), free_vram(free_bytes), total_vram(total_bytes) {
         cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
         ggml_backend_buffer_type_t cpu_growable = llama_kv_growable_buft(cpu_dev);
@@ -928,10 +941,12 @@ struct fake_fit_gpu {
         }
 
         buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.get_name = buft_name;
         buft.iface.is_host = is_host_false;
         buft.device = &device;
 
         growable_buft = *cpu_growable;
+        growable_buft.iface.get_name = growable_buft_name;
         growable_buft.iface.is_host = is_host_false;
         growable_buft.device = &device;
 
@@ -1442,8 +1457,9 @@ bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path 
 
         // Discrete GPU without spill_directory -> admits 65536 via Host-RAM spill.
         {
-            fake_fit_gpu dgpu("FakeDSV4FitDiscrete", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(22) << 20, size_t(256) << 20);
+            fake_fit_gpu dgpu("FakeDSV4FitDiscrete", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(256) << 20, size_t(256) << 20);
             auto model = make_real_tiny_dsv41(&dgpu.device, 10, n_train, ratios, 512, 128);
+            dgpu.free_vram = size_t(22) << 20;
             auto opts  = make_opts(/*with_spill=*/false, /*force_zero_surplus=*/false);
             ok = require(model != nullptr && opts != nullptr, "10c-disc: DSV4.1 model and opts created") && ok;
             if (model && opts) {
@@ -1468,8 +1484,9 @@ bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path 
         // Unified GPU under zero system surplus + spill_directory -> admits 65536 via SSD spill
         // (with fixed SWA window, swa_full=false).
         {
-            fake_fit_gpu igpu("FakeDSV4FitUnified", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
+            fake_fit_gpu igpu("FakeDSV4FitUnified", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(256) << 20, size_t(256) << 20);
             auto model = make_real_tiny_dsv41(&igpu.device, 10, n_train, ratios, 512, 128);
+            igpu.free_vram = size_t(64) << 20;
             auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
             ok = require(model != nullptr && opts != nullptr, "10c-uma: DSV4.1 model and SSD opts created") && ok;
             if (model && opts) {
@@ -1495,8 +1512,9 @@ bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path 
         // staging (at 65536: 64 MiB raw + 4 MiB CSA > 64 MiB), capping safely at 57344 and spilling
         // kv_raw, kv_lid, and kv_csa cleanly to SSD.
         {
-            fake_fit_gpu igpu("FakeDSV4FitSwaFull", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
+            fake_fit_gpu igpu("FakeDSV4FitSwaFull", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(256) << 20, size_t(256) << 20);
             auto model = make_real_tiny_dsv41(&igpu.device, 10, n_train, ratios, 512, 128);
+            igpu.free_vram = size_t(64) << 20;
             auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
             ok = require(model != nullptr && opts != nullptr, "10c-swafull: DSV4.1 model and SSD opts created") && ok;
             if (model && opts) {
@@ -2230,6 +2248,8 @@ struct fake_gpu_kv_stream {
     static size_t (*s_cpu_get_committed)(ggml_backend_buffer_t);
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t) { return "FakeKVStreamGPU"; }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t) { return "FakeKVStreamGPU_Growable"; }
     static ggml_backend_buffer_type_t get_buft(ggml_backend_dev_t) { return &s_active->buft; }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
     static const char * dev_name(ggml_backend_dev_t) { return "FakeKVStreamGPU"; }
@@ -2311,10 +2331,12 @@ struct fake_gpu_kv_stream {
             ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_get_committed"));
 
         buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.get_name = buft_name;
         buft.iface.is_host = is_host_false;
         buft.device = &device;
 
         growable_buft = *s_cpu_growable;
+        growable_buft.iface.get_name = growable_buft_name;
         growable_buft.iface.is_host = is_host_false;
         growable_buft.device = &device;
 
