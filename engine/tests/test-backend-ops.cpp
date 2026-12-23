@@ -9942,8 +9942,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {256, 8, 2, 1}, false, 1e-6f, false));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2048, 8, 1, 1}, false, 1e-6f, false));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {2048, 8, 1, 1}, false, 1e-6f, true));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {4096, 4, 1, 1}, false, 1e-6f, false));
+    test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {5120, 4, 1, 1}, false, 1e-6f, false));
 
-    for (uint32_t n : { 64, 1024, 1025 }) {
+    for (uint32_t n : { 64, 256, 1024, 1025, 2048, 4096 }) {
         test_cases.emplace_back(new test_rms_norm_scale({n, 4, 2, 1}, 1e-6f, 0.35f, 0.0f, false));
         test_cases.emplace_back(new test_rms_norm_scale({n, 4, 2, 1}, 1e-6f, -1.5f, 0.0f, true));
     }
