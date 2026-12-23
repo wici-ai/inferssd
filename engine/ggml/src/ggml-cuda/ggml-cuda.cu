@@ -30,6 +30,7 @@ extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diagmask.cuh"
 #include "ggml-cuda/row-mask.cuh"
+#include "ggml-cuda/dflash2-conv.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -5991,6 +5992,31 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i+1]);
                         i++;
                         continue;
+                    }
+
+                    if (node->op == GGML_OP_CONT) {
+                        ggml_cuda_dflash2_conv2_match df_match{};
+                        if (ggml_cuda_match_dflash2_conv2(cgraph, i, df_match)) {
+                            const ggml_tensor * df_tensors[6] = {
+                                df_match.hidden, df_match.dyn0, df_match.dyn1,
+                                df_match.base0, df_match.base1, df_match.result,
+                            };
+                            bool df_on_dev = true;
+                            for (const ggml_tensor * t : df_tensors) {
+                                if (!t->data || !t->buffer || !ggml_backend_cuda_buffer_on_device(t->buffer, cuda_ctx->device)) {
+                                    df_on_dev = false;
+                                    break;
+                                }
+                            }
+                            if (df_on_dev) {
+                                ggml_cuda_launch_dflash2_conv2(*cuda_ctx, df_match);
+                                i = df_match.end_idx;
+                                if (!is_concurrent_event_active) {
+                                    try_launch_concurrent_event(cgraph->nodes[df_match.end_idx]);
+                                }
+                                continue;
+                            }
+                        }
                     }
 
                     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {

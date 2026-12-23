@@ -78,7 +78,8 @@ static ggml_tensor * build_dflash2_conv(
                 ggml_mul(ctx0, ggml_reshape_3d(ctx0, values, group_size, n_groups, n_tokens), coeff_t),
                 hidden_size, n_tokens);
 
-        ggml_tensor * term = ggml_add(ctx0, term_base, term_dyn);
+        // Put term_dyn first so dynamic's producer MUL_MAT expands before the conv subgraph on side 0.
+        ggml_tensor * term = ggml_add(ctx0, term_dyn, term_base);
         result = result ? ggml_add(ctx0, result, term) : term;
     }
     return result;
