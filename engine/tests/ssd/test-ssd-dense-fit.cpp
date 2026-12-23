@@ -760,8 +760,8 @@ int main() {
             }
         }
         require(gpu_total > 0 && gpu_total <= usable_bytes,
-                "Case 9: live -fa off GPU footprint (" + std::to_string(gpu_total / MiB) +
-                " MiB) must stay within usable VRAM budget (" + std::to_string(usable_bytes / MiB) + " MiB)");
+                "Case 9: live -fa off GPU footprint (" + std::to_string(gpu_total) +
+                " B) must stay within usable VRAM budget (" + std::to_string(usable_bytes) + " B)");
 
         llama_token toks[4] = { 1, 2, 3, 4 };
         llama_batch batch = llama_batch_get_one(toks, 4);

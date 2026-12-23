@@ -3009,9 +3009,19 @@ void llama_context::sched_reserve() {
     } else {
         // reserve with tg (token generation) graph to get the number of splits and nodes
         {
-            auto * gf = reserve_with_recovery(n_seqs, n_seqs, n_seqs, model.hparams.no_alloc, nullptr);
+            std::vector<size_t> tg_sizes;
+            if (model.hparams.no_alloc) {
+                tg_sizes.assign(backend_buf_exp_size.size(), 0);
+            }
+            auto * gf = reserve_with_recovery(n_seqs, n_seqs, n_seqs, model.hparams.no_alloc,
+                    model.hparams.no_alloc ? tg_sizes.data() : nullptr);
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute tg buffers");
+            }
+            if (model.hparams.no_alloc) {
+                for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
+                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], tg_sizes[i]);
+                }
             }
 
             n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
