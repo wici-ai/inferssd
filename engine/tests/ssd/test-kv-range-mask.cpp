@@ -11,6 +11,7 @@
 //    on holes, ring wraparound, ALiBi, 2D positions, and non-swa_full ring reserve.
 // 4) With hparams.swa_full_non_causal (DeepSeek-V4), the dense mask of a non-causal ubatch (an image
 //    span) shows each token the whole span and keeps older cells clipped to the window.
+// 5) Sequence mutations preserve position ranges in sparse unified and per-stream caches.
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-kv-cache.h"
@@ -27,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -501,6 +503,86 @@ struct kv_fixture {
     }
 };
 
+void push_sequence(kv_fixture & fx, llama_seq_id seq_id, llama_pos first, int count) {
+    std::vector<llama_pos> positions(count);
+    std::iota(positions.begin(), positions.end(), first);
+    fx.decode_and_check(positions, std::vector<llama_seq_id>(count, seq_id), /*causal_attn=*/true, /*expect_range=*/true);
+}
+
+void test_unified_bounded_ops() {
+    constexpr uint32_t kv_size = 4096;
+    kv_fixture fx(LLAMA_SWA_TYPE_NONE, 0, kv_size, /*unified=*/true, kv_size, 8);
+    auto & kv = fx.kv;
+
+    // Populate seq 0 at pos [10..41] and seq 1 at pos [50..65].
+    push_sequence(fx, 0, 10, 32);
+    push_sequence(fx, 1, 50, 16);
+
+    // Trim prefix of seq 0 so used_min() > 0.
+    require(kv->seq_rm(0, 10, 20), "seq_rm prefix");
+    require(kv->seq_pos_min(0) == 20 && kv->seq_pos_max(0) == 41, "seq 0 after prefix rm");
+    require(kv->get_cells(0).used_min() > 0, "prefix removal must leave a nonzero scan start");
+
+    // Early-exit cases: empty seq, disjoint ranges below smin / above smax, inverted [p0, p1).
+    require(kv->seq_rm(5, 0, -1), "seq_rm empty seq");
+    require(kv->seq_rm(0, 0, 20), "seq_rm below smin");
+    require(kv->seq_rm(0, 42, 100), "seq_rm above smax");
+    require(kv->seq_rm(0, 35, 25), "seq_rm inverted range");
+    require(kv->seq_pos_min(0) == 20 && kv->seq_pos_max(0) == 41, "seq 0 unchanged after no-op rms");
+
+    // seq_cp: empty src, disjoint range, inverted range, then partial overlap.
+    kv->seq_cp(5, 2, 0, -1);
+    require(kv->seq_pos_min(2) == -1, "seq_cp empty src");
+    kv->seq_cp(0, 2, 0, 20);
+    kv->seq_cp(0, 2, 42, 100);
+    kv->seq_cp(0, 2, 35, 25);
+    require(kv->seq_pos_min(2) == -1, "seq_cp disjoint/inverted");
+    kv->seq_cp(0, 2, 20, 30);
+    require(kv->seq_pos_min(2) == 20 && kv->seq_pos_max(2) == 29, "seq_cp partial overlap");
+
+    // seq_add / seq_div: disjoint & inverted early exits, then active range.
+    kv->seq_add(2, 0, 20, 7);
+    kv->seq_add(2, 30, 50, 7);
+    kv->seq_add(2, 28, 22, 7);
+    require(kv->seq_pos_min(2) == 20 && kv->seq_pos_max(2) == 29, "seq_add no-ops");
+    kv->seq_add(2, 20, 30, 10);
+    require(kv->seq_pos_min(2) == 30 && kv->seq_pos_max(2) == 39, "seq_add active");
+
+    kv->seq_div(2, 0, 30, 2);
+    kv->seq_div(2, 40, 60, 2);
+    kv->seq_div(2, 38, 32, 2);
+    require(kv->seq_pos_min(2) == 30 && kv->seq_pos_max(2) == 39, "seq_div no-ops");
+    kv->seq_div(2, 30, 40, 2);
+    require(kv->seq_pos_min(2) == 15 && kv->seq_pos_max(2) == 19, "seq_div active");
+
+    // seq_keep: keeps seq 1 only, removes seq 0 and seq 2.
+    kv->seq_keep(1);
+    require(kv->seq_pos_min(0) == -1 && kv->seq_pos_min(2) == -1, "seq_keep cleared others");
+    require(kv->seq_pos_min(1) == 50 && kv->seq_pos_max(1) == 65, "seq_keep preserved seq 1");
+
+    // seq_rm with seq_id == -1 over partial then full range.
+    require(kv->seq_rm(-1, 50, 55), "seq_rm(-1) prefix");
+    require(kv->seq_pos_min(1) == 55 && kv->seq_pos_max(1) == 65, "seq 1 after seq_rm(-1) prefix");
+    require(kv->seq_rm(-1, -1, -1), "seq_rm(-1) all");
+    require(kv->seq_pos_min(1) == -1, "seq 1 cleared");
+}
+
+void test_cross_stream_seq_cp() {
+    constexpr uint32_t kv_size = 1024;
+    kv_fixture fx(LLAMA_SWA_TYPE_NONE, 0, kv_size, /*unified=*/false, kv_size, 4);
+    auto & kv = fx.kv;
+
+    push_sequence(fx, 0, 0, 32);
+    push_sequence(fx, 3, 0, 4);
+    require(kv->seq_rm(0, 0, 16), "cross-stream prefix rm");
+    kv->seq_cp(0, 1, -1, -1);
+    require(kv->seq_pos_min(1) == 16 && kv->seq_pos_max(1) == 31, "cross-stream seq_cp with used_min > 0");
+
+    // An empty source must clear the destination even when the scan visits no cells.
+    kv->seq_cp(2, 3, -1, -1);
+    require(kv->seq_pos_min(3) == -1, "cross-stream seq_cp empty src");
+}
+
 void test_kv_cache_mask_equivalence() {
     // 1) Standard full causal & non-causal, plus prefix eviction and middle-hole fallback
     for (bool causal : {true, false}) {
@@ -687,6 +769,8 @@ void test_kv_cache_swa_full_non_causal() {
 int main() {
     test_cpu_fa_range_vs_dense();
     test_kv_cells_seq_range();
+    test_unified_bounded_ops();
+    test_cross_stream_seq_cp();
     test_kv_cache_mask_equivalence();
     test_kv_cache_swa_full_non_causal();
     std::printf("test-kv-range-mask: all passed\n");
