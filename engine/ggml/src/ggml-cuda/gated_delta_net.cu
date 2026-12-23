@@ -170,7 +170,7 @@ gated_delta_net_cuda(const float * q,
 // global reads and expf 4x while preserving the exact element-to-lane mapping (r * 32 + lane)
 // and arithmetic order of gated_delta_net_cuda for bitwise-identical F32 outputs.
 template <bool planes_t>
-static __global__ void __launch_bounds__(64, 8)
+static __global__ void __launch_bounds__(64, 4)
 gated_delta_net_cuda_128_4col(
         const float * __restrict__ q,
         const float * __restrict__ k,
@@ -363,17 +363,34 @@ static void launch_gated_delta_net(
             }
             case 128: {
                 if constexpr (!KDA) {
-                    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-                    constexpr int num_warps_4col = 2;
-                    const int64_t grid4_blocks = H * n_seqs * (128 / (num_warps_4col * 4));
-                    // Require n_tokens >= 8 (amortizes 4-col register footprint over multi-token
-                    // q/k/g/beta reuse without slowing single-token decode) and grid4_blocks >= 4 * nsm
-                    // (keeps all SMs saturated despite 4x fewer warps than the 1-col kernel).
+                    const int dev_id = ggml_cuda_get_device();
+                    const int nsm    = ggml_cuda_info().devices[dev_id].nsm;
+                    // Query how many 1-col blocks fit simultaneously in one full GPU wave.
+                    // When the 1-col grid (H * n_seqs * 32 blocks) fits inside a single wave,
+                    // each warp finishes 1 column in parallel; switching to 4 columns/warp
+                    // serializes 4 columns per warp and loses ~8-10%. Once 1-col spills beyond
+                    // one wave (grid_1col > max_blocks_1col * nsm), 4-col keeps work in fewer
+                    // waves while cutting q/k/g/beta loads and expf 4x.
+                    static int max_blocks_1col_cache[GGML_CUDA_MAX_DEVICES] = {};
+                    int max_blocks_1col = max_blocks_1col_cache[dev_id];
+                    if (max_blocks_1col == 0) {
+                        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                            &max_blocks_1col,
+                            gated_delta_net_cuda<128, false, planes_t>,
+                            block_dims.x * block_dims.y * block_dims.z, 0));
+                        max_blocks_1col_cache[dev_id] = max_blocks_1col > 0 ? max_blocks_1col : 1;
+                        max_blocks_1col = max_blocks_1col_cache[dev_id];
+                    }
+                    const int64_t chunk_tokens = t1 - t0;
+                    const int64_t grid_1col    = H * n_seqs * (int64_t) grid_dims.z;
+                    // Per-dispatch chunk_tokens >= 4 amortizes state load/store and excludes
+                    // 1-3 token decodes as well as short final dispatches after 512-token chunks.
                     const bool use_4col =
                         warp_size == 32 && WARP_SIZE == 32 &&
-                        n_tokens >= 8 &&
-                        grid4_blocks >= (int64_t) nsm * 4;
+                        chunk_tokens >= 4 &&
+                        grid_1col > (int64_t) max_blocks_1col * nsm;
                     if (use_4col) {
+                        constexpr int num_warps_4col = 2;
                         const dim3 grid4(H, n_seqs, 128 / (num_warps_4col * 4));
                         const dim3 block4(32, num_warps_4col, 1);
                         gated_delta_net_cuda_128_4col<planes_t><<<grid4, block4, 0, stream>>>(
