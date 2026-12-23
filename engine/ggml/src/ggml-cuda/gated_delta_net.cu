@@ -167,7 +167,7 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
-// 4-column-per-warp F32 Gated Delta Net kernel for S_v == 128, !KDA, warp_size == 32.
+// 4-column-per-warp F32 Gated Delta Net kernel for S_v == 128, !KDA, !planes_t, warp_size == 32.
 // Processes 4 state columns per warp (8 cols/CTA with 2 warps/CTA), cutting q/k/g/beta
 // global reads and expf 4x while preserving the exact element-to-lane mapping (r * 32 + lane)
 // and arithmetic order of gated_delta_net_cuda for bitwise-identical F32 outputs.
@@ -178,7 +178,7 @@ gated_delta_net_cuda_128_4col(
         const float * __restrict__ v,
         const float * __restrict__ g,
         const float * __restrict__ beta,
-        const float * curr_state, // later dispatches read the state in dst or planes
+        const float * curr_state, // later dispatches read the previous state in dst
         float *       dst,
         int64_t       H,
         int64_t       n_tokens,
@@ -285,7 +285,6 @@ gated_delta_net_cuda_128_4col(
             }
         }
         attn_data += S_v * H;
-
     }
 
     float * state_out_v = dst + S_v * H * n_tokens * n_seqs + state_offset;
@@ -348,7 +347,8 @@ static void launch_gated_delta_net(
             case 128: {
                 // Only use 4-col for final-state (!planes_t) dispatches: when rollback planes
                 // are enabled, every token writes the entire S_v*S_v state (2 MiB/token at H=32),
-                // making the kernel global-store-bound where 1-col's 4x higher block count wins.
+                // making the kernel global-store-bound. For these stores, 1-col exposes twice
+                // as many blocks and four times as many warps as 4-col.
                 if constexpr (!KDA && !planes_t) {
                     const int nsm = ggml_cuda_info().devices[dev_id].nsm;
                     // Query how many 1-col blocks fit simultaneously in one full GPU wave.
