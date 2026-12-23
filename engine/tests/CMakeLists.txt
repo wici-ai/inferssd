@@ -1680,6 +1680,7 @@ target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 llama_build_and_test(test-alloc.cpp)
 target_include_directories(test-alloc PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+inferssd_ci_test(test-alloc test-alloc)
 llama_build_and_test(ssd/test-graph-overhead.cpp)
 set_tests_properties(test-graph-overhead PROPERTIES LABELS unit)
 inferssd_ci_test(test-graph-overhead test-graph-overhead)
