@@ -412,6 +412,28 @@ void test_draft_mtp_p_min_and_fast_step() {
         llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) prompt.size(), -1);
     }
 
+    // 6b. Embedded MTP need_prob=true with an attached backend greedy verifier chain on seq 0
+    // must still produce raw MTP logits and match the unsampled reference token & probability.
+    {
+        auto cparams = llama_sampler_chain_default_params();
+        llama_sampler * greedy_chain = llama_sampler_chain_init(cparams);
+        llama_sampler_chain_add(greedy_chain, llama_sampler_init_greedy());
+        require(llama_set_sampler(ctx, 0, greedy_chain), "attach greedy chain on target verifier");
+
+        std::vector<float> h_prob_attached = h0_saved;
+        llama_token best_attached = LLAMA_TOKEN_NULL;
+        double p_attached = -1.0;
+        require(common_speculative_mtp_step(ctx, step_batch, h_prob_attached, id_last, (llama_pos) prompt.size(), 0,
+                best_attached, p_attached, /*need_prob=*/true), "mtp step need_prob=true with attached greedy chain");
+        require(best_attached == best_prob, "mtp step token with attached greedy chain matches unsampled reference");
+        require(std::fabs(p_attached - p_prob) < 1e-6, "mtp step prob with attached greedy chain matches unsampled reference");
+        require(h_prob_attached == h_prob, "mtp step hidden state with attached greedy chain matches reference");
+
+        llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) prompt.size(), -1);
+        llama_set_sampler(ctx, 0, nullptr);
+        llama_sampler_free(greedy_chain);
+    }
+
     llama_batch_free(step_batch);
     llama_batch_free(batch);
     common_speculative_free(spec);

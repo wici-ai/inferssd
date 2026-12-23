@@ -1609,6 +1609,7 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
     t_sampled.clear();
+    t_sampled_all = nullptr;
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
@@ -1668,6 +1669,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
             ggml_set_output(t_layer_inp[il]);
         }
+    }
+    if (t_sampled_all != nullptr) {
+        ggml_set_output(t_sampled_all);
     }
     for (auto & [seq_id, t] : t_sampled) {
         if (t != nullptr) {
@@ -5160,6 +5164,43 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
+bool llama_sampler_is_pure_greedy(llama_sampler * smpl) {
+    if (!smpl) {
+        return false;
+    }
+    const char * root_name = llama_sampler_name(smpl);
+    if (root_name && std::strcmp(root_name, "+greedy") == 0) {
+        return true;
+    }
+    if (!root_name || std::strcmp(root_name, "chain") != 0 || llama_sampler_chain_n(smpl) != 1) {
+        return false;
+    }
+    const llama_sampler * elem = llama_sampler_chain_get(smpl, 0);
+    const char * name = elem ? llama_sampler_name(elem) : nullptr;
+    return name && std::strcmp(name, "+greedy") == 0;
+}
+
+bool llama_samplers_are_pure_greedy(const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    if (samplers.empty()) {
+        return false;
+    }
+    for (const auto & entry : samplers) {
+        if (!llama_sampler_is_pure_greedy(entry.second)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_samplers_have_pure_greedy(const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    for (const auto & entry : samplers) {
+        if (llama_sampler_is_pure_greedy(entry.second)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits || res->t_logits->ne[1] == 0) {
         return;
@@ -5189,7 +5230,25 @@ void llm_graph_context::build_sampling() const {
     // without allocating and copying an extra padded logits row on every step.
     ggml_tensor * logits_t = res->t_logits;
 
+    // Batched argmax path: whenever any configured backend sampler is a pure +greedy chain,
+    // compute argmax across all output rows in one ggml_argmax(logits_t) op. This covers
+    // single-token decode, multi-slot decode, multi-row speculative verification, and mixed
+    // greedy/non-greedy/CPU-sampled batches while keeping graph structure dependent only on `samplers`.
+    const bool has_greedy = llama_samplers_have_pure_greedy(samplers);
+    if (has_greedy) {
+        ggml_tensor * sampled_all = ggml_argmax(ctx0, logits_t);
+        ggml_format_name(sampled_all, "sampled_all");
+        res->t_sampled_all = sampled_all;
+        ggml_build_forward_expand(gf, sampled_all);
+        if (llama_samplers_are_pure_greedy(samplers)) {
+            return;
+        }
+    }
+
     for (const auto & [seq_id, sampler] : samplers) {
+        if (has_greedy && llama_sampler_is_pure_greedy(sampler)) {
+            continue;
+        }
         const auto it = seq_to_logit_row.find(seq_id);
 
         // inactive samplers always work on the first row

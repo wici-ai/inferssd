@@ -2999,6 +2999,24 @@ bool llama_context::reclaim_device_homes(size_t bytes) {
     return false;
 }
 
+bool llama_context::dense_batch_can_split() const {
+    // Match server_slot::can_split(): non-causal inputs, cross-token pooled embeddings
+    // (MEAN / CLS / RANK), and MTP draft steps (whose batch-wide hidden states are copied
+    // verbatim into each graph's input buffer) must execute at configured ubatch capacity,
+    // while causal token generation and LAST-token pooling with a memory module may split.
+    return cparams.causal_attn &&
+        !mtp_draft &&
+        (!cparams.embeddings ||
+         (memory != nullptr && cparams.pooling_type == LLAMA_POOLING_TYPE_LAST));
+}
+
+uint32_t llama_context::dense_active_ubatch() const {
+    if (!cpu_prefill_actual_shape_enabled && dense_text_ubatch > 0 && dense_batch_can_split()) {
+        return std::min(dense_text_ubatch, cparams.n_ubatch);
+    }
+    return cparams.n_ubatch;
+}
+
 bool llama_context::prefill_refit_before_evict(bool prefill, uint32_t pass_tokens) const {
     const llama_expert_homes * ehomes = model.expert_homes();
     const llama_dense_homes  * dhomes = model.dense_homes();
@@ -3006,6 +3024,18 @@ bool llama_context::prefill_refit_before_evict(bool prefill, uint32_t pass_token
         (ehomes && ehomes->held_bytes() > 0) ||
         (dhomes && dhomes->held_bytes() > 0) ||
         (memory && kv_spill_budget != nullptr);
+    if (!cpu_prefill_actual_shape_enabled) {
+        const uint32_t active_ubatch = dense_active_ubatch();
+        const uint32_t tokens = pass_tokens > 0 ? std::min(active_ubatch, pass_tokens) : active_ubatch;
+        return llama_prefill_refit_before_evict(
+            prefill,
+            in_dense_decode_refit,
+            /*reserve_pending=*/true,
+            dense_batch_can_split(),
+            tokens,
+            has_protected_state,
+            LLAMA_PREFILL_DENSE_HOMES_FLOOR);
+    }
     const uint32_t tokens = pass_tokens > 0 ? std::min(cparams.n_ubatch, pass_tokens) : cparams.n_ubatch;
     return llama_prefill_refit_before_evict(
         prefill,
@@ -3084,10 +3114,12 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = ssd_cpu_sink_reserve_tokens(cparams,
-        cpu_sink_enabled && cpu_sink_decode_active,
-        std::max(cpu_sink_decode_rows, cpu_sink_warm_reserve_ubatch));
-    if (n_tokens < std::min(cparams.n_ctx, cparams.n_ubatch)) {
+    const uint32_t n_tokens = cpu_prefill_actual_shape_enabled
+        ? ssd_cpu_sink_reserve_tokens(cparams,
+            cpu_sink_enabled && cpu_sink_decode_active,
+            std::max(cpu_sink_decode_rows, cpu_sink_warm_reserve_ubatch))
+        : std::min(cparams.n_ctx, dense_active_ubatch());
+    if (cpu_prefill_actual_shape_enabled && n_tokens < std::min(cparams.n_ctx, cparams.n_ubatch)) {
         LLAMA_LOG_INFO("[ssd_cpu_sink_decode_reserve] tokens=%u configured_ubatch=%u\n",
             n_tokens, cparams.n_ubatch);
     }
@@ -3476,6 +3508,12 @@ void llama_context::sched_reserve() {
     }
     if (cpu_prefill_output_sizing_enabled) {
         sched_reserve_n_outputs = n_outputs_pp;
+    }
+    if (!cpu_prefill_actual_shape_enabled) {
+        dense_reserved_ubatch = n_tokens;
+        if (n_tokens >= std::min(cparams.n_ctx, cparams.n_ubatch)) {
+            dense_text_ubatch = 0;
+        }
     }
 
     if (n_nodes_pp == n_nodes_tg) {
@@ -3908,6 +3946,12 @@ bool llama_context::fit_prefill_cells(uint32_t count) {
         update_ssd_kv_page_cache_policy(/*force=*/true);
         if (gf_res_prev) { gf_res_prev->reset(); }
         clear_gf_cache();
+        // If a previous dense prompt shrank dense_text_ubatch under memory pressure, clear it when
+        // KV cells shrink for a new request; dense_prefill_refit() will shrink again if needed.
+        if (!cpu_prefill_actual_shape_enabled && dense_text_ubatch > 0) {
+            dense_text_ubatch = 0;
+            sched_need_reserve = true;
+        }
     }
     if (!fitted) {
         LLAMA_LOG_ERROR("%s: no memory for the KV cache of %u more tokens\n", __func__, count);
@@ -4369,6 +4413,7 @@ void llama_context::drop_scheduler(bool keep_kv_stage) {
     gf_res_reserve.reset();
     sched.reset();
     sched_need_reserve = true;
+    dense_reserved_ubatch = 0;
     cpu_prefill_compute_retained = false;
     cpu_prefill_buffer_ubatch = 0;
     if (had_sched) {
@@ -4564,6 +4609,136 @@ bool llama_context::prefill_refit() {
     return true;
 }
 
+bool llama_context::reserve_dense_graph_ubatch(uint32_t ubatch, uint32_t max_outputs) {
+    dense_text_ubatch = (ubatch < cparams.n_ubatch) ? ubatch : 0;
+    drop_scheduler();
+    if (cpu_prefill_output_sizing_enabled) {
+        const uint32_t target_outputs = max_outputs > 0 ? max_outputs : cparams.n_seq_max;
+        sched_reserve_n_outputs = std::max(cparams.n_seq_max, std::min(ubatch, target_outputs));
+    }
+    try {
+        sched_reserve();
+        return true;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: dense graph reserve failed for ubatch=%u: %s\n", __func__, ubatch, err.what());
+    } catch (...) {
+        LLAMA_LOG_ERROR("%s: dense graph reserve failed for ubatch=%u with unknown error\n", __func__, ubatch);
+    }
+    drop_scheduler();
+    return false;
+}
+
+// Dense-only OOM fallback: when a splittable prompt graph fails to reserve under memory or
+// working-set pressure, shrink dense_text_ubatch via binary search without enabling MoE one-pass
+// mode or mutating configured cparams.n_ubatch. Both hint.homes_floor and
+// prefill_refit_before_evict() use LLAMA_PREFILL_DENSE_HOMES_FLOOR so probes above the floor are
+// exhausted before allowing dense-home eviction or resident KV spill.
+bool llama_context::dense_prefill_refit(uint32_t max_ubatch, uint32_t max_outputs) {
+    if (!ssd_runtime || cpu_prefill_actual_shape_enabled || !dense_batch_can_split()) {
+        return false;
+    }
+    const uint32_t current_ubatch = dense_active_ubatch();
+    const uint32_t failed = max_ubatch > 0 ? std::min(current_ubatch, max_ubatch) : current_ubatch;
+    if (failed <= 1) {
+        return false;
+    }
+    const uint32_t prev_dense_text_ubatch = dense_text_ubatch;
+    const uint32_t prev_reserve_n_outputs = sched_reserve_n_outputs;
+    const uint32_t effective_max_outputs  = max_outputs > 0 ? max_outputs : prev_reserve_n_outputs;
+    const int64_t start_us = ggml_time_us();
+    const prefill_refit_failure initial_fail = last_prefill_refit_failure;
+    drop_scheduler();
+    size_t free_before_trim = 0, free_after_trim = 0, total_lim = 0;
+    if (initial_fail.valid && initial_fail.limiting_dev) {
+        ggml_backend_dev_memory(initial_fail.limiting_dev, &free_before_trim, &total_lim);
+        if (total_lim > 0 && free_before_trim > total_lim) { free_before_trim = 0; }
+    }
+    const size_t trimmed_instances = trim_backend_graph_caches();
+
+    struct scoped_refit_flags {
+        bool & probe_flag;
+        bool   prev_probe;
+        bool & dense_flag;
+        bool   prev_dense;
+        scoped_refit_flags(bool & pf, bool & df)
+            : probe_flag(pf), prev_probe(pf), dense_flag(df), prev_dense(df) {
+            probe_flag = true;
+            dense_flag = true;
+        }
+        ~scoped_refit_flags() {
+            probe_flag = prev_probe;
+            dense_flag = prev_dense;
+        }
+    } refit_flags{in_prefill_refit_probe, in_dense_decode_refit};
+
+    uint64_t refreshed_avail = initial_fail.avail_bytes;
+    bool have_refreshed_mem = false;
+    if (initial_fail.valid && initial_fail.limiting_dev) {
+        ggml_backend_dev_memory(initial_fail.limiting_dev, &free_after_trim, &total_lim);
+        if (total_lim > 0) {
+            if (free_after_trim > total_lim) { free_after_trim = 0; }
+            refreshed_avail = llama_prefill_effective_avail_bytes(
+                free_after_trim, total_lim, initial_fail.limiting_keep, 0);
+            have_refreshed_mem = true;
+        }
+    }
+    const bool freed_graph_mem = trimmed_instances > 0 || (have_refreshed_mem && free_after_trim > free_before_trim);
+
+    uint32_t fallback = 0;
+    if (freed_graph_mem &&
+            initial_fail.valid && initial_fail.failed_ubatch == failed &&
+            initial_fail.needed_bytes > 0 &&
+            double(refreshed_avail) * 0.95 >= double(initial_fail.needed_bytes)) {
+        if (reserve_dense_graph_ubatch(failed, effective_max_outputs)) {
+            fallback = failed;
+        }
+    }
+
+    if (!fallback) {
+        llama_prefill_ubatch_hint hint;
+        hint.requested_tokens      = failed;
+        hint.min_step              = LLAMA_PREFILL_DENSE_HOMES_FLOOR;
+        hint.homes_floor           = LLAMA_PREFILL_DENSE_HOMES_FLOOR;
+        hint.target_already_failed = true;
+        const prefill_refit_failure & tel =
+            (last_prefill_refit_failure.valid && last_prefill_refit_failure.failed_ubatch == failed)
+                ? last_prefill_refit_failure
+                : initial_fail;
+        if (tel.valid && tel.failed_ubatch == failed && tel.needed_bytes > 0) {
+            uint64_t avail_for_est = tel.avail_bytes;
+            if (tel.limiting_dev) {
+                size_t f = 0, t = 0;
+                ggml_backend_dev_memory(tel.limiting_dev, &f, &t);
+                if (t > 0) {
+                    avail_for_est = llama_prefill_effective_avail_bytes(f, t, tel.limiting_keep, 0);
+                }
+            }
+            if (avail_for_est < tel.needed_bytes) {
+                hint.initial_probe = llama_prefill_estimate_ubatch(
+                    failed, failed, 1, avail_for_est, tel.needed_bytes, hint.min_step, hint.homes_floor);
+            }
+        }
+        fallback = llama_prefill_ubatch_search(failed, 1, [&](uint32_t ubatch) {
+            return ubatch < failed && reserve_dense_graph_ubatch(ubatch, effective_max_outputs);
+        }, hint);
+    }
+
+    if (!fallback) {
+        dense_text_ubatch = prev_dense_text_ubatch;
+        sched_reserve_n_outputs = prev_reserve_n_outputs;
+        LLAMA_LOG_ERROR("[ssd_dense_prefill_graph] event=fallback_failed failed_ubatch=%u "
+            "transition_ms=%.3f trimmed_graphs=%zu\n", failed,
+            (ggml_time_us() - start_us) / 1000.0, trimmed_instances);
+        return false;
+    }
+
+    dense_text_ubatch = (fallback < cparams.n_ubatch) ? fallback : 0;
+    LLAMA_LOG_WARN("[ssd_dense_prefill_graph] event=fallback failed_ubatch=%u selected_ubatch=%u "
+        "configured_ubatch=%u transition_ms=%.3f trimmed_graphs=%zu\n",
+        failed, fallback, cparams.n_ubatch, (ggml_time_us() - start_us) / 1000.0, trimmed_instances);
+    return true;
+}
+
 const llama_model & llama_context::get_model() const {
     return model;
 }
@@ -4655,8 +4830,10 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = ssd_cpu_sink_reserve_tokens(cparams,
-            cpu_sink_enabled && cpu_sink_decode_active, cpu_sink_decode_rows);
+        const uint32_t n_tokens = cpu_prefill_actual_shape_enabled
+            ? ssd_cpu_sink_reserve_tokens(cparams,
+                cpu_sink_enabled && cpu_sink_decode_active, cpu_sink_decode_rows)
+            : std::min(cparams.n_ctx, dense_active_ubatch());
 
         auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
         if (!gf) {
@@ -5014,6 +5191,9 @@ void llama_context::set_embeddings(bool value) {
         }
     }
     cparams.embeddings = value;
+    if (!cpu_prefill_actual_shape_enabled && dense_text_ubatch > 0 && !dense_batch_can_split()) {
+        sched_need_reserve = true;
+    }
 }
 
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
@@ -5068,21 +5248,7 @@ void llama_context::set_warmup(bool value) {
 }
 
 static bool samplers_are_token_only(const std::map<llama_seq_id, llama_sampler *> & samplers) {
-    if (samplers.empty()) {
-        return false;
-    }
-    for (const auto & entry : samplers) {
-        llama_sampler * smpl = entry.second;
-        if (!smpl || llama_sampler_chain_n(smpl) != 1) {
-            return false;
-        }
-        const llama_sampler * elem = llama_sampler_chain_get(smpl, 0);
-        const char * name = elem ? llama_sampler_name(elem) : nullptr;
-        if (!name || std::strcmp(name, "+greedy") != 0) {
-            return false;
-        }
-    }
-    return true;
+    return llama_samplers_are_pure_greedy(samplers);
 }
 
 static bool samplers_are_empty_or_token_only(const std::map<llama_seq_id, llama_sampler *> & samplers) {
@@ -5482,7 +5648,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         prefetch();
                     }
                     allocated = reserve_compute_graph(gf, prompt_pass, prefetch,
-                            prompt_pass && cpu_prefill_reserve_pending ? ubatch.n_tokens : 0, res) &&
+                            prompt_pass && (cpu_prefill_reserve_pending || in_dense_decode_refit) ? ubatch.n_tokens : 0, res) &&
                         ggml_backend_sched_alloc_prepared(sched.get(), gf) &&
                         reserve_cpu_work_guarded(&cpu_work_invalidated);
                 } else {
@@ -5649,6 +5815,12 @@ int llama_context::encode(const llama_batch & batch_inp) {
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
+
+    if (!cpu_prefill_actual_shape_enabled && dense_text_ubatch > 0 &&
+            n_tokens > dense_reserved_ubatch) {
+        dense_text_ubatch = 0;
+        drop_scheduler(/*keep_kv_stage=*/true);
+    }
 
     sched_reserve();
 
@@ -5959,7 +6131,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
-    const bool has_samplers = !sampling.samplers.empty();
+    const bool has_samplers = !mtp_draft && !sampling.samplers.empty();
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
@@ -5976,12 +6148,13 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
             for (int32_t s = 0; s < ns; ++s) {
                 const llama_seq_id seq_id = batch_inp.seq_id ? batch_inp.seq_id[i][s] : 0;
-                if (sampling.samplers.find(seq_id) == sampling.samplers.end()) {
+                const auto it_smpl = sampling.samplers.find(seq_id);
+                if (it_smpl == sampling.samplers.end()) {
                     continue;
                 }
 
                 seq_output_count[seq_id]++;
-                if (seq_output_count[seq_id] > 1) {
+                if (seq_output_count[seq_id] > 1 && !llama_sampler_is_pure_greedy(it_smpl->second)) {
                     LLAMA_LOG_ERROR("%s: backend sampling requires at most one output token per sequence (seq_id %d had %d)\n",
                             __func__, seq_id, seq_output_count[seq_id]);
                     return -1;
@@ -6058,8 +6231,17 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
     output_swaps.clear();
 
     // the KV cache's cells for n_cells more tokens, when given, come first: the graphs reserved next read them
+    const bool dense_can_refit = !cpu_prefill_actual_shape_enabled && ssd_runtime != nullptr && dense_batch_can_split();
+    struct scoped_bool_flag {
+        bool & flag;
+        bool   prev;
+        scoped_bool_flag(bool & f, bool v) noexcept : flag(f), prev(f) { flag = v; }
+        ~scoped_bool_flag() { flag = prev; }
+    };
     bool cells_refused = false;
-    auto reserve_with_tier = [&](bool tier_phase, bool decode_phase, uint32_t n_cells = 0) {
+    auto reserve_with_tier = [&](bool tier_phase, bool decode_phase, uint32_t n_cells = 0,
+            bool allow_dense_refit = false, uint32_t dense_refit_max_ubatch = 0,
+            uint32_t dense_refit_max_outputs = 0, bool * did_dense_refit = nullptr) {
         if (tier_phase) {
             if (sched) { synchronize(); }
             cpu_sink_runtime->begin(nullptr, 0, false);
@@ -6070,9 +6252,20 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         // A prompt's own graph is reserved here when something asked for a reserve before its first ubatch (the
         // request's sampler, the draft head's next-token embeddings): one that does not fit takes a smaller ubatch,
         // as in process_ubatch (prefill_refit), and the batch is split again for it below.
+        const bool dense_refit_here = allow_dense_refit && dense_can_refit;
+        scoped_bool_flag dense_refit_guard(in_dense_decode_refit, dense_refit_here);
         try {
             sched_reserve();
         } catch (const std::exception & error) {
+            if (dense_refit_here) {
+                LLAMA_LOG_WARN("%s: dense prompt graph for ubatch=%u was refused: %s\n", __func__,
+                    dense_refit_max_ubatch ? dense_refit_max_ubatch : dense_active_ubatch(), error.what());
+                if (dense_prefill_refit(dense_refit_max_ubatch, dense_refit_max_outputs)) {
+                    if (did_dense_refit) { *did_dense_refit = true; }
+                    return !tier_phase || cpu_prefill_reserve_pending || cpu_sink_runtime->phase_complete(decode_phase);
+                }
+                throw;
+            }
             if (!cpu_prefill_actual_shape_active || !cpu_prefill_reserve_pending) {
                 throw;
             }
@@ -6089,6 +6282,18 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         // a prefill whose graph is not reserved yet completes the tier's phase with that reserve (process_ubatch)
         return !tier_phase || cpu_prefill_reserve_pending || cpu_sink_runtime->phase_complete(decode_phase);
     };
+
+    // If a prior splittable dense prompt shrank dense_text_ubatch and this batch needs a larger
+    // active pass capacity (e.g. a non-causal image, pooled embedding, MTP draft, or restored ubatch),
+    // drop the smaller scheduler before reserving so the full configured capacity is reserved cleanly.
+    // Compare against the same context-capped token count used by sched_reserve() so contexts with
+    // n_ctx < n_ubatch never rebuild an already full-capacity scheduler.
+    const uint32_t dense_target_ubatch = std::min(cparams.n_ctx, dense_active_ubatch());
+    if (!cpu_prefill_actual_shape_enabled && sched &&
+            dense_reserved_ubatch > 0 &&
+            dense_target_ubatch > dense_reserved_ubatch) {
+        drop_scheduler(/*keep_kv_stage=*/true);
+    }
 
     bool reserve_grown = false;
     if (sched_reserve_n_ctx != 0) {
@@ -6156,7 +6361,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         ~scoped_tuner_alt_flag() { flag = false; }
     } tuner_alt_guard(kv_pinned_tuner_reserving_alt, tuner_alt_reserve && !cells_grow);
     if (!reserve_with_tier(cpu_sink_non_decode_phase || reserve_grow_phase, reserve_grow_phase,
-            cells_grow ? n_tokens_all : 0)) {
+            cells_grow ? n_tokens_all : 0, dense_can_refit)) {
         LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after scheduler reserve\n", __func__);
         return -1;
     }
@@ -6185,7 +6390,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             llama_kv_cache::has_ssd_backing_for_budget(kv_spill_budget.get())) {
         update_ssd_kv_page_cache_policy(/*force=*/true);
         if (sched_need_reserve &&
-                !reserve_with_tier(cpu_sink_non_decode_phase, false, 0)) {
+                !reserve_with_tier(cpu_sink_non_decode_phase, false, 0, dense_can_refit)) {
             LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after KV I/O mode update\n", __func__);
             return -1;
         }
@@ -6205,8 +6410,9 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         while (true) {
             // The decode graph is reserved for one token (n_ubatch), but a decode batch stays one ubatch: its rows
             // share each layer's dense weights and expert reads, and its graph takes its memory when it is built.
-            const uint32_t n_ubatch_split = cpu_sink_decode_active && cpu_prefill_actual_shape_enabled ?
-                std::max(cparams.n_ubatch, cpu_prefill_configured_ubatch) : cparams.n_ubatch;
+            const uint32_t n_ubatch_split = cpu_sink_decode_active && cpu_prefill_actual_shape_enabled
+                ? std::max(cparams.n_ubatch, cpu_prefill_configured_ubatch)
+                : (cpu_prefill_actual_shape_enabled ? cparams.n_ubatch : dense_active_ubatch());
             mctx = mem_batch->init_batch(*balloc, n_ubatch_split, output_all);
             if (!mctx) {
                 return -2;
@@ -6287,17 +6493,39 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
                 const bool tier_phase = cpu_sink_runtime &&
                     cpu_sink_runtime->has_cache();
-                if (!reserve_with_tier(tier_phase, cpu_sink_cache_batch_decode)) {
+                // Once earlier ubatches have committed (n_tokens_prev != 0), we cannot re-split
+                // the batch: disable dense eviction suppression so normal reclaim/spill runs for
+                // this ubatch. Before submission (n_tokens_prev == 0), refit may shrink and
+                // re-split cleanly while accounting for the grown output count.
+                bool dense_refitted = false;
+                const bool can_refit_now = dense_can_refit && n_tokens_prev == 0;
+                if (!reserve_with_tier(tier_phase, cpu_sink_cache_batch_decode, 0,
+                        can_refit_now, 0, static_cast<uint32_t>(n_outputs), &dense_refitted)) {
                     LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after output reserve grew\n", __func__);
                     return -1;
+                }
+                if (dense_refitted) {
+                    mctx.reset();
+                    refit = true;
+                    break;
                 }
             }
 
             if (!sched) {
                 const bool tier_phase = cpu_sink_runtime && cpu_sink_runtime->has_cache();
-                if (!reserve_with_tier(tier_phase, cpu_sink_cache_batch_decode)) {
+                bool dense_refitted = false;
+                const bool can_refit_now = dense_can_refit && n_tokens_prev == 0;
+                const uint32_t req_outputs = static_cast<uint32_t>(std::max<int32_t>(
+                    n_outputs, int32_t(sched_reserve_n_outputs)));
+                if (!reserve_with_tier(tier_phase, cpu_sink_cache_batch_decode, 0,
+                        can_refit_now, 0, req_outputs, &dense_refitted)) {
                     LLAMA_LOG_ERROR("%s: VRAM tier phase completion failed after scheduler rebuild\n", __func__);
                     return -1;
+                }
+                if (dense_refitted) {
+                    mctx.reset();
+                    refit = true;
+                    break;
                 }
             }
 
@@ -6317,6 +6545,8 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                     status = GGML_STATUS_ABORTED;
                 } else {
                     scoped_tuner_alt_flag ubatch_alt_guard(kv_pinned_tuner_reserving_alt, step_tuner_alt);
+                    scoped_bool_flag dense_process_refit_guard(in_dense_decode_refit,
+                        dense_can_refit && n_tokens_prev == 0);
                     res = process_ubatch(ubatch, mtp_draft ? LLM_GRAPH_TYPE_DECODER_MTP : LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
                 }
             } catch (const std::exception & error) {
@@ -6440,6 +6670,13 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                         refit = true;
                         break;
                     }
+                    const uint32_t req_outputs = static_cast<uint32_t>(std::max<int32_t>(
+                        n_outputs, int32_t(sched_reserve_n_outputs)));
+                    if (dense_can_refit && dense_prefill_refit(ubatch.n_tokens, req_outputs)) {
+                        mctx.reset();
+                        refit = true;
+                        break;
+                    }
                 }
 
                 switch (status) {
@@ -6486,7 +6723,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             }
 
             // extract logits
-            if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            if (logits.data && t_logits && n_outputs > 0 && ((mtp_draft && !t_argmax) || needs_raw_logits(ubatch, sampling.samplers))) {
                 ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
                 GGML_ASSERT(backend_res != nullptr);
                 GGML_ASSERT(logits.data != nullptr);
@@ -6589,6 +6826,48 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             }
 
             // Copy backend sampling output if this ubatch produced any sampling tensors.
+            if (has_samplers && res->t_sampled_all != nullptr && n_outputs > 0) {
+                ggml_backend_t backend_s = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_sampled_all);
+                GGML_ASSERT(backend_s != nullptr);
+                GGML_ASSERT(sampling.sampled.has_data());
+                GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) sampling.sampled.size);
+                if (!needs_raw_logits(ubatch, sampling.samplers) && samplers_are_token_only(sampling.samplers)) {
+                    ggml_backend_tensor_get_async(
+                        backend_s, res->t_sampled_all, sampling.sampled.data + n_outputs_prev,
+                        0, n_outputs * sizeof(llama_token));
+                } else {
+                    // A shared row has one sampler, keyed by its first sequence just as in
+                    // build_sampling() and build_seq_to_output_row(). Copy only greedy runs.
+                    std::fill_n(sampling.sampled.data + n_outputs_prev, n_outputs, LLAMA_TOKEN_NULL);
+                    int32_t out_row = 0;
+                    int32_t run_begin = -1;
+                    auto flush_run = [&](int32_t run_end) {
+                        if (run_begin >= 0 && run_end > run_begin) {
+                            ggml_backend_tensor_get_async(
+                                backend_s, res->t_sampled_all,
+                                sampling.sampled.data + n_outputs_prev + run_begin,
+                                (size_t) run_begin * sizeof(llama_token),
+                                (size_t) (run_end - run_begin) * sizeof(llama_token));
+                        }
+                        run_begin = -1;
+                    };
+                    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                        if (!ubatch.output[i]) {
+                            continue;
+                        }
+                        const auto it = sampling.samplers.find(ubatch.seq_id[i][0]);
+                        if (it != sampling.samplers.end() && llama_sampler_is_pure_greedy(it->second)) {
+                            if (run_begin < 0) {
+                                run_begin = out_row;
+                            }
+                        } else {
+                            flush_run(out_row);
+                        }
+                        ++out_row;
+                    }
+                    flush_run(out_row);
+                }
+            }
             if (has_samplers && (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
                 const auto seq_to_output_row = build_seq_to_output_row(ubatch, n_outputs_prev);
                 const auto stride = n_vocab;
@@ -7818,7 +8097,8 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         if (fail.valid) {
             last_prefill_refit_failure = fail;
             failed_pass_dev = fail.limiting_dev;
-            if (pass_tokens >= 256 && fail.limiting_dev != nullptr && fail.needed_bytes > 0) {
+            if (cpu_prefill_actual_shape_enabled && pass_tokens >= 256 &&
+                    fail.limiting_dev != nullptr && fail.needed_bytes > 0) {
                 prefill_memo.valid         = true;
                 prefill_memo.bytes_per_tok = double(fail.needed_bytes) / double(pass_tokens);
                 prefill_memo.sample_ubatch = pass_tokens;
@@ -8111,7 +8391,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     }
     // New host COMPUTE chunks have already been touched by the allocator.
     room_ticket.commit();
-    if (prefill && pass_tokens >= 256 && !device_required.empty()) {
+    if (cpu_prefill_actual_shape_enabled && prefill && pass_tokens >= 256 && !device_required.empty()) {
         prefill_cost_memo memo;
         double worst_ratio = 0.0;
         for (const auto & [d, req] : device_required) {
@@ -8381,7 +8661,8 @@ uint32_t llama_prefill_estimate_ubatch(
         uint32_t granularity,
         uint64_t avail_bytes,
         uint64_t needed_bytes,
-        uint32_t align_step) {
+        uint32_t align_step,
+        uint32_t homes_floor) {
     if (failed_ubatch <= 1 || needed_bytes == 0 || avail_bytes == 0) {
         return 0;
     }
@@ -8418,8 +8699,8 @@ uint32_t llama_prefill_estimate_ubatch(
                     ? (requested_tokens + snapped - 1) / snapped
                     : UINT32_MAX;
                 const bool crosses_floor =
-                    snapped > LLAMA_PREFILL_REFIT_HOMES_FLOOR &&
-                    boundary <= LLAMA_PREFILL_REFIT_HOMES_FLOOR;
+                    snapped > homes_floor &&
+                    boundary <= homes_floor;
                 if (chunks_b < chunks_s || (chunks_b == chunks_s && !crosses_floor)) {
                     return boundary;
                 }
@@ -8441,9 +8722,10 @@ uint32_t llama_prefill_ubatch_search(
     const uint64_t gran = std::max<uint32_t>(1u, granularity);
     const uint32_t min_step = hint.min_step > 0 ? hint.min_step : 256u;
     const uint32_t step = std::min<uint32_t>(std::max<uint32_t>(min_step, granularity), std::max<uint32_t>(1, target / 2));
-    const uint64_t floor_above64 = ((uint64_t(LLAMA_PREFILL_REFIT_HOMES_FLOOR) / gran) + 1) * gran;
+    const uint32_t homes_floor = hint.homes_floor;
+    const uint64_t floor_above64 = ((uint64_t(homes_floor) / gran) + 1) * gran;
     const uint32_t floor_above = floor_above64 < UINT32_MAX ? uint32_t(floor_above64) : UINT32_MAX;
-    const uint64_t step_above64 = ((uint64_t(LLAMA_PREFILL_REFIT_HOMES_FLOOR) / step) + 1) * step;
+    const uint64_t step_above64 = ((uint64_t(homes_floor) / step) + 1) * step;
 
     auto chunks = [&](uint32_t u) -> uint32_t {
         return (hint.requested_tokens + u - 1) / u;
@@ -8475,10 +8757,10 @@ uint32_t llama_prefill_ubatch_search(
         }
         failed = half;
     }
-    // Defer a sub-floor hint while sizes above LLAMA_PREFILL_REFIT_HOMES_FLOOR remain unprobed so an
-    // underestimated hint cannot jump below 512 and evict GPU-homed experts early; once (512, failed)
-    // is exhausted, evaluate the deferred hint (and its step-down, if not already stepped down) before
-    // coarse binary search <= 512.
+    // Defer a sub-floor hint while sizes above `homes_floor` remain unprobed so an
+    // underestimated hint cannot jump to or below `homes_floor` and evict resident state early;
+    // once (`homes_floor`, failed) is exhausted, evaluate the deferred hint (and its step-down,
+    // if not already stepped down) before coarse binary search <= `homes_floor`.
     uint32_t deferred_initial_probe = 0;
     bool deferred_allow_step_down = false;
     auto try_hint_probe = [&](uint32_t p, bool allow_step_down) -> bool {
@@ -8495,7 +8777,7 @@ uint32_t llama_prefill_ubatch_search(
             return false;
         }
         // One gentle step-down before binary search halves from 0, preferring a balanced chunk boundary
-        // of equal or lower chunk count (without crossing the homes-protection floor).
+        // of equal or lower chunk count (without crossing `homes_floor`).
         uint32_t p2 = p > step ? uint32_t((uint64_t(p - step) / gran) * gran) : 0;
         if (hint.requested_tokens > 0 && p > 0) {
             const uint64_t chunk_align = ((std::max<uint64_t>(64u, gran) + gran - 1) / gran) * gran;
@@ -8507,15 +8789,15 @@ uint32_t llama_prefill_ubatch_search(
                 const uint32_t chunks_b  = (hint.requested_tokens + b - 1) / b;
                 const uint32_t chunks_p2 = p2 > 0 ? (hint.requested_tokens + p2 - 1) / p2 : UINT32_MAX;
                 const bool crosses_floor =
-                    p2 > LLAMA_PREFILL_REFIT_HOMES_FLOOR &&
-                    b <= LLAMA_PREFILL_REFIT_HOMES_FLOOR;
+                    p2 > homes_floor &&
+                    b <= homes_floor;
                 if (chunks_b < chunks_p2 || (chunks_b == chunks_p2 && !crosses_floor)) {
                     p2 = b;
                 }
             }
         }
         if (p2 > 0 && p2 < failed) {
-            if (failed > floor_above && p2 <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
+            if (failed > floor_above && p2 <= homes_floor) {
                 deferred_initial_probe = p2;
                 deferred_allow_step_down = false;
             } else if (reserve(p2)) {
@@ -8530,7 +8812,7 @@ uint32_t llama_prefill_ubatch_search(
     };
     if (hint.initial_probe > 0 && hint.initial_probe < failed) {
         const uint32_t p = hint.initial_probe;
-        if (failed > floor_above && p <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
+        if (failed > floor_above && p <= homes_floor) {
             deferred_initial_probe = p;
             deferred_allow_step_down = true;
         } else if (try_hint_probe(p, true)) {
@@ -8563,9 +8845,9 @@ uint32_t llama_prefill_ubatch_search(
             } else {
                 break;
             }
-            // Exhaust probes strictly above LLAMA_PREFILL_REFIT_HOMES_FLOOR before crossing down to or
-            // below 512 with no accepted size yet, avoiding unnecessary GPU-homed expert evictions.
-            if (lo == 0 && failed > floor_above && probe <= LLAMA_PREFILL_REFIT_HOMES_FLOOR) {
+            // Exhaust probes strictly above `homes_floor` before crossing down to or below
+            // `homes_floor` with no accepted size yet, avoiding unnecessary resident-state eviction.
+            if (lo == 0 && failed > floor_above && probe <= homes_floor) {
                 if (step_above64 < failed && step_above64 % gran == 0) {
                     probe = uint32_t(step_above64);
                 } else {
@@ -8646,9 +8928,10 @@ bool llama_prefill_refit_before_evict(
         bool reserve_pending,
         bool causal_attn,
         uint32_t ubatch_tokens,
-        bool has_protected_state) {
+        bool has_protected_state,
+        uint32_t homes_floor) {
     return prefill && actual_shape_active && reserve_pending && causal_attn &&
-        has_protected_state && ubatch_tokens > LLAMA_PREFILL_REFIT_HOMES_FLOOR;
+        has_protected_state && ubatch_tokens > homes_floor;
 }
 
 static void llama_set_spilled_kv_cpu_decode_log_costs(
@@ -8672,7 +8955,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.samplers    =*/ sampling.samplers,
+        /*.samplers    =*/ gtype == LLM_GRAPH_TYPE_DECODER_MTP ? decltype(sampling.samplers){} : sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cpu_sink_decode =*/ cpu_sink_enabled && cpu_sink_decode_active,
         /*.cpu_sink_prefill =*/ cpu_sink_enabled && !cpu_sink_decode_active,

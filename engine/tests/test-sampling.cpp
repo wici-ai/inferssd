@@ -515,7 +515,7 @@ static void test_pure_greedy_fast_path() {
     {
         const common_params_sampling p = make_greedy();
         GGML_ASSERT(common_sampler_should_use_backend_greedy(p, /*is_speculative=*/false, /*output_dev_supports_exact_argmax=*/true));
-        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, /*is_speculative=*/true,  /*output_dev_supports_exact_argmax=*/true));
+        GGML_ASSERT( common_sampler_should_use_backend_greedy(p, /*is_speculative=*/true,  /*output_dev_supports_exact_argmax=*/true));
         GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, /*is_speculative=*/false, /*output_dev_supports_exact_argmax=*/false));
     }
     {
@@ -531,7 +531,7 @@ static void test_pure_greedy_fast_path() {
         p.backend_sampling          = true;
         p.backend_sampling_disabled = false;
         GGML_ASSERT(common_sampler_should_use_backend_greedy(p, false, true));
-        GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, true, true));
+        GGML_ASSERT( common_sampler_should_use_backend_greedy(p, true, true));
         GGML_ASSERT(!common_sampler_should_use_backend_greedy(p, false, false));
     }
     {

@@ -411,6 +411,83 @@ static void resident_prefill_ubatch_and_homes_protection() {
                 "tight KV search should refuse >512 probes without eviction and evict one tail layer at floor");
     }
 
+    // Dense refit-before-evict predicate and unified search floor (LLAMA_PREFILL_DENSE_HOMES_FLOOR = 64):
+    require(llama_prefill_refit_before_evict(true, true, true, true, 512, true, LLAMA_PREFILL_DENSE_HOMES_FLOOR),
+            "512-token dense prompt must protect homes/KV");
+    require(llama_prefill_refit_before_evict(true, true, true, true, 65, true, LLAMA_PREFILL_DENSE_HOMES_FLOOR),
+            "65-token dense prompt must protect homes/KV above 64-token floor");
+    require(!llama_prefill_refit_before_evict(true, true, true, true, 64, true, LLAMA_PREFILL_DENSE_HOMES_FLOOR),
+            "64-token dense floor must allow eviction/spill");
+    require(!llama_prefill_refit_before_evict(true, true, true, false, 512, true, LLAMA_PREFILL_DENSE_HOMES_FLOOR),
+            "unsplittable dense prompt (non-causal or pooled) must allow eviction/spill");
+    require(!llama_prefill_refit_before_evict(false, true, true, true, 512, true, LLAMA_PREFILL_DENSE_HOMES_FLOOR),
+            "dense decode step must allow eviction/spill");
+    require(!llama_prefill_refit_before_evict(true, false, true, true, 512, true, LLAMA_PREFILL_DENSE_HOMES_FLOOR),
+            "post-submission dense ubatch (refit disabled) must allow eviction/spill");
+
+    // Case D1: Dense refit (failed=512, floor=64) with an underestimated initial_probe=32 (<= 64).
+    // Search must defer the sub-floor hint, probe (64, 512) first, and land on 128 with 0 evictions.
+    {
+        size_t held_layers = 4;
+        size_t evictions = 0;
+        const size_t layer_bytes = 256ULL << 20;
+        const size_t base_free = 128ULL << 20; // fits up to 128 tokens at 1 MiB/token
+        llama_prefill_ubatch_hint hint;
+        hint.homes_floor           = LLAMA_PREFILL_DENSE_HOMES_FLOOR;
+        hint.min_step              = LLAMA_PREFILL_DENSE_HOMES_FLOOR;
+        hint.initial_probe         = 32; // below dense floor; must be deferred until >64 is exhausted
+        hint.target_already_failed = true;
+        std::vector<uint32_t> probed;
+        const uint32_t got = llama_prefill_ubatch_search(512, 1, [&](uint32_t n) {
+            probed.push_back(n);
+            const size_t need = size_t(n) * (1ULL << 20);
+            const size_t avail = base_free + (4 - held_layers) * layer_bytes;
+            if (need <= avail) {
+                return true;
+            }
+            if (!llama_prefill_refit_before_evict(true, true, true, true, n, held_layers > 0, hint.homes_floor) &&
+                    held_layers > 0) {
+                --held_layers;
+                ++evictions;
+                return need <= base_free + (4 - held_layers) * layer_bytes;
+            }
+            return false;
+        }, hint);
+        require(got == 128 && held_layers == 4 && evictions == 0,
+                "dense search must defer sub-64 hint, probe >64 first, and fit 128 with zero evictions");
+        require(!probed.empty() && probed.front() > LLAMA_PREFILL_DENSE_HOMES_FLOOR,
+                "dense search must not probe <=64 before exhausting >64");
+    }
+
+    // Case D2: Tight dense budget (only 32 MiB free before eviction) -> probes > 64 refuse with
+    // zero evictions, then crossing down to <= 64 evicts one tail layer to succeed at 64.
+    {
+        size_t held_layers = 4;
+        size_t evictions = 0;
+        const size_t layer_bytes = 64ULL << 20;
+        const size_t base_free = 32ULL << 20; // 65 tokens needs 65 MiB -> >64 fails; 64 evicts 1 layer (96 MiB)
+        llama_prefill_ubatch_hint hint;
+        hint.homes_floor           = LLAMA_PREFILL_DENSE_HOMES_FLOOR;
+        hint.min_step              = LLAMA_PREFILL_DENSE_HOMES_FLOOR;
+        hint.target_already_failed = true;
+        const uint32_t got = llama_prefill_ubatch_search(512, 1, [&](uint32_t n) {
+            const size_t need = size_t(n) * (1ULL << 20);
+            const size_t avail = base_free + (4 - held_layers) * layer_bytes;
+            if (need <= avail) {
+                return true;
+            }
+            if (!llama_prefill_refit_before_evict(true, true, true, true, n, held_layers > 0, hint.homes_floor) &&
+                    held_layers > 0) {
+                --held_layers;
+                ++evictions;
+                return need <= base_free + (4 - held_layers) * layer_bytes;
+            }
+            return false;
+        }, hint);
+        require(got >= 64 && held_layers == 3 && evictions == 1,
+                "tight dense search must exhaust >64 cleanly and evict once at the 64-token floor");
+    }
+
     // One-shot estimator & chunk-boundary snapping (e.g. 2669 tokens @ 0.263 MiB/tok):
     // 2048 fails (needed ~538.6 MiB); with 255 MiB available, raw = floor(0.95*2048*255/538.6) = 921
     // -> snaps to 896 (3 balanced chunks: ceil(2669/896)=3). Because 2 chunks could still fit below
