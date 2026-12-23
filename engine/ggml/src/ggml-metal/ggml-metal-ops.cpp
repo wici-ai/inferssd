@@ -5022,7 +5022,7 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_fuse[2] = { bid_src0, bid_src0 };
 
     // d[0] = rms_norm(a)
-    // d[1] = scale(d[0], s)        (folded directly into rsqrt factor)
+    // d[1] = scale(d[0], s)        (fused into RMS_NORM kernel with two-step rounding)
     // or:
     // d[0] = norm(a)
     // d[1] = mul(d[0], b)

@@ -1,4 +1,4 @@
-// Regression test: fused RMS_NORM + SCALE must be bitwise identical to separate
+// Metal regression test: fused RMS_NORM + SCALE must be bitwise identical to separate
 // RMS_NORM followed by SCALE across graph layouts and command-buffer splits
 // (including GDN Q/K L2 normalization shapes: ne0=128, scale=1/sqrt(128)).
 
@@ -119,7 +119,7 @@ std::vector<float> run_unfused(
     return out;
 }
 
-int check_backend(ggml_backend_dev_t dev) {
+void check_metal_backend(ggml_backend_dev_t dev) {
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     GGML_ASSERT(backend != nullptr);
     const char * name = ggml_backend_dev_name(dev);
@@ -133,6 +133,13 @@ int check_backend(ggml_backend_dev_t dev) {
         {  30, 4,  7, 1e-5f /  30.0f, 1.0f / std::sqrt( 30.0f) }, // scalar float path (ne0 % 4 != 0)
         { 128, 4,  5, 1e-6f,          1.0f                     }, // scale == 1.0f fast path
     };
+    constexpr int n_cases = (int) (sizeof(cases) / sizeof(cases[0]));
+
+    if (!device_supports_case(dev, cases[0].ne0, cases[0].ne1, cases[0].ne2, cases[0].eps, cases[0].scale)) {
+        std::printf("[%s] SKIP (Metal device lacks RMS_NORM/SCALE support, e.g. paravirtual VM)\n", name);
+        ggml_backend_free(backend);
+        return;
+    }
 
     uint64_t rng = 0x123456789abcdef0ULL;
     auto next_f = [&]() {
@@ -142,10 +149,7 @@ int check_backend(ggml_backend_dev_t dev) {
 
     int ran = 0;
     for (const auto & tc : cases) {
-        if (!device_supports_case(dev, tc.ne0, tc.ne1, tc.ne2, tc.eps, tc.scale)) {
-            std::printf("[%s] SKIP ne0=%lld (RMS_NORM or SCALE unsupported on device)\n", name, (long long) tc.ne0);
-            continue;
-        }
+        GGML_ASSERT(device_supports_case(dev, tc.ne0, tc.ne1, tc.ne2, tc.eps, tc.scale));
         const size_t n = (size_t) tc.ne0 * (size_t) tc.ne1 * (size_t) tc.ne2;
         std::vector<float> input(n);
         for (size_t i = 0; i < n; ++i) { input[i] = next_f(); }
@@ -179,27 +183,25 @@ int check_backend(ggml_backend_dev_t dev) {
         ++ran;
     }
 
+    GGML_ASSERT(ran == n_cases);
     ggml_backend_free(backend);
-    if (ran > 0) {
-        std::printf("[%s] PASS (RMS_NORM+SCALE fused == unfused bitwise across %d shapes)\n", name, ran);
-    }
-    return ran;
+    std::printf("[%s] PASS (Metal RMS_NORM+SCALE fused == unfused bitwise across %d shapes)\n", name, ran);
 }
 
 } // namespace
 
 int main() {
     ggml_backend_load_all();
-    int total_ran = 0;
+    int metal_devs = 0;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        const auto type = ggml_backend_dev_type(dev);
-        if (type == GGML_BACKEND_DEVICE_TYPE_CPU ||
-            type == GGML_BACKEND_DEVICE_TYPE_GPU ||
-            type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            total_ran += check_backend(dev);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const char * reg_name  = reg ? ggml_backend_reg_name(reg) : nullptr;
+        if (reg_name && std::strcmp(reg_name, "Metal") == 0) {
+            check_metal_backend(dev);
+            ++metal_devs;
         }
     }
-    GGML_ASSERT(total_ran > 0);
+    GGML_ASSERT(metal_devs > 0);
     return 0;
 }
