@@ -3,9 +3,11 @@
 #include "ggml-backend.h"
 #include "llama.h"
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -84,6 +86,26 @@ public:
     // be complete.
     size_t give_back(size_t bytes, bool unified_only = false);
 
+    // Multi-context consumer coordination: multiple llama_context instances may share one model's
+    // llama_dense_homes. Consumers register callbacks to drain/invalidate their schedulers and
+    // stream rings before another consumer mutates tensor bindings, coordinate in-flight compute
+    // usage, hand off unified-memory arbiter publication, and release model-owned buffers only
+    // when the last live consumer detaches.
+    struct consumer_callbacks {
+        std::function<void()> before_mutate;
+        std::function<void()> on_publish_change;
+    };
+    uint64_t attach_consumer(consumer_callbacks cb);
+    // Detaches `id`, hands off unified-memory publication if `id` was the publisher, and returns
+    // the number of remaining live consumers.
+    size_t detach_consumer(uint64_t id);
+    size_t consumer_count() const;
+    bool is_publisher(uint64_t id) const;
+    void notify_publisher();
+    void prepare_mutate(uint64_t caller_id);
+    void begin_use();
+    void end_use();
+
 private:
     struct matrix {
         ggml_tensor * tensor;
@@ -104,6 +126,17 @@ private:
     uint64_t generation_ = 0;
     std::function<void(const void *, size_t)> drop_pages;
     std::vector<file> files_;
+
+    struct consumer_entry {
+        uint64_t id = 0;
+        consumer_callbacks cb;
+    };
+    mutable std::mutex coord_mutex_;
+    std::condition_variable coord_cv_;
+    size_t active_uses_ = 0;
+    uint64_t next_consumer_id_ = 1;
+    uint64_t publisher_id_ = 0;
+    std::vector<consumer_entry> consumers_;
 
     size_t device_bytes(const layer & l) const;
     size_t pin_bytes(const layer & l) const;

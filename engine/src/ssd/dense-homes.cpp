@@ -340,3 +340,92 @@ size_t llama_dense_homes::give_back(size_t bytes, bool unified_only) {
     }
     return given;
 }
+
+uint64_t llama_dense_homes::attach_consumer(consumer_callbacks cb) {
+    std::lock_guard<std::mutex> lock(coord_mutex_);
+    const uint64_t id = next_consumer_id_++;
+    consumers_.push_back({ id, std::move(cb) });
+    if (publisher_id_ == 0) {
+        publisher_id_ = id;
+    }
+    return id;
+}
+
+size_t llama_dense_homes::detach_consumer(uint64_t id) {
+    std::function<void()> promote_cb;
+    size_t remaining = 0;
+    {
+        std::lock_guard<std::mutex> lock(coord_mutex_);
+        consumers_.erase(
+            std::remove_if(consumers_.begin(), consumers_.end(),
+                [id](const consumer_entry & e) { return e.id == id; }),
+            consumers_.end());
+        remaining = consumers_.size();
+        if (publisher_id_ == id) {
+            if (remaining > 0) {
+                publisher_id_ = consumers_.front().id;
+                promote_cb = consumers_.front().cb.on_publish_change;
+            } else {
+                publisher_id_ = 0;
+            }
+        }
+    }
+    if (promote_cb) {
+        promote_cb();
+    }
+    return remaining;
+}
+
+size_t llama_dense_homes::consumer_count() const {
+    std::lock_guard<std::mutex> lock(coord_mutex_);
+    return consumers_.size();
+}
+
+bool llama_dense_homes::is_publisher(uint64_t id) const {
+    std::lock_guard<std::mutex> lock(coord_mutex_);
+    return id != 0 && publisher_id_ == id;
+}
+
+void llama_dense_homes::notify_publisher() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lock(coord_mutex_);
+        for (const auto & e : consumers_) {
+            if (e.id == publisher_id_) {
+                cb = e.cb.on_publish_change;
+                break;
+            }
+        }
+    }
+    if (cb) {
+        cb();
+    }
+}
+
+void llama_dense_homes::prepare_mutate(uint64_t caller_id) {
+    std::vector<std::function<void()>> peer_cbs;
+    {
+        std::unique_lock<std::mutex> lock(coord_mutex_);
+        coord_cv_.wait(lock, [this]() { return active_uses_ == 0; });
+        for (const auto & e : consumers_) {
+            if (e.id != caller_id && e.cb.before_mutate) {
+                peer_cbs.push_back(e.cb.before_mutate);
+            }
+        }
+    }
+    for (const auto & cb : peer_cbs) {
+        cb();
+    }
+}
+
+void llama_dense_homes::begin_use() {
+    std::lock_guard<std::mutex> lock(coord_mutex_);
+    ++active_uses_;
+}
+
+void llama_dense_homes::end_use() {
+    std::lock_guard<std::mutex> lock(coord_mutex_);
+    if (active_uses_ > 0 && --active_uses_ == 0) {
+        coord_cv_.notify_all();
+    }
+}

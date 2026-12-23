@@ -508,8 +508,9 @@ private:
     int decode_batch(const llama_batch & batch_inp, bool & refit_pass);
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
-    bool dense_homes_bound = false;
+    uint64_t dense_homes_consumer_id = 0;
     bool dense_reclaimer_registered = false;
+    bool in_graph_compute = false;
     bool expert_homes_bound = false;
     bool expert_homes_plain_target_fits = false;
     bool vram_tier_reserved = false;

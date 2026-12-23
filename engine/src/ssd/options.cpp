@@ -1,5 +1,6 @@
 #include "options.h"
 #include "ggml-ssd/gpu/provider.h"
+#include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/gpu/transport.h"
 #if defined(LLAMA_SSD_STORE)
 #include "ggml-ssd/store/index.h"
@@ -182,13 +183,20 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options, const st
 
 void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode, bool dense_streaming) {
     const auto dev = ggml_backend_get_device(backend);
+    const auto dev_type = ggml_backend_dev_type(dev);
     // The host ledger reads the video memory of the discrete GPUs the context allocates on, not of every one in the
     // machine (gpu_set). An integrated GPU's memory is host memory, which the ledger reads as such.
-    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+    if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU) {
         ggml_backend_dev_props props {};
         ggml_backend_dev_get_props(dev, &props);
         const auto used = host->use_gpu(props.device_id);
         if (!used) { throw std::runtime_error(used.error); }
+    }
+    // Carry actual shared-memory GPU topology (Apple Silicon Metal, integrated Vulkan, UMA CUDA)
+    // into host admission independently of whether the backend exposes an SSD transport.
+    if ((dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
+            ssd::gpu::shares_host_memory(dev)) {
+        services.device_shares_host_memory = true;
     }
     const auto registry = ggml_backend_dev_backend_reg(dev);
     const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(

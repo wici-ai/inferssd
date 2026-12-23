@@ -10,12 +10,14 @@
 #include "ggml-backend-impl.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -516,8 +518,126 @@ void test_arbiter_reclaims_pinned_and_uma_dense_homes() {
         client->clear_homes_reclaimer();
         client->close();
     }
+
+    // Case 3 (F9 + N1): Peer client visibility during unified hold (including partial hold where
+    // held < planned) when set_homes_device_held() is published BEFORE ticket.commit(), plus
+    // verifying cancelled compatibility probes do not inflate committed_grants.
+    {
+        std::atomic<uint64_t> limit{ 4 * GiB };
+        std::atomic<uint64_t> current{ 2 * GiB };
+        std::atomic<uint64_t> available{ 4 * GiB };
+
+        auto reader = [&](const std::string & path, std::string & out) -> bool {
+            if (path == "/proc/self/cgroup") { out = "0::/dense-f9\n"; return true; }
+            if (path == "/sys/fs/cgroup/dense-f9/memory.max") { out = std::to_string(limit.load()); return true; }
+            if (path == "/sys/fs/cgroup/dense-f9/memory.current") { out = std::to_string(current.load()); return true; }
+            if (path == "/sys/fs/cgroup/dense-f9/memory.stat") {
+                out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
+                return true;
+            }
+            if (path == "/proc/meminfo") {
+                out = "MemAvailable: " + std::to_string(available.load() / 1024) + " kB\n";
+                return true;
+            }
+            return false;
+        };
+
+        auto arbiter = std::make_shared<ssd::host::process_arbiter>(reader);
+        auto owner = arbiter->make_client().value;
+        auto peer  = arbiter->make_client().value;
+        ssd::host::client_config cfg;
+        cfg.unified = true;
+        cfg.reserve_bytes = 512 * MiB;
+        cfg.margin_bytes = 512 * MiB;
+        require(bool(owner->configure(cfg)) && bool(peer->configure(cfg)), "F9 configure failed");
+
+        const uint64_t baseline_surplus = peer->measure(0).value.surplus();
+        const uint64_t planned = 512 * MiB;
+        const uint64_t partial_held = 256 * MiB;
+
+        auto ticket = owner->try_take_free(0, planned, ssd::host::requester::gpu_tier,
+            false, ssd::host::allocation_class::tracked);
+        require(bool(ticket), "F9 try_take_free failed");
+
+        // Peer sees pending planned debit before hold finishes.
+        const uint64_t surplus_pending = peer->measure(0).value.surplus();
+        require(surplus_pending + planned <= baseline_surplus,
+                "F9 peer must see pending debit while ticket is open");
+
+        // Publish actual partial held bytes BEFORE committing ticket.
+        require(bool(owner->set_homes_device_held(partial_held)), "F9 set_homes_device_held failed");
+        const uint64_t surplus_overlap = peer->measure(0).value.surplus();
+        require(surplus_overlap <= surplus_pending,
+                "F9 peer must not see surplus jump while held is published before commit");
+
+        ticket.value.commit();
+        const uint64_t surplus_after = peer->measure(0).value.surplus();
+        require(surplus_after + partial_held <= baseline_surplus,
+                "F9 peer must immediately see actual partial_held bytes after commit (never zero gap)");
+
+        // N1: Cancelled probe ticket must not inflate granted counter.
+        const uint64_t grants_before = owner->state().value.granted;
+        {
+            auto probe = owner->take(64 * MiB, 0);
+            require(bool(probe), "N1 probe take should succeed");
+            // destructor cancels unmaterialized probe
+        }
+        require(owner->state().value.granted == grants_before,
+                "N1 cancelled probe ticket must not inflate granted counter");
+
+        owner->close();
+        peer->close();
+    }
 }
 #endif
+
+// Consumer coordination unit test (F7 + F6): refcounted lifetimes, publisher handoff, peer
+// before_mutate invalidation, and begin_use/end_use mutual exclusion with prepare_mutate.
+static void test_dense_homes_consumer_coordination() {
+    mock_gpu_state gpu;
+    init_mock_gpu(gpu, "MOCK_COORD_UMA", /*unified=*/true, /*has_host_buft=*/false);
+    host_tensor_fixture fix(2, 1, 256, 64);
+
+    llama_dense_homes homes;
+    for (int il = 0; il < 2; ++il) {
+        homes.add(il, &gpu.dev, fix.tensors[il]);
+    }
+    homes.finish();
+
+    int mut_a = 0, mut_b = 0;
+    int pub_a = 0, pub_b = 0;
+    const uint64_t id_a = homes.attach_consumer({ [&]() { ++mut_a; }, [&]() { ++pub_a; } });
+    const uint64_t id_b = homes.attach_consumer({ [&]() { ++mut_b; }, [&]() { ++pub_b; } });
+    require(homes.consumer_count() == 2, "expected 2 attached consumers");
+    require(homes.is_publisher(id_a) && !homes.is_publisher(id_b), "first consumer should be publisher");
+
+    // prepare_mutate(A) notifies only peer B, not caller A.
+    homes.prepare_mutate(id_a);
+    require(mut_a == 0 && mut_b == 1, "prepare_mutate should notify peer B only");
+
+    // prepare_mutate waits until in-flight begin_use() completes.
+    homes.begin_use();
+    std::atomic<bool> mutate_done{ false };
+    std::thread waiter([&]() {
+        homes.prepare_mutate(id_b);
+        mutate_done.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    require(!mutate_done.load(), "prepare_mutate must wait while begin_use is active");
+    homes.end_use();
+    waiter.join();
+    require(mutate_done.load() && mut_a == 1, "prepare_mutate should complete and notify peer A after end_use");
+
+    // Detaching publisher A hands off publisher status to B and returns remaining == 1.
+    const size_t rem_after_a = homes.detach_consumer(id_a);
+    require(rem_after_a == 1, "expected 1 remaining consumer after detaching A");
+    require(!homes.is_publisher(id_a) && homes.is_publisher(id_b) && pub_b == 1,
+            "publisher role must hand off to surviving consumer B");
+
+    // Detaching last consumer B returns remaining == 0.
+    const size_t rem_after_b = homes.detach_consumer(id_b);
+    require(rem_after_b == 0 && !homes.is_publisher(id_b), "expected 0 remaining consumers after detaching B");
+}
 
 } // namespace
 
@@ -525,6 +645,7 @@ int main() {
     try {
         test_discrete_hold_pin_unpin_and_destructor();
         test_unified_gpu_no_pin_and_unified_evict();
+        test_dense_homes_consumer_coordination();
 #if defined(__linux__)
         test_arbiter_reclaims_pinned_and_uma_dense_homes();
 #endif

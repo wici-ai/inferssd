@@ -207,6 +207,7 @@ struct sink_configuration {
     ssd::host::context_client * host = nullptr;
     ssd::gpu::provider_v1 gpu{};
     bool has_gpu = false;
+    bool device_shares_host_memory = false;
     bool gpu_ungated_relu_sqr = false;
     bool gpu_ungated_relu_sqr_decode = false;
     int gpu_device = 0;
@@ -316,9 +317,11 @@ struct sink_route {
     float weight = 0;
 };
 
-// Device facts are selected by L3 from this context's actual GPU backend.
+// Device facts are selected by L3 from this context's actual GPU backend, including
+// shared-memory GPUs without an SSD transport (Apple Silicon Metal, integrated Vulkan).
 static bool sink_unified_memory(const sink_configuration & value) {
-    return value.has_gpu && value.gpu.device_is_unified(value.gpu_device);
+    return value.device_shares_host_memory ||
+        (value.has_gpu && value.gpu.device_is_unified(value.gpu_device));
 }
 
 static void sink_copy_services(sink_configuration & value, const ssd::runtime_services * services) {
@@ -327,6 +330,7 @@ static void sink_copy_services(sink_configuration & value, const ssd::runtime_se
     value.source = services->source;
     value.gpu_transport = services->gpu_transport;
     value.events = services->events;
+    value.device_shares_host_memory = services->device_shares_host_memory;
     if (services->debug) { value.debug = *services->debug; }
     if (services->gpu) {
         const auto * gpu = services->gpu;
