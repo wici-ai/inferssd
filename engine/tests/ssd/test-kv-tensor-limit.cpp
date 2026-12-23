@@ -56,6 +56,7 @@ bool require(bool ok, const char * what) {
 // shader tensor byte limit enforced in BOTH ggml_backend_dev_shader_tensor_limit and supports_op.
 struct fake_limited_gpu {
     std::string name;
+    std::string growable_name;
     size_t      tensor_limit = SIZE_MAX;
     bool        expose_proc  = true;
     bool        allow_grow   = true;
@@ -79,6 +80,14 @@ struct fake_limited_gpu {
     }
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t b) {
+        auto * self = b && b->device ? from_dev(b->device) : nullptr;
+        return self ? self->name.c_str() : "FakeLimitedGPU";
+    }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t b) {
+        auto * self = b && b->device ? from_dev(b->device) : nullptr;
+        return self ? self->growable_name.c_str() : "FakeLimitedGPU_Growable";
+    }
 
     static const char * dev_name(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static const char * dev_desc(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
@@ -166,7 +175,7 @@ struct fake_limited_gpu {
     }
 
     fake_limited_gpu(std::string dev_name_in, size_t limit_in, bool expose = true, bool growable = true)
-        : name(std::move(dev_name_in)), tensor_limit(limit_in), expose_proc(expose), allow_grow(growable) {
+        : name(std::move(dev_name_in)), growable_name(name + "_Growable"), tensor_limit(limit_in), expose_proc(expose), allow_grow(growable) {
         cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
 
@@ -179,11 +188,13 @@ struct fake_limited_gpu {
         }
 
         buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.get_name = buft_name;
         buft.iface.is_host = is_host_false;
         buft.device = &device;
 
         if (cpu_growable && allow_grow) {
             growable_buft = *cpu_growable;
+            growable_buft.iface.get_name = growable_buft_name;
             growable_buft.iface.is_host = is_host_false;
             growable_buft.device = &device;
         } else {

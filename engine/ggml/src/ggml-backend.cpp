@@ -2580,6 +2580,8 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                 int  active_max_slots = 2;
                 bool waited_release = false;
                 bool issued_stage_copy = false;
+                bool has_unrecorded_copy = false;
+                uint64_t last_copy_ready_tok = 0;
 
                 if (has_reader) {
                     for (size_t i = 0; i < n_items; ++i) {
@@ -2681,6 +2683,7 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                                                             stage_base + pi.stage_off, item.direct_read_bytes)) {
                                         item_ready_in_gpu[i] = 1;
                                         issued_stage_copy    = true;
+                                        has_unrecorded_copy  = true;
                                     } else {
                                         ok = false;
                                     }
@@ -2703,6 +2706,10 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                                 }
                             }
                             if (any_retry_failed && disable_stage_pinning(used_stage, issued_stage_copy)) {
+                                if (issued_stage_copy) {
+                                    has_unrecorded_copy = false;
+                                    last_copy_ready_tok = 0;
+                                }
                                 issued_stage_copy = false;
                                 stage_base = static_cast<uint8_t *>(kv_b->direct_stage[used_stage].ptr);
                                 for (size_t i = 0; i < n_items && i < cur_pf.items.size(); ++i) {
@@ -2867,7 +2874,6 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                         }
                     }
 
-                    int chunk_stage = -1;
                     for (size_t i = 0; i < n_items && ok; ++i) {
                         const auto & item = grp.items[i];
                         if (item_ready_in_gpu[i]) {
@@ -2879,7 +2885,8 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                             if (!kv_b->api->copy_h2d(kv_b->stream_ctx, item.input_cpy, 0, src, item.direct_read_bytes)) {
                                 ok = false;
                             } else {
-                                issued_stage_copy = true;
+                                issued_stage_copy   = true;
+                                has_unrecorded_copy = true;
                             }
                             continue;
                         }
@@ -2889,7 +2896,6 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                             const size_t rb = item.direct_read_bytes;
                             const size_t want_bytes = std::min<size_t>(rb, GGML_SCHED_KV_DIRECT_CHUNK_BYTES);
                             if (cs >= 0 && ensure_stage_alloc(cs, want_bytes)) {
-                                chunk_stage = cs;
                                 void * cbuf = kv_b->direct_stage[cs].ptr;
                                 const uint8_t * src_base = static_cast<const uint8_t *>(item.input->data);
                                 size_t off = 0;
@@ -2909,11 +2915,35 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                                         ok = false;
                                         break;
                                     }
-                                    if (got && off + chunk < rb && kv_b->api->wait_host_read) {
-                                        const uint64_t mid_tok = kv_b->api->record_ready(kv_b->stream_ctx);
-                                        if (mid_tok == 0 || !kv_b->api->wait_host_read(kv_b->stream_ctx, mid_tok)) {
-                                            ok = false;
-                                            break;
+                                    has_unrecorded_copy = true;
+                                    if (got) {
+                                        if (off + chunk < rb) {
+                                            if (kv_b->api->wait_host_read) {
+                                                const uint64_t mid_tok = kv_b->api->record_ready(kv_b->stream_ctx);
+                                                if (mid_tok == 0 || !kv_b->api->wait_host_read(kv_b->stream_ctx, mid_tok)) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                                last_copy_ready_tok = mid_tok;
+                                                has_unrecorded_copy = false;
+                                            }
+                                        } else {
+                                            // Track the final chunk's async DMA on `cs` before the next item
+                                            // in this group calls pick_free_stage(), so another item either
+                                            // ping-pongs to a free slot or waits for this host read to finish.
+                                            // When wait_host_read is null, the kv_stream_v1 contract guarantees
+                                            // copy_h2d has already finished reading `cbuf` before returning.
+                                            if (kv_b->api->wait_host_read) {
+                                                const uint64_t item_tok = kv_b->api->record_ready(kv_b->stream_ctx);
+                                                if (item_tok == 0) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                                kv_b->direct_stage[cs].pending_ready_token = item_tok;
+                                                last_copy_ready_tok = item_tok;
+                                                has_unrecorded_copy = false;
+                                            }
+                                            next_stage_hint = (cs + 1) % active_max_slots;
                                         }
                                     }
                                     off += chunk;
@@ -2925,26 +2955,30 @@ static void ggml_sched_kv_worker_loop(ggml_sched_kv_backend * kv_b) {
                         // Non-SSD Tier-2 HOST item, or last-resort fallback if direct read / staging allocation failed.
                         if (!kv_b->api->copy_h2d(kv_b->stream_ctx, item.input_cpy, 0, item.input->data, item.direct_read_bytes)) {
                             ok = false;
+                        } else {
+                            has_unrecorded_copy = true;
                         }
                     }
 
                     if (ok) {
-                        ready_tok = kv_b->api->record_ready(kv_b->stream_ctx);
-                        if (ready_tok == 0) {
-                            ok = false;
-                        } else if (kv_b->api->wait_host_read) {
-                            if (used_stage >= 0 && issued_stage_copy) {
-                                kv_b->direct_stage[used_stage].pending_ready_token = ready_tok;
+                        if (has_unrecorded_copy || last_copy_ready_tok == 0) {
+                            ready_tok = kv_b->api->record_ready(kv_b->stream_ctx);
+                            if (ready_tok == 0) {
+                                ok = false;
                             }
-                            if (chunk_stage >= 0) {
-                                kv_b->direct_stage[chunk_stage].pending_ready_token = ready_tok;
-                            }
+                        } else {
+                            // The final copy_h2d in this group was already recorded on the copy stream
+                            // (e.g., by a chunked item's final chunk); reuse that token instead of
+                            // issuing an empty-batch record_ready() that Vulkan would downgrade to a
+                            // host-direct no-wait token.
+                            ready_tok = last_copy_ready_tok;
+                        }
+                        if (ok && kv_b->api->wait_host_read && used_stage >= 0 && issued_stage_copy) {
+                            kv_b->direct_stage[used_stage].pending_ready_token = ready_tok;
                         }
                     }
                     if (used_stage >= 0) {
                         next_stage_hint = (used_stage + 1) % active_max_slots;
-                    } else if (chunk_stage >= 0) {
-                        next_stage_hint = (chunk_stage + 1) % active_max_slots;
                     }
                 }
 
@@ -5382,12 +5416,11 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
-            if (ggml_backend_sched_kv_unbind_and_free_rings(sched)) {
-                ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
-            }
+        bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        if (!reserved && ggml_backend_sched_kv_unbind_and_free_rings(sched)) {
+            reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
         }
-        if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        if (!reserved || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }

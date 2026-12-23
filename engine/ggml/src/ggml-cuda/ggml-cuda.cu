@@ -5163,7 +5163,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (!ggml_are_same_shape(raw, scale1) ||
             !ggml_are_same_shape(scale1, unary) ||
             !ggml_are_same_shape(unary, scale2) ||
-            !ggml_is_contiguous(raw) || !ggml_is_contiguous(scale1) ||
+            !ggml_cuda_scale_input_layout(raw) || !ggml_is_contiguous(scale1) ||
             !ggml_is_contiguous(unary) || !ggml_is_contiguous(scale2)) {
             return false;
         }
@@ -5400,7 +5400,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         GGML_ASSERT(scale->src[0]->type == GGML_TYPE_F32);
         GGML_ASSERT(scale->type == GGML_TYPE_F32);
 
-        if (ggml_get_unary_op(tanh) != GGML_UNARY_OP_TANH) {
+        // The softcap kernel reads x[i] linearly. Leave padded rows to SCALE.
+        if (ggml_get_unary_op(tanh) != GGML_UNARY_OP_TANH || !ggml_is_contiguous(scale->src[0])) {
             return false;
         }
 
@@ -5442,26 +5443,16 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
         if (!ggml_are_same_shape(src0, scale1) ||
-            !ggml_is_contiguous(src0) || !ggml_is_contiguous(scale1) || !ggml_is_contiguous(unary) ||
+            !ggml_cuda_scale_input_layout(src0) || !ggml_is_contiguous(scale1) || !ggml_is_contiguous(unary) ||
             (scale2 && !ggml_is_contiguous(scale2))) {
             return false;
         }
         if (ggml_get_op_params_f32(scale1, 1) != 0.0f || (scale2 && ggml_get_op_params_f32(scale2, 1) != 0.0f)) {
             return false;
         }
-        // Exact in-place (dst == src0) or disjoint ranges are safe for elementwise fusion;
-        // reject partially overlapping buffers.
-        const uintptr_t src_start = (uintptr_t) src0->data;
-        const uintptr_t dst_start = (uintptr_t) dst->data;
-        const size_t nbytes = ggml_nbytes(src0);
-        if (src_start != dst_start && nbytes > 0) {
-            const uintptr_t src_end = src_start + nbytes;
-            const uintptr_t dst_end = dst_start + nbytes;
-            if (src_start < dst_end && dst_start < src_end) {
-                return false;
-            }
-        }
-        return true;
+        // ggml_nbytes includes row padding. Only contiguous input can alias the packed output.
+        return (ggml_is_contiguous(src0) && src0->data == dst->data) ||
+            !ggml_cuda_tensors_overlap_bytes(dst, ggml_nbytes(dst), src0, ggml_nbytes(src0));
     }
 
     return false;
@@ -7555,7 +7546,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
+            return true;
         case GGML_OP_SCALE:
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(op) && ggml_cuda_scale_input_layout(op->src[0]);
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_SIN:

@@ -345,6 +345,22 @@ static void resident_prefill_ubatch_and_homes_protection() {
     require(!llama_prefill_refit_protects_homes(true, true, true, false, 16384, 1ULL << 30),
             "non-causal prompt cannot refit smaller ubatch and must allow eviction");
 
+    // Generalized refit-before-evict predicate: protects any resident state (expert homes,
+    // dense homes, or spillable resident KV layers) above the 512-token floor even when no
+    // expert layers are homed on the device (e.g., unified-memory Vulkan or streamed MoE).
+    require(llama_prefill_refit_before_evict(true, true, true, true, 16384, true),
+            "16K refittable prompt with protected resident state must refit before spilling/evicting");
+    require(llama_prefill_refit_before_evict(true, true, true, true, 513, true),
+            "513-token refittable prompt with protected resident state must refit first");
+    require(!llama_prefill_refit_before_evict(true, true, true, true, 512, true),
+            "512-token floor must allow spilling/evicting if needed");
+    require(!llama_prefill_refit_before_evict(true, true, true, true, 16384, false),
+            "no protected resident state needs no refit-before-evict guard");
+    require(!llama_prefill_refit_before_evict(false, true, true, true, 16384, true),
+            "decode step must allow spilling/evicting");
+    require(!llama_prefill_refit_before_evict(true, true, true, false, 16384, true),
+            "non-causal prompt cannot refit smaller ubatch and must allow spilling/evicting");
+
     // End-to-end refit search simulation:
     // Case A: GPU has room for ubatch <= 2048 alongside 4 homed layers -> shrinks to 2048 with 0 evictions.
     {

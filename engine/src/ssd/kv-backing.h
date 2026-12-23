@@ -8,11 +8,15 @@
 namespace ssd {
 
 // A private, zero-filled temporary file mapping with OS page-cache governance and
-// Direct I/O bulk transfer support. The file's disk space is reserved before mapping;
-// creating the mapping does not fault in its pages.
+// Direct I/O bulk transfer support. In default eager mode (allow_sparse = false), full disk
+// space is reserved before mapping; in sparse mode (allow_sparse = true), physical extents
+// are allocated on demand (FSCTL_SET_SPARSE on Windows, falling back to eager reservation when
+// unsupported by the filesystem; ftruncate without preallocation on POSIX). Creating the
+// mapping does not fault in its pages. Callers using sparse mode must ensure physical disk
+// headroom before writing mapped ranges.
 class kv_backing {
 public:
-    kv_backing(const std::filesystem::path & directory, size_t bytes);
+    kv_backing(const std::filesystem::path & directory, size_t bytes, bool allow_sparse = false);
     ~kv_backing();
 
     kv_backing(const kv_backing &) = delete;
@@ -24,6 +28,14 @@ public:
 
     void * data() const noexcept;
     size_t size() const noexcept;
+
+    // True when sparse on-demand allocation is active on this backing file (always false when
+    // allow_sparse = false, or on Windows filesystems that reject FSCTL_SET_SPARSE).
+    bool is_sparse() const noexcept;
+
+    // Physical bytes currently allocated on storage for this backing file (st_blocks * 512 on
+    // POSIX; FileStandardInfo::AllocationSize on Windows), or 0 if the query fails.
+    size_t allocated_bytes() const noexcept;
 
     // Effective page / direct-I/O alignment for this backing instance (>= alignment()).
     size_t page_alignment() const noexcept;

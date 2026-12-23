@@ -1585,6 +1585,8 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   llama_build_and_test(test-opt.cpp)
 endif()
 llama_build_and_test(test-gguf.cpp)
+llama_build_and_test(test-cpu-scale.cpp LABEL unit)
+inferssd_ci_test(test-cpu-scale test-cpu-scale)
 llama_build_and_test(test-cpu-softplus.cpp LABEL unit)
 llama_build_and_test(ssd/test-moe-router-norm.cpp LABEL unit)
 target_include_directories(test-moe-router-norm PRIVATE ../src)
@@ -1716,6 +1718,7 @@ target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 llama_build_and_test(test-alloc.cpp)
 target_include_directories(test-alloc PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+inferssd_ci_test(test-alloc test-alloc)
 llama_build_and_test(ssd/test-graph-overhead.cpp)
 set_tests_properties(test-graph-overhead PROPERTIES LABELS unit)
 inferssd_ci_test(test-graph-overhead test-graph-overhead)
@@ -1787,6 +1790,13 @@ endforeach()
 if (GGML_VULKAN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test-vulkan-keep-awake test-vulkan-keep-awake.cpp)
     target_link_libraries(test-vulkan-keep-awake PRIVATE ggml)
+endif()
+
+# The Vulkan backend's graph optimizer keeps reads and writes of one tensor through views in order (an owned GPU; not in
+# ctest).
+if (GGML_VULKAN)
+    add_executable(test-vulkan-graph-order test-vulkan-graph-order.cpp)
+    target_link_libraries(test-vulkan-graph-order PRIVATE ggml)
 endif()
 
 # The legacy fixtures keep their Linux scope: they model Linux CUDA provider

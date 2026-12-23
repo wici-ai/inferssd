@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,9 +49,21 @@ struct mock_kv_stream_stats {
     std::atomic<int> wait_host_read_calls{0};
     std::atomic<int> patch_h2d_calls{0};
     std::atomic<int> synchronize_calls{0};
+    std::atomic<int> worker_synchronize_calls{0};
+    std::atomic<int> empty_batch_record_ready_calls{0};
+    std::atomic<int> wait_ready_host_direct_calls{0};
+    std::atomic<int> wait_ready_stale_token_calls{0};
     std::atomic<size_t> copy_h2d_bytes{0};
     std::atomic<size_t> patch_h2d_bytes{0};
 };
+
+struct mock_inflight_h2d {
+    uintptr_t begin = 0;
+    uintptr_t end   = 0;
+    uint64_t  ready_tok = 0;
+};
+
+constexpr uint64_t k_mock_host_direct_token_bit = uint64_t(1) << 63;
 
 struct mock_gpu_state {
     ggml_backend_reg         reg{};
@@ -60,13 +73,24 @@ struct mock_gpu_state {
     ggml_backend_t           cpu = nullptr;
     bool                     host_direct = false;
     bool                     add_copy_delay = false;
+    bool                     track_inflight_h2d = false;
+    bool                     model_empty_batch_tokens = false;
+    bool                     wait_host_read_null = false;
+    std::thread::id          main_thread_id{};
     mock_kv_stream_stats     stats{};
+    std::mutex               inflight_mu;
+    std::vector<mock_inflight_h2d> inflight_h2d;
 };
 
 struct mock_kv_stream_ctx {
     mock_gpu_state * st = nullptr;
     std::atomic<uint64_t> next_rel{1};
     std::atomic<uint64_t> next_rdy{1};
+    uint64_t host_direct_seq = 0;
+    bool     batch_has_copy = false;
+    uint64_t last_copy_seq = 0;
+    uint64_t last_recorded_copy_seq = 0;
+    uint64_t last_recorded_gpu_tok = 0;
 };
 
 static void * mock_kv_create(ggml_backend_t compute_backend, ggml_backend_buffer_type_t buft) {
@@ -113,6 +137,17 @@ static bool mock_kv_copy_h2d(void * stream_ctx, struct ggml_tensor * dst, size_t
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     if (nbytes > 0) {
+        if (ctx->st->track_inflight_h2d || ctx->st->model_empty_batch_tokens) {
+            std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+            if (ctx->st->track_inflight_h2d) {
+                const uintptr_t b = reinterpret_cast<uintptr_t>(src);
+                ctx->st->inflight_h2d.push_back({ b, b + nbytes, 0 });
+            }
+            if (ctx->st->model_empty_batch_tokens) {
+                ctx->batch_has_copy = true;
+                ctx->last_copy_seq += 1;
+            }
+        }
         std::memcpy(static_cast<char *>(dst->data) + dst_off, src, nbytes);
     }
     ctx->st->stats.copy_h2d_calls.fetch_add(1, std::memory_order_relaxed);
@@ -123,13 +158,53 @@ static bool mock_kv_copy_h2d(void * stream_ctx, struct ggml_tensor * dst, size_t
 static uint64_t mock_kv_record_ready(void * stream_ctx) {
     auto * ctx = static_cast<mock_kv_stream_ctx *>(stream_ctx);
     ctx->st->stats.record_ready_calls.fetch_add(1, std::memory_order_relaxed);
-    return ctx->next_rdy.fetch_add(1, std::memory_order_relaxed);
+    if (ctx->st->model_empty_batch_tokens) {
+        std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+        const bool had_copy = ctx->batch_has_copy;
+        ctx->batch_has_copy = false;
+        if (!had_copy) {
+            ctx->st->stats.empty_batch_record_ready_calls.fetch_add(1, std::memory_order_relaxed);
+            ctx->host_direct_seq += 1;
+            return k_mock_host_direct_token_bit | ctx->host_direct_seq;
+        }
+        const uint64_t tok = ctx->next_rdy.fetch_add(1, std::memory_order_relaxed);
+        ctx->last_recorded_copy_seq = ctx->last_copy_seq;
+        ctx->last_recorded_gpu_tok  = tok;
+        if (ctx->st->track_inflight_h2d) {
+            for (auto & op : ctx->st->inflight_h2d) {
+                if (op.ready_tok == 0) {
+                    op.ready_tok = tok;
+                }
+            }
+        }
+        return tok;
+    }
+    const uint64_t tok = ctx->next_rdy.fetch_add(1, std::memory_order_relaxed);
+    if (ctx->st->track_inflight_h2d) {
+        std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+        for (auto & op : ctx->st->inflight_h2d) {
+            if (op.ready_tok == 0) {
+                op.ready_tok = tok;
+            }
+        }
+    }
+    return tok;
 }
 
 static bool mock_kv_wait_ready(void * stream_ctx, ggml_backend_t, uint64_t ready_token) {
     auto * ctx = static_cast<mock_kv_stream_ctx *>(stream_ctx);
     if (ready_token != 0) {
         ctx->st->stats.wait_ready_calls.fetch_add(1, std::memory_order_relaxed);
+        if (ctx->st->model_empty_batch_tokens) {
+            std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+            if ((ready_token & k_mock_host_direct_token_bit) != 0) {
+                ctx->st->stats.wait_ready_host_direct_calls.fetch_add(1, std::memory_order_relaxed);
+            } else if (ctx->batch_has_copy ||
+                       ctx->last_recorded_copy_seq != ctx->last_copy_seq ||
+                       ready_token != ctx->last_recorded_gpu_tok) {
+                ctx->st->stats.wait_ready_stale_token_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
     return true;
 }
@@ -138,6 +213,13 @@ static bool mock_kv_wait_host_read(void * stream_ctx, uint64_t ready_token) {
     auto * ctx = static_cast<mock_kv_stream_ctx *>(stream_ctx);
     if (ready_token != 0) {
         ctx->st->stats.wait_host_read_calls.fetch_add(1, std::memory_order_relaxed);
+        if (ctx->st->track_inflight_h2d) {
+            std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+            auto & v = ctx->st->inflight_h2d;
+            v.erase(std::remove_if(v.begin(), v.end(), [&](const mock_inflight_h2d & op) {
+                return op.ready_tok != 0 && op.ready_tok <= ready_token;
+            }), v.end());
+        }
     }
     return true;
 }
@@ -159,6 +241,34 @@ static bool mock_kv_patch_h2d(void * stream_ctx, ggml_backend_t,
 static void mock_kv_synchronize(void * stream_ctx) {
     auto * ctx = static_cast<mock_kv_stream_ctx *>(stream_ctx);
     ctx->st->stats.synchronize_calls.fetch_add(1, std::memory_order_relaxed);
+    if (ctx->st->main_thread_id != std::thread::id{} &&
+        std::this_thread::get_id() != ctx->st->main_thread_id) {
+        ctx->st->stats.worker_synchronize_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (ctx->st->track_inflight_h2d || ctx->st->model_empty_batch_tokens) {
+        std::lock_guard<std::mutex> lock(ctx->st->inflight_mu);
+        ctx->st->inflight_h2d.clear();
+        ctx->batch_has_copy = false;
+    }
+}
+
+static const struct ggml_backend_kv_stream_i * mock_kv_api_discrete_sync(void) {
+    static const struct ggml_backend_kv_stream_i api = {
+        GGML_BACKEND_KV_STREAM_VERSION,
+        sizeof(struct ggml_backend_kv_stream_i),
+        0,
+        mock_kv_create,
+        mock_kv_destroy,
+        mock_kv_record_release,
+        mock_kv_wait_release,
+        mock_kv_copy_h2d,
+        mock_kv_record_ready,
+        mock_kv_wait_ready,
+        nullptr,
+        mock_kv_patch_h2d,
+        mock_kv_synchronize,
+    };
+    return &api;
 }
 
 static const struct ggml_backend_kv_stream_i * mock_kv_api_discrete(void) {
@@ -216,7 +326,10 @@ bool mock_buft_is_host_accessible(ggml_backend_buffer_type_t buft) {
 void * mock_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     auto * st = static_cast<mock_gpu_state *>(reg->context);
     if (std::strcmp(name, GGML_BACKEND_KV_STREAM_PROC_NAME) == 0) {
-        return st->host_direct ? (void *) mock_kv_api_host_direct : (void *) mock_kv_api_discrete;
+        if (st->host_direct) {
+            return (void *) mock_kv_api_host_direct;
+        }
+        return st->wait_host_read_null ? (void *) mock_kv_api_discrete_sync : (void *) mock_kv_api_discrete;
     }
     if (st->host_direct && std::strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
         return (void *) mock_buft_is_host_accessible;
@@ -333,6 +446,7 @@ void init_mock_gpu(mock_gpu_state & st, ggml_backend_t cpu, bool host_direct, bo
     st.cpu            = cpu;
     st.host_direct    = host_direct;
     st.add_copy_delay = add_delay;
+    st.main_thread_id = std::this_thread::get_id();
 
     static const ggml_backend_reg_i reg_iface = {
         mock_reg_name,
@@ -1209,6 +1323,397 @@ static bool test_prepare_size_includes_unbound_kv_ring() {
     return ok;
 }
 
+// Regression test: when a single spilled SSD KV group exceeds GGML_SCHED_KV_DIRECT_STAGE_MAX
+// (64 MiB) or falls back to 16 MiB chunked direct_stage streaming across multiple items
+// (e.g., K and V consumed by the same op):
+// 1. Every item's final chunk must track its async copy_h2d on the staging slot before the
+//    next item or next group can reuse that buffer.
+// 2. Group completion must reuse the last recorded GPU copy token instead of calling
+//    record_ready() on an empty batch (which Vulkan downgrades to a host-direct no-wait token),
+//    including when a later item in the group is already ready in GPU memory.
+// 3. Synchronous backends (wait_host_read == nullptr) must rely on copy_h2d's synchronous
+//    source-lifetime contract and must never invoke synchronize() from the worker thread.
+static bool test_chunked_direct_stage_sync_across_items() {
+    set_env_var("GGML_SCHED_KV_STREAM_SLOTS", "1");
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(cpu, 2);
+
+    // Two 36 MiB SSD-backed KV tensors (+ 4 extra rows for a distinct 4 KiB-shifted second group).
+    // Each ggml_add(k, v) op consumes 2 x 36 MiB = 72 MiB (> 64 MiB GGML_SCHED_KV_DIRECT_STAGE_MAX),
+    // forcing the 16 MiB chunked streaming loop across both items in the same group, while the
+    // second group forces reuse of both staging slots.
+    const int64_t ne0      = 256;          // 1 KiB per row
+    const int64_t view_ne1 = 36 * 1024;    // 36 MiB per view (3 chunks: 16 + 16 + 4 MiB)
+    const int64_t shift_r  = 4;            // 4 KiB shift for group 1
+    const int64_t ne1      = view_ne1 + shift_r;
+
+    // Exact IEEE-754 binary fractions so host reference matches graph_compute bitwise across
+    // compilers/architectures regardless of FMA contraction.
+    std::vector<float> kvals(static_cast<size_t>(ne0 * ne1));
+    std::vector<float> vvals(static_cast<size_t>(ne0 * ne1));
+    for (size_t j = 0; j < kvals.size(); ++j) {
+        kvals[j] = static_cast<float>(1000 + (j % 97)) * 0.125f;
+        vvals[j] = static_cast<float>(2000 + (j % 89)) * 0.125f;
+    }
+
+    auto run_chunked_case = [&](bool host_direct, bool wait_host_read_null, bool fail_direct_to_gpu,
+                                const char * label) -> bool {
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, cpu, host_direct, /*add_delay=*/false);
+        gpu.track_inflight_h2d       = !wait_host_read_null && !host_direct;
+        gpu.model_empty_batch_tokens = !wait_host_read_null && !host_direct;
+        gpu.wait_host_read_null      = wait_host_read_null;
+
+        ggml_init_params p_kv = { 64 * 1024, nullptr, true };
+        ggml_context * ctx_kv = ggml_init(p_kv);
+        ggml_tensor * k_base = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F32, ne0, ne1);
+        ggml_tensor * v_base = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F32, ne0, ne1);
+        ggml_backend_buffer_t buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv, ggml_backend_cpu_buffer_type());
+        ggml_backend_buffer_set_usage(buf_kv, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+        ggml_backend_tensor_set(k_base, kvals.data(), 0, kvals.size() * sizeof(float));
+        ggml_backend_tensor_set(v_base, vvals.data(), 0, vvals.size() * sizeof(float));
+
+        struct reader_state {
+            mock_gpu_state * gpu = nullptr;
+            uintptr_t        base = 0;
+            uintptr_t        end  = 0;
+            bool             fail_direct_to_gpu = false;
+            size_t           full_item_bytes = 0;
+            std::atomic<int> read_calls{0};
+            std::atomic<int> overlap_violations{0};
+        } rstate{};
+        rstate.gpu                = &gpu;
+        rstate.base               = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf_kv));
+        rstate.end                = rstate.base + ggml_backend_buffer_get_size(buf_kv);
+        rstate.fail_direct_to_gpu = fail_direct_to_gpu;
+        rstate.full_item_bytes    = static_cast<size_t>(ne0 * view_ne1) * sizeof(float);
+
+        ggml_backend_kv_direct_reader reader{};
+        reader.ctx = &rstate;
+        reader.owns_range = [](void * ctx, const void * ptr, size_t nbytes) -> bool {
+            auto * st = static_cast<reader_state *>(ctx);
+            const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+            return nbytes > 0 && p >= st->base && p + nbytes <= st->end;
+        };
+        reader.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes, bool) -> bool {
+            auto * st = static_cast<reader_state *>(ctx);
+            if (st->fail_direct_to_gpu && nbytes == st->full_item_bytes) {
+                // Force HOST_DIRECT to fall through from full-item direct-to-GPU read
+                // into the 16 MiB staged chunked fallback.
+                return false;
+            }
+            st->read_calls.fetch_add(1, std::memory_order_relaxed);
+            if (st->gpu->track_inflight_h2d) {
+                const uintptr_t db = reinterpret_cast<uintptr_t>(dst);
+                const uintptr_t de = db + nbytes;
+                std::lock_guard<std::mutex> lock(st->gpu->inflight_mu);
+                for (const auto & op : st->gpu->inflight_h2d) {
+                    if (db < op.end && op.begin < de) {
+                        st->overlap_violations.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            std::memcpy(dst, src, nbytes);
+            return true;
+        };
+
+        ggml_init_params p_g = { 256 * 1024, nullptr, true };
+        ggml_context * ctx_g = ggml_init(p_g);
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx_g, GGML_TYPE_I32, 2);
+        ggml_set_input(ids);
+
+        // Group 0: single GPU node consuming k0 + v0 (72 MiB > 64 MiB) -> 16 MiB chunked streaming.
+        ggml_tensor * k0   = ggml_view_2d(ctx_g, k_base, ne0, view_ne1, k_base->nb[1], 0);
+        ggml_tensor * v0   = ggml_view_2d(ctx_g, v_base, ne0, view_ne1, v_base->nb[1], 0);
+        ggml_tensor * sum0 = ggml_add(ctx_g, k0, v0);
+        ggml_tensor * r0   = ggml_get_rows(ctx_g, sum0, ids);
+
+        // Group 1: second GPU node consuming shifted k1 + v1 (72 MiB > 64 MiB) -> reuses both slots.
+        const size_t shift_bytes = static_cast<size_t>(shift_r) * k_base->nb[1];
+        ggml_tensor * k1   = ggml_view_2d(ctx_g, k_base, ne0, view_ne1, k_base->nb[1], shift_bytes);
+        ggml_tensor * v1   = ggml_view_2d(ctx_g, v_base, ne0, view_ne1, v_base->nb[1], shift_bytes);
+        ggml_tensor * sum1 = ggml_add(ctx_g, k1, v1);
+        ggml_tensor * r1   = ggml_get_rows(ctx_g, sum1, ids);
+
+        ggml_tensor * out = ggml_add(ctx_g, r0, r1);
+        ggml_set_output(out);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_g, 64, false);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+        ggml_backend_sched_set_kv_direct_reader(sched, &reader);
+        ggml_backend_sched_set_tensor_backend(sched, sum0, &gpu.backend);
+        ggml_backend_sched_set_tensor_backend(sched, r0,   cpu);
+        ggml_backend_sched_set_tensor_backend(sched, sum1, &gpu.backend);
+        ggml_backend_sched_set_tensor_backend(sched, r1,   cpu);
+        ggml_backend_sched_set_tensor_backend(sched, out,  cpu);
+
+        bool ok = ggml_backend_sched_alloc_graph(sched, gf);
+        if (!ok) {
+            std::fprintf(stderr, "FAIL [%s]: alloc_graph failed\n", label);
+        } else {
+            const int32_t row_ids[2] = { 17, int32_t(view_ne1 - 3) };
+            ggml_backend_tensor_set(ids, row_ids, 0, sizeof(row_ids));
+            if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "FAIL [%s]: graph_compute failed\n", label);
+                ok = false;
+            } else {
+                std::vector<float> got(static_cast<size_t>(ne0 * 2));
+                ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+                std::vector<float> want(got.size(), 0.0f);
+                for (int r = 0; r < 2; ++r) {
+                    const size_t row0 = static_cast<size_t>(row_ids[r]) * static_cast<size_t>(ne0);
+                    const size_t row1 = static_cast<size_t>(row_ids[r] + shift_r) * static_cast<size_t>(ne0);
+                    for (int64_t c = 0; c < ne0; ++c) {
+                        const size_t i0 = row0 + static_cast<size_t>(c);
+                        const size_t i1 = row1 + static_cast<size_t>(c);
+                        want[static_cast<size_t>(r) * static_cast<size_t>(ne0) + static_cast<size_t>(c)] =
+                            (kvals[i0] + vvals[i0]) + (kvals[i1] + vvals[i1]);
+                    }
+                }
+                if (!check_bitwise_equal(want, got, label)) {
+                    ok = false;
+                }
+                const int reads        = rstate.read_calls.load();
+                const int violations   = rstate.overlap_violations.load();
+                const int waits        = gpu.stats.wait_host_read_calls.load();
+                const int worker_syncs = gpu.stats.worker_synchronize_calls.load();
+                const int empty_rr     = gpu.stats.empty_batch_record_ready_calls.load();
+                const int hd_waits     = gpu.stats.wait_ready_host_direct_calls.load();
+                const int stale_waits  = gpu.stats.wait_ready_stale_token_calls.load();
+                if (reads < 12) {
+                    std::fprintf(stderr, "FAIL [%s]: expected >= 12 chunked reads, got %d\n", label, reads);
+                    ok = false;
+                }
+                if (worker_syncs != 0) {
+                    std::fprintf(stderr, "FAIL [%s]: worker called synchronize() %d times during active pass\n",
+                        label, worker_syncs);
+                    ok = false;
+                }
+                if (gpu.track_inflight_h2d) {
+                    if (violations != 0) {
+                        std::fprintf(stderr,
+                            "FAIL [%s]: detected %d direct_stage overwrites while copy_h2d was still in flight\n",
+                            label, violations);
+                        ok = false;
+                    }
+                    if (waits < 10) {
+                        std::fprintf(stderr,
+                            "FAIL [%s]: expected >= 10 wait_host_read calls (mid-chunk + slot reuse), got %d\n",
+                            label, waits);
+                        ok = false;
+                    }
+                }
+                if (gpu.model_empty_batch_tokens) {
+                    if (empty_rr != 0 || hd_waits != 0 || stale_waits != 0) {
+                        std::fprintf(stderr,
+                            "FAIL [%s]: bad GPU ready-token handoff (empty_record_ready=%d host_direct_waits=%d stale_waits=%d)\n",
+                            label, empty_rr, hd_waits, stale_waits);
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    std::printf("PASS: %s (reads=%d waits=%d worker_syncs=%d violations=%d)\n",
+                        label, reads, waits, worker_syncs, violations);
+                }
+            }
+        }
+
+        ggml_backend_sched_set_kv_direct_reader(sched, nullptr);
+        ggml_backend_sched_free(sched);
+        ggml_free(ctx_g);
+        ggml_backend_buffer_free(buf_kv);
+        ggml_free(ctx_kv);
+        return ok;
+    };
+
+    // Sub-case: item 0 falls back to chunked streaming while item 1 was already copied into GPU
+    // during async prefetch (item_ready_in_gpu[1] == 1). Group completion must still publish the
+    // real GPU token from item 0's final chunk rather than an empty-batch host-direct token.
+    auto run_chunked_then_ready_item_case = [&]() -> bool {
+        const char * label = "chunked_item0_ready_item1";
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, cpu, /*host_direct=*/false, /*add_delay=*/false);
+        gpu.track_inflight_h2d       = true;
+        gpu.model_empty_batch_tokens = true;
+
+        const int64_t sub_ne1 = 20 * 1024; // 20 MiB per item (40 MiB total <= 64 MiB -> async prefetch enters)
+        ggml_init_params p_kv = { 64 * 1024, nullptr, true };
+        ggml_context * ctx_kv = ggml_init(p_kv);
+        ggml_tensor * k_base = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F32, ne0, sub_ne1);
+        ggml_tensor * v_base = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F32, ne0, sub_ne1);
+        ggml_backend_buffer_t buf_kv = ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv, ggml_backend_cpu_buffer_type());
+        ggml_backend_buffer_set_usage(buf_kv, GGML_BACKEND_BUFFER_USAGE_SSD_KV);
+        ggml_backend_tensor_set(k_base, kvals.data(), 0, static_cast<size_t>(ne0 * sub_ne1) * sizeof(float));
+        ggml_backend_tensor_set(v_base, vvals.data(), 0, static_cast<size_t>(ne0 * sub_ne1) * sizeof(float));
+
+        struct async_reader_state {
+            mock_gpu_state * gpu = nullptr;
+            uintptr_t        base = 0;
+            uintptr_t        end  = 0;
+            uintptr_t        k_ptr = 0;
+            size_t           item_bytes = 0;
+            std::atomic<uint64_t> next_tok{1};
+            std::atomic<int> chunk_reads{0};
+            std::atomic<int> overlap_violations{0};
+            std::mutex       pf_mu;
+            struct pf_op {
+                uint64_t tok = 0;
+                bool     ok  = false;
+            };
+            std::vector<pf_op> pf_ops;
+        } rstate{};
+        rstate.gpu        = &gpu;
+        rstate.base       = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf_kv));
+        rstate.end        = rstate.base + ggml_backend_buffer_get_size(buf_kv);
+        rstate.k_ptr      = reinterpret_cast<uintptr_t>(k_base->data);
+        rstate.item_bytes = static_cast<size_t>(ne0 * sub_ne1) * sizeof(float);
+
+        ggml_backend_kv_direct_reader reader{};
+        reader.ctx = &rstate;
+        reader.owns_range = [](void * ctx, const void * ptr, size_t nbytes) -> bool {
+            auto * st = static_cast<async_reader_state *>(ctx);
+            const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+            return nbytes > 0 && p >= st->base && p + nbytes <= st->end;
+        };
+        reader.begin_prefetch = [](void * ctx, const void * src, void * dst, size_t nbytes, bool) -> uint64_t {
+            auto * st = static_cast<async_reader_state *>(ctx);
+            const uint64_t tok = st->next_tok.fetch_add(1, std::memory_order_relaxed);
+            const bool is_item0 = reinterpret_cast<uintptr_t>(src) == st->k_ptr;
+            if (!is_item0) {
+                std::memcpy(dst, src, nbytes);
+            }
+            std::lock_guard<std::mutex> lock(st->pf_mu);
+            st->pf_ops.push_back({ tok, !is_item0 });
+            return tok;
+        };
+        reader.wait_prefetch = [](void * ctx, uint64_t tok) -> bool {
+            auto * st = static_cast<async_reader_state *>(ctx);
+            std::lock_guard<std::mutex> lock(st->pf_mu);
+            for (const auto & op : st->pf_ops) {
+                if (op.tok == tok) {
+                    return op.ok;
+                }
+            }
+            return false;
+        };
+        reader.read_range = [](void * ctx, const void * src, void * dst, size_t nbytes, bool) -> bool {
+            auto * st = static_cast<async_reader_state *>(ctx);
+            if (nbytes == st->item_bytes) {
+                // Fail bulk retry of item 0 into used_stage so item 0 takes the chunked path
+                // while item 1 is already marked item_ready_in_gpu[1] == 1.
+                return false;
+            }
+            st->chunk_reads.fetch_add(1, std::memory_order_relaxed);
+            const uintptr_t db = reinterpret_cast<uintptr_t>(dst);
+            const uintptr_t de = db + nbytes;
+            {
+                std::lock_guard<std::mutex> lock(st->gpu->inflight_mu);
+                for (const auto & op : st->gpu->inflight_h2d) {
+                    if (db < op.end && op.begin < de) {
+                        st->overlap_violations.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            std::memcpy(dst, src, nbytes);
+            return true;
+        };
+
+        ggml_init_params p_g = { 256 * 1024, nullptr, true };
+        ggml_context * ctx_g = ggml_init(p_g);
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx_g, GGML_TYPE_I32, 2);
+        ggml_set_input(ids);
+
+        ggml_tensor * sum = ggml_add(ctx_g, k_base, v_base);
+        ggml_tensor * out = ggml_get_rows(ctx_g, sum, ids);
+        ggml_set_output(out);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_g, 64, false);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_t backends[2] = { &gpu.backend, cpu };
+        ggml_backend_buffer_type_t bufts[2] = { &gpu.buft, ggml_backend_cpu_buffer_type() };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+        ggml_backend_sched_set_kv_direct_reader(sched, &reader);
+        ggml_backend_sched_set_tensor_backend(sched, sum, &gpu.backend);
+        ggml_backend_sched_set_tensor_backend(sched, out, cpu);
+
+        bool ok = ggml_backend_sched_alloc_graph(sched, gf);
+        if (!ok) {
+            std::fprintf(stderr, "FAIL [%s]: alloc_graph failed\n", label);
+        } else {
+            const int32_t row_ids[2] = { 13, int32_t(sub_ne1 - 5) };
+            ggml_backend_tensor_set(ids, row_ids, 0, sizeof(row_ids));
+            if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "FAIL [%s]: graph_compute failed\n", label);
+                ok = false;
+            } else {
+                std::vector<float> got(static_cast<size_t>(ne0 * 2));
+                ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+                std::vector<float> want(got.size(), 0.0f);
+                for (int r = 0; r < 2; ++r) {
+                    const size_t row = static_cast<size_t>(row_ids[r]) * static_cast<size_t>(ne0);
+                    for (int64_t c = 0; c < ne0; ++c) {
+                        const size_t idx = row + static_cast<size_t>(c);
+                        want[static_cast<size_t>(r) * static_cast<size_t>(ne0) + static_cast<size_t>(c)] =
+                            kvals[idx] + vvals[idx];
+                    }
+                }
+                if (!check_bitwise_equal(want, got, label)) {
+                    ok = false;
+                }
+                if (rstate.chunk_reads.load() < 2) {
+                    std::fprintf(stderr, "FAIL [%s]: expected >= 2 chunked reads for item 0, got %d\n",
+                        label, rstate.chunk_reads.load());
+                    ok = false;
+                }
+                if (rstate.overlap_violations.load() != 0 ||
+                    gpu.stats.empty_batch_record_ready_calls.load() != 0 ||
+                    gpu.stats.wait_ready_host_direct_calls.load() != 0 ||
+                    gpu.stats.wait_ready_stale_token_calls.load() != 0) {
+                    std::fprintf(stderr,
+                        "FAIL [%s]: bad sync/token handoff (violations=%d empty_rr=%d hd_waits=%d stale_waits=%d)\n",
+                        label,
+                        rstate.overlap_violations.load(),
+                        gpu.stats.empty_batch_record_ready_calls.load(),
+                        gpu.stats.wait_ready_host_direct_calls.load(),
+                        gpu.stats.wait_ready_stale_token_calls.load());
+                    ok = false;
+                }
+                if (ok) {
+                    std::printf("PASS: %s (chunk_reads=%d waits=%d)\n",
+                        label, rstate.chunk_reads.load(), gpu.stats.wait_host_read_calls.load());
+                }
+            }
+        }
+
+        ggml_backend_sched_set_kv_direct_reader(sched, nullptr);
+        ggml_backend_sched_free(sched);
+        ggml_free(ctx_g);
+        ggml_backend_buffer_free(buf_kv);
+        ggml_free(ctx_kv);
+        return ok;
+    };
+
+    const bool ok =
+        run_chunked_case(/*host_direct=*/false, /*wait_host_read_null=*/false, /*fail_direct_to_gpu=*/false,
+                         "chunked_stage_sync_async_dma") &&
+        run_chunked_then_ready_item_case() &&
+        run_chunked_case(/*host_direct=*/false, /*wait_host_read_null=*/true,  /*fail_direct_to_gpu=*/false,
+                         "chunked_stage_sync_null_wait_host_read") &&
+        run_chunked_case(/*host_direct=*/true,  /*wait_host_read_null=*/true,  /*fail_direct_to_gpu=*/true,
+                         "chunked_stage_sync_host_direct_fallback");
+
+    ggml_backend_free(cpu);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1220,6 +1725,7 @@ int main() {
     if (!test_multi_layer_set_rows_and_reuse(/*host_direct=*/true,  1, GGML_TYPE_Q8_0)) { return 1; }
     if (!test_adversarial_and_non_set_rows_writers()) { return 1; }
     if (!test_prepare_size_includes_unbound_kv_ring()) { return 1; }
+    if (!test_chunked_direct_stage_sync_across_items()) { return 1; }
     if (!test_real_gpu_hardware_kv_stream()) { return 1; }
     set_env_var("GGML_SCHED_KV_STREAM_SLOTS", nullptr);
     std::printf("PASS: test-sched-kv-stream\n");

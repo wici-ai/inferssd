@@ -2411,20 +2411,42 @@ struct expert_cache {
     }
     // The slots a prefill read-ahead for `layer_id`, planned in the call for `calling`, may borrow once the layer has
     // no slot of its own left (prefetch_reserve), in the order its plan takes them (prefetch_borrow): idle empty or
-    // redundant VRAM-backup slots of any other layer with compatible stride. A borrowed slot serves the borrower's
-    // prefill read once, then comes back empty (return_borrowed) for the next plan to borrow again, so unique valid
-    // RAM entries of other layers are never lent or destroyed. Ranked once a plan: empty slots first, then VRAM
-    // backups; within each rank, smallest compatible donor stride first (when allocation != global) so smaller-stride
-    // borrowers preserve larger-stride empty slots for larger-stride layers.
+    // redundant VRAM-backup slots of any other layer with compatible stride, followed by the coldest unique valid
+    // entries of layers this pass has already finished (`l.id < calling`). Unique valid entries of layers the pass has
+    // yet to reach (`l.id > calling`) are never lent. A borrowed slot serves the borrower's prefill read once, then
+    // comes back empty (return_borrowed) for the next plan to borrow again, so a pass's read-ahead cycles one pool of
+    // slots. Ranked once a plan: empty slots first (rank 0), then VRAM backups (rank 1), then finished layers' coldest
+    // unique entries (rank 2). Within ranks 0-1 (allocation != global), smallest compatible donor stride comes first so
+    // smaller-stride borrowers preserve larger-stride empty slots for larger-stride layers. Within rank 2
+    // (allocation != global), donors large enough for every remaining layer in the pass come first (smallest such
+    // stride first, else largest available stride) so one shared empty pool serves all remaining stride classes. The
+    // first `costless` entries hold nothing the RAM cache alone has; the caller bounds rank-2 borrowing separately.
     struct lendable_slots {
         std::vector<size_t> order;
+        size_t costless = 0;
     };
+    // Minimum donor slot stride required by `layer_id` when layers have distinct strides (0 for global allocation).
+    uint64_t layer_min_stride(int32_t layer_id) const {
+        if (allocation == global) { return 0; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        return found != layers.end() ? found->stride : 0;
+    }
+    // Resident enabled slots of at least `bytes` holding no own-layer entry now: empty slots and lent-out slots.
+    size_t empty_slots(uint64_t bytes) const {
+        size_t n = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto & e = entries[i];
+            n += e.enabled && e.resident && (e.lent || (!e.valid && !e.inflight)) && slot_bytes(i) >= bytes;
+        }
+        return n;
+    }
     lendable_slots lendable(int32_t layer_id, int32_t calling) {
         lendable_slots slots;
         if (!prefill_read || paused || !stats.budget_bytes || !arena || !stride) { return slots; }
         struct candidate {
             int rank;
-            uint64_t donor_stride; // smallest compatible stride first when allocation != global
+            int stride_bucket;
+            uint64_t donor_stride;
             std::pair<uint64_t, double> score; // as colder() compares two entries
             uint64_t touch;
             size_t index;
@@ -2432,27 +2454,49 @@ struct expert_cache {
         std::vector<candidate> candidates;
         const auto borrower = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
         if (borrower == layers.end()) { return slots; }
+        uint64_t need_stride = allocation != global ? borrower->stride : 0;
+        if (allocation != global) {
+            for (const auto & l : layers) {
+                if (l.id >= layer_id && l.stride > need_stride) { need_stride = l.stride; }
+            }
+        }
         for (const auto & l : layers) {
             // a slot of another layer holds the borrower's expert only when it is as large as the borrower's own
             if (l.id == calling || l.id == layer_id || (allocation != global && l.stride < borrower->stride)) { continue; }
-            find_backups(l, size_t(&l - layers.data()));
+            const size_t donor_index = size_t(&l - layers.data());
+            find_backups(l, donor_index);
             const uint64_t donor_stride = allocation != global ? l.stride : 0;
             for (size_t i = l.begin; i < l.begin + l.count; ++i) {
                 const auto & e = entries[i];
                 if (!lendable_now(e)) { continue; }
-                if (e.valid && !backup_slots[i - l.begin]) { continue; }
-                const int rank = !e.valid ? 0 : 1;
+                // Global ranges overlap. Only the entry's own layer can classify it as a backup or finished.
+                if (allocation == global && e.valid && e.layer_index != donor_index) { continue; }
+                const bool backup = e.valid && backup_slots[i - l.begin] != 0;
+                if (e.valid && !backup && l.id >= calling) { continue; }
+                const int rank = !e.valid ? 0 : backup ? 1 : 2;
+                int stride_bucket = 0;
+                uint64_t stride_key = donor_stride;
+                if (rank == 2 && allocation != global) {
+                    if (l.stride >= need_stride) {
+                        stride_bucket = 0;
+                        stride_key = l.stride;
+                    } else {
+                        stride_bucket = 1;
+                        stride_key = UINT64_MAX - l.stride;
+                    }
+                }
                 const auto cold = rank && policy != lru ? score(e.layer_index, e.id) : std::pair<uint64_t, double>{};
-                candidates.push_back({ rank, donor_stride, cold, rank ? e.last_touch : 0, i });
+                candidates.push_back({ rank, stride_bucket, stride_key, cold, rank ? e.last_touch : 0, i });
             }
         }
         std::sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
-            return std::tie(a.rank, a.donor_stride, a.score, a.touch, a.index) <
-                   std::tie(b.rank, b.donor_stride, b.score, b.touch, b.index);
+            return std::tie(a.rank, a.stride_bucket, a.donor_stride, a.score, a.touch, a.index) <
+                   std::tie(b.rank, b.stride_bucket, b.donor_stride, b.score, b.touch, b.index);
         });
         slots.order.reserve(candidates.size());
         for (const auto & c : candidates) {
             slots.order.push_back(c.index);
+            slots.costless += c.rank < 2;
         }
         return slots;
     }

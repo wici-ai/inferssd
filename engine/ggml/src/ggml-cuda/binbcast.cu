@@ -154,11 +154,171 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
     dst_row[i0] = (dst_t) result;
 }
 
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_cont_vec4(
+        const float4 * src0,
+        const float4 * src1,
+        float4 * dst,
+        const int64_t n4) {
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n4; idx += stride) {
+        const float4 a = src0[idx];
+        const float4 b = src1[idx];
+        dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+    }
+}
+
+template <float (*bin_op)(const float, const float), bool use_fastdiv>
+static __global__ void k_bin_bcast_row_vec4_1d(
+        const float4 * src0,
+        const float4 * __restrict__ src1,
+        float4 * dst,
+        const int64_t n4,
+        const int64_t ncols4,
+        const uint3 ncols4_fd) {
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n4; idx += stride) {
+        int64_t col4;
+        if constexpr (use_fastdiv) {
+            const uint32_t row = fastdiv((uint32_t) idx, ncols4_fd);
+            col4 = idx - (int64_t) row * ncols4;
+        } else {
+            const int64_t row = idx / ncols4;
+            col4 = idx - row * ncols4;
+        }
+        const float4 a = src0[idx];
+        const float4 b = src1[col4];
+        dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+    }
+}
+
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_row_vec4_2d(
+        const float4 * src0,
+        const float4 * __restrict__ src1,
+        float4 * dst,
+        const int64_t ncols4,
+        const int64_t nrows) {
+    const int64_t col4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row  = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
+    if (col4 >= ncols4 || row >= nrows) {
+        return;
+    }
+    const int64_t idx = row * ncols4 + col4;
+    const float4 a = src0[idx];
+    const float4 b = src1[col4];
+    dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+}
+
+static inline bool bin_bcast_ranges_disjoint(const void * a, const size_t a_bytes, const void * b, const size_t b_bytes) {
+    const uintptr_t a0 = (uintptr_t) a;
+    const uintptr_t a1 = a0 + a_bytes;
+    const uintptr_t b0 = (uintptr_t) b;
+    const uintptr_t b1 = b0 + b_bytes;
+    return a1 <= b0 || b1 <= a0;
+}
+
+static inline bool bin_bcast_vec4_fits_device(const int device, const size_t working_bytes) {
+    if (device < 0) {
+        return true;
+    }
+    // The integrated flag in ggml_cuda_info is disabled for buffer placement.
+    // Use the backend's cached unified-memory query for kernel selection.
+    if (!ggml_backend_cuda_device_is_unified(device)) {
+        return true;
+    }
+    // Leave half of L2 for other users on unified memory. In GB10 measurements
+    // float4 won at 8-9 MiB but regressed at 24 and 64 MiB.
+    const int l2_cache_size = ggml_cuda_info().devices[device].l2_cache_size;
+    return l2_cache_size > 0 && working_bytes <= (size_t) l2_cache_size / 2;
+}
+
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
 static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
-                                  cudaStream_t stream, std::index_sequence<I...>) {
+                                  cudaStream_t stream, std::index_sequence<I...>, const int device = -1) {
+    GGML_UNUSED(device);
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if constexpr (sizeof...(I) == 1 &&
+                  std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+        if (src0_dd != nullptr && src1_dd != nullptr && dst_dd != nullptr &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            !ggml_is_permuted(src0) && !ggml_is_permuted(src1) && !ggml_is_permuted(dst) &&
+            (((uintptr_t) src0_dd) & 15u) == 0 && (((uintptr_t) src1_dd) & 15u) == 0 && (((uintptr_t) dst_dd) & 15u) == 0) {
+            constexpr int kBlock = 128;
+            if (ne00 == ne10 && ne01 == ne11 && ne02 == ne12 && ne03 == ne13 &&
+                ne00 == ne0  && ne01 == ne1  && ne02 == ne2  && ne03 == ne3) {
+                const int64_t n = ne0 * ne1 * ne2 * ne3;
+                if ((n & 3) == 0 && n > 0) {
+                    const size_t nbytes = (size_t) n * sizeof(float);
+                    const bool s0_ok = (dst_dd == src0_dd) || bin_bcast_ranges_disjoint(dst_dd, nbytes, src0_dd, nbytes);
+                    const bool s1_ok = (dst_dd == src1_dd) || bin_bcast_ranges_disjoint(dst_dd, nbytes, src1_dd, nbytes);
+                    const size_t working_bytes = (dst_dd == src0_dd || dst_dd == src1_dd) ? 2 * nbytes : 3 * nbytes;
+                    if (s0_ok && s1_ok && bin_bcast_vec4_fits_device(device, working_bytes)) {
+                        const int64_t n4 = n >> 2;
+                        const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
+                        k_bin_bcast_cont_vec4<bin_op><<<grid, kBlock, 0, stream>>>(
+                            reinterpret_cast<const float4 *>(src0_dd),
+                            reinterpret_cast<const float4 *>(src1_dd),
+                            reinterpret_cast<float4 *>(dst_dd),
+                            n4);
+                        return;
+                    }
+                }
+            } else if (ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
+                       ne10 == ne0 && ne11 == 1   && ne12 == 1   && ne13 == 1 &&
+                       (ne0 & 3) == 0 && ne0 > 0) {
+                const int64_t ncols4 = ne0 >> 2;
+                const int64_t nrows  = ne1 * ne2 * ne3;
+                const int64_t n4     = nrows * ncols4;
+                if (n4 > 0) {
+                    const size_t dst_bytes = (size_t) n4 * sizeof(float4);
+                    const size_t s1_bytes  = (size_t) ncols4 * sizeof(float4);
+                    const bool s0_ok = (dst_dd == src0_dd) || bin_bcast_ranges_disjoint(dst_dd, dst_bytes, src0_dd, dst_bytes);
+                    const bool s1_ok = bin_bcast_ranges_disjoint(dst_dd, dst_bytes, src1_dd, s1_bytes);
+                    const size_t working_bytes = 2 * dst_bytes + s1_bytes;
+                    if (s0_ok && s1_ok && bin_bcast_vec4_fits_device(device, working_bytes)) {
+                        // Direct 2D mapping eliminates per-element fastdiv/modulo arithmetic and packs up to
+                        // kBlock (128) threads per CTA via blockDim.y whenever ncols4 < kBlock (partial blocks
+                        // are allowed for small nrows; requires ncols4 >= 32 or exact divisors of kBlock so warps
+                        // stay coalesced).
+                        const bool use_2d_packed = (ncols4 >= 32) || ((kBlock % ncols4) == 0);
+                        if (use_2d_packed) {
+                            const unsigned int bx = (unsigned int) std::min<int64_t>(ncols4, kBlock);
+                            const unsigned int by = (unsigned int) std::min<int64_t>(nrows, std::max<int64_t>(1, kBlock / bx));
+                            const int64_t gx = (ncols4 + bx - 1) / bx;
+                            const int64_t gy = (nrows  + by - 1) / by;
+                            if (gx <= 65535 && gy <= 65535) {
+                                k_bin_bcast_row_vec4_2d<bin_op><<<dim3((unsigned int) gx, (unsigned int) gy, 1), dim3(bx, by, 1), 0, stream>>>(
+                                    reinterpret_cast<const float4 *>(src0_dd),
+                                    reinterpret_cast<const float4 *>(src1_dd),
+                                    reinterpret_cast<float4 *>(dst_dd),
+                                    ncols4, nrows);
+                                return;
+                            }
+                        }
+                        const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
+                        if (n4 <= INT32_MAX && ncols4 <= INT32_MAX) {
+                            const uint3 ncols4_fd = init_fastdiv_values((uint32_t) ncols4);
+                            k_bin_bcast_row_vec4_1d<bin_op, true><<<grid, kBlock, 0, stream>>>(
+                                reinterpret_cast<const float4 *>(src0_dd),
+                                reinterpret_cast<const float4 *>(src1_dd),
+                                reinterpret_cast<float4 *>(dst_dd),
+                                n4, ncols4, ncols4_fd);
+                        } else {
+                            k_bin_bcast_row_vec4_1d<bin_op, false><<<grid, kBlock, 0, stream>>>(
+                                reinterpret_cast<const float4 *>(src0_dd),
+                                reinterpret_cast<const float4 *>(src1_dd),
+                                reinterpret_cast<float4 *>(dst_dd),
+                                n4, ncols4, make_uint3(0, 0, 0));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
     int nr0 = ne10 / ne0;
     int nr1 = ne11 / ne1;
@@ -354,9 +514,9 @@ struct bin_bcast_cuda {
     template<typename src0_t, typename src1_t, typename dst_t>
     void operator()(const struct ggml_tensor * src0, const struct ggml_tensor * src1, struct ggml_tensor * dst,
             const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
-            cudaStream_t stream) {
+            cudaStream_t stream, const int device = -1) {
         launch_bin_bcast_pack<bin_op, src0_t, src1_t, dst_t>(
-            src0, src1, dst, src0_dd, src1_dd, dst_dd, stream, std::make_index_sequence<n_fuse>{});
+            src0, src1, dst, src0_dd, src1_dd, dst_dd, stream, std::make_index_sequence<n_fuse>{}, device);
     }
 };
 
@@ -375,20 +535,20 @@ static void repeat_back_cuda(
 template<class op>
 static void ggml_cuda_op_bin_bcast(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-    const void * src0_dd, const void * src1_dd, void * dst_dd, cudaStream_t stream) {
+    const void * src0_dd, const void * src1_dd, void * dst_dd, cudaStream_t stream, const int device = -1) {
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
 
     if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-        op()(src0, src1, dst, (const float *)src0_dd, (const float *)src1_dd, (float *)dst_dd, stream);
+        op()(src0, src1, dst, (const float *)src0_dd, (const float *)src1_dd, (float *)dst_dd, stream, device);
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-        op()(src0, src1, dst, (const float *)src0_dd, (const half *)src1_dd, (float *)dst_dd, stream);
+        op()(src0, src1, dst, (const float *)src0_dd, (const half *)src1_dd, (float *)dst_dd, stream, device);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
-        op()(src0, src1, dst, (const half *) src0_dd, (const half *)src1_dd, (half *) dst_dd, stream);
+        op()(src0, src1, dst, (const half *) src0_dd, (const half *)src1_dd, (half *) dst_dd, stream, device);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
-        op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (half *) dst_dd, stream);
+        op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (half *) dst_dd, stream, device);
     } else if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-        op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (float *)dst_dd, stream);
+        op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (float *)dst_dd, stream, device);
     } else {
         fprintf(stderr, "%s: unsupported types: dst: %s, src0: %s, src1: %s\n", __func__,
             ggml_type_name(dst->type), ggml_type_name(src0->type), ggml_type_name(src1->type));
@@ -401,19 +561,19 @@ void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cuda_op_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_add>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_add>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream(), ctx.device);
 }
 
 void ggml_cuda_op_sub(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_sub>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_sub>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream(), ctx.device);
 }
 
 void ggml_cuda_op_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_mul>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_mul>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream(), ctx.device);
 }
 
 void ggml_cuda_op_div(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_div>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_div>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream(), ctx.device);
 }
 
 template <float (*op)(const float, const float), int n_fuse>

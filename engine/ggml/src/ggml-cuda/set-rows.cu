@@ -69,6 +69,69 @@ static __global__ void k_set_rows_quant(const float * __restrict__ src0,
     GGML_UNUSED(ne13);
 }
 
+#if !defined(GGML_USE_HIP)
+template <typename idx_t>
+static __global__ void k_set_rows_q8_0_warp(
+        const float * __restrict__ src0,
+        const idx_t * __restrict__ src1,
+        block_q8_0 * __restrict__ dst,
+        const int64_t ne_total,
+        const int64_t n_blks_0,
+        const int64_t ne01,
+        const int64_t ne02,
+        const int64_t ne11,
+        const int64_t ne12,
+        const int64_t s01,
+        const int64_t s02,
+        const int64_t s03,
+        const int64_t s10,
+        const int64_t s11,
+        const int64_t s12,
+        const int64_t s1,
+        const int64_t s2,
+        const int64_t s3,
+        const uint3   n_blks_0_fd,
+        const uint3   ne01_fd,
+        const uint3   ne02_fd,
+        const uint3   ne11_fd,
+        const uint3   ne12_fd,
+        const bool    use_fastdiv) {
+    const int lane = threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.y;
+    for (int64_t blk = (int64_t) blockIdx.x * blockDim.y + threadIdx.y; blk < ne_total; blk += stride) {
+        int64_t blk0, i01, i02, i03;
+        if (use_fastdiv) {
+            const uint2 d0 = fast_div_modulo((uint32_t) blk, n_blks_0_fd);
+            blk0 = d0.y;
+            const uint2 d1 = fast_div_modulo(d0.x, ne01_fd);
+            i01 = d1.y;
+            const uint2 d2 = fast_div_modulo(d1.x, ne02_fd);
+            i02 = d2.y;
+            i03 = d2.x;
+        } else {
+            const int64_t q0 = blk / n_blks_0;
+            blk0 = blk - q0 * n_blks_0;
+            const int64_t q1 = q0 / ne01;
+            i01 = q0 - q1 * ne01;
+            i03 = q1 / ne02;
+            i02 = q1 - i03 * ne02;
+        }
+
+        const int64_t i12 = use_fastdiv ? fastmodulo((uint32_t) i03, ne12_fd) : i03 % ne12;
+        const int64_t i11 = use_fastdiv ? fastmodulo((uint32_t) i02, ne11_fd) : i02 % ne11;
+        const int64_t i10 = i01;
+
+        const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
+
+        const float * src_block = src0 + i01*s01 + i02*s02 + i03*s03 + blk0 * QK8_0;
+        block_q8_0 *  dst_block = reinterpret_cast<block_q8_0 *>(
+            reinterpret_cast<char *>(dst) + dst_row*s1 + i02*s2 + i03*s3) + blk0;
+
+        quantize_f32_q8_0_block_warp(src_block, dst_block, lane);
+    }
+}
+#endif // !defined(GGML_USE_HIP)
+
 // Template dispatch function for quantized set_rows
 template<typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*)>
 static void set_rows_cuda_quant(
@@ -82,10 +145,6 @@ static void set_rows_cuda_quant(
 
     GGML_ASSERT(ne00 % qk == 0);
     const int64_t ne_total = (ne00 * ne01 * ne02 * ne03) / qk;
-    const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
-    const dim3 block_size(CUDA_SET_ROWS_BLOCK_SIZE);
-    const dim3 grid_size(num_blocks);
-
     const int64_t s01 = nb01/sizeof(float);
     const int64_t s02 = nb02/sizeof(float);
     const int64_t s03 = nb03/sizeof(float);
@@ -97,6 +156,32 @@ static void set_rows_cuda_quant(
     const int64_t s3  = nb3;
 
     if (ne_total > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
+#if !defined(GGML_USE_HIP)
+        // On HIP the per-thread kernel below was faster on RDNA in both Linux and Windows tests.
+        // It quantizes 256 blocks per full workgroup without shuffles, versus eight here.
+        if constexpr (std::is_same_v<block_type, block_q8_0> && qk == QK8_0) {
+            const int64_t n_blks_0 = ne00 / QK8_0;
+            constexpr int warps_per_cta = 8; // 256 threads (multiple of both wave32 and wave64)
+            const dim3 w_block(QK8_0, warps_per_cta, 1);
+            const int w_grid_x = (int) std::min<int64_t>((ne_total + warps_per_cta - 1) / warps_per_cta, 65535);
+            const bool use_fastdiv = q8_0_can_use_fastdiv(ne_total);
+            const uint3 n_blks_0_fd = use_fastdiv ? init_fastdiv_values(n_blks_0) : make_uint3(0, 0, 0);
+            const uint3 ne01_fd     = use_fastdiv ? init_fastdiv_values(ne01)     : make_uint3(0, 0, 0);
+            const uint3 ne02_fd     = use_fastdiv ? init_fastdiv_values(ne02)     : make_uint3(0, 0, 0);
+            const uint3 ne11_fd     = use_fastdiv ? init_fastdiv_values(ne11)     : make_uint3(0, 0, 0);
+            const uint3 ne12_fd     = use_fastdiv ? init_fastdiv_values(ne12)     : make_uint3(0, 0, 0);
+            k_set_rows_q8_0_warp<idx_t><<<dim3(w_grid_x, 1, 1), w_block, 0, stream>>>(
+                src0_d, src1_d, dst_d, ne_total, n_blks_0, ne01, ne02, ne11, ne12,
+                s01, s02, s03, s10, s11, s12, s1, s2, s3,
+                n_blks_0_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd, use_fastdiv);
+            return;
+        }
+#endif // !defined(GGML_USE_HIP)
+
+        const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
+        const dim3 block_size(CUDA_SET_ROWS_BLOCK_SIZE);
+        const dim3 grid_size(num_blocks);
+
         const uint3 ne00_fd = init_fastdiv_values((uint32_t) ne00);
         const uint3 ne01_fd = init_fastdiv_values((uint32_t) ne01);
         const uint3 ne02_fd = init_fastdiv_values((uint32_t) ne02);

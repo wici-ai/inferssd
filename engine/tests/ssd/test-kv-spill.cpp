@@ -155,6 +155,8 @@ struct fake_gpu_growable {
     static size_t (*s_cpu_get_committed)(ggml_backend_buffer_t);
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t) { return "FakeGPU0"; }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t) { return "FakeGPU0_Growable"; }
     static ggml_backend_buffer_type_t get_buft(ggml_backend_dev_t) { return s_buft; }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
     static const char * dev_name(ggml_backend_dev_t) { return "FakeGPU0"; }
@@ -198,10 +200,12 @@ struct fake_gpu_growable {
             ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_get_committed"));
 
         buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.get_name = buft_name;
         buft.iface.is_host = is_host_false;
         buft.device = &device;
 
         growable_buft = *s_cpu_growable;
+        growable_buft.iface.get_name = growable_buft_name;
         growable_buft.iface.is_host = is_host_false;
         growable_buft.device = &device;
 
@@ -840,6 +844,7 @@ bool test_real_gpu_three_tier_and_graph(ggml_backend_t cpu, ggml_backend_dev_t g
 // with configurable reported free VRAM for end-to-end llama_context::fit_context tests.
 struct fake_fit_gpu {
     std::string name;
+    std::string growable_name;
     enum ggml_backend_dev_type type = GGML_BACKEND_DEVICE_TYPE_IGPU;
     size_t free_vram  = size_t(256) << 20;
     size_t total_vram = size_t(256) << 20;
@@ -859,6 +864,14 @@ struct fake_fit_gpu {
     static fake_fit_gpu * from_reg(ggml_backend_reg_t reg) { return static_cast<fake_fit_gpu *>(reg->context); }
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t b) {
+        auto * self = b && b->device ? from_dev(b->device) : nullptr;
+        return self ? self->name.c_str() : "FakeFitGPU";
+    }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t b) {
+        auto * self = b && b->device ? from_dev(b->device) : nullptr;
+        return self ? self->growable_name.c_str() : "FakeFitGPU_Growable";
+    }
     static const char * dev_name(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static const char * dev_desc(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t dev) { return from_dev(dev)->type; }
@@ -916,7 +929,7 @@ struct fake_fit_gpu {
     }
 
     fake_fit_gpu(std::string dev_name_in, enum ggml_backend_dev_type dev_type_in, size_t free_bytes, size_t total_bytes)
-        : name(std::move(dev_name_in)), type(dev_type_in), free_vram(free_bytes), total_vram(total_bytes) {
+        : name(std::move(dev_name_in)), growable_name(name + "_Growable"), type(dev_type_in), free_vram(free_bytes), total_vram(total_bytes) {
         cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
         ggml_backend_buffer_type_t cpu_growable = llama_kv_growable_buft(cpu_dev);
@@ -928,10 +941,12 @@ struct fake_fit_gpu {
         }
 
         buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.get_name = buft_name;
         buft.iface.is_host = is_host_false;
         buft.device = &device;
 
         growable_buft = *cpu_growable;
+        growable_buft.iface.get_name = growable_buft_name;
         growable_buft.iface.is_host = is_host_false;
         growable_buft.device = &device;
 
@@ -1108,6 +1123,23 @@ bool test_fit_context_ssd_spill_under_system_pressure(const std::filesystem::pat
             if (ctx) {
                 ok = require(llama_n_ctx(ctx.get()) == n_train,
                              "9d: discrete GPU with tight VRAM still admits 32768 via SSD spill") && ok;
+            }
+        }
+    }
+
+    // 9e. A CPU-only context may spill KV for host pressure, but doing so cannot
+    // make room for a separate encoder's device allocation.
+    {
+        auto model = make_real_tiny_llama(nullptr, 4, n_train);
+        auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/false);
+        ok = require(model != nullptr && opts != nullptr, "9e: CPU model and SSD options created") && ok;
+        if (model && opts) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+            ok = require(ctx != nullptr, "9e: CPU context created with spill directory") && ok;
+            if (ctx) {
+                ok = require(!llama_ssd_reclaim_device_homes(ctx.get(), 1),
+                             "9e: device reclaim must leave host KV resident") && ok;
             }
         }
     }
@@ -1442,8 +1474,9 @@ bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path 
 
         // Discrete GPU without spill_directory -> admits 65536 via Host-RAM spill.
         {
-            fake_fit_gpu dgpu("FakeDSV4FitDiscrete", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(22) << 20, size_t(256) << 20);
+            fake_fit_gpu dgpu("FakeDSV4FitDiscrete", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(256) << 20, size_t(256) << 20);
             auto model = make_real_tiny_dsv41(&dgpu.device, 10, n_train, ratios, 512, 128);
+            dgpu.free_vram = size_t(22) << 20;
             auto opts  = make_opts(/*with_spill=*/false, /*force_zero_surplus=*/false);
             ok = require(model != nullptr && opts != nullptr, "10c-disc: DSV4.1 model and opts created") && ok;
             if (model && opts) {
@@ -1468,8 +1501,9 @@ bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path 
         // Unified GPU under zero system surplus + spill_directory -> admits 65536 via SSD spill
         // (with fixed SWA window, swa_full=false).
         {
-            fake_fit_gpu igpu("FakeDSV4FitUnified", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
+            fake_fit_gpu igpu("FakeDSV4FitUnified", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(256) << 20, size_t(256) << 20);
             auto model = make_real_tiny_dsv41(&igpu.device, 10, n_train, ratios, 512, 128);
+            igpu.free_vram = size_t(64) << 20;
             auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
             ok = require(model != nullptr && opts != nullptr, "10c-uma: DSV4.1 model and SSD opts created") && ok;
             if (model && opts) {
@@ -1495,8 +1529,9 @@ bool test_dsv4_three_tier_spill(ggml_backend_t cpu, const std::filesystem::path 
         // staging (at 65536: 64 MiB raw + 4 MiB CSA > 64 MiB), capping safely at 57344 and spilling
         // kv_raw, kv_lid, and kv_csa cleanly to SSD.
         {
-            fake_fit_gpu igpu("FakeDSV4FitSwaFull", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
+            fake_fit_gpu igpu("FakeDSV4FitSwaFull", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(256) << 20, size_t(256) << 20);
             auto model = make_real_tiny_dsv41(&igpu.device, 10, n_train, ratios, 512, 128);
+            igpu.free_vram = size_t(64) << 20;
             auto opts  = make_opts(/*with_spill=*/true, /*force_zero_surplus=*/true);
             ok = require(model != nullptr && opts != nullptr, "10c-swafull: DSV4.1 model and SSD opts created") && ok;
             if (model && opts) {
@@ -1560,6 +1595,147 @@ bool is_linux_ram_fs(const std::filesystem::path & dir) {
     return sf.f_type == 0x01021994L || sf.f_type == 0x858458f6L;
 }
 #endif
+
+// Test 11b: ssd::kv_backing sparse vs eager physical allocation, Direct I/O + mmap coherency, and hole reads.
+bool test_kv_backing_sparse_virtual(const std::filesystem::path & directory) {
+    bool ok = true;
+    const size_t eager_bytes = size_t(16) << 20;  // 16 MiB eager control
+    const size_t virt_bytes  = size_t(256) << 20; // 256 MiB sparse virtual extent
+    const size_t chunk       = 65536;
+    const size_t far_off     = size_t(200) << 20;
+    const size_t mid_off     = size_t(100) << 20;
+
+    // Eager control: full physical allocation before any write.
+    {
+        ssd::kv_backing eager(directory, eager_bytes, /*allow_sparse=*/false);
+        ok = require(!eager.is_sparse(), "eager control: is_sparse() is false") && ok;
+        ok = require(eager.allocated_bytes() >= eager_bytes,
+                     "eager control: reserves full physical allocation upfront") && ok;
+    }
+
+    ssd::kv_backing backing(directory, virt_bytes, /*allow_sparse=*/true);
+    ok = require(backing.data() != nullptr && backing.size() == virt_bytes,
+                 "sparse: backing created with exact virtual size") && ok;
+    const size_t alloc_before = backing.allocated_bytes();
+    if (backing.is_sparse()) {
+        ok = require(alloc_before < virt_bytes / 4,
+                     "sparse: initial physical allocation stays far below virtual size") && ok;
+    }
+
+    std::vector<uint8_t> pat0(chunk), pat1(chunk), got(chunk);
+    for (size_t i = 0; i < chunk; ++i) {
+        pat0[i] = uint8_t((i * 131 + 7) & 0xFF);
+        pat1[i] = uint8_t((i * 197 + 31) & 0xFF);
+    }
+
+    ok = require(backing.write_direct(0, pat0.data(), chunk), "sparse: write_direct at offset 0") && ok;
+    ok = require(backing.write_direct(far_off, pat1.data(), chunk), "sparse: write_direct at far offset") && ok;
+
+    const size_t alloc_after = backing.allocated_bytes();
+    if (backing.is_sparse()) {
+        ok = require(alloc_after >= 2 * chunk && alloc_after < virt_bytes / 4,
+                     "sparse: physical allocation reflects only written extents") && ok;
+    }
+    std::printf("kv_backing_sparse: virt=%zu is_sparse=%d alloc_before=%zu alloc_after=%zu\n",
+                virt_bytes, backing.is_sparse() ? 1 : 0, alloc_before, alloc_after);
+
+    ok = require(backing.read_direct(0, got.data(), chunk) && got == pat0, "sparse: read_direct offset 0 matches") && ok;
+    ok = require(backing.read_direct(far_off, got.data(), chunk) && got == pat1, "sparse: read_direct far offset matches") && ok;
+
+    std::fill(got.begin(), got.end(), 0xAA);
+    ok = require(backing.read_direct(mid_off, got.data(), chunk), "sparse: read_direct unwritten hole succeeds") && ok;
+    bool all_zero = true;
+    for (uint8_t b : got) {
+        if (b != 0) { all_zero = false; break; }
+    }
+    ok = require(all_zero, "sparse: unwritten hole reads as zero via direct I/O") && ok;
+
+    const auto * mapped = static_cast<const uint8_t *>(backing.data());
+    ok = require(std::memcmp(mapped, pat0.data(), chunk) == 0, "sparse: mmap offset 0 matches") && ok;
+    ok = require(std::memcmp(mapped + far_off, pat1.data(), chunk) == 0, "sparse: mmap far offset matches") && ok;
+    bool mmap_zero = true;
+    for (size_t i = 0; i < chunk; ++i) {
+        if (mapped[mid_off + i] != 0) { mmap_zero = false; break; }
+    }
+    ok = require(mmap_zero, "sparse: unwritten hole reads as zero via mmap") && ok;
+    return ok;
+}
+
+// Test 11c: unified multi-sequence llama_kv_cache selects sparse SSD backing vs eager single-sequence control.
+bool test_kv_cache_unified_sparse_backing(ggml_backend_t cpu, fake_gpu_growable & gpu, const std::filesystem::path & directory) {
+    bool ok = true;
+    // APFS can fill holes up to 16 MiB on a small write. Space the eight K/V
+    // writes 32 MiB apart in both caches to leave measurable holes in sparse mode.
+    constexpr uint32_t large_size = (32u << 20) / (row * sizeof(float));
+    const uint32_t small_grow = 16;
+
+    auto make_budget = [&]() {
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->spill_directory = directory.u8string();
+        budget->host_spill      = true;
+        budget->host_buft       = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->resident_cells  = small_grow;
+        budget->device_limit[&gpu.device]  = 16384;
+        budget->device_shared[&gpu.device] = false;
+        budget->host_limit                 = 0;
+        budget->synchronize = [](int32_t) {};
+        return budget;
+    };
+
+    // Single-sequence control: eager preallocation.
+    {
+        auto model = make_model();
+        llama_kv_cache kv_single(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            large_size, /*n_seq_max=*/1, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", small_grow, &gpu.device);
+        auto budget = make_budget();
+        ok = require(kv_single.set_kv_spill(budget), "11c single: budget accepted") && ok;
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128, nullptr, true });
+        if (ok) {
+            write_cells(ctx, kv_single, n_layer, 0, small_grow);
+            ok = require(kv_single.grow_cells(2 * small_grow) && kv_single.has_ssd_backing(),
+                         "11c single: spilled layers to SSD") && ok;
+            ok = require(!kv_single.ssd_backing_is_sparse(),
+                         "11c single: uses eager SSD backing") && ok;
+            ok = require(kv_single.ssd_backing_allocated_bytes() >= kv_single.ssd_backing_size_bytes(),
+                         "11c single: reserves full physical allocation") && ok;
+            std::printf("kv_cache_ssd_mode[single]: size=%zu sparse=%d alloc=%zu\n",
+                        kv_single.ssd_backing_size_bytes(), kv_single.ssd_backing_is_sparse() ? 1 : 0,
+                        kv_single.ssd_backing_allocated_bytes());
+        }
+        ggml_free(ctx);
+    }
+
+    // Unified two-sequence cache: sparse on-demand allocation.
+    {
+        auto model = make_model();
+        llama_kv_cache kv_multi(*model, GGML_TYPE_F32, GGML_TYPE_F32, /*v_trans=*/false, /*offload=*/false, /*unified=*/true,
+            large_size, /*n_seq_max=*/2, /*n_pad=*/1, /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, {}, {}, "", small_grow, &gpu.device);
+        auto budget = make_budget();
+        ok = require(kv_multi.set_kv_spill(budget), "11c unified2: budget accepted") && ok;
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 128, nullptr, true });
+        if (ok) {
+            write_cells(ctx, kv_multi, n_layer, 0, small_grow);
+            ok = require(kv_multi.grow_cells(2 * small_grow) && kv_multi.has_ssd_backing(),
+                         "11c unified2: spilled layers to SSD") && ok;
+            ok = require(check_values(ctx, kv_multi, n_layer, small_grow,
+                         "11c unified2: preserved initial spilled cells"), "11c unified2: data intact") && ok;
+#if !defined(_WIN32)
+            ok = require(kv_multi.ssd_backing_is_sparse(),
+                         "11c unified2: selects sparse SSD backing on POSIX") && ok;
+#endif
+            if (kv_multi.ssd_backing_is_sparse()) {
+                const size_t allocated = kv_multi.ssd_backing_allocated_bytes();
+                ok = require(allocated > 0 && allocated < kv_multi.ssd_backing_size_bytes() / 2,
+                             "11c unified2: spilled data occupies less than half the backing file") && ok;
+            }
+            std::printf("kv_cache_ssd_mode[unified2]: size=%zu sparse=%d alloc=%zu\n",
+                        kv_multi.ssd_backing_size_bytes(), kv_multi.ssd_backing_is_sparse() ? 1 : 0,
+                        kv_multi.ssd_backing_allocated_bytes());
+        }
+        ggml_free(ctx);
+    }
+    return ok;
+}
 
 // Test 11: ssd::kv_backing Direct I/O, mixed mmap + Direct I/O coherency, partial RMW, and mincore() eviction.
 bool test_kv_backing_direct_io_and_coherency(const std::filesystem::path & directory, const char * tag) {
@@ -2230,6 +2406,8 @@ struct fake_gpu_kv_stream {
     static size_t (*s_cpu_get_committed)(ggml_backend_buffer_t);
 
     static bool is_host_false(ggml_backend_buffer_type_t) { return false; }
+    static const char * buft_name(ggml_backend_buffer_type_t) { return "FakeKVStreamGPU"; }
+    static const char * growable_buft_name(ggml_backend_buffer_type_t) { return "FakeKVStreamGPU_Growable"; }
     static ggml_backend_buffer_type_t get_buft(ggml_backend_dev_t) { return &s_active->buft; }
     static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
     static const char * dev_name(ggml_backend_dev_t) { return "FakeKVStreamGPU"; }
@@ -2311,10 +2489,12 @@ struct fake_gpu_kv_stream {
             ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_buffer_get_committed"));
 
         buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.get_name = buft_name;
         buft.iface.is_host = is_host_false;
         buft.device = &device;
 
         growable_buft = *s_cpu_growable;
+        growable_buft.iface.get_name = growable_buft_name;
         growable_buft.iface.is_host = is_host_false;
         growable_buft.device = &device;
 
@@ -4053,6 +4233,8 @@ int main() {
         ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
         ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
         ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;
+        ok = test_kv_backing_sparse_virtual(directory) && ok;
+        ok = test_kv_cache_unified_sparse_backing(cpu, gpu, directory) && ok;
         ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;
         ok = test_kv_backing_async_read_ring_and_zero_direct(directory, "tempdir") && ok;
         ok = test_adaptive_kv_page_cache_policy() && ok;

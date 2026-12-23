@@ -233,6 +233,41 @@ static void ggml_cpy_scalar_cuda(
     }
 }
 
+static __global__ void cpy_f32_q8_0_warp_kernel(
+        const char * __restrict__ cx, char * __restrict__ cdst, const int64_t num_blocks,
+        const int64_t n_blks_0, const int64_t ne01, const int64_t ne02,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13,
+        const uint3 n_blks_0_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+        const bool use_fastdiv) {
+    const int lane = threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.y;
+    for (int64_t blk = (int64_t) blockIdx.x * blockDim.y + threadIdx.y; blk < num_blocks; blk += stride) {
+        int64_t blk0, i1, i2, i3;
+        if (use_fastdiv) {
+            const uint2 d0 = fast_div_modulo((uint32_t) blk, n_blks_0_fd);
+            blk0 = d0.y;
+            const uint2 d1 = fast_div_modulo(d0.x, ne01_fd);
+            i1 = d1.y;
+            const uint2 d2 = fast_div_modulo(d1.x, ne02_fd);
+            i2 = d2.y;
+            i3 = d2.x;
+        } else {
+            const int64_t q0 = blk / n_blks_0;
+            blk0 = blk - q0 * n_blks_0;
+            const int64_t q1 = q0 / ne01;
+            i1 = q0 - q1 * ne01;
+            i3 = q1 / ne02;
+            i2 = q1 - i3 * ne02;
+        }
+        const float * src_blk = reinterpret_cast<const float *>(
+            cx + i3*nb03 + i2*nb02 + i1*nb01) + blk0 * QK8_0;
+        block_q8_0 * dst_blk = reinterpret_cast<block_q8_0 *>(
+            cdst + i3*nb13 + i2*nb12 + i1*nb11) + blk0;
+        quantize_f32_q8_0_block_warp(src_blk, dst_blk, lane);
+    }
+}
+
 static void ggml_cpy_f32_q8_0_cuda(
     const char * cx, char * cdst, const int64_t ne,
     const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
@@ -240,6 +275,23 @@ static void ggml_cpy_f32_q8_0_cuda(
 
     GGML_ASSERT(ne % QK8_0 == 0);
     const int64_t num_blocks = ne / QK8_0;
+    if (num_blocks > 0 &&
+            nb00 == (int64_t) sizeof(float) && nb10 == (int64_t) sizeof(block_q8_0) &&
+            ne00 > 0 && ne01 > 0 && ne02 > 0 &&
+            ne00 % QK8_0 == 0 && ne10 == ne00 && ne01 == ne11 && ne02 == ne12) {
+        const int64_t n_blks_0 = ne00 / QK8_0;
+        constexpr int warps_per_cta = 8; // 256 threads (multiple of both wave32 and wave64)
+        const dim3 block_dims(QK8_0, warps_per_cta, 1);
+        const int grid_x = (int) std::min<int64_t>((num_blocks + warps_per_cta - 1) / warps_per_cta, 65535);
+        const bool use_fastdiv = q8_0_can_use_fastdiv(num_blocks);
+        const uint3 n_blks_0_fd = use_fastdiv ? init_fastdiv_values(n_blks_0) : make_uint3(0, 0, 0);
+        const uint3 ne01_fd     = use_fastdiv ? init_fastdiv_values(ne01)     : make_uint3(0, 0, 0);
+        const uint3 ne02_fd     = use_fastdiv ? init_fastdiv_values(ne02)     : make_uint3(0, 0, 0);
+        cpy_f32_q8_0_warp_kernel<<<dim3(grid_x, 1, 1), block_dims, 0, stream>>>(
+            cx, cdst, num_blocks, n_blks_0, ne01, ne02, nb01, nb02, nb03, nb11, nb12, nb13,
+            n_blks_0_fd, ne01_fd, ne02_fd, use_fastdiv);
+        return;
+    }
     GGML_ASSERT(num_blocks < UINT_MAX);
     cpy_f32_q<cpy_blck_f32_q8_0, QK8_0><<<num_blocks, 1, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);

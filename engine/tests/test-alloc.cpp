@@ -1,10 +1,12 @@
 #include <ggml-alloc.h>
 #include <ggml-backend-impl.h>
+#include <ggml-cpu.h>
 #include <ggml-cpp.h>
 #include <ggml-impl.h>
 #include <ggml.h>
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <vector>
@@ -17,6 +19,7 @@ uint8_t * const alloc_base = (uint8_t *) 16;
 struct dummy_backend_context {
     size_t max_buffer_size = 64;
     size_t alignment       = 8;
+    size_t fail_above      = SIZE_MAX;
 
     ggml_backend_buffer_i              buffer_interface;
     std::vector<ggml_backend_buffer_t> buffers;
@@ -37,7 +40,10 @@ static const char * dummy_backend_buffer_type_get_name(ggml_backend_buffer_type_
 }
 
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
+    dummy_backend_context * ctx = (dummy_backend_context *) buft->context;
+    if (size > ctx->fail_above) {
+        return nullptr;
+    }
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
     return buffer;
@@ -583,6 +589,217 @@ static void test_reallocation() {
     }
 }
 
+// Regression test: when multi-buffer ggml_gallocr_reserve_n fails OOM while growing buffers,
+// buffer 0 is freed/null and later buffers keep their smaller previous allocations even though
+// ggml_gallocr_plan_graph already updated node/leaf metadata. Calling ggml_gallocr_alloc_graph
+// or ggml_backend_sched_alloc_graph afterwards must return false cleanly instead of binding
+// tensors into null or undersized buffers (which previously hit GGML_ASSERT in tensor_alloc).
+static void test_failed_reserve_does_not_alloc_stale_buffers() {
+    // 1. Direct multi-buffer ggml_gallocr: OOM on buffer 0 while buffer 1 also needs growth.
+    {
+        dummy_backend backend_a = dummy_backend_init(SIZE_MAX, /*align*/ 8);
+        dummy_backend backend_b = dummy_backend_init(SIZE_MAX, /*align*/ 8);
+        ggml_backend_buffer_type_t bufts[2] = { &backend_a.buffer_type, &backend_b.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
+
+        // Initial small graph fits on both buffers.
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 16);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_tensor * x2 = ggml_scale(ctx, x1, 3.0f);
+            assign_names(ctx);
+            ggml_set_output(x1); // Otherwise x2 can reuse x1 in place across the two host buffer types.
+            ggml_set_output(x2);
+            ggml_build_forward_expand(graph, x2);
+
+            int leaf_ids[1] = { 0 };
+            int node_ids[2] = { 0, 1 };
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(backend_a.context->allocated_total() == 16);
+            GGML_ASSERT(backend_b.context->allocated_total() == 16);
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+        }
+
+        // Larger graph needs both buffers to grow; force buffer 0 allocation to fail OOM.
+        backend_a.context->fail_above = 16;
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 64);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_tensor * x2 = ggml_scale(ctx, x1, 3.0f);
+            assign_names(ctx);
+            ggml_set_output(x1);
+            ggml_set_output(x2);
+            ggml_build_forward_expand(graph, x2);
+
+            int leaf_ids[1] = { 0 };
+            int node_ids[2] = { 0, 1 };
+
+            // A probe updates the plan while both old buffers are still present and too small.
+            size_t sizes[2];
+            ggml_gallocr_probe_n_size(galloc.get(), graph, node_ids, leaf_ids, sizes, nullptr);
+            GGML_ASSERT(sizes[0] == 64 && sizes[1] == 64);
+            GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph));
+
+            GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(backend_a.context->allocated_total() == 0);
+            GGML_ASSERT(backend_b.context->allocated_total() == 16);
+            // Must detect uncommitted/undersized buffers and return false cleanly (no crash/assert).
+            GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph));
+
+            // Once memory is available again, reserving and allocating the same graph succeeds.
+            backend_a.context->fail_above = SIZE_MAX;
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_ids, leaf_ids));
+            GGML_ASSERT(backend_a.context->allocated_total() == 64);
+            GGML_ASSERT(backend_b.context->allocated_total() == 64);
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+        }
+    }
+
+    // 2. Backend scheduler: ggml_backend_sched_alloc_graph must return false cleanly when
+    //    reallocation fails OOM on the first backend while a second backend is still undersized.
+    {
+        struct failing_gpu_state {
+            ggml_backend_reg         reg{};
+            ggml_backend_device      dev{};
+            ggml_backend             be{};
+            ggml_backend_buffer_type buft{};
+            ggml_backend_t           cpu = nullptr;
+            size_t                   fail_above = SIZE_MAX;
+            bool                     allocation_failed = false;
+        } st{};
+
+        st.cpu = ggml_backend_cpu_init();
+        GGML_ASSERT(st.cpu != nullptr);
+
+        static const ggml_backend_reg_i reg_iface = {
+            /* .get_name         = */ [](ggml_backend_reg_t) { return "FailReg"; },
+            /* .get_device_count = */ [](ggml_backend_reg_t) -> size_t { return 1; },
+            /* .get_device       = */ [](ggml_backend_reg_t r, size_t) { return &static_cast<failing_gpu_state *>(r->context)->dev; },
+            /* .get_proc_address = */ [](ggml_backend_reg_t, const char *) -> void * { return nullptr; },
+        };
+        static const ggml_backend_buffer_i buf_iface = {
+            /* .free_buffer   = */ [](ggml_backend_buffer_t b) { delete[] static_cast<uint8_t *>(b->context); },
+            /* .get_base      = */ [](ggml_backend_buffer_t b) { return b->context; },
+            /* .init_tensor   = */ nullptr,
+            /* .memset_tensor = */ [](ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t o, size_t s) { std::memset(static_cast<uint8_t *>(t->data) + o, v, s); },
+            /* .set_tensor    = */ [](ggml_backend_buffer_t, ggml_tensor * t, const void * d, size_t o, size_t s) { std::memcpy(static_cast<uint8_t *>(t->data) + o, d, s); },
+            /* .get_tensor    = */ [](ggml_backend_buffer_t, const ggml_tensor * t, void * d, size_t o, size_t s) { std::memcpy(d, static_cast<const uint8_t *>(t->data) + o, s); },
+            /* .set_tensor_2d = */ nullptr,
+            /* .get_tensor_2d = */ nullptr,
+            /* .cpy_tensor    = */ nullptr,
+            /* .clear         = */ [](ggml_backend_buffer_t b, uint8_t v) { std::memset(b->context, v, b->size); },
+            /* .reset         = */ nullptr,
+            /* .set_usage     = */ nullptr,
+        };
+        static const ggml_backend_buffer_type_i buft_iface = {
+            /* .get_name       = */ [](ggml_backend_buffer_type_t) { return "FailGPU0"; },
+            /* .alloc_buffer   = */ [](ggml_backend_buffer_type_t bt, size_t sz) -> ggml_backend_buffer_t {
+                auto * s = static_cast<failing_gpu_state *>(bt->context);
+                if (sz > s->fail_above) {
+                    s->allocation_failed = true;
+                    return nullptr;
+                }
+                const size_t n = std::max<size_t>(sz, 64);
+                auto * mem = new uint8_t[n]();
+                return ggml_backend_buffer_init(bt, buf_iface, mem, n);
+            },
+            /* .get_alignment  = */ [](ggml_backend_buffer_type_t) -> size_t { return 32; },
+            /* .get_max_size   = */ nullptr,
+            /* .get_alloc_size = */ nullptr,
+            /* .is_host        = */ [](ggml_backend_buffer_type_t) { return false; },
+        };
+        static const ggml_backend_device_i dev_iface = {
+            /* .get_name             = */ [](ggml_backend_dev_t) { return "FailGPU0"; },
+            /* .get_description      = */ [](ggml_backend_dev_t) { return "FailGPU0"; },
+            /* .get_memory           = */ [](ggml_backend_dev_t, size_t * f, size_t * t) { *f = 1 << 20; *t = 1 << 20; },
+            /* .get_type             = */ [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; },
+            /* .get_props            = */ [](ggml_backend_dev_t, ggml_backend_dev_props * p) { *p = {}; p->name = "FailGPU0"; p->description = "FailGPU0"; p->type = GGML_BACKEND_DEVICE_TYPE_GPU; },
+            /* .init_backend         = */ [](ggml_backend_dev_t d, const char *) { return &static_cast<failing_gpu_state *>(d->context)->be; },
+            /* .get_buffer_type      = */ [](ggml_backend_dev_t d) { return &static_cast<failing_gpu_state *>(d->context)->buft; },
+            /* .get_host_buffer_type = */ nullptr,
+            /* .buffer_from_host_ptr = */ nullptr,
+            /* .supports_op          = */ [](ggml_backend_dev_t d, const ggml_tensor * op) { return ggml_backend_supports_op(static_cast<failing_gpu_state *>(d->context)->cpu, op); },
+            /* .supports_buft        = */ [](ggml_backend_dev_t d, ggml_backend_buffer_type_t bt) { return bt == &static_cast<failing_gpu_state *>(d->context)->buft; },
+            /* .offload_op           = */ nullptr,
+            /* .event_new            = */ nullptr,
+            /* .event_free           = */ nullptr,
+            /* .event_synchronize    = */ nullptr,
+        };
+        static const ggml_backend_i be_iface = {
+            /* .get_name            = */ [](ggml_backend_t) { return "FailGPU0"; },
+            /* .free                = */ [](ggml_backend_t) {},
+            /* .set_tensor_async    = */ nullptr,
+            /* .get_tensor_async    = */ nullptr,
+            /* .set_tensor_2d_async = */ nullptr,
+            /* .get_tensor_2d_async = */ nullptr,
+            /* .cpy_tensor_async    = */ nullptr,
+            /* .synchronize         = */ nullptr,
+            /* .graph_plan_create   = */ nullptr,
+            /* .graph_plan_free     = */ nullptr,
+            /* .graph_plan_update   = */ nullptr,
+            /* .graph_plan_compute  = */ nullptr,
+            /* .graph_compute       = */ [](ggml_backend_t b, ggml_cgraph * g) { return ggml_backend_graph_compute(static_cast<failing_gpu_state *>(b->context)->cpu, g); },
+            /* .event_record        = */ nullptr,
+            /* .event_wait          = */ nullptr,
+            /* .graph_optimize      = */ nullptr,
+            /* .graph_reserve       = */ nullptr,
+        };
+
+        st.reg.api_version = GGML_BACKEND_API_VERSION;
+        st.reg.iface       = reg_iface;
+        st.reg.context     = &st;
+        st.dev.iface       = dev_iface;
+        st.dev.reg         = &st.reg;
+        st.dev.context     = &st;
+        st.buft.iface      = buft_iface;
+        st.buft.device     = &st.dev;
+        st.buft.context    = &st;
+        st.be.iface        = be_iface;
+        st.be.device       = &st.dev;
+        st.be.context      = &st;
+
+        ggml_backend_t backends[2] = { &st.be, st.cpu };
+        ggml_backend_buffer_type_t bufts[2] = { &st.buft, ggml_backend_cpu_buffer_type() };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 128, false, true);
+
+        // First allocate a small 2-split graph (GPU op -> CPU op).
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 64);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_tensor * x2 = ggml_scale(ctx, x1, 3.0f);
+            ggml_set_output(x2);
+            ggml_build_forward_expand(graph, x2);
+            ggml_backend_sched_set_tensor_backend(sched, x1, &st.be);
+            ggml_backend_sched_set_tensor_backend(sched, x2, st.cpu);
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+        }
+
+        // Now force OOM when growing the GPU buffer while the CPU buffer also needs growth.
+        st.fail_above = 128;
+        ggml_backend_sched_reset(sched);
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 4096);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_tensor * x2 = ggml_scale(ctx, x1, 3.0f);
+            ggml_set_output(x2);
+            ggml_build_forward_expand(graph, x2);
+            ggml_backend_sched_set_tensor_backend(sched, x1, &st.be);
+            ggml_backend_sched_set_tensor_backend(sched, x2, st.cpu);
+            GGML_ASSERT(!ggml_backend_sched_alloc_graph(sched, graph));
+            GGML_ASSERT(st.allocation_failed);
+        }
+
+        ggml_backend_sched_free(sched);
+        ggml_backend_free(st.cpu);
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -604,5 +821,6 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_failed_reserve_does_not_alloc_stale_buffers", test_failed_reserve_does_not_alloc_stale_buffers);
     return 0;
 }

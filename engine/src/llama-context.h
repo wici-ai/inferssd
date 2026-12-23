@@ -58,8 +58,8 @@ struct llama_dense_stream_meter {
 // zero extra disk reads while bounding peak activation buffers on UMA and discrete GPUs.
 constexpr uint32_t LLAMA_PREFILL_RESIDENT_UBATCH_CAP = 2048;
 
-// Minimum prompt ubatch below which an oversized prompt reserve stops refusing in favor of
-// prefill_refit() and may evict tail homed expert layers to fit.
+// At or below this prompt ubatch size, reserve recovery may evict homed layers
+// or spill resident KV before trying a smaller ubatch.
 constexpr uint32_t LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512;
 
 // The ubatch of a request's prefill graph when a graph of the request's own size, target, does not fit (graphs sized
@@ -150,6 +150,17 @@ bool llama_prefill_refit_protects_homes(
     uint32_t ubatch_tokens,
     size_t held_expert_bytes);
 
+// Whether an oversized refittable causal prompt graph reserve should refuse before evicting
+// any resident state (expert homes, dense homes, or spillable resident KV layers) so
+// prefill_refit() shrinks ubatch first instead of thrashing SSD KV spills across probes.
+bool llama_prefill_refit_before_evict(
+    bool prefill,
+    bool actual_shape_active,
+    bool reserve_pending,
+    bool causal_attn,
+    uint32_t ubatch_tokens,
+    bool has_protected_state);
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -170,6 +181,7 @@ struct llama_context {
     // so the replacement scheduler reuses pinned allocations instead of re-locking them.
     void drop_scheduler(bool keep_kv_stage = false);
     uint64_t sched_compute_bytes() const;
+    uint64_t sched_device_compute_bytes() const;
     bool shrink_idle_compute_buffers();
     // A new scheduler and graph results holding graphs of up to `max_nodes` nodes, nothing reserved yet.
     void make_scheduler(size_t max_nodes);
@@ -195,7 +207,7 @@ struct llama_context {
     double ssd_sink_time_us() const;
     // snapshot of deferred routed-expert GPU homing state (llama_ssd_homes_status_get)
     bool ssd_homes_status(llama_ssd_homes_status & out) const;
-    // release idle retained compute buffers or elastic GPU-resident layers (llama_ssd_reclaim_device_homes)
+    // Release device memory between graph submissions (llama_ssd_reclaim_device_homes).
     bool reclaim_device_homes(size_t bytes);
     // monotonic sum of backend device graph capture / instantiate / exec-update events
     uint64_t backend_graph_captures() const;
@@ -478,7 +490,7 @@ private:
     // needs memory, and re-promoted when memory frees again.
     void hold_expert_layers(bool reserve_after = true);
     bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
-    bool prefill_refit_protects_homes(bool prefill, uint32_t pass_tokens) const;
+    bool prefill_refit_before_evict(bool prefill, uint32_t pass_tokens) const;
     uint64_t prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const;
     uint32_t prefill_target_ubatch_for(uint32_t prefill_tokens) const;
     bool fit_prefill_cells(uint32_t rows);

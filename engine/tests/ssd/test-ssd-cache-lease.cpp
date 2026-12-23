@@ -141,7 +141,7 @@ int main() {
     }
     {
         // A slot lent to a later layer (prefetch_borrow) and never read into goes back to its own layer as it was.
-        // Only empty or redundant VRAM-backup slots are lendable; unique valid entries are never lent.
+        // Finished layers' unique entries appear after `costless` (empty slots and VRAM backups).
         sink_cache c(configuration); c.prefill_read = true; c.stats.budget_bytes = 1;
         for (int id = 1; id <= 2; ++id) { sink_cache::layer l; l.id = id; l.begin = size_t(id - 1); l.count = 1; c.layers.push_back(l); }
         c.entries.resize(2); lay_out(c, 12288, 4096);
@@ -154,11 +154,16 @@ int main() {
         sink_request n; n.id = 9;
         for (int role = 0; role < 3; ++role) { n.role[role] = {fd,uint64_t(20 + role)*4096,4096}; }
         sink_cache::prefetch_prior prior;
-        require(c.lendable(2, 2).order.empty());
+        // Layer 1 (l.id < calling=2) is finished: unique valid slot 0 is rank 2 (after costless=0).
+        const auto finished_only = c.lendable(2, 2);
+        require(finished_only.order == std::vector<size_t>({ 0 }) && finished_only.costless == 0);
+        // Layer 2 (l.id > calling=1) is unreached: unique valid slot 1 is never lent.
+        require(c.lendable(1, 1).order.empty());
         c.tier_held = [](void *, int32_t layer_id, const int32_t * experts, int count, uint8_t * held) {
             for (int k = 0; k < count; ++k) { held[k] = layer_id == 1 && experts[k] == 4; }
         };
-        require(c.lendable(2, 2).order == std::vector<size_t>({ 0 }));
+        const auto as_backup = c.lendable(2, 2);
+        require(as_backup.order == std::vector<size_t>({ 0 }) && as_backup.costless == 1);
         require(c.prefetch_borrow(0, 2, 9, n.role, &prior) == 0 && own.lent && own.layer_index == 1 && c.lent.size() == 1);
         c.prefetch_restore(0, c.generation, prior);
         require(!own.lent && c.lent.empty() && own.layer_index == 0 && own.id == 4 && own.valid &&
@@ -166,9 +171,28 @@ int main() {
         c.tier_held = nullptr;
     }
     {
+        // In a global allocation each layer sees every slot. Only layer 1 has finished when layer 2 plans layer 3.
+        auto shared = configuration;
+        shared.cache_allocation = "global";
+        sink_cache c(shared); c.prefill_read = true;
+        const int32_t ids[] = { 1, 2, 3, 4 };
+        const uint64_t reads[] = { 4096, 4096, 4096 };
+        c.configure(4 * 12288, ids, 4, 1, reads, 16);
+        require(c.geometry(1) && c.entries.size() == 4);
+        std::vector<char> arena(size_t(c.offsets.back())); c.arena = arena.data();
+        arena_guard clear_arena{ c.arena };
+        for (size_t i = 0; i < c.entries.size(); ++i) {
+            auto & x = c.entries[i];
+            x.layer_index = i; x.id = int32_t(i); x.valid = x.resident = x.enabled = true;
+        }
+        const auto donors = c.lendable(3, 2);
+        require(donors.costless == 0 && donors.order == std::vector<size_t>({ 0 }));
+    }
+    {
         // Four layers of two slots, the call for layer 2 planning layer 3's read-ahead: it may borrow no slot of either
-        // layer, and never unique valid entries of other layers (finished layer 1 or unreached layer 4). Only empty
-        // slots (rank 0) and redundant VRAM backups (rank 1, colder first) are lendable. A lent slot cannot be lent again.
+        // layer, and never unique valid entries of unreached layers (layer 4). Empty slots (rank 0) and redundant VRAM
+        // backups (rank 1, colder first) come in the `costless` prefix, followed by finished layer 1's coldest unique
+        // entries (rank 2). A lent slot cannot be lent again.
         sink_cache c(configuration); c.prefill_read = true; c.stats.budget_bytes = 1;
         for (int id = 1; id <= 4; ++id) {
             sink_cache::layer l; l.id = id; l.begin = size_t(2 * (id - 1)); l.count = 2; c.layers.push_back(l);
@@ -185,12 +209,13 @@ int main() {
         c.stats.valid_bytes = 7 * c.stride;
         sink_request n; n.id = 9;
         for (int role = 0; role < 3; ++role) { n.role[role] = {fd,uint64_t(40 + role)*4096,4096}; }
-        // Without VRAM backups, only empty slot 7 is lendable; unique valid entries of layer 1 (0, 1) and layer 4 (6)
-        // are never lent.
-        const auto empty_only = c.lendable(3, 2);
-        require(empty_only.order == std::vector<size_t>({ 7 }));
+        // Without VRAM backups: empty slot 7 is costless (1), followed by finished layer 1's colder slot 1 then 0;
+        // unreached layer 4's unique valid slot 6 is never lent.
+        const auto empty_and_finished = c.lendable(3, 2);
+        require(empty_and_finished.order == std::vector<size_t>({ 7, 1, 0 }) && empty_and_finished.costless == 1);
+        require(c.empty_slots(0) == 1 && c.empty_slots(c.stride) == 1);
         // Mark layer 1's expert 20 (slot 0, warmer) and layer 4's expert 26 (slot 6, colder) as VRAM backups, while
-        // layer 1's expert 21 (slot 1) stays unique: empty slot 7 first, then colder backup 6, then warmer backup 0.
+        // layer 1's expert 21 (slot 1) stays unique: costless prefix is {7, 6, 0} (costless=3), followed by rank-2 {1}.
         c.tier_held = [](void *, int32_t layer_id, const int32_t * experts, int count, uint8_t * held) {
             for (int k = 0; k < count; ++k) {
                 held[k] = (layer_id == 1 && experts[k] == 20) || (layer_id == 4 && experts[k] == 26);
@@ -198,13 +223,15 @@ int main() {
         };
         const auto lent = c.lendable(3, 2);
         const auto & order = lent.order;
-        require(order == std::vector<size_t>({ 7, 6, 0 }));
-        for (size_t k = 0; k < order.size(); ++k) {
+        require(order == std::vector<size_t>({ 7, 6, 0, 1 }) && lent.costless == 3);
+        for (size_t k = 0; k < lent.costless; ++k) {
             sink_cache::prefetch_prior prior;
             require(c.prefetch_borrow(order[k], 3, int32_t(30 + k), n.role, &prior) == int(order[k]));
             require(c.prefetch_borrow(order[k], 3, int32_t(40 + k), n.role, &prior) == -1);
         }
-        require(c.lent.size() == 3 && c.lendable(3, 2).order.empty());
+        require(c.lent.size() == 3 && c.empty_slots(0) == 3);
+        const auto after_costless = c.lendable(3, 2);
+        require(after_costless.order == std::vector<size_t>({ 1 }) && after_costless.costless == 0);
         require(!c.entries[1].lent && !c.entries[1].inflight && c.entries[1].valid);
         for (size_t i = 2; i < 6; ++i) { require(!c.entries[i].lent && !c.entries[i].inflight && c.entries[i].valid); }
         c.tier_held = nullptr;
@@ -290,13 +317,15 @@ int main() {
         c.stats.valid_bytes = 73728;
         sink_request n; n.id = 9;
         for (int role = 0; role < 3; ++role) { n.role[role] = {fd,uint64_t(60 + role)*4096,4096}; }
+        // Layer 1 (S, id 1) calling for layer 1: unreached layer 2 (2S, id 2 > 1) is never lent unless a backup;
+        // layer 2 (2S, id 2) cannot borrow smaller S-stride slots from finished layer 1 (id 1).
         require(c.lendable(1, 1).order.empty() && c.lendable(2, 2).order.empty());
         c.tier_held = [](void *, int32_t layer_id, const int32_t * experts, int count, uint8_t * held) {
             for (int k = 0; k < count; ++k) {
                 held[k] = (layer_id == 1 && experts[k] == 1) || (layer_id == 2 && experts[k] == 3);
             }
         };
-        require(c.lendable(1, 1).order == std::vector<size_t>({ 3 }) &&
+        require(c.lendable(1, 1).order == std::vector<size_t>({ 3 }) && c.lendable(1, 1).costless == 1 &&
                 c.lendable(2, 2).order.empty());
         require(c.prefetch_borrow(0, 2, 9, n.role) == -1);
         sink_cache::prefetch_prior prior;
@@ -341,8 +370,9 @@ int main() {
         require(empty_tie.order == std::vector<size_t>({ 4, 5, 2, 3 }));
         // Larger-stride borrower (layer 2, 2S) cannot borrow smaller S-stride slots from layers 1 or 3.
         require(c.lendable(2, 4).order.empty());
-        // Mixed rank 0 (empty) and rank 1 (VRAM backup): empty 2S slot 2 beats rank 1, then S-stride backup slot 4
-        // (newer last_touch=10) beats 2S-stride backup slot 3 (older last_touch=1); unique valid slot 5 is skipped.
+        // Mixed rank 0 (empty), rank 1 (VRAM backup), and rank 2 (finished unique valid): empty 2S slot 2 beats
+        // rank 1, then S-stride backup slot 4 (newer last_touch=10) beats 2S-stride backup slot 3 (older last_touch=1)
+        // in the costless prefix (costless=3), followed by finished layer 3's unique valid slot 5 at rank 2.
         c.entries[3].valid = true; c.entries[3].id = 30; c.entries[3].last_touch = 1;
         c.entries[4].valid = true; c.entries[4].id = 40; c.entries[4].last_touch = 10;
         c.entries[5].valid = true; c.entries[5].id = 41; c.entries[5].last_touch = 2;
@@ -352,8 +382,42 @@ int main() {
             }
         };
         const auto mixed_tie = c.lendable(1, 4);
-        require(mixed_tie.order == std::vector<size_t>({ 2, 4, 3 }));
+        require(mixed_tie.order == std::vector<size_t>({ 2, 4, 3, 5 }) && mixed_tie.costless == 3);
         c.tier_held = nullptr;
+        // Mixed-stride rank 2 preference: when a later layer in the pass needs 2S (layer 5), planning layer 4 (S) from
+        // calling layer 3 prefers finished 2S donor layer 1 over colder finished S donor layer 2, so one shared 2S
+        // empty pool serves both S and 2S remaining layers.
+        {
+            const int32_t ids5[] = { 1, 2, 3, 4, 5 };
+            const uint64_t reads5[] = {
+                8192, 8192, 8192, // layer 1 (finished): 2S
+                4096, 4096, 4096, // layer 2 (finished): S
+                4096, 4096, 4096, // layer 3 (calling): S
+                4096, 4096, 4096, // layer 4 (borrower): S
+                8192, 8192, 8192, // layer 5 (future): 2S
+            };
+            sink_cache m(uniform); m.prefill_read = true;
+            m.configure(3 * 12288 + 2 * 24576, ids5, 5, 4, reads5, 16, true);
+            require(m.geometry(1) && m.entries.size() == 5 &&
+                    m.layers[0].stride == 24576 && m.layers[1].stride == 12288 && m.layers[4].stride == 24576);
+            std::vector<char> marena(size_t(m.offsets.back())); m.arena = marena.data();
+            arena_guard clear_marena{ m.arena };
+            for (size_t i = 0; i < 5; ++i) {
+                auto & x = m.entries[i]; x.layer_index = i; x.id = int32_t(10 + i); x.enabled = x.resident = x.valid = true;
+            }
+            m.entries[0].last_touch = 50; // layer 1 (2S) warmer
+            m.entries[1].last_touch = 1;  // layer 2 (S) colder
+            const auto r2 = m.lendable(4, 3);
+            require(r2.costless == 0 && r2.order == std::vector<size_t>({ 0, 1 }));
+            require(m.empty_slots(0) == 0 && m.empty_slots(24576) == 0);
+            m.entries[1].valid = false; m.entries[1].id = -1; // one S-stride empty slot
+            require(m.empty_slots(0) == 1 && m.empty_slots(12288) == 1 && m.empty_slots(24576) == 0);
+            // With layer 5 reduced to S, S-stride donors cover all remaining layers and precede larger 2S donors.
+            m.layers[4].stride = 12288;
+            m.entries[1].valid = true; m.entries[1].id = 11;
+            const auto r2_small = m.lendable(4, 3);
+            require(r2_small.costless == 0 && r2_small.order == std::vector<size_t>({ 1, 0 }));
+        }
     }
     {
         // shrink_to() must protect handed-over lent slots (lent=true, inflight=false, valid=true, leases=0) from
