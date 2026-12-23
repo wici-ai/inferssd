@@ -6255,7 +6255,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                 std::string log;
                 stderr_capture capture;
                 for (size_t li = 0; li < mix.layer_ids.size(); ++li) {
-                    if (gap && li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
                     if (li + 1 < mix.layer_ids.size()) {
                         ssd_cpu_sink_prefill_hint(sink.get(), mix.layer_ids[li + 1], ids.data(), ntokens, nslots);
                     }
@@ -6267,6 +6266,13 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                             "prefill_admit_with_lookahead_preserves_valid_bytes: valid_bytes dropped after layer " +
                             std::to_string(mix.layer_ids[li]) + " (" + std::to_string(now_valid) + " < " +
                             std::to_string(floor_valid) + ")");
+                    if (gap) {
+                        require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
+                                "prefill_admit_with_lookahead_preserves_valid_bytes: warm lookahead timed out");
+                        if (li + 1 < mix.layer_ids.size()) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                    }
                 }
                 log = capture.read();
                 return log;
@@ -6357,7 +6363,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                 std::vector<std::vector<float>> outs(mix.layer_ids.size());
                 stderr_capture capture;
                 for (size_t li = 0; li < mix.layer_ids.size(); ++li) {
-                    if (pass == 1 && li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
                     // On pass 0 only hint layer 2 so prediction accuracy calibrates while every slot stays empty.
                     if (li + 1 < mix.layer_ids.size() && (pass == 1 || li == 0)) {
                         ssd_cpu_sink_prefill_hint(sink.get(), mix.layer_ids[li + 1], ids.data(), ntokens, nslots);
@@ -6366,7 +6371,14 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                     const auto st = run_layer(prefill.get(), metas[li], ids, in, outs[li], uint64_t(mix.experts));
                     require(same_bits(outs[li], ref_out[li]),
                             "prefill_admit_with_lookahead_preserves_valid_bytes: cold pass output mismatch");
-                    if (pass == 1) { cold_max_ram = std::max(cold_max_ram, st.ram_experts); }
+                    if (pass == 1) {
+                        cold_max_ram = std::max(cold_max_ram, st.ram_experts);
+                        require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
+                                "prefill_admit_with_lookahead_preserves_valid_bytes: cold lookahead timed out");
+                        if (li + 1 < mix.layer_ids.size()) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                    }
                 }
                 const std::string log = capture.read();
                 if (pass == 1) { cold_borrowed = sum_lookahead_field(log, "borrowed"); }
@@ -6482,7 +6494,8 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
             }
 
             // Pre-allocate pass output buffers and start a fresh prefill pass (clearing Pass 0's un-slept windows)
-            // before pinning host headroom so Pass 1..3 all measure the same 50 ms inter-layer window.
+            // before pinning host headroom so Pass 1..3 all wait for every planned lookahead read to land cleanly
+            // across deterministic inter-layer windows instead of racing a wall-clock sleep under I/O jitter.
             std::vector<std::vector<float>> outs(full.layer_ids.size());
             for (auto & o : outs) { o.assign(full_x.size(), 0.0f); }
             begin_cache(sink.get(), 91, 3, true);
@@ -6526,7 +6539,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                 uint64_t layer5_ram = 0;
                 stderr_capture capture;
                 for (size_t li = 0; li < full.layer_ids.size(); ++li) {
-                    if (li > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
                     if (li + 1 < full.layer_ids.size()) {
                         ssd_cpu_sink_prefill_hint(sink.get(), full.layer_ids[li + 1], full_ids.data(), full_tokens, full_nslots);
                     }
@@ -6541,6 +6553,11 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
                     }
                     if (full.layer_ids[li] == 5) { layer5_ram = st.ram_experts; }
                     pass_max_ram = std::max(pass_max_ram, st.ram_experts);
+                    require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000),
+                            "constrained_full_cache: lookahead worker timed out");
+                    if (li + 1 < full.layer_ids.size()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
                 }
                 const std::string log = capture.read();
                 const uint64_t borrowed = sum_lookahead_field(log, "borrowed");
