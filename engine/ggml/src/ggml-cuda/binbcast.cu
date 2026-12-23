@@ -168,19 +168,18 @@ static __global__ void k_bin_bcast_cont_vec4(
     }
 }
 
-template <float (*bin_op)(const float, const float)>
-static __global__ void k_bin_bcast_row_vec4(
+template <float (*bin_op)(const float, const float), bool use_fastdiv>
+static __global__ void k_bin_bcast_row_vec4_1d(
         const float4 * src0,
-        const float4 * src1,
+        const float4 * __restrict__ src1,
         float4 * dst,
         const int64_t n4,
         const int64_t ncols4,
-        const uint3 ncols4_fd,
-        const bool use_fastdiv) {
+        const uint3 ncols4_fd) {
     const int64_t stride = (int64_t) blockDim.x * gridDim.x;
     for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n4; idx += stride) {
         int64_t col4;
-        if (use_fastdiv) {
+        if constexpr (use_fastdiv) {
             const uint32_t row = fastdiv((uint32_t) idx, ncols4_fd);
             col4 = idx - (int64_t) row * ncols4;
         } else {
@@ -191,6 +190,32 @@ static __global__ void k_bin_bcast_row_vec4(
         const float4 b = src1[col4];
         dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
     }
+}
+
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_row_vec4_2d(
+        const float4 * src0,
+        const float4 * __restrict__ src1,
+        float4 * dst,
+        const int64_t ncols4,
+        const int64_t nrows) {
+    const int64_t col4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row  = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
+    if (col4 >= ncols4 || row >= nrows) {
+        return;
+    }
+    const int64_t idx = row * ncols4 + col4;
+    const float4 a = src0[idx];
+    const float4 b = src1[col4];
+    dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+}
+
+static inline bool bin_bcast_ranges_disjoint(const void * a, const size_t a_bytes, const void * b, const size_t b_bytes) {
+    const uintptr_t a0 = (uintptr_t) a;
+    const uintptr_t a1 = a0 + a_bytes;
+    const uintptr_t b0 = (uintptr_t) b;
+    const uintptr_t b1 = b0 + b_bytes;
+    return a1 <= b0 || b1 <= a0;
 }
 
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
@@ -205,37 +230,72 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
             !ggml_is_permuted(src0) && !ggml_is_permuted(src1) && !ggml_is_permuted(dst) &&
             (((uintptr_t) src0_dd) & 15u) == 0 && (((uintptr_t) src1_dd) & 15u) == 0 && (((uintptr_t) dst_dd) & 15u) == 0) {
-            constexpr int kBlock = 256;
+            constexpr int kBlock = 128;
             if (ne00 == ne10 && ne01 == ne11 && ne02 == ne12 && ne03 == ne13 &&
                 ne00 == ne0  && ne01 == ne1  && ne02 == ne2  && ne03 == ne3) {
                 const int64_t n = ne0 * ne1 * ne2 * ne3;
                 if ((n & 3) == 0 && n > 0) {
-                    const int64_t n4 = n >> 2;
-                    const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
-                    k_bin_bcast_cont_vec4<bin_op><<<grid, kBlock, 0, stream>>>(
-                        reinterpret_cast<const float4 *>(src0_dd),
-                        reinterpret_cast<const float4 *>(src1_dd),
-                        reinterpret_cast<float4 *>(dst_dd),
-                        n4);
-                    return;
+                    const size_t nbytes = (size_t) n * sizeof(float);
+                    const bool s0_ok = (dst_dd == src0_dd) || bin_bcast_ranges_disjoint(dst_dd, nbytes, src0_dd, nbytes);
+                    const bool s1_ok = (dst_dd == src1_dd) || bin_bcast_ranges_disjoint(dst_dd, nbytes, src1_dd, nbytes);
+                    if (s0_ok && s1_ok) {
+                        const int64_t n4 = n >> 2;
+                        const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
+                        k_bin_bcast_cont_vec4<bin_op><<<grid, kBlock, 0, stream>>>(
+                            reinterpret_cast<const float4 *>(src0_dd),
+                            reinterpret_cast<const float4 *>(src1_dd),
+                            reinterpret_cast<float4 *>(dst_dd),
+                            n4);
+                        return;
+                    }
                 }
-            } else if (dst_dd != src1_dd &&
-                       ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
+            } else if (ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
                        ne10 == ne0 && ne11 == 1   && ne12 == 1   && ne13 == 1 &&
                        (ne0 & 3) == 0 && ne0 > 0) {
                 const int64_t ncols4 = ne0 >> 2;
                 const int64_t nrows  = ne1 * ne2 * ne3;
                 const int64_t n4     = nrows * ncols4;
                 if (n4 > 0) {
-                    const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
-                    const bool use_fastdiv = n4 <= INT32_MAX && ncols4 <= INT32_MAX;
-                    const uint3 ncols4_fd = use_fastdiv ? init_fastdiv_values((uint32_t) ncols4) : make_uint3(0, 0, 0);
-                    k_bin_bcast_row_vec4<bin_op><<<grid, kBlock, 0, stream>>>(
-                        reinterpret_cast<const float4 *>(src0_dd),
-                        reinterpret_cast<const float4 *>(src1_dd),
-                        reinterpret_cast<float4 *>(dst_dd),
-                        n4, ncols4, ncols4_fd, use_fastdiv);
-                    return;
+                    const size_t dst_bytes = (size_t) n4 * sizeof(float4);
+                    const size_t s1_bytes  = (size_t) ncols4 * sizeof(float4);
+                    const bool s0_ok = (dst_dd == src0_dd) || bin_bcast_ranges_disjoint(dst_dd, dst_bytes, src0_dd, dst_bytes);
+                    const bool s1_ok = bin_bcast_ranges_disjoint(dst_dd, dst_bytes, src1_dd, s1_bytes);
+                    if (s0_ok && s1_ok) {
+                        // Direct 2D mapping eliminates per-element fastdiv/modulo arithmetic and keeps
+                        // full 256-thread CTAs by packing rows into blockDim.y whenever ncols4 < 256
+                        // (for ncols4 >= 32 or exact divisors of 256 so every warp stays coalesced).
+                        const bool use_2d_packed = (ncols4 >= 32) || ((kBlock % ncols4) == 0);
+                        if (use_2d_packed) {
+                            const unsigned int bx = (unsigned int) std::min<int64_t>(ncols4, kBlock);
+                            const unsigned int by = (unsigned int) std::min<int64_t>(nrows, std::max<int64_t>(1, kBlock / bx));
+                            const int64_t gx = (ncols4 + bx - 1) / bx;
+                            const int64_t gy = (nrows  + by - 1) / by;
+                            if (gx <= 65535 && gy <= 65535) {
+                                k_bin_bcast_row_vec4_2d<bin_op><<<dim3((unsigned int) gx, (unsigned int) gy, 1), dim3(bx, by, 1), 0, stream>>>(
+                                    reinterpret_cast<const float4 *>(src0_dd),
+                                    reinterpret_cast<const float4 *>(src1_dd),
+                                    reinterpret_cast<float4 *>(dst_dd),
+                                    ncols4, nrows);
+                                return;
+                            }
+                        }
+                        const unsigned int grid = (unsigned int) std::min<int64_t>((n4 + kBlock - 1) / kBlock, 2147483647LL);
+                        if (n4 <= INT32_MAX && ncols4 <= INT32_MAX) {
+                            const uint3 ncols4_fd = init_fastdiv_values((uint32_t) ncols4);
+                            k_bin_bcast_row_vec4_1d<bin_op, true><<<grid, kBlock, 0, stream>>>(
+                                reinterpret_cast<const float4 *>(src0_dd),
+                                reinterpret_cast<const float4 *>(src1_dd),
+                                reinterpret_cast<float4 *>(dst_dd),
+                                n4, ncols4, ncols4_fd);
+                        } else {
+                            k_bin_bcast_row_vec4_1d<bin_op, false><<<grid, kBlock, 0, stream>>>(
+                                reinterpret_cast<const float4 *>(src0_dd),
+                                reinterpret_cast<const float4 *>(src1_dd),
+                                reinterpret_cast<float4 *>(dst_dd),
+                                n4, ncols4, make_uint3(0, 0, 0));
+                        }
+                        return;
+                    }
                 }
             }
         }
