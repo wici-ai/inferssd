@@ -3442,6 +3442,16 @@ enum ggml_cuda_mul_mat_kernel {
     GGML_CUDA_MUL_MAT_OP_CUBLAS,
 };
 
+// A view rejected by MMVF may still be a candidate for MMF. MMF requires even
+// strides after converting X to float/half2/bfloat162 and Y to float/float2.
+static bool ggml_cuda_mmf_layout_supported(const ggml_tensor * src0, const ggml_tensor * src1) {
+    const size_t y_unit = src0->type == GGML_TYPE_F32 ? sizeof(float) : sizeof(float2);
+    return src1->nb[0] == sizeof(float) &&
+           src0->nb[1] % (2*sizeof(float)) == 0 && src1->nb[1] % (2*y_unit) == 0 &&
+           (uintptr_t) src0->data % sizeof(float) == 0 && (uintptr_t) src1->data % y_unit == 0 &&
+           src1->nb[2] % y_unit == 0 && src1->nb[3] % y_unit == 0;
+}
+
 static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const bool split = src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft);
@@ -3519,7 +3529,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         // the custom F16 vector kernel can be used over batched cuBLAS GEMM
         // but this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         return GGML_CUDA_MUL_MAT_VEC_F;
-    } else if (!split && batch_fits_grid && use_mul_mat_f) {
+    } else if (!split && batch_fits_grid && use_mul_mat_f && ggml_cuda_mmf_layout_supported(src0, src1)) {
         return GGML_CUDA_MUL_MAT_F;
     } else if (!split && use_mul_mat_vec_q && ggml_cuda_should_use_mmvq_q8k(src0, src1, dst)) {
         return GGML_CUDA_MUL_MAT_VEC_Q4K_Q8K;
