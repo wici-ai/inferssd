@@ -17691,6 +17691,28 @@ static void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * 
         if (base(dst) == base(src)) {
             return true;
         }
+        // A source written in place (ggml_gated_delta_net_planes) is a destination too.
+        auto const &writes_same = [&base, &is_empty](const ggml_tensor * writer, const ggml_tensor * other) -> bool {
+            for (uint32_t w = 0; w < GGML_MAX_SRC; ++w) {
+                if (writer->src[w] && ggml_vk_src_written(writer, w)) {
+                    const ggml_tensor * written = base(writer->src[w]);
+                    if (base(other) == written) {
+                        return true;
+                    }
+                    if (!is_empty(other)) {
+                        for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (other->src[s] && base(other->src[s]) == written) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+        if (writes_same(src, dst) || writes_same(dst, src)) {
+            return true;
+        }
         return false;
     };
 

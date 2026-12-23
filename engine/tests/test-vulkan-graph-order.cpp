@@ -2,6 +2,7 @@
 // views have to stay in order there, although neither is the other's source: rows written into a cache and read back
 // have to be read after the write, as qwen4exp and glm5-next do with the pooled keys of their sparse attention
 // (scatter_pooled, then gather_pooled), and rows read before others overwrite them have to be read before that write.
+// The same holds for an op that writes a source view in place (ggml_gated_delta_net_planes).
 // Computes one graph of each kind on the GPU and on the CPU and compares. Needs an owned Vulkan GPU; skips (77)
 // elsewhere. Not in ctest. An argument names another device to compare with the CPU, MTL0 for example.
 #include "ggml.h"
@@ -83,6 +84,100 @@ static std::vector<float> compute(ggml_backend_t backend, ggml_backend_t cpu, bo
     return out;
 }
 
+// Same check for ggml_gated_delta_net_planes, which writes its src[6] view in place while its output is not a view.
+static std::vector<float> compute_gdn_planes(
+        ggml_backend_t backend, ggml_backend_t cpu, bool write_first, bool * supported) {
+    *supported = true;
+    static constexpr int64_t GDN_S      = 32;
+    static constexpr int64_t GDN_H      = 2;
+    static constexpr int64_t GDN_D      = GDN_S * GDN_S * GDN_H;
+    static constexpr int64_t GDN_TOK    = 2;
+    static constexpr int64_t GDN_PLANES = 2;
+
+    ggml_context * ctx_data = ggml_init({ ggml_tensor_overhead() * 16, nullptr, true });
+    ggml_tensor * cache = ggml_new_tensor_2d(ctx_data, GGML_TYPE_F32, GDN_D, GDN_PLANES + 1);
+    ggml_tensor * q     = ggml_new_tensor_4d(ctx_data, GGML_TYPE_F32, GDN_S, GDN_H, GDN_TOK, 1);
+    ggml_tensor * k     = ggml_new_tensor_4d(ctx_data, GGML_TYPE_F32, GDN_S, GDN_H, GDN_TOK, 1);
+    ggml_tensor * v     = ggml_new_tensor_4d(ctx_data, GGML_TYPE_F32, GDN_S, GDN_H, GDN_TOK, 1);
+    ggml_tensor * g     = ggml_new_tensor_4d(ctx_data, GGML_TYPE_F32, 1, GDN_H, GDN_TOK, 1);
+    ggml_tensor * beta  = ggml_new_tensor_4d(ctx_data, GGML_TYPE_F32, 1, GDN_H, GDN_TOK, 1);
+    ggml_tensor * state = ggml_new_tensor_2d(ctx_data, GGML_TYPE_F32, GDN_D, 1);
+    ggml_tensor * w_s   = ggml_new_tensor_2d(ctx_data, GGML_TYPE_F32, GDN_S, GDN_S);
+    ggml_tensor * w_d   = ggml_new_tensor_2d(ctx_data, GGML_TYPE_F32, 4, GDN_D);
+    ggml_tensor * x_a   = ggml_new_tensor_2d(ctx_data, GGML_TYPE_F32, 4, 4);
+    ggml_tensor * x_b   = ggml_new_tensor_2d(ctx_data, GGML_TYPE_F32, 4, 4);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx_data, backend);
+    if (!buffer) {
+        ggml_free(ctx_data);
+        return {};
+    }
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    auto fill = [](ggml_tensor * t, float base, float step) {
+        std::vector<float> values(ggml_nelements(t));
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = base + step * float(i % 19);
+        }
+        ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+    };
+    fill(cache, HELD, 0.0f);
+    fill(q, 0.05f, 0.01f);
+    fill(k, 0.04f, 0.01f);
+    fill(v, 0.03f, 0.01f);
+    fill(g, -0.1f, -0.01f);
+    fill(beta, 0.2f, 0.02f);
+    fill(state, 0.1f, 0.005f);
+    {
+        std::vector<float> values(GDN_S * GDN_S, 0.0f);
+        for (int64_t i = 0; i < GDN_S; ++i) {
+            values[i * GDN_S + i] = 1.0f;
+        }
+        ggml_backend_tensor_set(w_s, values.data(), 0, ggml_nbytes(w_s));
+    }
+    fill(w_d, 0.01f, 0.002f);
+    fill(x_a, 0.1f, 0.01f);
+    fill(x_b, 0.2f, 0.01f);
+
+    ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true });
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_tensor * planes    = ggml_view_3d(ctx, cache, GDN_D, GDN_PLANES, 1,
+            cache->nb[1], cache->nb[1] * GDN_PLANES, cache->nb[1]);
+    ggml_tensor * read_view = ggml_view_2d(ctx, cache, GDN_D, GDN_PLANES, cache->nb[1], cache->nb[1]);
+    ggml_tensor * gdn;
+    ggml_tensor * result;
+    if (write_first) {
+        ggml_tensor * q_cur = ggml_mul_mat(ctx, w_s, ggml_mul_mat(ctx, w_s, q));
+        gdn = ggml_gated_delta_net_planes(ctx, q_cur, k, v, g, beta, state, planes);
+        ggml_build_forward_expand(gf, gdn);
+        result = ggml_cont(ctx, read_view);
+        ggml_build_forward_expand(gf, result);
+    } else {
+        ggml_tensor * cur = ggml_mul_mat(ctx, w_d, ggml_mul_mat(ctx, x_a, x_b));
+        result = ggml_mul_mat(ctx, read_view, cur);
+        ggml_build_forward_expand(gf, result);
+        gdn = ggml_gated_delta_net_planes(ctx, q, k, v, g, beta, state, planes);
+        ggml_build_forward_expand(gf, gdn);
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    *supported = dev && ggml_backend_dev_supports_op(dev, gdn);
+    std::vector<float> out;
+    if (*supported) {
+        ggml_backend_t backends[] = { backend, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, backend == cpu ? 1 : 2,
+                GGML_DEFAULT_GRAPH_SIZE, false, true);
+        if (ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS) {
+            out.resize(ggml_nelements(result));
+            ggml_backend_tensor_get(result, out.data(), 0, ggml_nbytes(result));
+        }
+        ggml_backend_sched_free(sched);
+    }
+    ggml_free(ctx);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx_data);
+    return out;
+}
+
 int main(int argc, char ** argv) {
     const char * wanted = argc > 1 ? argv[1] : "Vulkan";
     ggml_backend_load_all();
@@ -103,19 +198,38 @@ int main(int argc, char ** argv) {
         std::printf("FAIL: cannot initialize %s\n", ggml_backend_dev_name(dev));
         return 1;
     }
-    bool failed = false;
-    for (bool write_first : { true, false }) {
-        const std::vector<float> got = compute(gpu, cpu, write_first);
-        const std::vector<float> ref = compute(cpu, cpu, write_first);
+    auto check = [&](const char * label, const std::vector<float> & got, const std::vector<float> & ref) {
         size_t wrong = got.size() == ref.size() ? 0 : ref.size();
         for (size_t i = 0; i < ref.size() && got.size() == ref.size(); ++i) {
             wrong += !(std::fabs(got[i] - ref[i]) <= 0.01f * std::max(1.0f, std::fabs(ref[i])));
         }
         const bool ok = !wrong && !ref.empty();
-        failed = failed || !ok;
-        std::printf("%s: %s, rows %s: %zu of %zu values differ from the CPU's\n", ok ? "PASS" : "FAIL",
-                ggml_backend_dev_name(dev), write_first ? "written, then read" : "read, then overwritten",
-                wrong, ref.size());
+        std::printf("%s: %s, %s: %zu of %zu values differ from the CPU's\n", ok ? "PASS" : "FAIL",
+                ggml_backend_dev_name(dev), label, wrong, ref.size());
+        return ok;
+    };
+    bool failed = false;
+    for (bool write_first : { true, false }) {
+        const std::vector<float> got = compute(gpu, cpu, write_first);
+        const std::vector<float> ref = compute(cpu, cpu, write_first);
+        if (!check(write_first ? "rows written, then read" : "rows read, then overwritten", got, ref)) {
+            failed = true;
+        }
+    }
+    for (bool write_first : { true, false }) {
+        bool gpu_ok = false;
+        bool cpu_ok = false;
+        const std::vector<float> got = compute_gdn_planes(gpu, cpu, write_first, &gpu_ok);
+        if (!gpu_ok) {
+            std::printf("SKIP: %s, planes %s: op not supported\n", ggml_backend_dev_name(dev),
+                    write_first ? "written, then read" : "read, then overwritten");
+            continue;
+        }
+        const std::vector<float> ref = compute_gdn_planes(cpu, cpu, write_first, &cpu_ok);
+        const bool ok = check(write_first ? "planes written, then read" : "planes read, then overwritten", got, ref);
+        if (!cpu_ok || !ok) {
+            failed = true;
+        }
     }
     ggml_backend_free(gpu);
     ggml_backend_free(cpu);
