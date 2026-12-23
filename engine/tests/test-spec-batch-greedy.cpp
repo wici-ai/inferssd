@@ -161,14 +161,14 @@ void run_suite_for_device(const std::filesystem::path & model_path, int32_t n_gp
         llama_sampler * greedy_probe = make_greedy_chain();
         GGML_ASSERT(llama_set_sampler(ctx_probe, 0, greedy_probe));
         const llama_sampler * elem = llama_sampler_chain_get(greedy_probe, 0);
-        const char * elem_name = elem ? llama_sampler_name(elem) : nullptr;
-        const bool supported = elem_name && std::strcmp(elem_name, "+greedy") == 0;
+        const std::string elem_name = (elem && llama_sampler_name(elem)) ? llama_sampler_name(elem) : "null";
+        const bool supported = elem_name == "+greedy";
         llama_set_sampler(ctx_probe, 0, nullptr);
         llama_sampler_free(greedy_probe);
         llama_free(ctx_probe);
         if (!supported) {
             std::printf("[%s] SKIP (output device does not support backend +greedy ARGMAX; got '%s')\n",
-                label, elem_name ? elem_name : "null");
+                label, elem_name.c_str());
             llama_model_free(model);
             return;
         }
@@ -277,9 +277,11 @@ void run_suite_for_device(const std::filesystem::path & model_path, int32_t n_gp
                         common_sampler_argmax(llama_get_logits_ith(ctx_ref, i), kVocab));
         }
 
-        // Back to seq 0: backend greedy still returns exact tokens.
+        // Back to seq 0: compatible repeat must reuse the cached graph and return exact tokens.
+        const int32_t reused_before = llama_perf_context(ctx).n_reused;
         GGML_ASSERT(llama_decode(ctx_ref, b2) == 0);
         GGML_ASSERT(llama_decode(ctx, b2) == 0);
+        GGML_ASSERT(llama_perf_context(ctx).n_reused > reused_before);
         for (int32_t i = 0; i < 4; ++i) {
             GGML_ASSERT(llama_get_sampled_token_ith(ctx, i) == common_sampler_argmax(llama_get_logits_ith(ctx_ref, i), kVocab));
         }
@@ -338,8 +340,97 @@ void run_suite_for_device(const std::filesystem::path & model_path, int32_t n_gp
         llama_free(ctx_ref);
     }
 
+    // 6. Concurrent pure +greedy multi-row slot alongside a non-greedy backend chain (temp + dist)
+    // in BOTH attachment orders: greedy-only verification batch, combined multi-slot batch,
+    // and strict 1-row rejection for the non-greedy sequence.
+    for (int order = 0; order < 2; ++order) {
+        llama_context * ctx_ref = make_ctx();
+        llama_context * ctx_mix = make_ctx();
+        llama_sampler * greedy = make_greedy_chain();
+
+        auto make_temp_dist_chain = []() {
+            auto cparams = llama_sampler_chain_default_params();
+            llama_sampler * chain = llama_sampler_chain_init(cparams);
+            llama_sampler_chain_add(chain, llama_sampler_init_temp(0.8f));
+            llama_sampler_chain_add(chain, llama_sampler_init_dist(42));
+            return chain;
+        };
+        llama_sampler * non_greedy     = make_temp_dist_chain();
+        llama_sampler * non_greedy_ref = make_temp_dist_chain();
+
+        if (order == 0) {
+            GGML_ASSERT(llama_set_sampler(ctx_mix, 0, greedy));
+            GGML_ASSERT(llama_set_sampler(ctx_mix, 1, non_greedy));
+        } else {
+            GGML_ASSERT(llama_set_sampler(ctx_mix, 1, non_greedy));
+            GGML_ASSERT(llama_set_sampler(ctx_mix, 0, greedy));
+        }
+
+        // 6a. Greedy seq 0 verifies 4 speculative rows while non-greedy seq 1 has no rows in this batch.
+        {
+            llama_batch batch = llama_batch_init(4, 0, 1);
+            for (int32_t i = 0; i < 4; ++i) {
+                common_batch_add(batch, (i * 5 + 3) % (kVocab - 2) + 1, i, { 0 }, true);
+            }
+            GGML_ASSERT(llama_decode(ctx_ref, batch) == 0);
+            GGML_ASSERT(llama_decode(ctx_mix, batch) == 0);
+            for (int32_t i = 0; i < 4; ++i) {
+                const llama_token ref_tok = common_sampler_argmax(llama_get_logits_ith(ctx_ref, i), kVocab);
+                const llama_token got_tok = llama_get_sampled_token_ith(ctx_mix, i);
+                GGML_ASSERT(got_tok == ref_tok);
+            }
+            llama_batch_free(batch);
+        }
+
+        // 6b. Combined batch: seq 0 has 3 greedy verification rows + seq 1 has 1 non-greedy row.
+        {
+            llama_batch batch = llama_batch_init(4, 0, 1);
+            for (int32_t i = 0; i < 3; ++i) {
+                common_batch_add(batch, (i * 7 + 2) % (kVocab - 2) + 1, 4 + i, { 0 }, true);
+            }
+            common_batch_add(batch, 11, 0, { 1 }, true);
+            GGML_ASSERT(llama_decode(ctx_ref, batch) == 0);
+            GGML_ASSERT(llama_decode(ctx_mix, batch) == 0);
+
+            for (int32_t i = 0; i < 3; ++i) {
+                const llama_token ref_tok = common_sampler_argmax(llama_get_logits_ith(ctx_ref, i), kVocab);
+                const llama_token got_tok = llama_get_sampled_token_ith(ctx_mix, i);
+                GGML_ASSERT(got_tok == ref_tok);
+            }
+            // Verify seq 1's non-greedy sampling matches reference sampler applied to reference logits
+            // (whether offloaded on backend or left for CPU sampling).
+            const llama_token got_s1 = llama_get_sampled_token_ith(ctx_mix, 3);
+            const llama_token ref_s1 = llama_sampler_sample(non_greedy_ref, ctx_ref, 3);
+            if (got_s1 != LLAMA_TOKEN_NULL) {
+                GGML_ASSERT(got_s1 >= 0 && got_s1 < kVocab);
+                GGML_ASSERT(got_s1 == ref_s1);
+            } else {
+                const llama_token cpu_s1 = llama_sampler_sample(non_greedy, ctx_mix, 3);
+                GGML_ASSERT(cpu_s1 == ref_s1);
+            }
+            llama_batch_free(batch);
+        }
+
+        // 6c. Non-greedy seq 1 still rejects > 1 output rows.
+        {
+            llama_batch bad = llama_batch_init(2, 0, 1);
+            common_batch_add(bad, 4, 1, { 1 }, true);
+            common_batch_add(bad, 5, 2, { 1 }, true);
+            GGML_ASSERT(llama_decode(ctx_mix, bad) != 0);
+            llama_batch_free(bad);
+        }
+
+        llama_set_sampler(ctx_mix, 0, nullptr);
+        llama_set_sampler(ctx_mix, 1, nullptr);
+        llama_sampler_free(greedy);
+        llama_sampler_free(non_greedy);
+        llama_sampler_free(non_greedy_ref);
+        llama_free(ctx_mix);
+        llama_free(ctx_ref);
+    }
+
     llama_model_free(model);
-    std::printf("[%s] PASS (multi-row, mixed-batch, graph-reuse, multi-slot-greedy, non-greedy-reject)\n", label);
+    std::printf("[%s] PASS (multi-row, mixed-batch, graph-reuse, multi-slot-greedy, non-greedy-reject, mixed-chains)\n", label);
 }
 
 } // namespace

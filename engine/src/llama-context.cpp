@@ -5516,7 +5516,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
-    const bool has_samplers = !sampling.samplers.empty();
+    const bool has_samplers = !mtp_draft && !sampling.samplers.empty();
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
@@ -5533,12 +5533,13 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
             for (int32_t s = 0; s < ns; ++s) {
                 const llama_seq_id seq_id = batch_inp.seq_id ? batch_inp.seq_id[i][s] : 0;
-                if (sampling.samplers.find(seq_id) == sampling.samplers.end()) {
+                const auto it_smpl = sampling.samplers.find(seq_id);
+                if (it_smpl == sampling.samplers.end()) {
                     continue;
                 }
 
                 seq_output_count[seq_id]++;
-                if (seq_output_count[seq_id] > 1 && !samplers_are_token_only(sampling.samplers)) {
+                if (seq_output_count[seq_id] > 1 && !llama_sampler_is_pure_greedy(it_smpl->second)) {
                     LLAMA_LOG_ERROR("%s: backend sampling requires at most one output token per sequence (seq_id %d had %d)\n",
                             __func__, seq_id, seq_output_count[seq_id]);
                     return -1;
@@ -6043,7 +6044,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             }
 
             // extract logits
-            if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            if (logits.data && t_logits && n_outputs > 0 && ((mtp_draft && !t_argmax) || needs_raw_logits(ubatch, sampling.samplers))) {
                 ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
                 GGML_ASSERT(backend_res != nullptr);
                 GGML_ASSERT(logits.data != nullptr);
@@ -6151,13 +6152,14 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                 GGML_ASSERT(backend_s != nullptr);
                 GGML_ASSERT(sampling.sampled.has_data());
                 GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) sampling.sampled.size);
-                if (!needs_raw_logits(ubatch, sampling.samplers)) {
+                if (!needs_raw_logits(ubatch, sampling.samplers) && samplers_are_token_only(sampling.samplers)) {
                     ggml_backend_tensor_get_async(
                         backend_s, res->t_sampled_all, sampling.sampled.data + n_outputs_prev,
                         0, n_outputs * sizeof(llama_token));
                 } else {
-                    // Mixed batch: only populate rows whose sequences all use backend greedy,
-                    // leaving non-backend-sampled rows as LLAMA_TOKEN_NULL for CPU sampling.
+                    // Mixed batch: only populate rows whose sequences all use pure backend +greedy,
+                    // leaving CPU-sampled or non-greedy backend rows as LLAMA_TOKEN_NULL (the latter
+                    // are filled by the per-sequence copy block below).
                     std::fill_n(sampling.sampled.data + n_outputs_prev, n_outputs, LLAMA_TOKEN_NULL);
                     int32_t out_row = 0;
                     int32_t run_begin = -1;
@@ -6175,13 +6177,14 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                         if (!ubatch.output[i]) {
                             continue;
                         }
-                        bool all_in_samplers = ubatch.n_seq_id[i] > 0;
-                        for (int32_t j = 0; j < ubatch.n_seq_id[i] && all_in_samplers; ++j) {
-                            if (sampling.samplers.find(ubatch.seq_id[i][j]) == sampling.samplers.end()) {
-                                all_in_samplers = false;
+                        bool all_pure_greedy = ubatch.n_seq_id[i] > 0;
+                        for (int32_t j = 0; j < ubatch.n_seq_id[i] && all_pure_greedy; ++j) {
+                            const auto it_s = sampling.samplers.find(ubatch.seq_id[i][j]);
+                            if (it_s == sampling.samplers.end() || !llama_sampler_is_pure_greedy(it_s->second)) {
+                                all_pure_greedy = false;
                             }
                         }
-                        if (all_in_samplers) {
+                        if (all_pure_greedy) {
                             if (run_begin < 0) {
                                 run_begin = out_row;
                             }
@@ -6192,7 +6195,8 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                     }
                     flush_run(out_row);
                 }
-            } else if (has_samplers && (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
+            }
+            if (has_samplers && (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
                 const auto seq_to_output_row = build_seq_to_output_row(ubatch, n_outputs_prev);
                 const auto stride = n_vocab;
 

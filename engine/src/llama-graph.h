@@ -1034,7 +1034,9 @@ struct llm_graph_params {
     }
 };
 
+bool llama_sampler_is_pure_greedy(llama_sampler * smpl);
 bool llama_samplers_are_pure_greedy(const std::map<llama_seq_id, llama_sampler *> & samplers);
+bool llama_samplers_have_pure_greedy(const std::map<llama_seq_id, llama_sampler *> & samplers);
 
 class llm_graph_result {
 public:
