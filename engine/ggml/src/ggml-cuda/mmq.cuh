@@ -4355,8 +4355,6 @@ static inline bool mmq_use_stream_k(const int cc) {
 enum mmq_launch_mode {
     MMQ_LAUNCH_XY_TILING,
     MMQ_LAUNCH_STREAM_K,
-    MMQ_LAUNCH_Q8_FAST_DIRECT,
-    MMQ_LAUNCH_Q8_FAST_STREAM_K,
     MMQ_LAUNCH_Q8_FAST_SPLIT_K,
 };
 
@@ -4473,9 +4471,12 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
             const int nty64   = (int) ((in.nrows_x + 63) / 64);
             const size_t fixup_cap_elems = (size_t) nsm * (size_t) get_mmq_x_max_host(cc) * (size_t) mmq_y;
 
-            if (nty64 < nsm) {
-                // Fewer than one SM wave of 64-row tiles: split K across resident occupancy slots
-                // while respecting sk_pipe and keeping scratch within the MMQ stream-K fixup budget.
+            // Select the 4-warp BM=64 split-K kernel only when 64-row tiles occupy at most half an
+            // SM wave (2 * nty64 <= nsm, i.e., standard MMQ_Y=128 tiles fill <= 25% of SMs so
+            // stream-K splits every 128-row tile across >= 4 CTAs). Larger M already saturates the
+            // SMs with 8-warp MMQ_Y=128 vectorized loads without 2x activation reloads or split-K
+            // reduction overhead.
+            if (2 * nty64 <= nsm) {
                 const size_t smem = ggml_cuda_q8_fast::q8_0_fast_smem_bytes(64, mmq_x);
                 if (smem <= smpbo) {
                     const int mb_sm = ggml_cuda_q8_fast::q8_0_fast_bm64_max_blocks_per_sm<mmq_x>(id, smem);
@@ -4492,29 +4493,6 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
                     plan.fixup_needed  = (sk > 1);
                     plan.smem_bytes    = smem;
                     plan.scratch_elems = (sk > 1) ? (size_t) sk * (size_t) in.nrows_x * (size_t) in.ncols_dst : 0;
-                }
-            } else {
-                // At least one SM wave of 64-row tiles: use 128-row tiles (matching mmq_y=128) and
-                // share the exact MMQ wave-efficiency direct vs stream-K decision above, keeping
-                // direct execution when sk_pipe < 2 (cannot split K with >= 2 K-tiles per stage).
-                const size_t smem = ggml_cuda_q8_fast::q8_0_fast_smem_bytes(128, mmq_x);
-                if (smem <= smpbo) {
-                    const bool direct_128 = use_whole_tiles || (plan.nty % nsm == 0) || (sk_pipe < 2);
-                    if (direct_128) {
-                        plan.mode          = MMQ_LAUNCH_Q8_FAST_DIRECT;
-                        plan.grid_x        = plan.nty;
-                        plan.split_k       = 1;
-                        plan.fixup_needed  = false;
-                        plan.smem_bytes    = smem;
-                        plan.scratch_elems = 0;
-                    } else {
-                        plan.mode          = MMQ_LAUNCH_Q8_FAST_STREAM_K;
-                        plan.grid_x        = nsm;
-                        plan.split_k       = 1;
-                        plan.fixup_needed  = true;
-                        plan.smem_bytes    = smem;
-                        plan.scratch_elems = (size_t) nsm * 128 * (size_t) mmq_x;
-                    }
                 }
             }
         }
@@ -4601,22 +4579,6 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (type == GGML_TYPE_Q8_0 && ggml_cuda_q8_fast::q8_0_fast_bn_supported(mmq_x)) {
-        if (plan.mode == MMQ_LAUNCH_Q8_FAST_DIRECT) {
-            ggml_cuda_q8_fast::launch_q8_0_fast_direct<mmq_x>(
-                args.x, args.y, args.dst,
-                (int) args.nrows_x, (int) args.ncols_dst, (int) args.ncols_x,
-                plan_in.stride_row_x_bytes, args.nrows_dst,
-                plan.grid_x, plan.smem_bytes, stream);
-            return;
-        }
-        if (plan.mode == MMQ_LAUNCH_Q8_FAST_STREAM_K) {
-            ggml_cuda_q8_fast::launch_q8_0_fast_stream_k<mmq_x>(
-                args.x, args.y, args.dst, tmp_fixup.ptr,
-                (int) args.nrows_x, (int) args.ncols_dst, (int) args.ncols_x,
-                plan_in.stride_row_x_bytes, args.nrows_dst,
-                plan.grid_x, plan.smem_bytes, stream);
-            return;
-        }
         if (plan.mode == MMQ_LAUNCH_Q8_FAST_SPLIT_K) {
             ggml_cuda_q8_fast::launch_q8_0_fast_split_k<mmq_x>(
                 args.x, args.y, args.dst, tmp_fixup.ptr,

@@ -3,6 +3,7 @@
 #include "common.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace ggml_cuda_q8_fast {
@@ -338,223 +339,26 @@ static __global__ void q8_0_splitk_reduce_kernel(
     D[(int64_t) c * d_col_stride + r] = sum;
 }
 
-template <int BM, int BN, int MIN_BLOCKS_PER_SM>
-static __global__ __launch_bounds__((BM / 16) * 32, MIN_BLOCKS_PER_SM)
-void q8_0_gemm_fast_sk2(
-        const uint8_t * __restrict__ X,
-        const block_q8_1_mmq * __restrict__ Y,
-        float * __restrict__ D,
-        float * __restrict__ tmp_fixup,
-        int M, int N, int K,
-        int64_t x_row_stride_g, int64_t d_col_stride) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int NTILES_N = BN / 8;
-    const int cid     = blockIdx.x;
-    const int n_ctas  = gridDim.x;
-    const int nty     = (M + BM - 1) / BM;
-    const int n_kb128 = K >> 7;
-    const int total_tiles = nty * n_kb128;
-    const int t_beg = (int) (((int64_t) cid * total_tiles) / n_ctas);
-    const int t_end = (int) (((int64_t) (cid + 1) * total_tiles) / n_ctas);
-    if (t_beg >= t_end) { return; }
-
-    extern __shared__ uint8_t smem[];
-    const int tid     = threadIdx.x;
-    const int warp_id = tid >> 5;
-    const int lane    = tid & 31;
-    const int group   = lane >> 2;
-    const int sub     = lane & 3;
-
-    int t = t_beg;
-    while (t < t_end) {
-        const int m_tile = t / n_kb128;
-        const int kb_beg = t - m_tile * n_kb128;
-        const int kb_end = min(n_kb128, kb_beg + (t_end - t));
-        float acc[NTILES_N][4];
-#pragma unroll
-        for (int j = 0; j < NTILES_N; ++j) { acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f; }
-        q8_0_run_k_range<BM, BN>(X, Y, smem, M, N, x_row_stride_g, m_tile, kb_beg, kb_end, acc);
-
-        if (kb_beg == 0) {
-            const int r0 = m_tile * BM + warp_id * 16 + group;
-            const int r1 = r0 + 8;
-#pragma unroll
-            for (int j = 0; j < NTILES_N; ++j) {
-                const int c0 = j * 8 + sub * 2;
-                if (c0 < N) {
-                    if (r0 < M) { D[(int64_t) c0 * d_col_stride + r0] = acc[j][0]; }
-                    if (r1 < M) { D[(int64_t) c0 * d_col_stride + r1] = acc[j][2]; }
-                }
-                if (c0 + 1 < N) {
-                    if (r0 < M) { D[(int64_t) (c0 + 1) * d_col_stride + r0] = acc[j][1]; }
-                    if (r1 < M) { D[(int64_t) (c0 + 1) * d_col_stride + r1] = acc[j][3]; }
-                }
-            }
-        } else {
-            float * fx = tmp_fixup + (size_t) cid * (BM * BN);
-            const int r0 = warp_id * 16 + group;
-            const int r1 = r0 + 8;
-#pragma unroll
-            for (int j = 0; j < NTILES_N; ++j) {
-                const int c0 = j * 8 + sub * 2;
-                fx[(size_t) (c0 + 0) * BM + r0] = acc[j][0];
-                fx[(size_t) (c0 + 1) * BM + r0] = acc[j][1];
-                fx[(size_t) (c0 + 0) * BM + r1] = acc[j][2];
-                fx[(size_t) (c0 + 1) * BM + r1] = acc[j][3];
-            }
-        }
-        t += (kb_end - kb_beg);
-        if (t < t_end) { __syncthreads(); }
-    }
-#else
-    GGML_UNUSED_VARS(X, Y, D, tmp_fixup, M, N, K, x_row_stride_g, d_col_stride);
-#endif
-}
-
-template <int BM, int BN>
-static __global__ void q8_0_gemm_fast_sk2_fixup(
-        float * __restrict__ D,
-        const float * __restrict__ tmp_fixup,
-        int M, int N, int n_kb128, int n_ctas, int64_t d_col_stride) {
-    const int cid = blockIdx.x;
-    const int nty = (M + BM - 1) / BM;
-    const int total_tiles = nty * n_kb128;
-    const int t_beg = (int) (((int64_t) cid * total_tiles) / n_ctas);
-    const int t_end = (int) (((int64_t) (cid + 1) * total_tiles) / n_ctas);
-    if (t_beg >= t_end) { return; }
-
-    const int m_tile = t_beg / n_kb128;
-    const int kb_beg = t_beg - m_tile * n_kb128;
-    if (kb_beg == 0) { return; }
-
-    // Unique deterministic reduction owner for m_tile (matching mul_mat_q_stream_k_fixup):
-    // only the CTA whose interval reaches or crosses the end of m_tile reduces all fixup
-    // partials for m_tile in ascending CTA / K-chunk order.
-    const int tile_end = (m_tile + 1) * n_kb128;
-    if (t_end < tile_end) { return; }
-
-    // Because mmq_make_launch_plan enters stream-K only when nty64 >= nsm (nty >= nsm/2)
-    // and n_kb128 >= 4, total_tiles >= 2*nsm > n_ctas, so every CTA in [c_first, cid] is non-empty.
-    // Still handle total_tiles < n_ctas defensively outside the inner element loop.
-    int c_first = cid;
-    while (c_first > 0) {
-        const int prev_beg = (int) (((int64_t) (c_first - 1) * total_tiles) / n_ctas);
-        const int prev_end = (int) (((int64_t) c_first * total_tiles) / n_ctas);
-        if (prev_beg >= prev_end) {
-            --c_first;
-            continue;
-        }
-        const int prev_tile = prev_beg / n_kb128;
-        const int prev_kb   = prev_beg - prev_tile * n_kb128;
-        if (prev_tile == m_tile && prev_kb != 0) {
-            --c_first;
-        } else {
-            break;
-        }
-    }
-    const bool all_nonempty = (total_tiles >= n_ctas);
-
-    const int m0 = m_tile * BM;
-    const size_t slot_elems = (size_t) BM * (size_t) BN;
-    if (m0 + BM <= M && (((uintptr_t) D) & 15u) == 0u && (d_col_stride & 3) == 0 && (m0 & 3) == 0) {
-        constexpr int BM4 = BM / 4;
-        const int total_v4 = BM4 * N;
-        for (int idx = threadIdx.x; idx < total_v4; idx += blockDim.x) {
-            const int c  = idx / BM4;
-            const int r4 = idx - c * BM4;
-            float4 * dst4 = reinterpret_cast<float4 *>(D + (int64_t) c * d_col_stride + m0) + r4;
-            float4 acc = *dst4;
-            if (all_nonempty) {
-                for (int k_cid = c_first; k_cid <= cid; ++k_cid) {
-                    const float * fx = tmp_fixup + (size_t) k_cid * slot_elems;
-                    const float4 b = reinterpret_cast<const float4 *>(fx + (size_t) c * BM)[r4];
-                    acc.x += b.x;
-                    acc.y += b.y;
-                    acc.z += b.z;
-                    acc.w += b.w;
-                }
-            } else {
-                for (int k_cid = c_first; k_cid <= cid; ++k_cid) {
-                    const int kb0 = (int) (((int64_t) k_cid * total_tiles) / n_ctas);
-                    const int kb1 = (int) (((int64_t) (k_cid + 1) * total_tiles) / n_ctas);
-                    if (kb0 >= kb1) { continue; }
-                    const float * fx = tmp_fixup + (size_t) k_cid * slot_elems;
-                    const float4 b = reinterpret_cast<const float4 *>(fx + (size_t) c * BM)[r4];
-                    acc.x += b.x;
-                    acc.y += b.y;
-                    acc.z += b.z;
-                    acc.w += b.w;
-                }
-            }
-            __stcs(dst4, acc);
-        }
-    } else {
-        const int total_elems = BM * N;
-        for (int idx = threadIdx.x; idx < total_elems; idx += blockDim.x) {
-            const int c = idx / BM, r = idx - c * BM, gr = m0 + r;
-            if (gr < M) {
-                float acc = D[(int64_t) c * d_col_stride + gr];
-                for (int k_cid = c_first; k_cid <= cid; ++k_cid) {
-                    if (!all_nonempty) {
-                        const int kb0 = (int) (((int64_t) k_cid * total_tiles) / n_ctas);
-                        const int kb1 = (int) (((int64_t) (k_cid + 1) * total_tiles) / n_ctas);
-                        if (kb0 >= kb1) { continue; }
-                    }
-                    const float * fx = tmp_fixup + (size_t) k_cid * slot_elems;
-                    acc += fx[(size_t) c * BM + r];
-                }
-                D[(int64_t) c * d_col_stride + gr] = acc;
-            }
-        }
-    }
-}
-
 static inline constexpr bool q8_0_fast_bn_supported(int bn) {
     return bn == 16 || bn == 24 || bn == 32 || bn == 40 || bn == 48 || bn == 64 || bn == 80;
 }
 
 static inline size_t q8_0_fast_smem_bytes(int bm, int bn) {
-    return (size_t) 2 * ((size_t) bm * (bm == 128 ? 160 : 144) + (size_t) bn * sizeof(block_q8_1_mmq));
+    return (size_t) 2 * ((size_t) bm * 144 + (size_t) bn * sizeof(block_q8_1_mmq));
 }
 
 template <int BN>
 static inline int q8_0_fast_bm64_max_blocks_per_sm(int dev_id, size_t smem) {
-    static int cache[GGML_CUDA_MAX_DEVICES] = {};
-    int mb = cache[dev_id];
+    static std::atomic<int> cache[GGML_CUDA_MAX_DEVICES];
+    int mb = cache[dev_id].load(std::memory_order_relaxed);
     if (mb > 0) {
         return mb;
     }
     CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<64, BN, 2>), smem);
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, q8_0_gemm_fast_splitk<64, BN, 2>, 128, smem));
-    cache[dev_id] = mb > 0 ? mb : 1;
-    return cache[dev_id];
-}
-
-template <int BN>
-static inline void launch_q8_0_fast_direct(
-        const void * x, const void * y, float * dst,
-        int M, int N, int K, int64_t x_row_stride_bytes, int64_t d_col_stride,
-        int grid_x, size_t smem, cudaStream_t stream) {
-    CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<128, BN, 1>), smem);
-    q8_0_gemm_fast_splitk<128, BN, 1><<<dim3(grid_x, 1, 1), 256, smem, stream>>>(
-        reinterpret_cast<const uint8_t *>(x),
-        reinterpret_cast<const block_q8_1_mmq *>(y),
-        dst, nullptr, M, N, K, x_row_stride_bytes, d_col_stride, 1);
-}
-
-template <int BN>
-static inline void launch_q8_0_fast_stream_k(
-        const void * x, const void * y, float * dst, float * tmp_fixup,
-        int M, int N, int K, int64_t x_row_stride_bytes, int64_t d_col_stride,
-        int grid_x, size_t smem, cudaStream_t stream) {
-    CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_sk2<128, BN, 1>), smem);
-    q8_0_gemm_fast_sk2<128, BN, 1><<<grid_x, 256, smem, stream>>>(
-        reinterpret_cast<const uint8_t *>(x),
-        reinterpret_cast<const block_q8_1_mmq *>(y),
-        dst, tmp_fixup, M, N, K, x_row_stride_bytes, d_col_stride);
-    CUDA_CHECK(cudaGetLastError());
-    q8_0_gemm_fast_sk2_fixup<128, BN><<<grid_x, 128, 0, stream>>>(
-        dst, tmp_fixup, M, N, K >> 7, grid_x, d_col_stride);
+    mb = mb > 0 ? mb : 1;
+    cache[dev_id].store(mb, std::memory_order_relaxed);
+    return mb;
 }
 
 template <int BN>
