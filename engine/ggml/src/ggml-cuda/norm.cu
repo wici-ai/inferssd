@@ -314,7 +314,7 @@ static void launch_rms_norm_f32_vec4(
         const float * add = nullptr, const int64_t add_sr4 = 0, const int64_t add_sc4 = 0, const int64_t add_ss4 = 0,
         const uint3 add_nr = make_uint3(0, 0, 0), const uint3 add_nc = make_uint3(0, 0, 0), const uint3 add_ns = make_uint3(0, 0, 0)) {
     // Select the smallest block size whose single-pass 2-float4/thread register cache covers ncols4:
-    //   1 warp (WARP_SIZE): <= 2*WARP_SIZE float4s (256 floats on wave32, 512 on wave64), 0 smem
+    //   WARP_SIZE threads:  <= 2*WARP_SIZE float4s (256 floats with 32 logical lanes), 0 smem
     //   256 threads:        <= 512 float4s (2048 floats)
     //   512 threads:        > 512 float4s (single-pass up to 4096 floats, vectorized loop above)
     if (ncols4 <= 2 * WARP_SIZE) {
