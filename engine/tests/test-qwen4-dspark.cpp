@@ -1102,7 +1102,8 @@ streamed_completion run_streamed_completion(
         const common_params_speculative & spec_params,
         const llama_tokens & prompt,
         int n_predict,
-        std::atomic<int64_t> & global_seq) {
+        std::atomic<int64_t> & global_seq,
+        const std::function<void()> & on_first_token = {}) {
     streamed_completion out;
     auto reader = server.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
@@ -1116,6 +1117,7 @@ streamed_completion run_streamed_completion(
     task.params.speculative = spec_params;
     reader.post_task(std::move(task));
 
+    bool fired_first = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (true) {
         auto res = reader.next([&] { return std::chrono::steady_clock::now() >= deadline; });
@@ -1127,6 +1129,10 @@ streamed_completion run_streamed_completion(
                 for (llama_token tok : partial->tokens) {
                     out.tokens.push_back(tok);
                     out.emit_seq.push_back(global_seq.fetch_add(1, std::memory_order_relaxed));
+                }
+                if (!fired_first && on_first_token) {
+                    fired_first = true;
+                    on_first_token();
                 }
             }
             continue;
@@ -1273,7 +1279,7 @@ bool test_server_shared_paired_scheduling(
             b.rng = 0x7777123456789abcULL;
             gguf_set_val_str(b.ctx, "general.architecture", "llama");
             gguf_set_val_str(b.ctx, "general.name", "tiny-llama-f3");
-            gguf_set_val_u32(b.ctx, "llama.context_length", 256);
+            gguf_set_val_u32(b.ctx, "llama.context_length", 512);
             gguf_set_val_u32(b.ctx, "llama.embedding_length", kEmbd);
             gguf_set_val_u32(b.ctx, "llama.block_count", 1);
             gguf_set_val_u32(b.ctx, "llama.feed_forward_length", 64);
@@ -1316,6 +1322,7 @@ bool test_server_shared_paired_scheduling(
         }
 
         common_params kv_plain = make_server_params(kv_tgt_path, ngl);
+        kv_plain.n_ctx = 512;
         kv_plain.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
         server_runner kv_plain_srv(kv_plain);
         if (!kv_plain_srv.loaded) {
@@ -1331,7 +1338,7 @@ bool test_server_shared_paired_scheduling(
         prompt_ngram.push_back(2);
         prompt_ngram.push_back(3);
         prompt_ngram.push_back(4);
-        const int n_pred_long = 120;
+        const int n_pred_long = 240;
         const server_completion ref_ng   = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_ngram, n_pred_long);
         const server_completion ref_b_kv = run_server_completion(kv_plain_srv.server, kv_plain.speculative, prompt_b,     n_predict);
         if (!ref_ng.ok || !ref_b_kv.ok || (int) ref_ng.tokens.size() != n_pred_long || (int) ref_b_kv.tokens.size() != n_predict) {
@@ -1341,7 +1348,7 @@ bool test_server_shared_paired_scheduling(
 
         common_params ng = make_server_params(kv_tgt_path, ngl);
         ng.n_parallel = 2;
-        ng.n_ctx      = 512;
+        ng.n_ctx      = 1024;
         ng.cont_batching = true;
         ng.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
         ng.speculative.ngram_simple.size_n = 1;
@@ -1356,12 +1363,58 @@ bool test_server_shared_paired_scheduling(
         }
         std::atomic<int64_t> seq{0};
         streamed_completion sa, sb;
-        std::thread ta([&] { sa = run_streamed_completion(srv.server, ng.speculative, prompt_ngram, n_pred_long, seq); });
-        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (seq.load(std::memory_order_relaxed) == 0 && std::chrono::steady_clock::now() < wait_deadline) {
-            std::this_thread::yield();
-        }
-        std::thread tb([&] { sb = run_streamed_completion(srv.server, ng.speculative, prompt_b, n_predict, seq); });
+        // Post task B directly from task A's first-token callback so OS thread-spawn latency cannot
+        // let the tiny synthetic model finish task A before task B even reaches the server queue.
+        auto reader_b = srv.server.get_response_reader();
+        server_task task_b(SERVER_TASK_TYPE_COMPLETION);
+        task_b.id = reader_b.get_new_id();
+        task_b.tokens = server_tokens(prompt_b, false);
+        task_b.params.n_predict = n_predict;
+        task_b.params.stream = true;
+        task_b.params.return_tokens = true;
+        task_b.params.sampling.temp = 0.0f;
+        task_b.params.sampling.ignore_eos = true;
+        task_b.params.speculative = ng.speculative;
+        std::atomic<bool> b_posted{false};
+        std::thread tb([&] {
+            while (!b_posted.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (true) {
+                auto res = reader_b.next([&] { return std::chrono::steady_clock::now() >= deadline; });
+                if (!res || res->is_error()) {
+                    return;
+                }
+                if (const auto * partial = dynamic_cast<const server_task_result_cmpl_partial *>(res.get())) {
+                    for (llama_token tok : partial->tokens) {
+                        sb.tokens.push_back(tok);
+                        sb.emit_seq.push_back(seq.fetch_add(1, std::memory_order_relaxed));
+                    }
+                    continue;
+                }
+                if (const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(res.get())) {
+                    if (sb.tokens.empty() && !done->tokens.empty()) {
+                        for (llama_token tok : done->tokens) {
+                            sb.tokens.push_back(tok);
+                            sb.emit_seq.push_back(seq.fetch_add(1, std::memory_order_relaxed));
+                        }
+                    }
+                    sb.ok = true;
+                    return;
+                }
+            }
+        });
+        std::thread ta([&] {
+            sa = run_streamed_completion(srv.server, ng.speculative, prompt_ngram, n_pred_long, seq, [&] {
+                reader_b.post_task(std::move(task_b));
+                b_posted.store(true, std::memory_order_release);
+            });
+            if (!b_posted.load(std::memory_order_acquire)) {
+                reader_b.post_task(std::move(task_b));
+                b_posted.store(true, std::memory_order_release);
+            }
+        });
         ta.join();
         tb.join();
 
