@@ -10614,6 +10614,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, { 3, 128, 64, 1},  1, 0, 5));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, { 3, 128, 64, 1}, 16, 0, 4));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, { 3, 128, 64, 1}, 32, 0, 4));
+    // Maximum tile width with one valid row in the last tile of each plane.
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {32, 129, 64, 1}, 32, 0, 4));
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
         for (uint32_t i = 4; i <= 1024*1024; i *= 2) {

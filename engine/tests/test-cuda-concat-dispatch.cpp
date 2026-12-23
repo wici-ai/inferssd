@@ -12,20 +12,26 @@ static void require(bool ok, const std::string & msg) {
 }
 
 int main() {
-    // F2: fastdiv boundary (32-bit hi + n overflows above INT32_MAX)
-    require(ggml_cuda_concat_flat_can_use_fastdiv(INT32_MAX, 5, 32768, 13107),
+    // The 32-bit sum hi + n can overflow above INT32_MAX.
+    require(ggml_cuda_concat_flat_can_use_fastdiv(INT32_MAX, 1, INT32_MAX, 1),
             "total == INT32_MAX should allow fastdiv");
-    require(!ggml_cuda_concat_flat_can_use_fastdiv((int64_t) INT32_MAX + 1, 5, 32768, 13108),
+    require(!ggml_cuda_concat_flat_can_use_fastdiv((int64_t) INT32_MAX + 1, 4, 32768, 16384),
             "total == INT32_MAX + 1 must use 64-bit div");
-    // Exact F2 counterexample: F16 dim 0, [3+2, 32768, 16385, 1] -> total = 2684354560 > INT32_MAX
-    const int64_t f2_total = (int64_t) 5 * 32768 * 16385;
-    require(!ggml_cuda_concat_flat_can_use_fastdiv(f2_total, 5, 32768, 16385),
-            "F2 shape total=2684354560 must use 64-bit div");
+    // At index 2684354560 in the last plane, fastdiv by 5 would return 0 instead of 536870912.
+    const int64_t total = (int64_t) 5 * 32768 * 16385;
+    require(!ggml_cuda_concat_flat_can_use_fastdiv(total, 5, 32768, 16385),
+            "(3+2)x32768x16385 must use 64-bit div");
     require(!ggml_cuda_concat_flat_can_use_fastdiv(0, 5, 1, 1),
             "zero total rejected");
 
-    // F1: tiled dispatch width & SM-saturation boundaries (e.g. 82-SM GPU)
+    // Tiled dispatch width and SM-saturation boundaries on an 82-SM GPU.
     const size_t f32 = sizeof(float);
+    require(ggml_cuda_concat_tiled_eligible(0, GGML_TYPE_F32, 32, 32, 64, 8192, 1, 1, f32, 8192*f32, f32, f32, 82),
+            "64 columns should be eligible");
+    require(!ggml_cuda_concat_tiled_eligible(0, GGML_TYPE_F32, 33, 32, 65, 8192, 1, 1, f32, 8192*f32, f32, f32, 82),
+            "65 columns must fall back");
+    require(!ggml_cuda_concat_tiled_eligible(0, GGML_TYPE_F32, 31, 33, 64, 8192, 1, 1, f32, 8192*f32, f32, f32, 82),
+            "33 transposed columns must fall back");
     // Narrow high-row shapes saturate 82 SMs -> eligible
     require(ggml_cuda_concat_tiled_eligible(0, GGML_TYPE_F32, 3, 16, 19, 8192, 1, 1, f32, 8192*f32, f32, f32, 82),
             "(3+16)x8192 on 82 SMs should be eligible");
@@ -45,9 +51,9 @@ int main() {
             "(128+16)x2048 must fall back");
     require(!ggml_cuda_concat_tiled_eligible(0, GGML_TYPE_F32, 1024, 16, 1040, 1024, 1, 1, f32, 1024*f32, f32, f32, 82),
             "(1024+16)x1024 must fall back");
-    // F3: extreme width (33554429 + 2, 64 rows) -> rejected
+    // A signed 32-bit loop counter would overflow on the final tile increment.
     require(!ggml_cuda_concat_tiled_eligible(0, GGML_TYPE_F32, 33554429, 2, 33554431, 64, 1, 1, f32, 64*f32, f32, f32, 1),
-            "F3 shape (33554429+2)x64 must be rejected");
+            "(33554429+2)x64 must be rejected");
 
     std::printf("test-cuda-concat-dispatch: OK\n");
     return 0;
