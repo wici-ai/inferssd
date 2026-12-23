@@ -2124,7 +2124,7 @@ common_speculative * common_speculative_init(
     if (is_paired_model) {
         char target_arch[64] = {};
         llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
-        if (std::strcmp(target_arch, "qwen4exp") != 0) {
+        if (std::strcmp(target_arch, "qwen4exp") != 0 && std::strcmp(target_arch, "muse-glimmer") != 0) {
             LOG_ERR("%s: %s is not supported for target architecture '%s'\n",
                     __func__, common_speculative_type_to_str(paired_type).c_str(), target_arch);
             return nullptr;

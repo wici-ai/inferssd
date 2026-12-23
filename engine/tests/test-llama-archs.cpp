@@ -5102,6 +5102,289 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         auto m_llama_bad = load_cpu_model(p_llama_bad);
         GGML_ASSERT(m_llama_bad == nullptr);
         printf("muse-glimmer non-glimmer unexpected output.scale rejection OK\n");
+
+        // DFlash2 paired drafter support on muse-glimmer: valid taps [0, 2, 3] must init, draft,
+        // and match target-only greedy tokens; tap == n_layer (4) must be rejected (no final tap);
+        // unsupported target architectures (e.g. llama) must remain rejected.
+        auto set_shared_gpt2_vocab = [](gguf_context * ctx, int64_t n_vocab, bool with_mask) {
+            std::vector<std::string> tok_strs;
+            std::vector<const char *> toks;
+            std::vector<int32_t> ttypes;
+            tok_strs.reserve((size_t) n_vocab);
+            toks.reserve((size_t) n_vocab);
+            ttypes.reserve((size_t) n_vocab);
+            for (int64_t i = 0; i < n_vocab; ++i) {
+                if (i == n_vocab - 1) {
+                    tok_strs.push_back("<|MASK|>");
+                    ttypes.push_back(3);
+                } else if (i == n_vocab - 2) {
+                    tok_strs.push_back("<|eos|>");
+                    ttypes.push_back(3);
+                } else {
+                    tok_strs.push_back("t" + std::to_string(i));
+                    ttypes.push_back(1);
+                }
+                toks.push_back(tok_strs.back().c_str());
+            }
+            gguf_set_val_str(ctx, "tokenizer.ggml.model", "gpt2");
+            gguf_set_val_str(ctx, "tokenizer.ggml.pre", "inkling2");
+            gguf_set_arr_str(ctx, "tokenizer.ggml.tokens", toks.data(), toks.size());
+            gguf_set_arr_data(ctx, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), ttypes.size());
+            const char * merges[] = { "t0 t1" };
+            gguf_set_arr_str(ctx, "tokenizer.ggml.merges", merges, 1);
+            gguf_set_val_u32(ctx, "tokenizer.ggml.bos_token_id", 0);
+            gguf_set_val_u32(ctx, "tokenizer.ggml.eos_token_id", (uint32_t) (n_vocab - 2));
+            gguf_set_val_bool(ctx, "tokenizer.ggml.add_bos_token", false);
+            gguf_set_val_bool(ctx, "tokenizer.ggml.add_eos_token", false);
+            if (with_mask) {
+                gguf_set_val_u32(ctx, "tokenizer.ggml.mask_token_id", (uint32_t) (n_vocab - 1));
+            }
+        };
+
+        const int64_t mg_n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(base_model));
+        gguf_context_ptr mg_vocab_kv(gguf_init_empty());
+        gguf_set_kv(mg_vocab_kv.get(), base_kv.get());
+        set_shared_gpt2_vocab(mg_vocab_kv.get(), mg_n_vocab, false);
+        const std::string p_mg_dflash_tgt = "test-mg-dflash2-tgt.gguf";
+        write_filtered_gguf(p_mg_dflash_tgt, mg_vocab_kv.get(), [](const std::string &) { return false; }, {});
+        llama_model_ptr mg_dflash_tgt = load_cpu_model(p_mg_dflash_tgt);
+        GGML_ASSERT(mg_dflash_tgt != nullptr);
+
+        auto make_dflash2_model = [&](const std::string & path, const std::vector<int32_t> & taps) -> llama_model_ptr {
+            cleanup_paths.push_back(path);
+            const int64_t  n_embd   = base_model->hparams.n_embd;
+            const int64_t  n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(base_model));
+            const uint32_t n_head   = base_model->hparams.n_head(0);
+            const uint32_t n_head_k = base_model->hparams.n_head_kv(0);
+            const int64_t  head_dim = base_model->hparams.n_embd_head_k(0);
+            const int64_t  n_ff     = base_model->hparams.n_ff(0);
+            const uint32_t n_blk    = 2;
+            const int64_t  sel_rank = 16;
+            const int64_t  conv_k   = 2;
+            const int64_t  conv_grp = 16;
+            const int64_t  conv_dim = 2 * conv_k * (n_embd / conv_grp);
+            const bool     swa[2]   = { true, true };
+
+            gguf_context_ptr dkv(gguf_init_empty());
+            gguf_set_val_str(dkv.get(), "general.architecture", "dflash");
+            gguf_set_val_str(dkv.get(), "general.name", "tiny-muse-glimmer-dflash2");
+            gguf_set_val_u32(dkv.get(), "dflash.context_length", 128);
+            gguf_set_val_u32(dkv.get(), "dflash.embedding_length", (uint32_t) n_embd);
+            gguf_set_val_u32(dkv.get(), "dflash.block_count", n_blk);
+            gguf_set_val_u32(dkv.get(), "dflash.feed_forward_length", (uint32_t) n_ff);
+            gguf_set_val_u32(dkv.get(), "dflash.attention.head_count", n_head);
+            gguf_set_val_u32(dkv.get(), "dflash.attention.head_count_kv", n_head_k);
+            gguf_set_val_u32(dkv.get(), "dflash.attention.key_length", (uint32_t) head_dim);
+            gguf_set_val_u32(dkv.get(), "dflash.attention.value_length", (uint32_t) head_dim);
+            gguf_set_val_f32(dkv.get(), "dflash.attention.layer_norm_rms_epsilon", 1e-5f);
+            gguf_set_val_f32(dkv.get(), "dflash.rope.freq_base", 500000.0f);
+            gguf_set_val_u32(dkv.get(), "dflash.rope.dimension_count", (uint32_t) head_dim);
+            gguf_set_val_bool(dkv.get(), "dflash.attention.causal", false);
+            gguf_set_val_u32(dkv.get(), "dflash.block_size", 4);
+            gguf_set_val_u32(dkv.get(), "dflash.conv_kernel_size", (uint32_t) conv_k);
+            gguf_set_val_u32(dkv.get(), "dflash.conv_group_size", (uint32_t) conv_grp);
+            gguf_set_val_u32(dkv.get(), "dflash.selector_rank", (uint32_t) sel_rank);
+            gguf_set_val_u32(dkv.get(), "dflash.selector_top_k", 4);
+            gguf_set_arr_data(dkv.get(), "dflash.target_layers", GGUF_TYPE_INT32, taps.data(), taps.size());
+            gguf_set_val_u32(dkv.get(), "dflash.attention.sliding_window", 64);
+            gguf_set_arr_data(dkv.get(), "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, n_blk);
+            set_shared_gpt2_vocab(dkv.get(), n_vocab, true);
+
+            ggml_context_ptr gctx(ggml_init({ 4 * 1024 * 1024, nullptr, true }));
+            std::vector<std::vector<float>> bufs;
+            uint64_t rng = 0xfeedfacecafebeefULL ^ (uint64_t) seed;
+            auto add_t = [&](const std::string & name, std::initializer_list<int64_t> dims, float scale, float offset = 0.0f) {
+                int64_t ne[4] = { 1, 1, 1, 1 };
+                int nd = 0;
+                for (int64_t d : dims) { ne[nd++] = d; }
+                ggml_tensor * t = ggml_new_tensor(gctx.get(), GGML_TYPE_F32, nd, ne);
+                ggml_set_name(t, name.c_str());
+                bufs.emplace_back((size_t) ggml_nelements(t));
+                for (float & v : bufs.back()) {
+                    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                    const float u = (float) ((uint32_t) (rng >> 40)) / (float) (1u << 24) * 2.0f - 1.0f;
+                    v = offset + scale * u;
+                }
+                t->data = bufs.back().data();
+                gguf_add_tensor(dkv.get(), t);
+            };
+
+            add_t("selector_predecessor.weight", { sel_rank, n_vocab }, 0.1f);
+            add_t("selector_successor.weight",   { sel_rank, n_vocab }, 0.1f);
+            add_t("selector_hidden.weight",      { n_embd, sel_rank },  0.1f);
+            add_t("fc.weight",                   { (int64_t) taps.size() * n_embd, n_embd }, 0.08f);
+            add_t("enc.output_norm.weight",      { n_embd }, 0.02f, 1.0f);
+            add_t("output_norm.weight",          { n_embd }, 0.02f, 1.0f);
+            for (uint32_t il = 0; il < n_blk; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add_t(p + "attn_conv_base",        { n_embd, conv_k, 2 },       0.05f, 0.5f);
+                add_t(p + "attn_conv_proj.weight", { n_embd, conv_dim },        0.05f);
+                add_t(p + "ffn_conv_base",         { n_embd, conv_k, 2 },       0.05f, 0.5f);
+                add_t(p + "ffn_conv_proj.weight",  { n_embd, conv_dim },        0.05f);
+                add_t(p + "attn_norm.weight",      { n_embd },                  0.02f, 1.0f);
+                add_t(p + "attn_q.weight",         { n_embd, head_dim * (int64_t) n_head },   0.08f);
+                add_t(p + "attn_k.weight",         { n_embd, head_dim * (int64_t) n_head_k }, 0.08f);
+                add_t(p + "attn_v.weight",         { n_embd, head_dim * (int64_t) n_head_k }, 0.08f);
+                add_t(p + "attn_output.weight",    { head_dim * (int64_t) n_head, n_embd },   0.08f);
+                add_t(p + "attn_q_norm.weight",    { head_dim },                0.02f, 1.0f);
+                add_t(p + "attn_k_norm.weight",    { head_dim },                0.02f, 1.0f);
+                add_t(p + "ffn_norm.weight",       { n_embd },                  0.02f, 1.0f);
+                add_t(p + "ffn_gate.weight",       { n_embd, n_ff },            0.08f);
+                add_t(p + "ffn_up.weight",         { n_embd, n_ff },            0.08f);
+                add_t(p + "ffn_down.weight",       { n_ff, n_embd },            0.08f);
+            }
+            if (!gguf_write_to_file(dkv.get(), path.c_str(), false)) {
+                throw std::runtime_error("failed to write " + path);
+            }
+            return load_cpu_model(path);
+        };
+
+        auto argmax_tok = [](llama_context * ctx, int32_t idx, int32_t n_vocab) -> llama_token {
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            GGML_ASSERT(logits != nullptr);
+            int32_t best = 0;
+            for (int32_t i = 1; i < n_vocab; ++i) {
+                GGML_ASSERT(std::isfinite(logits[i]));
+                if (logits[i] > logits[best]) {
+                    best = i;
+                }
+            }
+            return (llama_token) best;
+        };
+
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(base_model));
+        llama_model_ptr dft_ok  = make_dflash2_model("test-mg-dflash2-ok.gguf", { 0, 2, 3 });
+        llama_model_ptr dft_oob = make_dflash2_model("test-mg-dflash2-oob.gguf", { 0, n_layer });
+        GGML_ASSERT(dft_ok != nullptr && dft_oob != nullptr);
+
+        // Compute target-only greedy reference for 8 steps.
+        const std::vector<llama_token> prompt = { 1, 2, 3, 4 };
+        constexpr int n_gen = 8;
+        std::vector<llama_token> ref_tokens;
+        {
+            auto cp = llama_context_default_params();
+            cp.n_ctx = 128; cp.n_batch = 32; cp.n_ubatch = 32;
+            cp.n_threads = cp.n_threads_batch = 1;
+            cp.op_offload = cp.offload_kqv = false;
+            llama_context_ptr ctx_ref(llama_init_from_model(mg_dflash_tgt.get(), cp));
+            GGML_ASSERT(ctx_ref != nullptr);
+            llama_batch b = llama_batch_init(32, 0, 1);
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                common_batch_add(b, prompt[i], (llama_pos) i, { 0 }, i + 1 == prompt.size());
+            }
+            GGML_ASSERT(llama_decode(ctx_ref.get(), b) == 0);
+            llama_token cur = argmax_tok(ctx_ref.get(), b.n_tokens - 1, n_vocab);
+            ref_tokens.push_back(cur);
+            llama_pos pos = (llama_pos) prompt.size();
+            while ((int) ref_tokens.size() < n_gen) {
+                common_batch_clear(b);
+                common_batch_add(b, cur, pos++, { 0 }, true);
+                GGML_ASSERT(llama_decode(ctx_ref.get(), b) == 0);
+                cur = argmax_tok(ctx_ref.get(), 0, n_vocab);
+                ref_tokens.push_back(cur);
+            }
+            llama_batch_free(b);
+        }
+
+        // Speculative target context on muse-glimmer.
+        auto cp_tgt = llama_context_default_params();
+        cp_tgt.n_ctx = 128; cp_tgt.n_batch = 32; cp_tgt.n_ubatch = 32;
+        cp_tgt.n_threads = cp_tgt.n_threads_batch = 1;
+        cp_tgt.op_offload = cp_tgt.offload_kqv = false;
+        llama_context_ptr ctx_tgt(llama_init_from_model(mg_dflash_tgt.get(), cp_tgt));
+        GGML_ASSERT(ctx_tgt != nullptr);
+
+        common_params_speculative sp;
+        sp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        sp.draft.model = dft_ok.get();
+        sp.draft.n_max = 8;
+        sp.draft.n_min = 0;
+        sp.draft.cparams = llama_context_default_params();
+        sp.draft.cparams.n_ctx = 128; sp.draft.cparams.n_batch = 32; sp.draft.cparams.n_ubatch = 32;
+        sp.draft.cparams.n_threads = sp.draft.cparams.n_threads_batch = 1;
+        sp.draft.cparams.op_offload = sp.draft.cparams.offload_kqv = false;
+
+        // Out-of-range tap (== n_layer) must fail since muse-glimmer has no final tap.
+        {
+            auto sp_oob = sp;
+            sp_oob.draft.model = dft_oob.get();
+            GGML_ASSERT(common_speculative_init(sp_oob, ctx_tgt.get()) == nullptr);
+        }
+
+        // Unsupported target architecture (Llama) must still be rejected.
+        {
+            auto cp_llama = cp_tgt;
+            llama_context_ptr ctx_llama(llama_init_from_model(llama_base.first.get(), cp_llama));
+            GGML_ASSERT(ctx_llama != nullptr);
+            GGML_ASSERT(common_speculative_init(sp, ctx_llama.get()) == nullptr);
+        }
+
+        common_speculative * spec = common_speculative_init(sp, ctx_tgt.get());
+        GGML_ASSERT(spec != nullptr);
+
+        llama_batch b = llama_batch_init(32, 0, 1);
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            common_batch_add(b, prompt[i], (llama_pos) i, { 0 }, i + 1 == prompt.size());
+        }
+        GGML_ASSERT(llama_decode(ctx_tgt.get(), b) == 0);
+        GGML_ASSERT(common_speculative_process(spec, b, 0));
+
+        llama_tokens hist = prompt;
+        llama_tokens gen;
+        llama_token last = argmax_tok(ctx_tgt.get(), b.n_tokens - 1, n_vocab);
+        gen.push_back(last);
+
+        bool saw_draft = false;
+        while ((int) gen.size() < n_gen) {
+            const llama_pos pos0 = (llama_pos) hist.size();
+            llama_tokens draft = common_speculative_draft(spec, sp, hist, last, nullptr, -1, nullptr, pos0);
+            GGML_ASSERT(!draft.empty());
+            saw_draft = true;
+
+            common_batch_clear(b);
+            common_batch_add(b, last, pos0, { 0 }, true);
+            for (size_t i = 0; i < draft.size(); ++i) {
+                common_batch_add(b, draft[i], pos0 + 1 + (llama_pos) i, { 0 }, true);
+            }
+            GGML_ASSERT(llama_decode(ctx_tgt.get(), b) == 0);
+            GGML_ASSERT(common_speculative_process(spec, b, 0));
+
+            size_t accepted = 0;
+            llama_token next_tok = LLAMA_TOKEN_NULL;
+            for (size_t i = 0; i < draft.size(); ++i) {
+                const llama_token pred = argmax_tok(ctx_tgt.get(), (int32_t) i, n_vocab);
+                if (pred == draft[i]) {
+                    hist.push_back(last);
+                    last = pred;
+                    gen.push_back(last);
+                    ++accepted;
+                    if ((int) gen.size() >= n_gen) {
+                        break;
+                    }
+                } else {
+                    next_tok = pred;
+                    break;
+                }
+            }
+            if ((int) gen.size() >= n_gen) {
+                break;
+            }
+            if (next_tok == LLAMA_TOKEN_NULL) {
+                next_tok = argmax_tok(ctx_tgt.get(), (int32_t) draft.size(), n_vocab);
+            }
+            if (accepted < draft.size()) {
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), 0, pos0 + 1 + (llama_pos) accepted, -1));
+            }
+            hist.push_back(last);
+            last = next_tok;
+            gen.push_back(last);
+        }
+
+        llama_batch_free(b);
+        common_speculative_free(spec);
+        GGML_ASSERT(saw_draft && gen == ref_tokens);
+        printf("muse-glimmer dflash2 paired draft + greedy parity (%zu/%d tokens) + oob/arch rejection OK\n",
+                gen.size(), n_gen);
     }
 
     return 0;
