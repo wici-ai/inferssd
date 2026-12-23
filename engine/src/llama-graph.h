@@ -28,6 +28,7 @@ struct llama_layer;
 struct llama_ssd_cpu_sink_node;
 struct llama_ssd_executor_group;
 class llama_expert_homes;
+class llama_dense_homes;
 
 namespace ssd { class ple_reader; }
 
@@ -926,6 +927,8 @@ struct llm_graph_params {
     llama_ssd_executor_group * cpu_sink_runtime = nullptr;
     const llama_expert_homes * expert_homes = nullptr;
     uint64_t expert_homes_gen = 0;
+    const llama_dense_homes * dense_homes = nullptr;
+    uint64_t dense_homes_gen = 0;
     uint64_t slot_generation = 0; // the RAM cache's slots the GPU maps (llama_ssd_executor_group::slot_generation)
 
     llm_graph_cb cb;
@@ -1014,6 +1017,8 @@ struct llm_graph_params {
             cpu_sink_runtime == other.cpu_sink_runtime &&
             expert_homes == other.expert_homes &&
             expert_homes_gen == other.expert_homes_gen &&
+            dense_homes == other.dense_homes &&
+            dense_homes_gen == other.dense_homes_gen &&
             slot_generation == other.slot_generation &&
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&

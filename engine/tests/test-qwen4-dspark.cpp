@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -95,6 +96,25 @@ struct gguf_builder {
         auto * dst = reinterpret_cast<float *>(storage.back().data());
         for (size_t i = 0; i < n; ++i) {
             dst[i] = offset + scale * next_uniform();
+        }
+        t->data = dst;
+        gguf_add_tensor(ctx, t);
+    }
+
+    void add_f32_const(const std::string & name, std::initializer_list<int64_t> dims, float value) {
+        int64_t ne[4] = { 1, 1, 1, 1 };
+        int n_dims = 0;
+        for (int64_t d : dims) {
+            ne[n_dims++] = d;
+        }
+        ggml_tensor * t = ggml_new_tensor(gctx, GGML_TYPE_F32, n_dims, ne);
+        ggml_set_name(t, name.c_str());
+
+        const size_t n = (size_t) ggml_nelements(t);
+        storage.emplace_back(n * sizeof(float));
+        auto * dst = reinterpret_cast<float *>(storage.back().data());
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = value;
         }
         t->data = dst;
         gguf_add_tensor(ctx, t);
@@ -253,8 +273,13 @@ struct drafter_spec {
     bool has_confidence     = false;
     float conf_bias         = 0.0f;
     bool with_d2t           = false;
+    bool with_own_output    = false;
     bool with_joint_rnn     = false;
     bool per_layer_ctx_mix  = false;
+    float fc_weight_mul     = 1.0f;
+    float fc_scale          = 0.0f;
+    float output_weight_mul = 1.0f;
+    float output_scale      = 0.0f;
     uint32_t block_size     = 4;
     std::vector<int32_t> target_layers = { 1, 2, 4 };
     const char * vocab_pre  = "qwen4";
@@ -318,7 +343,17 @@ bool write_drafter_gguf(const std::filesystem::path & path, const drafter_spec &
             d2t[i] = (int64_t) (i * 2); // even token IDs in [0, 62]
         }
         b.add_i64("d2t", d2t);
-        b.add_f32("output.weight", { kEmbd, n_vocab_draft }, 0.2f);
+        b.add_f32("output.weight", { kEmbd, n_vocab_draft }, 0.2f * spec.output_weight_mul);
+        if (spec.output_scale != 0.0f) {
+            b.add_f32_const("output.scale", { 1 }, spec.output_scale);
+        }
+    } else if (spec.with_own_output) {
+        b.add_f32("output.weight", { kEmbd, n_vocab_draft }, 0.2f * spec.output_weight_mul);
+        if (spec.output_scale != 0.0f) {
+            b.add_f32_const("output.scale", { 1 }, spec.output_scale);
+        }
+    } else if (spec.output_scale != 0.0f) {
+        b.add_f32_const("output.scale", { 1 }, spec.output_scale);
     }
 
     if (spec.dspark) {
@@ -342,7 +377,10 @@ bool write_drafter_gguf(const std::filesystem::path & path, const drafter_spec &
     }
 
     if (!spec.per_layer_ctx_mix) {
-        b.add_f32("fc.weight",              { (int64_t) spec.target_layers.size() * kEmbd, kEmbd }, 0.08f);
+        b.add_f32("fc.weight",              { (int64_t) spec.target_layers.size() * kEmbd, kEmbd }, 0.08f * spec.fc_weight_mul);
+        if (spec.fc_scale != 0.0f) {
+            b.add_f32_const("fc.scale", { 1 }, spec.fc_scale);
+        }
         b.add_f32("enc.output_norm.weight", { kEmbd }, 0.02f, 1.0f);
     }
     b.add_f32("output_norm.weight", { kEmbd }, 0.02f, 1.0f);
@@ -1625,6 +1663,389 @@ bool test_warmup_and_gf_cache_moe_parity(const char * label, llama_model * tgt_m
     return true;
 }
 
+bool write_muse_glimmer_gguf(
+        const std::filesystem::path & path,
+        float output_weight_mul = 1.0f,
+        float output_scale      = 0.0f) {
+    gguf_builder b;
+    b.rng = 0x13579bdf2468ace0ULL;
+
+    constexpr int32_t n_layer = 2;
+    constexpr int32_t n_ff    = 128;
+
+    gguf_set_val_str(b.ctx, "general.architecture", "muse-glimmer");
+    gguf_set_val_str(b.ctx, "general.name", "tiny-muse-glimmer");
+    gguf_set_val_u32(b.ctx, "muse-glimmer.context_length", 256);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.embedding_length", kEmbd);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.block_count", n_layer);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.feed_forward_length", n_ff);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.attention.head_count", kHead);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.attention.head_count_kv", kHeadKv);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.attention.key_length", kHeadK);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.attention.value_length", kHeadK);
+    gguf_set_val_f32(b.ctx, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(b.ctx, "muse-glimmer.rope.freq_base", 500000.0f);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.rope.dimension_count", kHeadK);
+    gguf_set_val_f32(b.ctx, "muse-glimmer.logit_scale", 1.0f);
+    gguf_set_val_f32(b.ctx, "muse-glimmer.final_logit_softcapping", 0.0f);
+    gguf_set_val_u32(b.ctx, "muse-glimmer.attention.sliding_window", 64);
+    const uint32_t swa_pat[n_layer] = { 1, 0 };
+    gguf_set_arr_data(b.ctx, "muse-glimmer.attention.sliding_window_pattern", GGUF_TYPE_UINT32, swa_pat, n_layer);
+    add_shared_vocab(b.ctx, "qwen4");
+
+    b.add_f32("token_embd.weight",  { kEmbd, kVocab }, 0.25f);
+    b.add_f32("output_norm.weight", { kEmbd },         0.02f, 1.0f);
+    b.add_f32("output.weight",      { kEmbd, kVocab }, 0.25f * output_weight_mul);
+    if (output_scale != 0.0f) {
+        b.add_f32_const("output.scale", { 1 }, output_scale);
+    }
+
+    for (int il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        b.add_f32(p + "attn_norm.weight",      { kEmbd },                 0.02f, 1.0f);
+        b.add_f32(p + "post_attention_norm.weight", { kEmbd },                 0.02f, 1.0f);
+        b.add_f32(p + "attn_q.weight",         { kEmbd, kHeadK * kHead }, 0.08f);
+        b.add_f32(p + "attn_k.weight",         { kEmbd, kHeadK * kHeadKv }, 0.08f);
+        b.add_f32(p + "attn_v.weight",         { kEmbd, kHeadK * kHeadKv }, 0.08f);
+        b.add_f32(p + "attn_gate.weight",      { kEmbd, kHeadK * kHead }, 0.08f);
+        b.add_f32(p + "attn_output.weight",    { kHeadK * kHead, kEmbd }, 0.08f);
+        b.add_f32(p + "attn_q_norm.weight",    { kHeadK },                0.02f, 1.0f);
+        b.add_f32(p + "attn_k_norm.weight",    { kHeadK },                0.02f, 1.0f);
+        b.add_f32(p + "ffn_norm.weight",       { kEmbd },                 0.02f, 1.0f);
+        b.add_f32(p + "post_ffw_norm.weight",  { kEmbd },                 0.02f, 1.0f);
+        b.add_f32(p + "ffn_gate.weight",       { kEmbd, n_ff },           0.08f);
+        b.add_f32(p + "ffn_up.weight",         { kEmbd, n_ff },           0.08f);
+        b.add_f32(p + "ffn_down.weight",       { n_ff, kEmbd },           0.08f);
+    }
+
+    return b.write(path);
+}
+
+bool eval_dflash_logits(
+        const char * label,
+        llama_model * tgt_model,
+        const std::filesystem::path & dft_path,
+        int32_t ngl,
+        bool expect_fc_scale,
+        bool expect_out_scale,
+        std::vector<float> & out_logits) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = ngl;
+    llama_model * dft_model = llama_model_load_from_file(dft_path.string().c_str(), mparams);
+    if (!dft_model) {
+        std::fprintf(stderr, "[%s] failed to load draft model\n", label);
+        return false;
+    }
+    if ((dft_model->fc_s != nullptr) != expect_fc_scale) {
+        std::fprintf(stderr, "[%s] unexpected fc_s presence: got %d expected %d\n",
+                label, dft_model->fc_s != nullptr, expect_fc_scale);
+        llama_model_free(dft_model);
+        return false;
+    }
+    if ((dft_model->output_s != nullptr) != expect_out_scale) {
+        std::fprintf(stderr, "[%s] unexpected output_s presence: got %d expected %d\n",
+                label, dft_model->output_s != nullptr, expect_out_scale);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    llama_context_params tc = llama_context_default_params();
+    tc.n_ctx     = 64;
+    tc.n_batch   = 32;
+    tc.n_ubatch  = 32;
+    tc.n_seq_max = 1;
+    tc.n_threads = 2;
+    tc.n_threads_batch = 2;
+    llama_context * tgt_ctx = llama_init_from_model(tgt_model, tc);
+    if (!tgt_ctx) {
+        std::fprintf(stderr, "[%s] failed to init target context\n", label);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    llama_context_params dc = llama_context_default_params();
+    dc.n_ctx     = 64;
+    dc.n_batch   = 32;
+    dc.n_ubatch  = 32;
+    dc.n_seq_max = 1;
+    dc.ctx_other = tgt_ctx;
+    dc.n_threads = 2;
+    dc.n_threads_batch = 2;
+    llama_context * dft_ctx = llama_init_from_model(dft_model, dc);
+    if (!dft_ctx) {
+        std::fprintf(stderr, "[%s] failed to init draft context\n", label);
+        llama_free(tgt_ctx);
+        llama_model_free(dft_model);
+        return false;
+    }
+
+    // 1) Feature-fusion pass (exercises fc.weight + fc.scale -> enc.output_norm -> draft KV).
+    const int32_t n_ctx_tok = 2;
+    const int32_t n_embd_inp = (int32_t) llama_model_target_layer_ids_n(dft_model) * llama_model_n_embd(dft_model);
+    std::vector<float> feats((size_t) n_ctx_tok * (size_t) n_embd_inp);
+    for (size_t i = 0; i < feats.size(); ++i) {
+        feats[i] = 0.25f * std::sin(0.17f * (float) (i + 1));
+    }
+    const int32_t n_pos_e = 4;
+    std::vector<llama_pos>    pos_embd((size_t) n_ctx_tok * (size_t) n_pos_e, 0);
+    for (int32_t j = 0; j < n_pos_e; ++j) {
+        pos_embd[j * n_ctx_tok + 0] = 0;
+        pos_embd[j * n_ctx_tok + 1] = 1;
+    }
+    std::vector<int32_t>        n_seq_e  = { 1, 1 };
+    llama_seq_id                seq0     = 0;
+    std::vector<llama_seq_id *> seq_e    = { &seq0, &seq0 };
+    std::vector<int8_t>         logits_e = { 0, 0 };
+
+    llama_batch embd_batch = {};
+    embd_batch.n_tokens     = n_ctx_tok;
+    embd_batch.embd         = feats.data();
+    embd_batch.pos          = pos_embd.data();
+    embd_batch.n_seq_id     = n_seq_e.data();
+    embd_batch.seq_id       = seq_e.data();
+    embd_batch.logits       = logits_e.data();
+
+    bool ok = (llama_decode(dft_ctx, embd_batch) == 0);
+
+    // 2) Draft token pass (attends to fused KV, projects through own or shared output + output.scale).
+    llama_batch tok_batch = llama_batch_init(4, 0, 1);
+    common_batch_add(tok_batch, 3, 2, { 0 }, false);
+    common_batch_add(tok_batch, 7, 3, { 0 }, true);
+    if (ok) {
+        ok = (llama_decode(dft_ctx, tok_batch) == 0);
+    }
+    if (ok) {
+        const float * logits = llama_get_logits_ith(dft_ctx, tok_batch.n_tokens - 1);
+        if (!logits) {
+            ok = false;
+        } else {
+            out_logits.assign(logits, logits + kVocab);
+        }
+    } else {
+        std::fprintf(stderr, "[%s] llama_decode failed\n", label);
+    }
+
+    llama_batch_free(tok_batch);
+    llama_free(dft_ctx);
+    llama_free(tgt_ctx);
+    llama_model_free(dft_model);
+    return ok;
+}
+
+bool test_dflash_tensor_scales(
+        const char * label,
+        const std::filesystem::path & tmp,
+        llama_model * tgt_model,
+        int32_t ngl) {
+    auto max_abs_diff = [](const std::vector<float> & a, const std::vector<float> & b) {
+        float m = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return std::numeric_limits<float>::infinity();
+            }
+            m = std::max(m, std::fabs(a[i] - b[i]));
+        }
+        return m;
+    };
+
+    // Case 1: Own output.weight + fc.scale (-2.0 defeats RMSNorm positive-scale invariance) + output.scale (4.0).
+    const auto own_base_path   = tmp / "dflash-scale-own-base.gguf";
+    const auto own_scaled_path = tmp / "dflash-scale-own-scaled.gguf";
+    const auto own_nofc_path   = tmp / "dflash-scale-own-nofc.gguf";
+    const auto own_noout_path  = tmp / "dflash-scale-own-noout.gguf";
+
+    drafter_spec s_base;
+    s_base.with_own_output = true;
+    s_base.target_layers   = { 1, 2, 4 };
+
+    drafter_spec s_scaled = s_base;
+    s_scaled.fc_weight_mul     = -0.5f;
+    s_scaled.fc_scale          = -2.0f;
+    s_scaled.output_weight_mul =  0.25f;
+    s_scaled.output_scale      =  4.0f;
+
+    drafter_spec s_nofc = s_base;
+    s_nofc.fc_weight_mul = -0.5f;
+
+    drafter_spec s_noout = s_base;
+    s_noout.output_weight_mul = 0.25f;
+
+    if (!write_drafter_gguf(own_base_path, s_base) ||
+        !write_drafter_gguf(own_scaled_path, s_scaled) ||
+        !write_drafter_gguf(own_nofc_path, s_nofc) ||
+        !write_drafter_gguf(own_noout_path, s_noout)) {
+        std::fprintf(stderr, "[%s] failed to write own-output scale fixtures\n", label);
+        return false;
+    }
+
+    std::vector<float> logits_base, logits_scaled, logits_nofc, logits_noout;
+    if (!eval_dflash_logits(label, tgt_model, own_base_path,   ngl, false, false, logits_base) ||
+        !eval_dflash_logits(label, tgt_model, own_scaled_path, ngl, true,  true,  logits_scaled) ||
+        !eval_dflash_logits(label, tgt_model, own_nofc_path,   ngl, false, false, logits_nofc) ||
+        !eval_dflash_logits(label, tgt_model, own_noout_path,  ngl, false, false, logits_noout)) {
+        return false;
+    }
+
+    const float diff_own   = max_abs_diff(logits_base, logits_scaled);
+    const float diff_nofc  = max_abs_diff(logits_base, logits_nofc);
+    const float diff_noout = max_abs_diff(logits_base, logits_noout);
+    if (!(diff_own < 1e-4f) || !(diff_nofc > 1e-2f) || !(diff_noout > 1e-2f)) {
+        std::fprintf(stderr, "[%s] own-output scale check failed: scaled=%.6g nofc=%.6g noout=%.6g\n",
+                label, diff_own, diff_nofc, diff_noout);
+        return false;
+    }
+
+    // Case 2: Target-shared output.weight + target->output_s (Muse Glimmer target) + draft fc.scale.
+    const auto mg_base_path   = tmp / "mg-out-base.gguf";
+    const auto mg_scaled_path = tmp / "mg-out-scaled.gguf";
+    const auto mg_noout_path  = tmp / "mg-out-quarter.gguf";
+    const auto sh_base_path   = tmp / "dflash-scale-shared-base.gguf";
+    const auto sh_scaled_path = tmp / "dflash-scale-shared-scaled.gguf";
+    const auto sh_stray_path  = tmp / "dflash-scale-shared-stray-out-scale.gguf";
+
+    drafter_spec sh_base;
+    sh_base.with_own_output = false;
+    sh_base.target_layers   = { 0, 1 };
+
+    drafter_spec sh_scaled = sh_base;
+    sh_scaled.fc_weight_mul = -0.5f;
+    sh_scaled.fc_scale      = -2.0f;
+
+    drafter_spec sh_stray = sh_base;
+    sh_stray.output_scale = 4.0f; // output.scale without output.weight must fail load
+
+    if (!write_muse_glimmer_gguf(mg_base_path,   1.0f,  0.0f) ||
+        !write_muse_glimmer_gguf(mg_scaled_path, 0.25f, 4.0f) ||
+        !write_muse_glimmer_gguf(mg_noout_path,  0.25f, 0.0f) ||
+        !write_drafter_gguf(sh_base_path,   sh_base) ||
+        !write_drafter_gguf(sh_scaled_path, sh_scaled) ||
+        !write_drafter_gguf(sh_stray_path,  sh_stray)) {
+        std::fprintf(stderr, "[%s] failed to write shared-output scale fixtures\n", label);
+        return false;
+    }
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = ngl;
+    llama_model * stray_dft = llama_model_load_from_file(sh_stray_path.string().c_str(), mp);
+    if (stray_dft != nullptr) {
+        std::fprintf(stderr, "[%s] expected draft with stray output.scale (no output.weight) to fail load\n", label);
+        llama_model_free(stray_dft);
+        return false;
+    }
+
+    llama_model * mg_base   = llama_model_load_from_file(mg_base_path.string().c_str(), mp);
+    llama_model * mg_scaled = llama_model_load_from_file(mg_scaled_path.string().c_str(), mp);
+    llama_model * mg_noout  = llama_model_load_from_file(mg_noout_path.string().c_str(), mp);
+    if (!mg_base || !mg_scaled || !mg_noout ||
+        mg_base->output_s != nullptr || mg_scaled->output_s == nullptr || mg_noout->output_s != nullptr) {
+        std::fprintf(stderr, "[%s] target output_s loading check failed\n", label);
+        if (mg_base)   llama_model_free(mg_base);
+        if (mg_scaled) llama_model_free(mg_scaled);
+        if (mg_noout)  llama_model_free(mg_noout);
+        return false;
+    }
+
+    std::vector<float> logits_sh_base, logits_sh_scaled, logits_sh_noout;
+    bool ok = eval_dflash_logits(label, mg_base,   sh_base_path,   ngl, false, false, logits_sh_base)
+           && eval_dflash_logits(label, mg_scaled, sh_scaled_path, ngl, true,  false, logits_sh_scaled)
+           && eval_dflash_logits(label, mg_noout,  sh_base_path,   ngl, false, false, logits_sh_noout);
+
+    llama_model_free(mg_base);
+    llama_model_free(mg_scaled);
+    llama_model_free(mg_noout);
+    if (!ok) {
+        return false;
+    }
+
+    const float diff_sh       = max_abs_diff(logits_sh_base, logits_sh_scaled);
+    const float diff_sh_noout = max_abs_diff(logits_sh_base, logits_sh_noout);
+    if (!(diff_sh < 1e-4f) || !(diff_sh_noout > 1e-2f)) {
+        std::fprintf(stderr, "[%s] shared-output scale check failed: scaled=%.6g noout=%.6g\n",
+                label, diff_sh, diff_sh_noout);
+        return false;
+    }
+
+    // Case 3 (F1): Split placement where target token_embd.weight and output.weight stay on CPU
+    // while output.scale is placed on a non-CPU GPU buffer. A CPU-only shared-head draft must
+    // fail context init cleanly (no GGML_ABORT), while a CPU-only own-output draft must succeed.
+    if (ngl > 0) {
+        ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (gpu_dev != nullptr) {
+            ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+            if (gpu_buft && (!cpu_dev || !ggml_backend_dev_supports_buft(cpu_dev, gpu_buft))) {
+                const llama_model_tensor_buft_override overrides[] = {
+                    { "^output\\.scale$", gpu_buft },
+                    { nullptr, nullptr },
+                };
+                llama_model_params mp_split = llama_model_default_params();
+                mp_split.n_gpu_layers          = 0;
+                mp_split.tensor_buft_overrides = overrides;
+                llama_model * mg_split = llama_model_load_from_file(mg_scaled_path.string().c_str(), mp_split);
+                // Metal mmap loads into MTL0_Mapped rather than the non-mmap MTL0 default buft,
+                // so check non-CPU-accessibility rather than exact buft pointer equality.
+                if (!mg_split || !mg_split->output_s || !mg_split->output_s->buffer ||
+                    (cpu_dev && ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_split->output_s->buffer))) ||
+                    !mg_split->tok_embd || !mg_split->tok_embd->buffer ||
+                    !ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_split->tok_embd->buffer)) ||
+                    !mg_split->output || !mg_split->output->buffer ||
+                    !ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_split->output->buffer))) {
+                    std::fprintf(stderr, "[%s] failed to set up split-placement output.scale fixture\n", label);
+                    if (mg_split) llama_model_free(mg_split);
+                    return false;
+                }
+
+                llama_context_params tc = llama_context_default_params();
+                tc.n_ctx = 64; tc.n_batch = 32; tc.n_ubatch = 32;
+                tc.n_seq_max = 1; tc.n_threads = 2; tc.n_threads_batch = 2;
+                llama_context * split_tgt_ctx = llama_init_from_model(mg_split, tc);
+                if (!split_tgt_ctx) {
+                    std::fprintf(stderr, "[%s] failed to init split-placement target context\n", label);
+                    llama_model_free(mg_split);
+                    return false;
+                }
+
+                ggml_backend_dev_t no_gpu[1] = { nullptr };
+                llama_model_params mp_cpu_dft = llama_model_default_params();
+                mp_cpu_dft.devices      = no_gpu;
+                mp_cpu_dft.n_gpu_layers = 0;
+
+                llama_model * dft_shared_cpu = llama_model_load_from_file(sh_base_path.string().c_str(), mp_cpu_dft);
+                llama_model * dft_own_cpu    = llama_model_load_from_file(own_base_path.string().c_str(), mp_cpu_dft);
+                if (!dft_shared_cpu || !dft_own_cpu) {
+                    std::fprintf(stderr, "[%s] failed to load CPU-only drafts for split-placement check\n", label);
+                    if (dft_shared_cpu) llama_model_free(dft_shared_cpu);
+                    if (dft_own_cpu)    llama_model_free(dft_own_cpu);
+                    llama_free(split_tgt_ctx);
+                    llama_model_free(mg_split);
+                    return false;
+                }
+
+                llama_context_params dc = tc;
+                dc.ctx_other = split_tgt_ctx;
+                llama_context * shared_ctx = llama_init_from_model(dft_shared_cpu, dc);
+                llama_context * own_ctx    = llama_init_from_model(dft_own_cpu, dc);
+                const bool split_ok = (shared_ctx == nullptr) && (own_ctx != nullptr);
+                if (shared_ctx) llama_free(shared_ctx);
+                if (own_ctx)    llama_free(own_ctx);
+                llama_model_free(dft_shared_cpu);
+                llama_model_free(dft_own_cpu);
+                llama_free(split_tgt_ctx);
+                llama_model_free(mg_split);
+                if (!split_ok) {
+                    std::fprintf(stderr, "[%s] split-placement output.scale check failed (shared_rejected=%d own_accepted=%d)\n",
+                            label, shared_ctx == nullptr, own_ctx != nullptr);
+                    return false;
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] %s (own=%.2e shared=%.2e nofc=%.2e noout=%.2e sh_noout=%.2e)\n",
+            label, diff_own, diff_sh, diff_nofc, diff_noout, diff_sh_noout);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1726,6 +2147,10 @@ int main() {
         ok = ok && test_warmup_and_gf_cache_moe_parity(
                 ("warmup-gf-cache-moe-parity-" + tag).c_str(),
                 tgt_model, ngl);
+
+        ok = ok && test_dflash_tensor_scales(
+                ("dflash-tensor-scales-" + tag).c_str(),
+                tmp, tgt_model, ngl);
 
         llama_model_free(tgt_model);
 

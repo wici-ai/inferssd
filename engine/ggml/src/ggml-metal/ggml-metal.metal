@@ -3954,12 +3954,14 @@ kernel void kernel_rms_norm_fuse_impl(
     sumf = simd_sum(sumf);
 
     const float mean  = sumf/args.ne00;
-    const float scale = args.scale * rsqrt(mean + args.eps);
+    const float scale = rsqrt(mean + args.eps);
 
     device T * y = (device T *) (dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1);
     for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
         if (F == 1) {
-            y[i00] = (x[i00]*scale);
+            y[i00] = args.scale == 1.0f
+                ? (x[i00]*scale)
+                : precise::fma(precise::fma(x[i00], T(scale), T(0.0f)), T(args.scale), T(0.0f));
         }
         if (F == 2) {
             y[i00] = (x[i00]*scale)*f0[i00];

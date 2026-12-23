@@ -6684,6 +6684,28 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
     return err;
 }
 
+bool ggml_backend_sched_reserve_cpu_work(ggml_backend_sched_t sched, int n_threads) {
+    if (!sched || !sched->is_alloc) {
+        return true;
+    }
+    using reserve_work_fn = bool (*)(ggml_backend_t, const struct ggml_cgraph *, int);
+    for (int i = 0; i < sched->n_splits; i++) {
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+        ggml_backend_t backend = sched->backends[split->backend_id];
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto fn = reg ? reinterpret_cast<reserve_work_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_reserve_work")) : nullptr;
+        if (fn && !fn(backend, &split->graph, n_threads)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     if (sched->prepared_graph) {

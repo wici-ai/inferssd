@@ -392,6 +392,9 @@ extern "C" {
     GGML_API bool ggml_backend_sched_prepared_needs_realloc(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API bool ggml_backend_sched_reserve_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API bool ggml_backend_sched_alloc_prepared(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
+    // Pre-reserve CPU split work buffers at a safe graph boundary before compute_splits begins
+    // so host admission / reclaim never dismantles an executing graph mid-flight.
+    GGML_API bool ggml_backend_sched_reserve_cpu_work(ggml_backend_sched_t sched, int n_threads);
     // Cause and failing backend index (or -1) of the most recent prepare_graph/reserve call.
     // Preserved across ggml_backend_sched_reset() until the next prepare_graph/reserve attempt.
     GGML_API enum ggml_backend_sched_reserve_failure ggml_backend_sched_get_reserve_failure(

@@ -2979,8 +2979,9 @@ bool test_vulkan_admission_and_vmm_rounding(
         const llama_ssd_options * opts);
 bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
 bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+bool test_retained_sched_survives_cpu_scratch_reclaim(const std::filesystem::path & directory);
 
-bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, uint32_t n_layer = 4) {
+bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, uint32_t n_layer = 4, bool shexp_q4k = false) {
     constexpr uint32_t n_embd   = 256;
     constexpr uint32_t n_ff     = 256;
     constexpr uint32_t n_head   = 4;
@@ -3034,6 +3035,12 @@ bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, 
         std::memset(t->data, 0, ggml_nbytes(t));
         gguf_add_tensor(gguf.get(), t);
     };
+    const auto add2_q4k = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_Q4_K, ne0, ne1);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    };
     const auto add3_q4k = [&](const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2) {
         auto * t = ggml_new_tensor_3d(w.get(), GGML_TYPE_Q4_K, ne0, ne1, ne2);
         ggml_set_name(t, name.c_str());
@@ -3073,10 +3080,37 @@ bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, 
         add1(p + "ffn_gate_inp_shexp.weight", n_embd);
         add2(p + "ffn_gate_shexp.weight", n_embd, n_ff);
         add2(p + "ffn_up_shexp.weight", n_embd, n_ff);
-        add2(p + "ffn_down_shexp.weight", n_ff, n_embd);
+        if (shexp_q4k) {
+            add2_q4k(p + "ffn_down_shexp.weight", n_ff, n_embd);
+        } else {
+            add2(p + "ffn_down_shexp.weight", n_ff, n_embd);
+        }
     }
     return require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "8: write tiny moe gguf");
 }
+
+// On macOS, the fake GPUs set the admission boundaries; keep the host ledger on the same 8 GiB
+// fixture envelope as Linux CI so unrelated machine pressure cannot shrink a context before the
+// test sets device pressure, while matching each subcase's true discrete vs unified domain.
+struct apple_host_fixture {
+#if defined(__APPLE__)
+    std::unique_ptr<llama_ssd_context> ctx;
+    bool ok = true;
+    apple_host_fixture(const llama_ssd_options * opts, bool unified) {
+        if (!opts) { return; }
+        ctx = std::make_unique<llama_ssd_context>(*opts);
+        ssd::host::client_config host_config;
+        host_config.unified = unified;
+        host_config.machine_room_bytes = 8ull << 30;
+        ok = require(bool(ctx->host->configure(host_config)),
+                     unified ? "configure the unified shared host fixture"
+                             : "configure the discrete shared host fixture");
+    }
+#else
+    bool ok = true;
+    apple_host_fixture(const llama_ssd_options *, bool) {}
+#endif
+};
 
 bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     const auto moe_path = directory / "tiny-moe-refit.gguf";
@@ -3100,36 +3134,26 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     if (!require(bool(opts), "SSD options with expert source created")) { return false; }
     bool ok = true;
     {
-#if defined(__APPLE__)
-        // The fake GPUs set the admission boundaries. Keep the host ledger on the same 8 GiB
-        // fixture envelope as Linux CI so unrelated machine pressure cannot shrink the context
-        // before the test sets device pressure. The native ledger still charges this process.
-        llama_ssd_context fixture(*opts);
-        ssd::host::client_config host_config;
-        host_config.machine_room_bytes = 8ull << 30;
-        if (!require(bool(fixture.host->configure(host_config)), "configure the shared host fixture")) { return false; }
-#endif
-        const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
-        const bool guard_ok = test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get());
-        const bool q8_before_refit_ok = test_prefill_q8_before_ubatch_refit(moe_path, opts.get());
-        const bool partial_shortfall_ok = test_partial_residency_short_prompt_shortfall(directory);
-        const bool ws_scratch_ok = test_workspace_and_scratch_shortfall_gating(moe_path, directory, opts.get());
-        const bool vk_vmm_ok = test_vulkan_admission_and_vmm_rounding(moe_path, directory, opts.get());
-        const bool headroom_ok = test_soft_q8_limit_preserves_prefill_headroom(moe_path, opts.get());
-        ok = pass_kv && guard_ok && q8_before_refit_ok && partial_shortfall_ok && ws_scratch_ok && vk_vmm_ok && headroom_ok;
+        apple_host_fixture fixture(opts.get(), /*unified=*/false);
+        ok = fixture.ok && test_prefill_pass_kv(moe_path, opts.get()) && ok;
     }
-    // Test 12 uses a unified SSD GPU provider (device_is_unified == true), so run it after the
-    // discrete host fixture above releases the shared process_arbiter domain.
     {
-#if defined(__APPLE__)
-        llama_ssd_context unified_fixture(*opts);
-        ssd::host::client_config host_config;
-        host_config.unified = true;
-        host_config.machine_room_bytes = 8ull << 30;
-        if (!require(bool(unified_fixture.host->configure(host_config)), "configure the unified shared host fixture")) { return false; }
-#endif
-        ok = test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get()) && ok;
+        apple_host_fixture fixture(opts.get(), /*unified=*/true);
+        ok = fixture.ok && test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get()) && ok;
     }
+    ok = test_prefill_q8_before_ubatch_refit(moe_path, opts.get()) && ok;
+    ok = test_partial_residency_short_prompt_shortfall(directory) && ok;
+    ok = test_workspace_and_scratch_shortfall_gating(moe_path, directory, opts.get()) && ok;
+    ok = test_vulkan_admission_and_vmm_rounding(moe_path, directory, opts.get()) && ok;
+    {
+        apple_host_fixture fixture(opts.get(), /*unified=*/true);
+        ok = fixture.ok && test_soft_q8_limit_preserves_prefill_headroom(moe_path, opts.get()) && ok;
+    }
+    {
+        apple_host_fixture fixture(opts.get(), /*unified=*/true);
+        ok = fixture.ok && test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get()) && ok;
+    }
+    ok = test_retained_sched_survives_cpu_scratch_reclaim(directory) && ok;
     return ok;
 }
 
@@ -3444,6 +3468,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     // 10a. Unified-memory iGPU shared_bytes refusal in reserve_compute_graph() during llama_decode()
     //      with ubatch = 1024 (> LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512) and homed experts.
     {
+        apple_host_fixture fixture(opts, /*unified=*/true);
+        ok = fixture.ok && ok;
         constexpr size_t MiB = size_t(1) << 20;
         fake_fit_gpu igpu("FakePrefillQ8UnifiedGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
         igpu.track_allocations = true;
@@ -3513,6 +3539,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     // 10b. Discrete GPU allocation failure under refit_before_evict via reserve_graph_ubatch() ->
     //      sched_reserve() -> reserve_with_recovery() / reserve_compute_graph().
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         constexpr size_t MiB = size_t(1) << 20;
         fake_fit_gpu dgpu("FakePrefillQ8DiscreteGPU", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
         dgpu.track_allocations = true;
@@ -3586,6 +3614,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     //      write op at large ubatch) under refit_before_evict must refit directly WITHOUT
     //      compressing any F16 KV layer to Q8_0 (q8 == 0) or evicting homed experts.
     {
+        apple_host_fixture fixture(opts, /*unified=*/true);
+        ok = fixture.ok && ok;
         constexpr size_t MiB = size_t(1) << 20;
         fake_fit_gpu igpu("FakePlacementRefusalGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, 64 * MiB, 256 * MiB);
         igpu.track_allocations = true;
@@ -3649,6 +3679,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     //      (dgpu0) while preserving layer 3 (dgpu1) as uncompressed F16 — both when dgpu0 succeeds
     //      after compression and when dgpu0 subsequently fails with 0 F16 layers remaining.
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         constexpr size_t MiB = size_t(1) << 20;
         fake_fit_gpu dgpu0("FakeTargetedGPU0", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
         fake_fit_gpu dgpu1("FakeTargetedGPU1", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
@@ -3750,6 +3782,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     //      Exact buffer-failure propagation must compress ONLY dgpu1 (layer 3) and leave dgpu0
     //      (layer 1) 100% F16 — never re-comparing dgpu0's post-alloc free against its original request.
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         constexpr size_t MiB = size_t(1) << 20;
         fake_fit_gpu dgpu0("FakePostAllocGPU0", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
         fake_fit_gpu dgpu1("FakePostAllocGPU1", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
@@ -3880,6 +3914,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     //     raw free >> request) must use the owner's admission deficit: refit with 0 conversions
     //     when deficit > reclaimable, and recover 1024 when deficit <= reclaimable.
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         auto run_buft_subcase = [&](const char * tag,
                                     uint32_t kv_cells,
                                     bool report_proc,
@@ -4054,6 +4090,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     //      compress F16 -> Q8_0; executor 0's dgpu0 must stay 100% F16 on both recovery and
     //      subsequent exhausted refusal.
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         constexpr size_t MiB = size_t(1) << 20;
         // dgpu0 (512 MiB free > driver margin) homes layers 0-2 -> refit_before_evict = true;
         // dgpu1 (64 MiB free < driver margin) routes layer 3 via cpu_sink -> want_pass = true.
@@ -4217,6 +4255,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     // 10e-4 & 10e-5: Pass owner attribution (pinned host failure vs device) and single-counted
     //                retained fixed scratch across refit on discrete GPUs.
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         auto run_pass_owner_subcase = [&](const char * tag,
                                           size_t init_free_vram,
                                           size_t fixed_scratch_bytes,
@@ -4324,6 +4364,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     //      growth (and GPU post-alloc free < original request): exact buffer-failure propagation
     //      identifies the host buffer type and refuses WITHOUT compressing discrete GPU F16 KV.
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         constexpr size_t MiB = size_t(1) << 20;
         fake_fit_gpu dgpu("FakeHostFailGPU", GGML_BACKEND_DEVICE_TYPE_GPU, 64 * MiB, 256 * MiB);
         dgpu.track_allocations = true;
@@ -4426,6 +4468,8 @@ bool test_prefill_q8_before_ubatch_refit(const std::filesystem::path & moe_path,
     //      (ubatch=1024) and refit_before_evict=false (ubatch=512). Confirmed resource pressure
     //      (ssd::status::resource) still compresses shared-GPU F16 KV and retries cleanly.
     {
+        apple_host_fixture fixture(opts, /*unified=*/true);
+        ok = fixture.ok && ok;
         constexpr size_t MiB = size_t(1) << 20;
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
@@ -4568,6 +4612,8 @@ bool test_partial_residency_short_prompt_shortfall(const std::filesystem::path &
         llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
         llama_ssd_options_free);
     if (!require(bool(opts), "10h: created partial-residency SSD options")) { return false; }
+    apple_host_fixture fixture(opts.get(), /*unified=*/true);
+    ok = fixture.ok && ok;
 
     auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {
         auto * mem = ctx->get_memory();
@@ -4746,6 +4792,8 @@ bool test_workspace_and_scratch_shortfall_gating(
 
     // 10i: CPU workspace shortfall gating on partial-residency unified GPU.
     {
+        apple_host_fixture fixture(opts, /*unified=*/true);
+        ok = fixture.ok && ok;
         const auto partial_path = directory / "tiny-moe-partial.gguf";
         if (!std::filesystem::exists(partial_path)) {
             write_tiny_moe_gguf(partial_path, /*n_expert=*/192);
@@ -4948,6 +4996,8 @@ bool test_workspace_and_scratch_shortfall_gating(
 
     // 10j: Backend scratch refusal across two discrete GPUs (clean context per subcase).
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         auto run_scratch_subcase = [&](const char * tag,
                                        bool report_last_failure,
                                        bool fail_unknown_size,
@@ -5269,6 +5319,8 @@ bool test_vulkan_admission_and_vmm_rounding(
     // 10k-1..10k-4b: End-to-end refit tests for Vulkan heap overage (with strict replacement admission)
     //                and gather-enabled pass exact-sequence boundary.
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         auto run_vk_pass_subcase = [&](const char * tag,
                                        bool heap_mode,
                                        uint64_t heap_budget,
@@ -5402,6 +5454,8 @@ bool test_vulkan_admission_and_vmm_rounding(
 
     // 10l-1..10l-4: VMM-rounded commitment granularity (2 MiB) feasibility, selection, and actual savings tracking.
     {
+        apple_host_fixture fixture(opts, /*unified=*/false);
+        ok = fixture.ok && ok;
         auto run_vmm_subcase = [&](const char * tag,
                                    uint32_t kv_cells,
                                    size_t commit_gran,
@@ -5776,18 +5830,22 @@ bool test_vulkan_admission_and_vmm_rounding(
             return sub_ok;
         };
 
-        // 10m-1: 12 MiB over budget (usage=76 MiB, budget=64 MiB) + 6.21 MiB compute buffer = 18.21 MiB deficit
-        //        (<= 30 MiB aggregate), single-layer saving 3.75 MiB < 12 MiB overage -> reclaimable=0, 0 conversions, 0 spills, no throw!
-        ok = run_f12_subcase("10m-1", 64 * MiB, 76 * MiB, 8 * MiB, /*report=*/true,
-                             /*expected_reclaimable=*/0, /*expected_ubatch=*/640, 0, 0) && ok;
-        // 10m-2: 2 MiB over budget (usage=130 MiB, budget=128 MiB) + 6.21 MiB compute buffer = 8.21 MiB deficit;
-        //        3.75 MiB single-layer saving >= 2 MiB overage -> strict admission passes on next_k, next_v,
-        //        attn_rot, AND compute buffers, keeping all 8 layers resident and preserving 1024!
-        ok = run_f12_subcase("10m-2", 128 * MiB, 130 * MiB, 5 * MiB, /*report=*/true,
-                             /*expected_reclaimable=*/30 * MiB - 16 * KiB, /*expected_ubatch=*/1024, 2, 8) && ok;
-        // 10m-3: Unestablished admission headroom (report_headroom=false) -> reclaimable=0, 0 conversions!
-        ok = run_f12_subcase("10m-3", 64 * MiB, 66 * MiB, 5 * MiB, /*report=*/false,
-                             /*expected_reclaimable=*/0, /*expected_ubatch=*/640, 0, 0) && ok;
+        {
+            apple_host_fixture fixture(opts, /*unified=*/false);
+            ok = fixture.ok && ok;
+            // 10m-1: 12 MiB over budget (usage=76 MiB, budget=64 MiB) + 6.21 MiB compute buffer = 18.21 MiB deficit
+            //        (<= 30 MiB aggregate), single-layer saving 3.75 MiB < 12 MiB overage -> reclaimable=0, 0 conversions, 0 spills, no throw!
+            ok = run_f12_subcase("10m-1", 64 * MiB, 76 * MiB, 8 * MiB, /*report=*/true,
+                                 /*expected_reclaimable=*/0, /*expected_ubatch=*/640, 0, 0) && ok;
+            // 10m-2: 2 MiB over budget (usage=130 MiB, budget=128 MiB) + 6.21 MiB compute buffer = 8.21 MiB deficit;
+            //        3.75 MiB single-layer saving >= 2 MiB overage -> strict admission passes on next_k, next_v,
+            //        attn_rot, AND compute buffers, keeping all 8 layers resident and preserving 1024!
+            ok = run_f12_subcase("10m-2", 128 * MiB, 130 * MiB, 5 * MiB, /*report=*/true,
+                                 /*expected_reclaimable=*/30 * MiB - 16 * KiB, /*expected_ubatch=*/1024, 2, 8) && ok;
+            // 10m-3: Unestablished admission headroom (report_headroom=false) -> reclaimable=0, 0 conversions!
+            ok = run_f12_subcase("10m-3", 64 * MiB, 66 * MiB, 5 * MiB, /*report=*/false,
+                                 /*expected_reclaimable=*/0, /*expected_ubatch=*/640, 0, 0) && ok;
+        }
 
         // 10n-unit (F12 unified CUDA + shared-DRAM staging):
         //   Exact unified-memory boundary: 1,024 MiB effective reserve, 2 MiB VMM pages, 16,384 cells,
@@ -6222,13 +6280,17 @@ bool test_vulkan_admission_and_vmm_rounding(
             return sub_ok;
         };
 
-        // 10n-e2e-1: Over-reserve (120 MiB free < 128 MiB reserve) -> 0 conversions, refits cleanly.
-        ok = run_unified_f12_subcase("10n-e2e-1", 120 * MiB, /*reclaimable=*/0, /*ubatch=*/640, 0, 0) && ok;
-        // 10n-e2e-2: Above reserve (129 MiB free = +1 MiB) but < 2.375 MiB needed for 6.375 MiB live staging -> 0 conversions.
-        ok = run_unified_f12_subcase("10n-e2e-2", 129 * MiB, /*reclaimable=*/0, /*ubatch=*/640, 0, 0) && ok;
-        // 10n-e2e-3: Recoverable (131 MiB free = +3 MiB >= 2.375 MiB staging margin; 6.21 MiB compute buffer needs 3.21 MiB
-        //            more -> 1 layer frees 4 MiB - 16 KiB while staging is charged against the same pool) -> preserves 1024!
-        ok = run_unified_f12_subcase("10n-e2e-3", 131 * MiB, /*reclaimable=*/32 * MiB - 16 * KiB, /*ubatch=*/1024, 1, 8) && ok;
+        {
+            apple_host_fixture fixture(opts, /*unified=*/true);
+            ok = fixture.ok && ok;
+            // 10n-e2e-1: Over-reserve (120 MiB free < 128 MiB reserve) -> 0 conversions, refits cleanly.
+            ok = run_unified_f12_subcase("10n-e2e-1", 120 * MiB, /*reclaimable=*/0, /*ubatch=*/640, 0, 0) && ok;
+            // 10n-e2e-2: Above reserve (129 MiB free = +1 MiB) but < 2.375 MiB needed for 6.375 MiB live staging -> 0 conversions.
+            ok = run_unified_f12_subcase("10n-e2e-2", 129 * MiB, /*reclaimable=*/0, /*ubatch=*/640, 0, 0) && ok;
+            // 10n-e2e-3: Recoverable (131 MiB free = +3 MiB >= 2.375 MiB staging margin; 6.21 MiB compute buffer needs 3.21 MiB
+            //            more -> 1 layer frees 4 MiB - 16 KiB while staging is charged against the same pool) -> preserves 1024!
+            ok = run_unified_f12_subcase("10n-e2e-3", 131 * MiB, /*reclaimable=*/32 * MiB - 16 * KiB, /*ubatch=*/1024, 1, 8) && ok;
+        }
     }
 
     return ok;
@@ -6469,6 +6531,155 @@ bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path
                  "12: decode graph rebuilt on CPU path and succeeded after releasing slot mappings") && ok;
     ok = require(igpu.slot_maps_freed >= 4 && counts.resolve_ops == 0 && counts.cpu_sink_ops > 0,
                  "12: release_host_imports dropped mappings and rebuilt graph without dangling slot tensors") && ok;
+
+    return ok;
+}
+
+// Test 13 (F6): Retaining prompt compute buffers across decode on unified memory must NOT let
+// host-pressure scratch admission inside ggml_backend_sched_reserve_cpu_work() destroy the
+// scheduler mid-traversal via shrink_idle_compute_buffers().
+bool test_retained_sched_survives_cpu_scratch_reclaim(const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // Use Q4_K for ffn_down_shexp.weight so CPU MUL_MAT has non-zero cplan.work_size
+    // (row_size(Q8_K, nelements(src1)) + CACHE_LINE_SIZE * n_threads), guaranteeing that
+    // raising n_threads from 1 -> 16 on 1-token decode strictly grows work_size above the
+    // 2-token prompt pass and enters ggml_backend_cpu_allocate_work() -> host->take().
+    const auto f6_path = directory / "tiny-moe-f6-q4k.gguf";
+    if (!write_tiny_moe_gguf(f6_path, /*n_expert=*/2, /*n_layer=*/4, /*shexp_q4k=*/true)) {
+        return false;
+    }
+    std::string escaped;
+    for (char c : f6_path.string()) {
+        if (c == '\\' || c == '"') { escaped.push_back('\\'); }
+        escaped.push_back(c);
+    }
+    const std::string expert_src = "[\"" + escaped + "\"]";
+    const llama_ssd_override ovs[] = {
+        { "expert.source", expert_src.c_str() },
+    };
+    char err[256] = {};
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
+        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_free);
+    if (!require(bool(opts), "13: created SSD options for Q4_K shexp F6 model")) { return false; }
+
+    apple_host_fixture fixture(opts.get(), /*unified=*/true);
+    ok = fixture.ok && ok;
+
+    fake_fit_gpu igpu("FakeRetainedSchedF6", GGML_BACKEND_DEVICE_TYPE_IGPU, 128 * MiB, 256 * MiB);
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+    mp.devices       = devs;
+    mp.n_gpu_layers  = 999;
+    mp.defer_experts = true;
+    // Place one Q4_K shared FFN matmul on CPU so every decode graph has a CPU split whose scratch
+    // work_size grows when n_threads increases, while all routed experts remain homed on GPU so
+    // end_prefill() retains the prompt compute buffers (cpu_prefill_compute_retained == true).
+    const llama_model_tensor_buft_override buft_ovs[] = {
+        { "blk\\.0\\.ffn_down_shexp\\.weight", ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    mp.tensor_buft_overrides = buft_ovs;
+
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(f6_path.string().c_str(), mp), llama_model_free);
+    if (!require(bool(model), "13: loaded tiny moe model with Q4_K CPU shared-FFN split")) { return false; }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 1024;
+    cp.n_batch         = 64;
+    cp.n_ubatch        = 64;
+    cp.n_seq_max       = 1;
+    cp.type_k          = GGML_TYPE_F16;
+    cp.type_v          = GGML_TYPE_F16;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.n_threads       = 1;
+    cp.n_threads_batch = 1;
+    cp.ssd_options     = opts.get();
+
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+        llama_init_from_model(model.get(), cp), llama_free);
+    if (!require(bool(ctx), "13: created unified SSD context for retained-scheduler F6 test")) { return false; }
+
+    auto run_tokens = [&](llama_pos p0, int32_t n_tok) -> int {
+        llama_batch batch = llama_batch_init(n_tok, 0, 1);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            batch.token[i]     = (llama_token) ((p0 + i) % 32 + 1);
+            batch.pos[i]       = p0 + i;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = (i + 1 == n_tok) ? 1 : 0;
+        }
+        batch.n_tokens = n_tok;
+        const int rc = llama_decode(ctx.get(), batch);
+        llama_batch_free(batch);
+        return rc;
+    };
+
+    // Short 2-token prompt pass -> release prefill phase: when host headroom is readable and >= 3x
+    // compute, end_prefill() retains compute buffers (cpu_prefill_compute_retained == true).
+    // CPU work_size after 2 tokens at 1 thread is 2*292 + 64 = 648 bytes.
+    ok = require(llama_ssd_prefill_phase(ctx.get(), true, 2, 2), "13: begin 2-token prompt phase") && ok;
+    ok = require(run_tokens(0, 2) == 0, "13: 2-token prompt pass decoded") && ok;
+    ok = require(llama_ssd_prefill_phase(ctx.get(), false, 0, 0), "13: end prompt phase") && ok;
+
+    // Decode 1 token at 1 thread (work_size = 292 + 64 = 356 <= 648) so the decode graph with its
+    // CPU split is cached on `sched`.
+    ok = require(run_tokens(2, 1) == 0, "13: initial 1-thread decode succeeded") && ok;
+    ggml_backend_sched_t retained_sched = ctx->get_sched();
+    ok = require(retained_sched != nullptr && model->expert_homes() && model->expert_homes()->held_bytes() > 0,
+                 "13: scheduler is alive and routed experts are held before scratch growth") && ok;
+
+    // Check whether host headroom is readable before raising the peer reserve.
+    bool host_headroom_readable = false;
+    {
+        llama_ssd_context probe_peer(*opts);
+        ssd::host::client_config base_cfg;
+        base_cfg.unified = true;
+        const auto base_conf = probe_peer.host->configure(base_cfg);
+        ok = require(bool(base_conf), "13: configured baseline peer on shared arbiter") && ok;
+        const auto base_measured = probe_peer.host->measure(0, /*full_boost=*/true);
+        host_headroom_readable = base_measured && base_measured.value.surplus() >= (16 * MiB);
+    }
+
+    // Raise host pressure on the shared process arbiter via a fresh peer client with a 1 TiB reserve
+    // so ggml_backend_cpu_allocate_work() -> host->take() synchronously invokes ctx's homes_reclaimer
+    // while ggml_backend_sched_reserve_cpu_work() traverses splits.
+    {
+        llama_ssd_context pressure_peer(*opts);
+        ssd::host::client_config pcfg;
+        pcfg.unified       = true;
+        pcfg.reserve_bytes = 1024ull << 30; // 1 TiB -> forces surplus == 0 -> invokes homes_reclaimer
+        const auto pconf = pressure_peer.host->configure(pcfg);
+        ok = require(bool(pconf), "13: configured high-reserve peer to force synchronous homes_reclaimer") && ok;
+
+        // Grow CPU threads 1 -> 16 so cplan.work_size = 292 + 16*64 = 1316 > 648 and enters
+        // ggml_backend_cpu_allocate_work() -> host->take() inside ggml_backend_sched_reserve_cpu_work().
+        // homes_reclaimer must fire (evicting routed expert layers: held_bytes == 0), while
+        // in_sched_scratch_reserve blocks shrink_idle_compute_buffers() so `sched` stays alive!
+        llama_set_n_threads(ctx.get(), 16, 16);
+        const int rc_pressured = run_tokens(3, 1);
+        ok = require(rc_pressured == 0 && model->expert_homes()->held_bytes() == 0 &&
+                     ctx->get_sched() == retained_sched,
+                     "13 (F6): scratch growth ran homes_reclaimer while keeping retained scheduler alive mid-traversal") && ok;
+
+        // Now trigger ctx's own host->take() OUTSIDE process_ubatch() (idle): when host headroom
+        // was readable (so end_prefill retained compute buffers), shrink_idle_compute_buffers()
+        // must drop `sched` cleanly now that in_sched_scratch_reserve is false.
+        const auto idle_ticket = ctx->host_take(1 * MiB);
+        (void) idle_ticket;
+        if (host_headroom_readable) {
+            ok = require(ctx->get_sched() == nullptr,
+                         "13 (F6): idle host pressure cleanly reclaimed retained compute scheduler") && ok;
+        }
+    }
+
+    // Once host pressure lifts, restore single-threaded execution and verify clean decode.
+    llama_set_n_threads(ctx.get(), 1, 1);
+    ok = require(run_tokens(4, 1) == 0,
+                 "13 (F6): subsequent decode after pressure cleared succeeded cleanly") && ok;
 
     return ok;
 }

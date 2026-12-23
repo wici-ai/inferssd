@@ -3723,7 +3723,9 @@ bool llama_kv_cache::apply_layer_moves(const std::vector<layer_move> & moves, ui
             const bool to_host = (target == kv_tier::HOST);
             ggml_backend_buffer_type_t alloc_buft = to_host ? spill_budget->host_buft : nullptr;
             if (!to_host || alloc_buft != nullptr) {
-                const size_t host_req = (target == kv_tier::HOST || layer.home_is_host || layer_is_shared(layer))
+                // Pass disjoint physical host vs device bytes to commit(): the host arbiter adds
+                // device bytes on unified/shared-memory topologies (config.unified).
+                const size_t host_req = (target == kv_tier::HOST || layer.home_is_host)
                     ? dst_row_bytes * n_target : 0;
                 const size_t dev_req  = (target == kv_tier::RESIDENT && !layer.home_is_host && layer.home_dev)
                     ? dst_row_bytes * n_target : 0;
@@ -5210,16 +5212,21 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
     size_t final_device = 0;
     bool any_rebound    = false;
     for (;;) {
-        size_t steady_host   = 0;
-        size_t steady_device = 0;
-        size_t peak_host     = 0;
-        size_t peak_device   = 0;
+        size_t steady_host        = 0;
+        size_t steady_host_phys   = 0;
+        size_t steady_device      = 0;
+        size_t peak_host          = 0;
+        size_t peak_device        = 0;
         for (const auto & layer : layers) {
             if (layer.tier == kv_tier::SSD || layer.n_committed >= n) {
                 continue;
             }
             const uint32_t delta    = n - layer.n_committed;
             const size_t   d_host   = layer_host_bytes(layer, layer.tier, delta);
+            // Physical host-buffer delta disjoint from d_device so unified/shared-memory admission
+            // (which adds host + device in the arbiter) never double-charges a shared device layer.
+            const size_t   d_host_phys = (layer.tier == kv_tier::HOST || layer.home_is_host)
+                ? layer.row_bytes * delta : 0;
             const size_t   d_device = layer_device_bytes(layer, layer.tier, delta);
             // Reallocation allocates both replacement K/V stores before freeing the old ones;
             // include the overlapping old bytes in the peak admission request while keeping
@@ -5233,10 +5240,11 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
                     (is_host ? ov_host : ov_device) += old_bytes;
                 }
             }
-            peak_host     = std::max(peak_host,   steady_host   + d_host   + ov_host);
-            peak_device   = std::max(peak_device, steady_device + d_device + ov_device);
-            steady_host   += d_host;
-            steady_device += d_device;
+            peak_host        = std::max(peak_host,   steady_host_phys + d_host_phys + ov_host);
+            peak_device      = std::max(peak_device, steady_device    + d_device    + ov_device);
+            steady_host      += d_host;
+            steady_host_phys += d_host_phys;
+            steady_device    += d_device;
         }
         final_host   = steady_host;
         final_device = steady_device;

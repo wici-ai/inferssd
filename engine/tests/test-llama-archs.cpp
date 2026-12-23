@@ -3524,6 +3524,14 @@ static int test_dense_ssd(const size_t seed, const ggml_log_level log_level) {
             if (placed) {
                 placed();
             }
+            if (ssd != nullptr) {
+                if (!llama_host_reserve(lctx.get(), 4096)) {
+                    throw std::runtime_error("dense SSD context refused a 4 KiB host reservation");
+                }
+                if (llama_host_reserve(lctx.get(), SIZE_MAX)) {
+                    throw std::runtime_error("dense SSD context bypassed host arbiter on an overflow reservation");
+                }
+            }
             if (!llama_ssd_prefill_phase(lctx.get(), true, n_prompt, n_prompt)) {
                 throw std::runtime_error("failed to begin a request");
             }

@@ -213,6 +213,28 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
     GGML_UNUSED(backend);
 }
 
+static bool ggml_backend_cpu_reserve_work(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int n_threads) {
+    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+    const int nt = n_threads > 0 ? n_threads : cpu_ctx->n_threads;
+    struct ggml_cplan cplan = ggml_graph_plan(cgraph, nt, cpu_ctx->threadpool);
+
+    if (cpu_ctx->work_size < cplan.work_size) {
+        if (!cpu_ctx->ssd_services || !cpu_ctx->ssd_services->host) {
+            // Preserve the ordinary backend's original free-before-grow peak.
+            delete[] cpu_ctx->work_data;
+            cpu_ctx->work_data = nullptr;
+            cpu_ctx->work_size = 0;
+        }
+        auto * fresh = ggml_backend_cpu_allocate_work(cpu_ctx, cplan.work_size);
+        if (!fresh) { return false; }
+        if (cpu_ctx->work_data) { ggml_backend_cpu_note_work_free(cpu_ctx); }
+        delete[] cpu_ctx->work_data;
+        cpu_ctx->work_data = fresh;
+        cpu_ctx->work_size = cplan.work_size;
+    }
+    return true;
+}
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
@@ -1053,6 +1075,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;
+    }
+    if (strcmp(name, "ggml_backend_cpu_reserve_work") == 0) {
+        return (void *)ggml_backend_cpu_reserve_work;
     }
     if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
         ggml_backend_dev_get_extra_bufts_t fct = ggml_backend_cpu_device_get_extra_buffers_type;
