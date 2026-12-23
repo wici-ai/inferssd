@@ -4471,12 +4471,12 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
             const int nty64   = (int) ((in.nrows_x + 63) / 64);
             const size_t fixup_cap_elems = (size_t) nsm * (size_t) get_mmq_x_max_host(cc) * (size_t) mmq_y;
 
-            // Select the 4-warp BM=64 split-K kernel only when standard MMQ_Y=128 tiles occupy at
-            // most one-sixth of an SM wave (6 * plan.nty <= nsm, so standard stream-K splits every
-            // 128-row output tile across >= 6 CTAs). Above this cutoff (e.g., M > 1664 on 82-SM
-            // GPUs, including odd 64-row tiles like M=2496 where Ampere narrows to parity), the
-            // 8-warp MMQ_Y=128 kernel already saturates SMs without 2x activation reloads or
-            // split-K reduction overhead.
+            // Use BM=64 only when the standard 128-row tiles cover at most one-sixth of an SM
+            // wave. This leaves at least six SMs per tile on average, though short K can limit
+            // how many CTAs have work. At K=2048 and N=16 or 24 on 82-SM Ampere, BM=64 was
+            // faster at M=1600 and 1664 but slower at M=2496. Keep standard MMQ above the
+            // cutoff to avoid the extra activation loads and split-K reduction as the number
+            // of row tiles grows.
             if (6 * plan.nty <= nsm) {
                 const size_t smem = ggml_cuda_q8_fast::q8_0_fast_smem_bytes(64, mmq_x);
                 if (smem <= smpbo) {
