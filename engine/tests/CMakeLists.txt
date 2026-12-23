@@ -1443,6 +1443,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ${PROJECT_SOURCE_DIR}/src
         ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     inferssd_ci_test(test-kimi-deepseek2-guards test-kimi-deepseek2-guards)
+
+    llama_build_and_test(ssd/test-model-prec-src.cpp)
+    target_include_directories(test-model-prec-src PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+    inferssd_ci_test(test-model-prec-src test-model-prec-src)
     # TODO: disabled on loongarch64 because the ggml-ci node lacks Python 3.8
     if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "loongarch64")
         llama_build_and_test(test-json-schema-to-grammar.cpp   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

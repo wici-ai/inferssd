@@ -239,6 +239,182 @@ static bool run_multik_case(ggml_backend_t dev, ggml_backend_t cpu, int64_t M, i
     return true;
 }
 
+
+// F5b: Broadcast [2048,256,1,1] x [2048,16,2,1] has 16 columns per channel (32 flattened).
+// DEFAULT must decide before flattening (stay W4A8 -> reconstructs 2.625); Q4 enables W4A4 on Blackwell (-> 2.25 & 1.5).
+static bool run_broadcast_prec_case(ggml_backend_t dev, ggml_prec prec_src1, bool expect_w4a4) {
+    constexpr int64_t K = 2048;
+    constexpr int64_t M = 256;
+    constexpr int64_t N = 16;
+    constexpr int64_t C = 2;
+
+    std::vector<float> a_f32((size_t) M * K, 0.0f);
+    a_f32[0 * K + 0] = 6.0f;
+    a_f32[1 * K + 1] = 6.0f;
+    std::vector<uint8_t> a_nvfp4(ggml_row_size(GGML_TYPE_NVFP4, K) * (size_t) M);
+    ggml_quantize_chunk(GGML_TYPE_NVFP4, a_f32.data(), a_nvfp4.data(), 0, M, K, nullptr);
+
+    std::vector<float> b_f32((size_t) C * N * K, 0.0f);
+    for (int64_t ch = 0; ch < C; ++ch) {
+        for (int64_t col = 0; col < N; ++col) {
+            float * row = b_f32.data() + ((size_t) ch * N + col) * K;
+            row[0] = 2.625f;
+            for (int i = 1; i < 16; ++i) {
+                row[i] = 1.5f;
+            }
+        }
+    }
+
+    ggml_init_params ip{ 16 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_NVFP4, K, M);
+    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, N, C);
+    ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+    if (prec_src1 != GGML_PREC_DEFAULT) {
+        if (!ggml_prec_set_src(out, prec_src1, 1)) {
+            fprintf(stderr, "FAIL broadcast: ggml_prec_set_src(%d) failed\n", (int) prec_src1);
+            ggml_free(ctx);
+            return false;
+        }
+    }
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, dev);
+    ggml_backend_tensor_set(a, a_nvfp4.data(), 0, a_nvfp4.size());
+    ggml_backend_tensor_set(b, b_f32.data(), 0, b_f32.size() * sizeof(float));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_graph_compute(dev, gf);
+    ggml_backend_synchronize(dev);
+
+    std::vector<float> got((size_t) M * N * C);
+    ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+
+    const float exp0 = expect_w4a4 ? 2.25f : 2.625f;
+    const float exp1 = 1.5f;
+    const float tol  = expect_w4a4 ? 1e-4f : 3e-2f;
+    for (int64_t ch = 0; ch < C; ++ch) {
+        for (int64_t col = 0; col < N; ++col) {
+            const float v0 = got[((size_t) ch * N + col) * M + 0] / 6.0f;
+            const float v1 = got[((size_t) ch * N + col) * M + 1] / 6.0f;
+            if (fabsf(v0 - exp0) > tol || fabsf(v1 - exp1) > tol) {
+                fprintf(stderr, "FAIL broadcast(prec=%d,expect_w4a4=%d) ch=%lld col=%lld: got (%.6f, %.6f) expected (%.6f, %.6f)\n",
+                        (int) prec_src1, (int) expect_w4a4, (long long) ch, (long long) col, v0, v1, exp0, exp1);
+                return false;
+            }
+        }
+    }
+    printf("PASS broadcast(prec=%d,expect_w4a4=%d): [2048,256,1,1]x[2048,16,2,1] -> (%.6f, %.6f)\n",
+           (int) prec_src1, (int) expect_w4a4, got[0] / 6.0f, got[1] / 6.0f);
+    return true;
+}
+
+// F7: Verify ggml_prec_set_src rejects unsupported precision levels (e.g. GGML_PREC_F32/BF16/F16),
+// CUDA supports_op rejects out-of-scope op_params[3], and MXFP4 with GGML_PREC_Q8 bypasses the
+// native Blackwell 4-bit packer to achieve strict < 5e-4 NMSE.
+static bool run_f7_prec_api_and_mxfp4_q8_case(ggml_backend_t dev, ggml_backend_t cpu) {
+    constexpr int64_t K = 2048;
+    constexpr int64_t M = 256;
+    constexpr int64_t N = 32;
+
+    // 1. Setter rejection & supports_op rejection on unsupported precision requests
+    {
+        ggml_init_params ip{ 8 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_NVFP4, K, M);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,   K, N);
+        ggml_tensor * c = ggml_mul_mat(ctx, a, b);
+        ggml_tensor * add = ggml_add(ctx, b, b);
+
+        if (ggml_prec_set_src(c, GGML_PREC_F32, 1) ||
+            ggml_prec_set_src(c, GGML_PREC_BF16, 1) ||
+            ggml_prec_set_src(c, GGML_PREC_F16, 1) ||
+            ggml_prec_set_src(c, GGML_PREC_Q8, 0) ||
+            ggml_prec_set_src(add, GGML_PREC_Q8, 1)) {
+            fprintf(stderr, "FAIL F7: ggml_prec_set_src accepted an unsupported precision/index/op\n");
+            ggml_free(ctx);
+            return false;
+        }
+        if (ggml_prec_get_src(c, 1) != GGML_PREC_DEFAULT) {
+            fprintf(stderr, "FAIL F7: rejected ggml_prec_set_src mutated op_params\n");
+            ggml_free(ctx);
+            return false;
+        }
+        // Even if a caller directly tampers with op_params[3], CUDA supports_op must reject it.
+        c->op_params[3] = (int32_t) GGML_PREC_F32;
+        ggml_backend_dev_t cuda_dev = ggml_backend_get_device(dev);
+        if (ggml_backend_dev_supports_op(cuda_dev, c)) {
+            fprintf(stderr, "FAIL F7: CUDA supports_op accepted unsupported GGML_PREC_F32 in op_params[3]\n");
+            ggml_free(ctx);
+            return false;
+        }
+        ggml_free(ctx);
+    }
+
+    // 2. MXFP4 x F32 (M=256, K=2048, N=32) with GGML_PREC_Q8 bypasses native 4-bit packer (< 5e-4 NMSE)
+    std::vector<float> a_f32((size_t) M * K);
+    std::vector<float> b_f32((size_t) N * K);
+    uint32_t rng = 0x12345678u;
+    auto next_u = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return ((float) (rng >> 8) * (1.0f / 8388608.0f)) - 1.0f;
+    };
+    for (size_t i = 0; i < a_f32.size(); ++i) {
+        a_f32[i] = next_u();
+    }
+    for (size_t i = 0; i < b_f32.size(); ++i) {
+        b_f32[i] = next_u();
+    }
+    std::vector<uint8_t> a_mxfp4(ggml_row_size(GGML_TYPE_MXFP4, K) * (size_t) M);
+    ggml_quantize_chunk(GGML_TYPE_MXFP4, a_f32.data(), a_mxfp4.data(), 0, M, K, nullptr);
+
+    auto run_mx = [&](ggml_backend_t bkend, ggml_prec prec, std::vector<float> & out) -> bool {
+        ggml_init_params ip{ 16 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_MXFP4, K, M);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,   K, N);
+        ggml_tensor * c = ggml_mul_mat(ctx, a, b);
+        if (prec != GGML_PREC_DEFAULT && !ggml_prec_set_src(c, prec, 1)) {
+            ggml_free(ctx);
+            return false;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bkend);
+        ggml_backend_tensor_set(a, a_mxfp4.data(), 0, a_mxfp4.size());
+        ggml_backend_tensor_set(b, b_f32.data(),   0, b_f32.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, c);
+        ggml_backend_graph_compute(bkend, gf);
+        ggml_backend_synchronize(bkend);
+        out.resize((size_t) M * N);
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return true;
+    };
+
+    std::vector<float> ref, got_q8;
+    if (!run_mx(cpu, GGML_PREC_DEFAULT, ref) || !run_mx(dev, GGML_PREC_Q8, got_q8)) {
+        fprintf(stderr, "FAIL F7: MXFP4 Q8 execution failed\n");
+        return false;
+    }
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = (double) got_q8[i] - (double) ref[i];
+        err2 += d * d;
+        ref2 += (double) ref[i] * (double) ref[i];
+    }
+    const double nmse = ref2 > 0.0 ? err2 / ref2 : err2;
+    if (!std::isfinite(nmse) || nmse > 5e-4) {
+        fprintf(stderr, "FAIL F7: MXFP4 GGML_PREC_Q8 nmse=%.6e (limit 5e-4)\n", nmse);
+        return false;
+    }
+    printf("PASS F7: API rejection ok, MXFP4 GGML_PREC_Q8 (M=%lld,K=%lld,N=%lld) nmse=%.6e (< 5e-4)\n",
+           (long long) M, (long long) K, (long long) N, nmse);
+    return true;
+}
+
 int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ggml_backend_t dev = ggml_backend_cuda_init(0);
@@ -261,6 +437,11 @@ int main() {
     // F3: >= 4 K-blocks 2D and >= 16 K-blocks Stream-K for racecheck
     ok &= run_multik_case(dev, cpu, 256, 1024, 32, bw_fp4);
     ok &= run_multik_case(dev, cpu, 512, 4096, 32, bw_fp4);
+    // F5b: multi-channel broadcast [2048,256,1,1] x [2048,16,2,1] (decides before flattening)
+    ok &= run_broadcast_prec_case(dev, GGML_PREC_DEFAULT, false);
+    ok &= run_broadcast_prec_case(dev, GGML_PREC_Q4,      bw_fp4);
+    // F7: API rejection & MXFP4 GGML_PREC_Q8 precision execution
+    ok &= run_f7_prec_api_and_mxfp4_q8_case(dev, cpu);
 
     ggml_backend_free(dev);
     ggml_backend_free(cpu);

@@ -4479,22 +4479,23 @@ struct test_mul_mat : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
-        if (type_a == GGML_TYPE_MXFP4 && backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
+        if (type_a == GGML_TYPE_MXFP4 && backend_has_feature(backend, "BLACKWELL_NATIVE_FP4") &&
+                (prec_src1 == GGML_PREC_DEFAULT || prec_src1 == GGML_PREC_Q4)) {
             return 2e-2;
         }
         // Only relax NVFP4 tolerance on paths that actually select W4A4 activations on Blackwell;
-        // retain the original 5e-4 tolerance on unchanged W4A8 paths (N <= 24 default, GGML_PREC_Q8, unaligned).
+        // decide default precision before flattening channels (n > 24) so broadcast cases with
+        // <= 24 columns per channel retain the strict 5e-4 W4A8 tolerance.
         if (type_a == GGML_TYPE_NVFP4 && backend_has_feature(backend, "BLACKWELL_NATIVE_FP4")) {
             const bool no_perm = (per[0] == 0 && per[1] == 1 && per[2] == 2 && per[3] == 3);
             const int64_t k_phys = (k_v == 0) ? k : k_v;
             const bool single_w = (bs[0] == 1 && bs[1] == 1);
-            const int64_t n_eff = n * bs[0] * nr[0] * bs[1] * nr[1];
             const size_t blck_sz = ggml_blck_size(GGML_TYPE_NVFP4);
             const size_t type_sz = ggml_type_size(GGML_TYPE_NVFP4);
             const bool stride_ok = (k_phys % (int64_t) blck_sz) == 0 &&
                                    (((size_t) (k_phys / (int64_t) blck_sz) * type_sz) % 16u) == 0u;
-            const bool prec_ok = (prec_src1 == GGML_PREC_Q4 && n_eff > 8) ||
-                                 (prec_src1 == GGML_PREC_DEFAULT && n_eff > 24);
+            const bool prec_ok = (prec_src1 == GGML_PREC_Q4 && n > 8) ||
+                                 (prec_src1 == GGML_PREC_DEFAULT && n > 24);
             if (type_b == GGML_TYPE_F32 && no_perm && single_w && k >= 256 && (k % 256) == 0 && stride_ok && prec_ok) {
                 return 2e-2;
             }
@@ -10412,6 +10413,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,   512,  32, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, 0, GGML_PREC_Q8));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,   512,  64, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, 0, GGML_PREC_Q8));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  1000,  32, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1280));
+    // Broadcast [2048,256,1,1] x [2048,16,2,1]: DEFAULT decides before flattening (W4A8 + 5e-4); Q4 enables W4A4.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,   256,  16, 2048, {1, 1}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,   256,  16, 2048, {1, 1}, {2, 1}, {0, 1, 2, 3}, 0, 1, 0, GGML_PREC_Q4));
+    // MXFP4 with explicit GGML_PREC_Q8 bypasses Blackwell 4-bit packer and satisfies strict 5e-4 tolerance.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32,   256,  32, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, 0, GGML_PREC_Q8));
 
     // Ampere+ F32 MMVF covers N <= 3. Exercise tiny-row fan-out and the multi-warp reduction.
     for (int n : {2, 3}) {

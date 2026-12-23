@@ -4554,10 +4554,11 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
     if constexpr (type == GGML_TYPE_NVFP4) {
         const int64_t n_eff64 = in.ncols_dst * in.nchannels_y * in.nsamples_y;
         // Gate native W4A4 activations on per-op/model precision metadata (general.tensor_extra.prec_a4)
-        // and upstream few-row default (W4A8 for dense N <= 24 unless GGML_PREC_Q4 is requested).
+        // and upstream few-row default: decide before flattening channels (in.ncols_dst > 24) so
+        // multi-channel broadcasts with <= 24 columns per channel keep W4A8 unless GGML_PREC_Q4 is requested.
         const bool nvfp4_prec_ok =
             (in.prec_src1 == GGML_PREC_Q4) ||
-            (in.prec_src1 == GGML_PREC_DEFAULT && n_eff64 > 24);
+            (in.prec_src1 == GGML_PREC_DEFAULT && in.ncols_dst > 24);
         const bool nvfp4_fast_eligible =
             blackwell_mma_available(cc) &&
             !in.has_ids &&

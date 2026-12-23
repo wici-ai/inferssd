@@ -281,6 +281,7 @@ void ggml_cuda_mul_mat_q(
 #endif
 
     const bool use_native_mxfp4 = blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4;
+    GGML_ASSERT(!(use_native_mxfp4 && dst && ggml_prec_get_src(dst, 1) == GGML_PREC_Q8));
 
     if (!ids) {
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1 +

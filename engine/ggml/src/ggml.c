@@ -3640,6 +3640,9 @@ bool ggml_prec_set_src(
                 if (idx != 1) {
                     return false;
                 }
+                if (prec != GGML_PREC_DEFAULT && prec != GGML_PREC_Q8 && prec != GGML_PREC_Q4) {
+                    return false;
+                }
                 const int32_t prec_i32 = (int32_t) prec;
                 ggml_set_op_params_i32(a, 2 + idx, prec_i32);
             }

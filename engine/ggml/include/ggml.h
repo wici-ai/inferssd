@@ -1517,8 +1517,10 @@ extern "C" {
             struct ggml_tensor * a,
             enum ggml_prec       prec);
 
-    // set/get the minimum precision that the implementation may internally convert src[idx] to
-    // for MUL_MAT / MUL_MAT_ID (op_params[2 + idx]); returns false / GGML_PREC_DEFAULT if unsupported
+    // set/get the minimum activation precision that the implementation may internally convert
+    // src[idx] to for MUL_MAT / MUL_MAT_ID (op_params[2 + idx]).
+    // Supported scope: idx == 1 (activations) with prec in {GGML_PREC_DEFAULT, GGML_PREC_Q8, GGML_PREC_Q4}.
+    // Returns false without modifying op_params for unsupported ops, indices, or precision levels.
     GGML_API bool ggml_prec_set_src(
             struct ggml_tensor * a,
             enum ggml_prec       prec,

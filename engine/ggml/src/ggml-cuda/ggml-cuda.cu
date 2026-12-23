@@ -3470,6 +3470,9 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
         && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+    const ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
+    const bool allow_q4_act   = (prec_src1 == GGML_PREC_DEFAULT || prec_src1 == GGML_PREC_Q4);
+
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
@@ -3486,7 +3489,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
 
             const int cc            = ggml_cuda_info().devices[id].cc;
             const int warp_size     = ggml_cuda_info().devices[id].warp_size;
-            use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0);
+            use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0) && (allow_q4_act || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4));
             use_mul_mat_f           = use_mul_mat_f             && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id=*/false);
             use_mul_mat_vec_f       = use_mul_mat_vec_f         && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, src1->nb, src1->ne[1], src0->data, src1->data);
             any_gpus_with_slow_fp16 = any_gpus_with_slow_fp16   || !fast_fp16_hardware_available(cc);
@@ -3494,7 +3497,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
     } else {
         const int cc            = ggml_cuda_info().devices[ctx.device].cc;
         const int warp_size     = ggml_cuda_info().devices[ctx.device].warp_size;
-        use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0);
+        use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0) && (allow_q4_act || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4));
         use_mul_mat_f           = use_mul_mat_f             && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id=*/false);
         use_mul_mat_vec_f       = use_mul_mat_vec_f         && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, src1->nb, src1->ne[1], src0->data, src1->data);
         any_gpus_with_slow_fp16 = any_gpus_with_slow_fp16   || !fast_fp16_hardware_available(cc);
@@ -3759,7 +3762,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+        const ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
+        const bool allow_q4_act   = (prec_src1 == GGML_PREC_DEFAULT || prec_src1 == GGML_PREC_Q4);
+        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02) &&
+            (allow_q4_act || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4))) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
             return;
         }
@@ -3873,6 +3879,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
+        dst_slice.op     = GGML_OP_MUL_MAT;
+        memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
 
         ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
         CUDA_CHECK(cudaGetLastError());
@@ -7352,6 +7360,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
                 if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16) {
+                    return false;
+                }
+                const ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
+                if (prec_src1 != GGML_PREC_DEFAULT && prec_src1 != GGML_PREC_Q8 && prec_src1 != GGML_PREC_Q4) {
                     return false;
                 }
 #ifdef GGML_USE_MUSA

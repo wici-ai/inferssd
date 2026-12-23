@@ -15264,7 +15264,32 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     llm->res->set_outputs(params);
 
-    return llm->res->get_gf();
+    ggml_cgraph * gf = llm->res->get_gf();
+    if (gf && !prec_src1.empty()) {
+        // Propagate per-tensor activation precision constraints (general.tensor_extra.prec_a4)
+        // to every eligible MUL_MAT / MUL_MAT_ID node, including models that call ggml_mul_mat directly.
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+                continue;
+            }
+            if (ggml_prec_get_src(node, 1) != GGML_PREC_DEFAULT) {
+                continue;
+            }
+            const ggml_tensor * w = node->src[0];
+            while (w) {
+                const ggml_prec prec = get_tensor_prec_src1(w);
+                if (prec != GGML_PREC_DEFAULT) {
+                    ggml_prec_set_src(node, prec, 1);
+                    break;
+                }
+                w = w->view_src;
+            }
+        }
+    }
+
+    return gf;
 }
 
 
