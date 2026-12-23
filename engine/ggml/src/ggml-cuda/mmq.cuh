@@ -4712,27 +4712,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 
-    // On Ampere+ NVIDIA GPUs, L2-cached FP32 atomicAdd directly into zeroed dst avoids both
-    // allocating/writing tmp_fixup (nsm * mmq_x * mmq_y floats) and launching mul_mat_q_stream_k_fixup.
-    const bool dst_contiguous =
-        args.nrows_dst == args.nrows_x &&
-        (args.ids_dst != nullptr || (
-            (args.nchannels_y == 1 || args.stride_channel_dst == args.nrows_dst * args.ncols_dst) &&
-            (args.nsamples_y  == 1 || args.stride_sample_dst  == args.stride_channel_dst * args.nchannels_y)));
-    const bool use_atomic_fixup =
-        fixup_needed && dst_contiguous && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
-
     ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);
-    if (fixup_needed && !use_atomic_fixup) {
+    if (fixup_needed) {
         tmp_fixup.alloc(block_nums_stream_k.x * mmq_x*mmq_y);
-    }
-    if (use_atomic_fixup) {
-        const size_t n_dst_cols = args.ids_dst != nullptr
-            ? (size_t) args.ncols_dst
-            : (size_t) args.ncols_dst * (size_t) args.nchannels_y * (size_t) args.nsamples_y;
-        const size_t dst_bytes = (size_t) args.nrows_dst * n_dst_cols * sizeof(float);
-        CUDA_CHECK(cudaMemsetAsync(args.dst, 0, dst_bytes, stream));
     }
 
     const dim3 block_nums_fixup(block_nums_stream_k.x, mmq_y/warp_size, 1);
@@ -4745,9 +4728,9 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd, use_atomic_fixup);
+             ntx_fd, false);
 
-        if (!fixup_needed || use_atomic_fixup) {
+        if (!fixup_needed) {
             return;
         }
 
@@ -4763,9 +4746,9 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd, use_atomic_fixup);
+             ntx_fd, false);
 
-        if (!fixup_needed || use_atomic_fixup) {
+        if (!fixup_needed) {
             return;
         }
 

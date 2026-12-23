@@ -352,7 +352,9 @@ gated_delta_net_cuda_128_4col(
             blk_ptr[2 + base + 2] = (uint8_t) (int8_t) lrintf(s4[c].z * inv_d);
             blk_ptr[2 + base + 3] = (uint8_t) (int8_t) lrintf(s4[c].w * inv_d);
         }
+#ifndef GGML_USE_HIP
         __syncwarp();
+#endif
         uint32_t * dst_u32 = reinterpret_cast<uint32_t *>(s_prev_q8 + ((state_offset + col0 * S_v) >> 5));
 #pragma unroll
         for (int w = lane; w < 136; w += 32) {

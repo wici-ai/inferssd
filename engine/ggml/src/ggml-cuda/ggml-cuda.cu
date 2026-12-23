@@ -10,7 +10,6 @@ extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/mmq-swiglu.cuh"
 #include "ggml-cuda/dflash2-conv.cuh"
-#include "ggml-cuda/mmf-router-fast.cuh"
 #include "ggml-cuda/activation-quant-reuse.cuh"
 #include "ggml-cuda/ssd/reserve-budget.h"
 #include "ggml-cuda/ssd/reserve-registry.h"
@@ -2647,13 +2646,6 @@ static void ggml_cuda_op_mul_mat_cublas(
 
         const float * src0_ddf_i = src0->type == GGML_TYPE_F32 ? (const float *) src0_dd_i : src0_ddq_as_f32.get();
         const float * src1_ddf1_i = src1->type == GGML_TYPE_F32 ? (const float *) src1_ddf_i : src1_ddq_as_f32.get();
-
-        if (!ggml_cuda_cublas_get_force_compute_type().fp32 && ne00 == ne10 &&
-            ggml_cuda_try_router_tf32_splitk(
-                src0_ddf_i, src1_ddf1_i, dst_dd_i, row_diff, src1_ncols, ne10, ldc,
-                cc, ggml_cuda_info().devices[id].nsm, stream)) {
-            return;
-        }
 
         const float alpha = 1.0f;
         const float beta = 0.0f;

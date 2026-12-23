@@ -8,6 +8,8 @@
 #include "common.cuh"
 #include "mma.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 #define MMQ_MOE_FAST_CPASYNC 1
 #endif
@@ -1064,7 +1066,8 @@ static bool ggml_cuda_try_moe_fast_cpasync(
                   TYPE != GGML_TYPE_IQ4_XS && TYPE != GGML_TYPE_Q6_K) {
         return false;
     } else {
-        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE ||
+            ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
             return false;
         }
         if (mmq_x != 8 || args.ids_dst == nullptr || args.x_channel_ids != nullptr ||
@@ -1187,3 +1190,18 @@ static bool ggml_cuda_try_moe_fast_cpasync(
         }
     }
 }
+
+#else
+template <ggml_type TYPE>
+static bool ggml_cuda_try_moe_fast_cpasync(
+        const ggml_backend_cuda_context & /*ctx*/,
+        const mmq_args & /*args*/,
+        const uint32_t * /*active_tiles*/,
+        const int32_t * /*active_meta*/,
+        const int /*mmq_x*/,
+        const int /*cc*/,
+        const int /*nsm*/,
+        cudaStream_t /*stream*/) {
+    return false;
+}
+#endif

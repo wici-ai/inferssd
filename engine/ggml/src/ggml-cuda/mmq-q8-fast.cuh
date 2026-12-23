@@ -8,6 +8,8 @@
 
 namespace ggml_cuda_q8_fast {
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 static __device__ __forceinline__ void cp_async_ca_8(void * smem_ptr, const void * glob_ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -269,6 +271,7 @@ void q8_0_gemm_fast_splitk(
         const uint8_t * __restrict__ X,
         const block_q8_1_mmq * __restrict__ Y,
         float * __restrict__ D,
+        float * __restrict__ tmp_splitk,
         int M, int N, int K,
         int64_t x_row_stride_g, int64_t d_col_stride, int split_k) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -299,38 +302,41 @@ void q8_0_gemm_fast_splitk(
     const int r0      = m_tile * BM + warp_id * 16 + group;
     const int r1      = r0 + 8;
 
-    if (split_k == 1) {
+    float * out_base = (split_k == 1) ? D : (tmp_splitk + (size_t) sk_id * (size_t) N * (size_t) M);
+    const int64_t out_stride = (split_k == 1) ? d_col_stride : (int64_t) M;
 #pragma unroll
-        for (int j = 0; j < NTILES_N; ++j) {
-            const int c0 = j * 8 + sub * 2;
-            const int c1 = c0 + 1;
-            if (c0 < N) {
-                if (r0 < M) { D[(int64_t) c0 * d_col_stride + r0] = acc[j][0]; }
-                if (r1 < M) { D[(int64_t) c0 * d_col_stride + r1] = acc[j][2]; }
-            }
-            if (c1 < N) {
-                if (r0 < M) { D[(int64_t) c1 * d_col_stride + r0] = acc[j][1]; }
-                if (r1 < M) { D[(int64_t) c1 * d_col_stride + r1] = acc[j][3]; }
-            }
+    for (int j = 0; j < NTILES_N; ++j) {
+        const int c0 = j * 8 + sub * 2;
+        const int c1 = c0 + 1;
+        if (c0 < N) {
+            if (r0 < M) { out_base[(int64_t) c0 * out_stride + r0] = acc[j][0]; }
+            if (r1 < M) { out_base[(int64_t) c0 * out_stride + r1] = acc[j][2]; }
         }
-    } else {
-#pragma unroll
-        for (int j = 0; j < NTILES_N; ++j) {
-            const int c0 = j * 8 + sub * 2;
-            const int c1 = c0 + 1;
-            if (c0 < N) {
-                if (r0 < M) { atomicAdd(&D[(int64_t) c0 * d_col_stride + r0], acc[j][0]); }
-                if (r1 < M) { atomicAdd(&D[(int64_t) c0 * d_col_stride + r1], acc[j][2]); }
-            }
-            if (c1 < N) {
-                if (r0 < M) { atomicAdd(&D[(int64_t) c1 * d_col_stride + r0], acc[j][1]); }
-                if (r1 < M) { atomicAdd(&D[(int64_t) c1 * d_col_stride + r1], acc[j][3]); }
-            }
+        if (c1 < N) {
+            if (r0 < M) { out_base[(int64_t) c1 * out_stride + r0] = acc[j][1]; }
+            if (r1 < M) { out_base[(int64_t) c1 * out_stride + r1] = acc[j][3]; }
         }
     }
 #else
-    GGML_UNUSED_VARS(X, Y, D, M, N, K, x_row_stride_g, d_col_stride, split_k);
+    GGML_UNUSED_VARS(X, Y, D, tmp_splitk, M, N, K, x_row_stride_g, d_col_stride, split_k);
 #endif
+}
+
+static __global__ void q8_0_splitk_reduce_kernel(
+        const float * __restrict__ tmp_splitk,
+        float * __restrict__ D,
+        int M, int N, int64_t d_col_stride, int split_k) {
+    const int64_t total = (int64_t) M * (int64_t) N;
+    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) { return; }
+    const int c = (int) (idx / M);
+    const int r = (int) (idx - (int64_t) c * M);
+    const size_t slice = (size_t) M * (size_t) N;
+    float sum = tmp_splitk[idx];
+    for (int s = 1; s < split_k; ++s) {
+        sum += tmp_splitk[(size_t) s * slice + idx];
+    }
+    D[(int64_t) c * d_col_stride + r] = sum;
 }
 
 template <int BM, int BN, int MIN_BLOCKS_PER_SM>
@@ -463,7 +469,7 @@ static void launch_q8_0_fast_bn(
         const size_t sm = smem_bytes(128);
         CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<128, BN, 1>), sm);
         q8_0_gemm_fast_splitk<128, BN, 1><<<dim3(nty128, 1, 1), 256, sm, stream>>>(
-            X, Y, D, M, N, K, x_row_stride_g, d_col_stride, 1);
+            X, Y, D, nullptr, M, N, K, x_row_stride_g, d_col_stride, 1);
         return;
     }
 
@@ -492,24 +498,27 @@ static void launch_q8_0_fast_bn(
         sk = std::max(1, std::min(n_kb128, std::min(16, sk_want)));
     }
 
+    ggml_cuda_pool_alloc<float> tmp_splitk(ctx.pool());
     if (sk > 1) {
-        if (d_col_stride == M) {
-            CUDA_CHECK(cudaMemsetAsync(D, 0, (size_t) M * (size_t) N * sizeof(float), stream));
-        } else {
-            CUDA_CHECK(cudaMemset2DAsync(D, (size_t) d_col_stride * sizeof(float), 0,
-                                         (size_t) M * sizeof(float), (size_t) N, stream));
-        }
+        tmp_splitk.alloc((size_t) sk * (size_t) M * (size_t) N);
     }
 
     const size_t sm = smem_bytes(BM);
     if (use_bm32) {
         CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<32, BN, 3>), sm);
         q8_0_gemm_fast_splitk<32, BN, 3><<<dim3(nty, sk, 1), 64, sm, stream>>>(
-            X, Y, D, M, N, K, x_row_stride_g, d_col_stride, sk);
+            X, Y, D, tmp_splitk.get(), M, N, K, x_row_stride_g, d_col_stride, sk);
     } else {
         CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<64, BN, 2>), sm);
         q8_0_gemm_fast_splitk<64, BN, 2><<<dim3(nty, sk, 1), 128, sm, stream>>>(
-            X, Y, D, M, N, K, x_row_stride_g, d_col_stride, sk);
+            X, Y, D, tmp_splitk.get(), M, N, K, x_row_stride_g, d_col_stride, sk);
+    }
+    if (sk > 1) {
+        CUDA_CHECK(cudaGetLastError());
+        const int64_t total = (int64_t) M * (int64_t) N;
+        const int blocks = (int) ((total + 255) / 256);
+        q8_0_splitk_reduce_kernel<<<blocks, 256, 0, stream>>>(
+            tmp_splitk.get(), D, M, N, d_col_stride, sk);
     }
 }
 
@@ -567,5 +576,20 @@ static bool try_launch_q8_0_fast(
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
+
+#else
+static bool try_launch_q8_0_fast(
+        ggml_backend_cuda_context & /*ctx*/,
+        const ggml_tensor * /*src0*/,
+        const char * /*src0_d*/,
+        const void * /*src1_q8_1_ptr*/,
+        float * /*dst_d*/,
+        int64_t /*ne00*/, int64_t /*ne01*/, int64_t /*ne11*/,
+        int64_t /*ne02*/, int64_t /*ne12*/, int64_t /*ne03*/, int64_t /*ne13*/,
+        int64_t /*d_col_stride*/,
+        cudaStream_t /*stream*/) {
+    return false;
+}
+#endif
 
 } // namespace ggml_cuda_q8_fast
