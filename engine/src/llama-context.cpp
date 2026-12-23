@@ -437,6 +437,9 @@ llama_context::llama_context(
             }
             if (!model.output && model.arch != LLM_ARCH_GEMMA4_ASSISTANT && target) {
                 check_borrowed_buffer(target->output, "output");
+                if (model.arch == LLM_ARCH_DFLASH) {
+                    check_borrowed_buffer(target->output_s, "output scale");
+                }
             }
         }
 

@@ -1965,6 +1965,80 @@ bool test_dflash_tensor_scales(
         return false;
     }
 
+    // Case 3 (F1): Split placement where target token_embd.weight and output.weight stay on CPU
+    // while output.scale is placed on a non-CPU GPU buffer. A CPU-only shared-head draft must
+    // fail context init cleanly (no GGML_ABORT), while a CPU-only own-output draft must succeed.
+    if (ngl > 0) {
+        ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (gpu_dev != nullptr) {
+            ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+            if (gpu_buft && (!cpu_dev || !ggml_backend_dev_supports_buft(cpu_dev, gpu_buft))) {
+                const llama_model_tensor_buft_override overrides[] = {
+                    { "^output\\.scale$", gpu_buft },
+                    { nullptr, nullptr },
+                };
+                llama_model_params mp_split = llama_model_default_params();
+                mp_split.n_gpu_layers          = 0;
+                mp_split.tensor_buft_overrides = overrides;
+                llama_model * mg_split = llama_model_load_from_file(mg_scaled_path.string().c_str(), mp_split);
+                if (!mg_split || !mg_split->output_s || !mg_split->output_s->buffer ||
+                    ggml_backend_buffer_get_type(mg_split->output_s->buffer) != gpu_buft ||
+                    !mg_split->tok_embd || !mg_split->tok_embd->buffer ||
+                    !ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_split->tok_embd->buffer)) ||
+                    !mg_split->output || !mg_split->output->buffer ||
+                    !ggml_backend_dev_supports_buft(cpu_dev, ggml_backend_buffer_get_type(mg_split->output->buffer))) {
+                    std::fprintf(stderr, "[%s] failed to set up split-placement output.scale fixture\n", label);
+                    if (mg_split) llama_model_free(mg_split);
+                    return false;
+                }
+
+                llama_context_params tc = llama_context_default_params();
+                tc.n_ctx = 64; tc.n_batch = 32; tc.n_ubatch = 32;
+                tc.n_seq_max = 1; tc.n_threads = 2; tc.n_threads_batch = 2;
+                llama_context * split_tgt_ctx = llama_init_from_model(mg_split, tc);
+                if (!split_tgt_ctx) {
+                    std::fprintf(stderr, "[%s] failed to init split-placement target context\n", label);
+                    llama_model_free(mg_split);
+                    return false;
+                }
+
+                ggml_backend_dev_t no_gpu[1] = { nullptr };
+                llama_model_params mp_cpu_dft = llama_model_default_params();
+                mp_cpu_dft.devices      = no_gpu;
+                mp_cpu_dft.n_gpu_layers = 0;
+
+                llama_model * dft_shared_cpu = llama_model_load_from_file(sh_base_path.string().c_str(), mp_cpu_dft);
+                llama_model * dft_own_cpu    = llama_model_load_from_file(own_base_path.string().c_str(), mp_cpu_dft);
+                if (!dft_shared_cpu || !dft_own_cpu) {
+                    std::fprintf(stderr, "[%s] failed to load CPU-only drafts for split-placement check\n", label);
+                    if (dft_shared_cpu) llama_model_free(dft_shared_cpu);
+                    if (dft_own_cpu)    llama_model_free(dft_own_cpu);
+                    llama_free(split_tgt_ctx);
+                    llama_model_free(mg_split);
+                    return false;
+                }
+
+                llama_context_params dc = tc;
+                dc.ctx_other = split_tgt_ctx;
+                llama_context * shared_ctx = llama_init_from_model(dft_shared_cpu, dc);
+                llama_context * own_ctx    = llama_init_from_model(dft_own_cpu, dc);
+                const bool split_ok = (shared_ctx == nullptr) && (own_ctx != nullptr);
+                if (shared_ctx) llama_free(shared_ctx);
+                if (own_ctx)    llama_free(own_ctx);
+                llama_model_free(dft_shared_cpu);
+                llama_model_free(dft_own_cpu);
+                llama_free(split_tgt_ctx);
+                llama_model_free(mg_split);
+                if (!split_ok) {
+                    std::fprintf(stderr, "[%s] split-placement output.scale check failed (shared_rejected=%d own_accepted=%d)\n",
+                            label, shared_ctx == nullptr, own_ctx != nullptr);
+                    return false;
+                }
+            }
+        }
+    }
+
     std::printf("[PASS] %s (own=%.2e shared=%.2e nofc=%.2e noout=%.2e sh_noout=%.2e)\n",
             label, diff_own, diff_sh, diff_nofc, diff_noout, diff_sh_noout);
     return true;
