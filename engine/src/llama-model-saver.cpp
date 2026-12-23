@@ -576,6 +576,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_s);
     add_tensor(model->output_norm_enc);
     add_tensor(model->fc);
+    add_tensor(model->fc_s);
     add_tensor(model->d2t);
     add_tensor(model->nextn_proj_pre);
     add_tensor(model->nextn_proj_post);

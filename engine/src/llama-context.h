@@ -422,6 +422,7 @@ public:
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
+    llm_graph_result * get_gf_res_prev() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched, llama_memory_context_i * mctx = nullptr);
@@ -482,9 +483,21 @@ private:
     // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
     void hold_dense_layers();
-    bool give_dense_layers(size_t bytes);
+    bool give_dense_layers(size_t bytes, bool unified_only = false, bool allow_pin = true);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
+    // releases pinned host copies of streamed dense layers under host memory pressure (reclaimer callback)
+    bool unpin_dense_layers(size_t bytes);
+    uint64_t dense_homes_generation() const;
+    void publish_homes_device_held() noexcept;
+    void publish_homes_device_held_dense(uint64_t dense_unified_bytes) noexcept;
+    void sync_dense_homes_peer_invalidation();
+    void teardown_dense_homes_and_reclaimers() noexcept;
+    // Shared host memory governance for both MoE (via cpu_sink_runtime) and Dense (via ssd_runtime->host).
+    bool has_ssd_host() const noexcept;
+    bool make_host_room(uint64_t host_bytes, uint64_t device_bytes = 0);
+    ssd::result<ssd::host::allocation_ticket> take_host_room(
+        uint64_t host_bytes, uint64_t device_bytes = 0, uint64_t pages = UINT64_MAX);
     // Deferred routed-expert layers elastically homed on the GPU (llama_expert_homes): held while
     // GPU/host memory has room, evicted from the tail when KV growth or a large compute graph
     // needs memory, and re-promoted when memory frees again.
@@ -499,6 +512,14 @@ private:
     int decode_batch(const llama_batch & batch_inp, bool & refit_pass);
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
+    uint64_t dense_homes_consumer_id = 0;
+    std::atomic<bool> dense_homes_peer_invalidated { false };
+    mutable std::mutex homes_publish_mtx_;
+    uint64_t published_dense_unified_bytes = 0;
+    bool dense_reclaimer_registered = false;
+    bool in_graph_compute = false;
+    bool in_sched_scratch_reserve = false;
+    bool deferred_graph_invalidate = false;
     bool expert_homes_bound = false;
     bool expert_homes_plain_target_fits = false;
     bool vram_tier_reserved = false;

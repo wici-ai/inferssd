@@ -400,7 +400,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
                 ggml_build_forward_expand(gf, res->t_h_nextn);
             }
         } else {
-            fused = build_norm(build_lora_mm(model.fc, input),
+            fused = build_norm(build_lora_mm(model.fc, input, model.fc_s),
                     model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
         }
         res->add_input(std::move(features));
@@ -443,6 +443,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
     const auto * target = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
     auto * embeddings = model.tok_embd ? model.tok_embd : target->tok_embd;
     auto * output     = model.output   ? model.output   : target->output;
+    auto * output_s   = model.output   ? model.output_s : (target ? target->output_s : nullptr);
 
     auto tokens = std::make_unique<llm_graph_input_embd>(n_embd);
     tokens->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -561,7 +562,7 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
         }
     }
     auto * head_hidden = x;
-    x = build_lora_mm(output, x);
+    x = build_lora_mm(output, x, output_s);
     if (!model.d2t && x->ne[0] > model.vocab.n_tokens()) {
         x = ggml_cont(ctx0, ggml_view_2d(ctx0, x, model.vocab.n_tokens(), x->ne[1], x->nb[1], 0));
     }
