@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "mmq-nvfp4-fast.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -149,7 +150,10 @@ size_t ggml_cuda_mul_mat_q_pool_size(const ggml_tensor * src0, const ggml_tensor
     const size_t scratch = (ids != nullptr || src0->data == nullptr)
         ? std::max(ggml_cuda_mul_mat_q_fixup_pool_size(), plan_scratch)
         : plan_scratch;
-    return size + scratch;
+    const size_t nvfp4_fast_bytes = (!ids && src0->type == GGML_TYPE_NVFP4)
+        ? ggml_cuda_nvfp4_fast::nvfp4_fast_pool_size(id, src0, src1)
+        : 0;
+    return std::max(size + scratch, nvfp4_fast_bytes);
 }
 
 void ggml_cuda_mul_mat_q(
@@ -199,6 +203,11 @@ void ggml_cuda_mul_mat_q(
     const bool use_stream_k = mmq_use_stream_k(cc);
 
     // TODO: tighter pool buffer size vs q8 path
+    if (!ids && src0->type == GGML_TYPE_NVFP4 &&
+        ggml_cuda_nvfp4_fast::try_mul_mat_nvfp4_fast(ctx, src0, src1, dst, stream)) {
+        return;
+    }
+
     const bool use_native_mxfp4 = blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4;
 
     if (!ids) {
