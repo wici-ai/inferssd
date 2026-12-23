@@ -10602,9 +10602,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {64,  1, 17, 1}, 33, 2, 0));
     // Transposed src1 concat along dim 0 (SSM/GDN conv_states + transpose(qkv))
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32}) {
-        test_cases.emplace_back(new test_concat(type, { 3, 64, 1, 1}, 128, 0, 4));
-        test_cases.emplace_back(new test_concat(type, { 3, 77, 2, 1},  95, 0, 4));
-        test_cases.emplace_back(new test_concat(type, {35, 50, 2, 2},  45, 0, 4));
+        test_cases.emplace_back(new test_concat(type, { 3,  64, 1, 1},   1, 0, 4));
+        test_cases.emplace_back(new test_concat(type, { 3,  77, 2, 1},  16, 0, 4));
+        test_cases.emplace_back(new test_concat(type, { 3, 130, 2, 2},  32, 0, 4));
+        test_cases.emplace_back(new test_concat(type, { 3,  64, 1, 1}, 128, 0, 4));
+        test_cases.emplace_back(new test_concat(type, { 3,  77, 2, 1},  95, 0, 4));
+        test_cases.emplace_back(new test_concat(type, {35,  50, 2, 2},  45, 0, 4));
     }
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {

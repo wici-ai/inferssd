@@ -141,6 +141,133 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 }
 
 
+// Flat 1D non-contiguous kernel for small inner dims (dst->ne[0] <= WARP_SIZE)
+// or shapes exceeding 3D grid bounds, avoiding idle warps when a 256-thread block covers one row.
+template <typename T, int dim>
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+    concat_non_cont_flat(
+        const char * src0,
+        const char * src1,
+              char * dst,
+           int64_t   ne00,
+           int64_t   ne01,
+           int64_t   ne02,
+           int64_t   ne03,
+          uint64_t   nb00,
+          uint64_t   nb01,
+          uint64_t   nb02,
+          uint64_t   nb03,
+          uint64_t   nb10,
+          uint64_t   nb11,
+          uint64_t   nb12,
+          uint64_t   nb13,
+           int64_t   ne0,
+           int64_t   ne1,
+           int64_t   ne2,
+           int64_t   ne3,
+          uint64_t   nb0,
+          uint64_t   nb1,
+          uint64_t   nb2,
+          uint64_t   nb3,
+             uint3   ne0_fd,
+             uint3   ne1_fd,
+             uint3   ne2_fd,
+              bool   use_fastdiv) {
+    static_assert(dim >= 0 && dim <= 3, "dim must be in [0, 3]");
+
+    const int64_t total = ne0 * ne1 * ne2 * ne3;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (int64_t) blockDim.x * gridDim.x) {
+        int64_t i0, i1, i2, i3;
+        if (use_fastdiv) {
+            const uint32_t q0 = fastdiv((uint32_t) idx, ne0_fd);
+            i0 = idx - (int64_t) q0 * ne0;
+            const uint32_t q1 = fastdiv(q0, ne1_fd);
+            i1 = (int64_t) q0 - (int64_t) q1 * ne1;
+            const uint32_t q2 = fastdiv(q1, ne2_fd);
+            i2 = (int64_t) q1 - (int64_t) q2 * ne2;
+            i3 = (int64_t) q2;
+        } else {
+            const int64_t q0 = idx / ne0;
+            i0 = idx - q0 * ne0;
+            const int64_t q1 = q0 / ne1;
+            i1 = q0 - q1 * ne1;
+            i3 = q1 / ne2;
+            i2 = q1 - i3 * ne2;
+        }
+
+        const T * x;
+        if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+            x = (const T *)(src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
+        } else {
+            if constexpr (dim == 0) {
+                x = (const T *)(src1 + i3*nb13 + i2*nb12 + i1*nb11 + (i0 - ne00)*nb10);
+            } else if constexpr (dim == 1) {
+                x = (const T *)(src1 + i3*nb13 + i2*nb12 + (i1 - ne01)*nb11 + i0*nb10);
+            } else if constexpr (dim == 2) {
+                x = (const T *)(src1 + i3*nb13 + (i2 - ne02)*nb12 + i1*nb11 + i0*nb10);
+            } else if constexpr (dim == 3) {
+                x = (const T *)(src1 + (i3 - ne03)*nb13 + i2*nb12 + i1*nb11 + i0*nb10);
+            }
+        }
+        T * y = (T *)(dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*nb0);
+        *y = *x;
+    }
+}
+
+// Coalesced 2D tiled kernel for dim==0 F32 concat when src1 is transposed along dim 0/1
+// (nb11 == sizeof(float) && nb0 == sizeof(float)), e.g. GDN conv state + token QKV concat.
+static __global__ void concat_dim0_f32_src1_trans_tiled(
+        const char * src0,
+        const char * src1,
+        float * dst,
+        int64_t ne00, int64_t ne10_s1, int64_t ne0, int64_t ne1, int64_t ne2,
+        uint64_t nb01, uint64_t nb02, uint64_t nb03,
+        uint64_t nb10, uint64_t nb12, uint64_t nb13,
+        uint64_t nb1,  uint64_t nb2,  uint64_t nb3,
+        uint3 ne0_fd) {
+    // Each CTA handles 64 rows along dim 1 (i1_base..i1_base+63) for one (i2, i3) plane.
+    constexpr int TILE_I1 = 64;
+    const int i1_base = blockIdx.x * TILE_I1;
+    const int plane   = blockIdx.y;
+    const int i3      = plane / (int) ne2;
+    const int i2      = plane - i3 * (int) ne2;
+
+    // Shared memory staging for transposed src1: [ne10_s1][TILE_I1 + 1] (max ne10_s1 <= 32)
+    extern __shared__ float smem[];
+    const int stride_sm = TILE_I1 + 1;
+
+    const char * s1_plane = src1 + (uint64_t) i3 * nb13 + (uint64_t) i2 * nb12;
+    for (int t = threadIdx.y; t < (int) ne10_s1; t += blockDim.y) {
+        const int i1 = i1_base + threadIdx.x;
+        if (i1 < (int) ne1) {
+            const float * p = reinterpret_cast<const float *>(s1_plane + (uint64_t) t * nb10);
+            smem[t * stride_sm + threadIdx.x] = p[i1];
+        }
+    }
+    __syncthreads();
+
+    const char * s0_plane = src0 + (uint64_t) i3 * nb03 + (uint64_t) i2 * nb02;
+    char * dst_plane      = reinterpret_cast<char *>(dst) + (uint64_t) i3 * nb3 + (uint64_t) i2 * nb2;
+
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const int n_threads = blockDim.x * blockDim.y;
+    const int i1_count = min(TILE_I1, (int) ne1 - i1_base);
+    const int total = i1_count * (int) ne0;
+
+    for (int k = tid; k < total; k += n_threads) {
+        const int r  = (int) fastdiv((uint32_t) k, ne0_fd);
+        const int c  = k - r * (int) ne0;
+        const int i1 = i1_base + r;
+        float val;
+        if (c < (int) ne00) {
+            val = reinterpret_cast<const float *>(s0_plane + (uint64_t) i1 * nb01)[c];
+        } else {
+            val = smem[(c - (int) ne00) * stride_sm + r];
+        }
+        reinterpret_cast<float *>(dst_plane + (uint64_t) i1 * nb1)[c] = val;
+    }
+}
+
 void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -189,17 +316,61 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             launch_contiguous(half{});
         }
     } else {
+        constexpr int TILE_I1 = 64;
+        if (dim == 0 && src0->type == GGML_TYPE_F32 &&
+            src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+            src1->nb[1] == sizeof(float) && src1->nb[0] > sizeof(float) &&
+            src1->ne[0] > 0 && src1->ne[0] <= 32 &&
+            dst->ne[0] > 0 && dst->ne[0] <= INT_MAX / TILE_I1 &&
+            dst->ne[1] > 0 && dst->ne[1] <= INT_MAX &&
+            dst->ne[2] > 0 && dst->ne[2] <= INT_MAX &&
+            dst->ne[2] * dst->ne[3] <= 65535 &&
+            src0->ne[1] == dst->ne[1] && src0->ne[2] == dst->ne[2] && src0->ne[3] == dst->ne[3] &&
+            src1->ne[1] == dst->ne[1] && src1->ne[2] == dst->ne[2] && src1->ne[3] == dst->ne[3]) {
+            const dim3 grid((unsigned) ((dst->ne[1] + TILE_I1 - 1) / TILE_I1), (unsigned) (dst->ne[2] * dst->ne[3]), 1);
+            const dim3 block(TILE_I1, 4, 1);
+            const size_t smem_bytes = (size_t) src1->ne[0] * (TILE_I1 + 1) * sizeof(float);
+            const uint3 ne0_fd = init_fastdiv_values((uint32_t) dst->ne[0]);
+            concat_dim0_f32_src1_trans_tiled<<<grid, block, smem_bytes, stream>>>(
+                (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
+                src0->ne[0], src1->ne[0], dst->ne[0], dst->ne[1], dst->ne[2],
+                src0->nb[1], src0->nb[2], src0->nb[3],
+                src1->nb[0], src1->nb[2], src1->nb[3],
+                dst->nb[1],  dst->nb[2],  dst->nb[3],
+                ne0_fd);
+            return;
+        }
+        const bool fits_3d_grid = dst->ne[1] <= 2147483647LL && dst->ne[2] <= 65535LL && dst->ne[3] <= 65535LL;
+        const bool use_flat = dst->ne[0] <= WARP_SIZE || !fits_3d_grid;
+        const int64_t total = dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
+        const int num_blocks = (int) std::min<int64_t>((total + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535);
+        const bool use_fastdiv = use_flat && total <= UINT32_MAX &&
+            dst->ne[0] <= UINT32_MAX && dst->ne[1] <= UINT32_MAX && dst->ne[2] <= UINT32_MAX;
+        const uint3 ne0_fd = use_fastdiv ? init_fastdiv_values((uint32_t) dst->ne[0]) : make_uint3(0, 0, 0);
+        const uint3 ne1_fd = use_fastdiv ? init_fastdiv_values((uint32_t) dst->ne[1]) : make_uint3(0, 0, 0);
+        const uint3 ne2_fd = use_fastdiv ? init_fastdiv_values((uint32_t) dst->ne[2]) : make_uint3(0, 0, 0);
         dim3 grid_dim(dst->ne[1], dst->ne[2], dst->ne[3]);
         auto launch_kernel = [&](auto scalar_tag, auto dim) {
             using T = decltype(scalar_tag);
-            concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
-                (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
-                src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
-                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
-                src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
-                dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
-                dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+            if (use_flat) {
+                concat_non_cont_flat<T, dim><<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                    (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+                    src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                    src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                    src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                    dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
+                    ne0_fd, ne1_fd, ne2_fd, use_fastdiv);
+            } else {
+                concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                    (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+                    src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                    src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                    src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                    src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                    dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+            }
         };
         auto launch_typed_kernel = [&](auto dim) {
             if (src0->type == GGML_TYPE_F32) {
