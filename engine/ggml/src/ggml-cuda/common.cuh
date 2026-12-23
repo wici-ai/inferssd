@@ -1415,6 +1415,8 @@ struct ggml_cuda_stream_context {
 // cuBLAS allocates internally, outside ggml_cuda_malloc_reclaiming.
 cublasStatus_t ggml_cuda_cublas_create_reclaiming(cublasHandle_t * handle, int device);
 
+struct ggml_cuda_gdn_replay_ctx_state;
+
 struct ggml_backend_cuda_context {
     // Borrowed from the owning llama context; outlives this backend.
     const ssd::runtime_services * ssd_services = nullptr;
@@ -1686,6 +1688,7 @@ struct ggml_backend_cuda_context {
     }
 
     ggml_cuda_stream_context concurrent_stream_context;
+    ggml_cuda_gdn_replay_ctx_state * gdn_replay_state = nullptr;
 
     ~ggml_backend_cuda_context();
 

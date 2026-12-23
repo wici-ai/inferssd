@@ -1332,6 +1332,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     // a growable buffer holds memory only for its mapped prefix
     const size_t size = ctx->growable ? ctx->growable->committed() : buffer->size;
     if (size > 0) {
+        ggml_cuda_gdn_replay_sync_if_overlaps(ctx->device, ctx->dev_ptr, size);
         CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, size, cudaStreamPerThread));
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     }
@@ -4383,11 +4384,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
         cuda_ctx->ssd_services = nullptr;
     }
 #endif
-    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
-        if (cuda_ctx->streams[cuda_ctx->device][s] != nullptr) {
-            ggml_cuda_gdn_replay_unregister_stream(cuda_ctx->device, cuda_ctx->streams[cuda_ctx->device][s]);
-        }
-    }
+    ggml_cuda_gdn_replay_free_ctx(*cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
@@ -8617,10 +8614,10 @@ static const struct ggml_backend_kv_stream_i * ggml_backend_cuda_kv_stream_v1(vo
     return &api;
 }
 
-static bool ggml_backend_cuda_gdn_replay_v1(ggml_backend_dev_t dev, const void * params) {
-    if (!dev || !dev->context || !params) { return false; }
-    auto * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
-    return ggml_cuda_gdn_replay_layers(dev_ctx->device, (const ggml_cuda_gdn_replay_params *) params);
+static bool ggml_backend_cuda_gdn_replay_v1(ggml_backend_t backend, const ggml_gdn_replay_params * params) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !backend->context || !params) { return false; }
+    auto * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    return ggml_cuda_gdn_replay_layers(*cuda_ctx, params);
 }
 
 static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data) {
@@ -8667,7 +8664,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cuda_set_abort_callback;
     }
-    if (strcmp(name, "ggml_backend_cuda_gdn_replay_v1") == 0) {
+    if (strcmp(name, GGML_GDN_REPLAY_PROC) == 0) {
         return (void *)ggml_backend_cuda_gdn_replay_v1;
     }
     if (strcmp(name, GGML_BACKEND_STAGE_H2D_PROC_NAME) == 0) {

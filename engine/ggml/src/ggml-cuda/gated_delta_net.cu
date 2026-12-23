@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <vector>
 
 // planes_t: the state after token t into plane n_tokens - 1 - t of `planes` (strides sp1 from a plane to the next, sp2
 // from a sequence to the next, in floats), and dst holds the attention output alone
@@ -462,7 +463,6 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
     const float scale = 1.0f / sqrtf((float) S_v);
 
     cudaStream_t stream = ctx.stream();
-    ggml_cuda_gdn_replay_register_stream(ctx.device, stream);
 
     // the state after each token into the planes, if given (ggml_gated_delta_net_planes)
     ggml_tensor * planes   = dst->src[6];
@@ -493,6 +493,8 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
 }
 
+extern "C" cudaError_t ggml_cuda_malloc_reclaiming(void ** ptr, size_t size, int device);
+
 // Strict-F32 O(1)-VRAM speculative rollback replay for Gated Delta Net:
 // Replays accepted prefix tokens [0, k_step) from pre-step F32 snapshots
 // (S_prev, R_prev) using per-token F32 replay buffers (k, v, gate, beta, conv x)
@@ -500,23 +502,19 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 // for 0-ULP bitwise parity.
 namespace {
 
-constexpr int GDN_REPLAY_MAX_LAYERS = 128;
-constexpr int GDN_REPLAY_MAX_SEQS   = 128;
-constexpr int GDN_REPLAY_MAX_TINY   = 16;
-
 struct gdn_replay_dev_args {
-    int32_t       cell_ids[GDN_REPLAY_MAX_SEQS];
-    int32_t       k_steps[GDN_REPLAY_MAX_SEQS];
-    uint32_t      tiny_planes[GDN_REPLAY_MAX_SEQS];
-    float *       s_live[GDN_REPLAY_MAX_LAYERS];
-    const float * s_prev[GDN_REPLAY_MAX_LAYERS];
-    const float * kv_buf[GDN_REPLAY_MAX_LAYERS];
-    const float * gb_buf[GDN_REPLAY_MAX_LAYERS];
-    float *       r_live[GDN_REPLAY_MAX_LAYERS];
-    const float * r_prev[GDN_REPLAY_MAX_LAYERS];
-    const float * rx_buf[GDN_REPLAY_MAX_LAYERS];
-    void *        tiny_ptrs[GDN_REPLAY_MAX_TINY];
-    size_t        tiny_row_bytes[GDN_REPLAY_MAX_TINY];
+    int32_t       cell_ids[GGML_GDN_REPLAY_MAX_SEQS];
+    int32_t       k_steps[GGML_GDN_REPLAY_MAX_SEQS];
+    uint32_t      tiny_planes[GGML_GDN_REPLAY_MAX_SEQS];
+    float *       s_live[GGML_GDN_REPLAY_MAX_LAYERS];
+    const float * s_prev[GGML_GDN_REPLAY_MAX_LAYERS];
+    const float * kv_buf[GGML_GDN_REPLAY_MAX_LAYERS];
+    const float * gb_buf[GGML_GDN_REPLAY_MAX_LAYERS];
+    float *       r_live[GGML_GDN_REPLAY_MAX_LAYERS];
+    const float * r_prev[GGML_GDN_REPLAY_MAX_LAYERS];
+    const float * rx_buf[GGML_GDN_REPLAY_MAX_LAYERS];
+    void *        tiny_ptrs[GGML_GDN_REPLAY_MAX_TINY];
+    size_t        tiny_row_bytes[GGML_GDN_REPLAY_MAX_TINY];
 };
 
 template <int S_v>
@@ -678,110 +676,181 @@ static __global__ void gdn_replay_tiny_planes_kernel(
     }
 }
 
-struct gdn_replay_device_state {
-    std::mutex             mtx;
-    bool                   inited             = false;
-    cudaStream_t           registered_stream  = nullptr;
-    cudaStream_t           last_launch_stream = nullptr;
-    gdn_replay_dev_args *  d_args[2]          = { nullptr, nullptr };
-    gdn_replay_dev_args *  h_args[2]          = { nullptr, nullptr };
-    cudaEvent_t            args_ev[2]         = { nullptr, nullptr };
-    bool                   args_in_flight[2]  = { false, false };
-    int                    ring_idx           = 0;
-    cudaEvent_t            done_ev            = nullptr;
-    std::atomic<bool>      done_pending{false};
-    std::atomic<uintptr_t> min_state_addr{UINTPTR_MAX};
-    std::atomic<uintptr_t> max_state_addr{0};
+struct gdn_replay_pending_entry {
+    ggml_backend_cuda_context * owner;
+    cudaStream_t                stream;
+    cudaEvent_t                 ev;
+    uintptr_t                   lo;
+    uintptr_t                   hi;
 };
 
-static std::array<gdn_replay_device_state, GGML_CUDA_MAX_DEVICES> g_gdn_replay_state;
+struct gdn_replay_device_tracker {
+    std::mutex                           mtx;
+    std::atomic<uint32_t>                pending_count{0};
+    std::vector<gdn_replay_pending_entry> pending;
+};
 
-static void gdn_replay_ensure_init_locked(int device, gdn_replay_device_state & st) {
-    if (st.inited) { return; }
-    ggml_cuda_set_device(device);
-    for (int i = 0; i < 2; ++i) {
-        CUDA_CHECK(cudaMalloc(&st.d_args[i], sizeof(gdn_replay_dev_args)));
-        CUDA_CHECK(cudaMallocHost(&st.h_args[i], sizeof(gdn_replay_dev_args)));
-        CUDA_CHECK(cudaEventCreateWithFlags(&st.args_ev[i], cudaEventDisableTiming));
-        st.args_in_flight[i] = false;
+static std::array<gdn_replay_device_tracker, GGML_CUDA_MAX_DEVICES> g_gdn_replay_trackers;
+
+static void gdn_replay_prune_locked(gdn_replay_device_tracker & tr) {
+    size_t write = 0;
+    for (size_t i = 0; i < tr.pending.size(); ++i) {
+        const cudaError_t q = cudaEventQuery(tr.pending[i].ev);
+        if (q == cudaSuccess) {
+            continue;
+        }
+        if (q != cudaErrorNotReady) {
+            CUDA_CHECK(q);
+        }
+        tr.pending[write++] = tr.pending[i];
     }
-    CUDA_CHECK(cudaEventCreateWithFlags(&st.done_ev, cudaEventDisableTiming));
-    st.inited = true;
+    tr.pending.resize(write);
+    tr.pending_count.store((uint32_t) tr.pending.size(), std::memory_order_release);
 }
 
 } // namespace
 
-void ggml_cuda_gdn_replay_register_stream(int device, cudaStream_t stream) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) { return; }
-    auto & st = g_gdn_replay_state[device];
-    std::lock_guard<std::mutex> lock(st.mtx);
-    st.registered_stream = stream;
+// Owned per ggml_backend_cuda_context; lazily allocated via ggml_cuda_malloc_reclaiming
+// and released by ggml_cuda_gdn_replay_free_ctx() before context destruction.
+struct ggml_cuda_gdn_replay_ctx_state {
+    std::mutex            mtx;
+    int                   device            = -1;
+    gdn_replay_dev_args * d_args[2]         = { nullptr, nullptr };
+    gdn_replay_dev_args * h_args[2]         = { nullptr, nullptr };
+    cudaEvent_t           done_ev[2]        = { nullptr, nullptr };
+    bool                  slot_in_flight[2] = { false, false };
+    int                   ring_idx          = 0;
+};
+
+static bool gdn_replay_ensure_ctx_state(ggml_backend_cuda_context & ctx) {
+    if (ctx.gdn_replay_state) {
+        return true;
+    }
+    ggml_cuda_set_device(ctx.device);
+    auto * st = new ggml_cuda_gdn_replay_ctx_state();
+    st->device = ctx.device;
+    for (int i = 0; i < 2; ++i) {
+        void * d_ptr = nullptr;
+        if (ggml_cuda_malloc_reclaiming(&d_ptr, sizeof(gdn_replay_dev_args), ctx.device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ctx.gdn_replay_state = st;
+            ggml_cuda_gdn_replay_free_ctx(ctx);
+            return false;
+        }
+        st->d_args[i] = (gdn_replay_dev_args *) d_ptr;
+        if (cudaMallocHost(&st->h_args[i], sizeof(gdn_replay_dev_args)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ctx.gdn_replay_state = st;
+            ggml_cuda_gdn_replay_free_ctx(ctx);
+            return false;
+        }
+        if (cudaEventCreateWithFlags(&st->done_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ctx.gdn_replay_state = st;
+            ggml_cuda_gdn_replay_free_ctx(ctx);
+            return false;
+        }
+    }
+    ctx.gdn_replay_state = st;
+    return true;
 }
 
-void ggml_cuda_gdn_replay_unregister_stream(int device, cudaStream_t stream) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream == nullptr) { return; }
-    auto & st = g_gdn_replay_state[device];
-    std::lock_guard<std::mutex> lock(st.mtx);
-    if (st.last_launch_stream == stream && st.done_pending.load(std::memory_order_acquire) && st.done_ev) {
+void ggml_cuda_gdn_replay_free_ctx(ggml_backend_cuda_context & ctx) {
+    auto * st = ctx.gdn_replay_state;
+    if (!st) {
+        return;
+    }
+    ctx.gdn_replay_state = nullptr;
+
+    const int device = st->device;
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaEventSynchronize(st.done_ev));
-        st.done_pending.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(st->mtx);
+            for (int i = 0; i < 2; ++i) {
+                if (st->slot_in_flight[i] && st->done_ev[i]) {
+                    CUDA_CHECK(cudaEventSynchronize(st->done_ev[i]));
+                    st->slot_in_flight[i] = false;
+                }
+            }
+        }
+        auto & tr = g_gdn_replay_trackers[device];
+        {
+            std::lock_guard<std::mutex> tlock(tr.mtx);
+            size_t write = 0;
+            for (size_t i = 0; i < tr.pending.size(); ++i) {
+                if (tr.pending[i].owner != &ctx) {
+                    tr.pending[write++] = tr.pending[i];
+                }
+            }
+            tr.pending.resize(write);
+            tr.pending_count.store((uint32_t) tr.pending.size(), std::memory_order_release);
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (st->done_ev[i]) { CUDA_CHECK(cudaEventDestroy(st->done_ev[i])); }
+            if (st->h_args[i])  { CUDA_CHECK(cudaFreeHost(st->h_args[i])); }
+            if (st->d_args[i])  { CUDA_CHECK(cudaFree(st->d_args[i])); }
+        }
     }
-    if (st.registered_stream == stream) {
-        st.registered_stream = nullptr;
-    }
-    if (st.last_launch_stream == stream) {
-        st.last_launch_stream = nullptr;
-    }
+    delete st;
 }
 
 void ggml_cuda_gdn_replay_wait_stream(int device, cudaStream_t stream) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return; }
-    auto & st = g_gdn_replay_state[device];
-    if (!st.done_pending.load(std::memory_order_acquire)) { return; }
-    std::lock_guard<std::mutex> lock(st.mtx);
-    if (!st.done_pending.load(std::memory_order_acquire) || !st.done_ev) { return; }
-    if (stream != st.last_launch_stream) {
-        CUDA_CHECK(cudaStreamWaitEvent(stream, st.done_ev, 0));
+    auto & tr = g_gdn_replay_trackers[device];
+    if (tr.pending_count.load(std::memory_order_acquire) == 0) { return; }
+    std::lock_guard<std::mutex> lock(tr.mtx);
+    gdn_replay_prune_locked(tr);
+    for (const auto & e : tr.pending) {
+        if (e.stream != stream) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, e.ev, 0));
+        }
     }
 }
 
 void ggml_cuda_gdn_replay_sync_if_overlaps(int device, const void * ptr, size_t size) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !ptr || size == 0) { return; }
-    auto & st = g_gdn_replay_state[device];
-    if (!st.done_pending.load(std::memory_order_acquire)) { return; }
-    const uintptr_t lo = st.min_state_addr.load(std::memory_order_acquire);
-    const uintptr_t hi = st.max_state_addr.load(std::memory_order_acquire);
-    const uintptr_t a  = (uintptr_t) ptr;
-    const uintptr_t b  = a + size;
-    if (b <= lo || a >= hi) { return; }
-    std::lock_guard<std::mutex> lock(st.mtx);
-    if (!st.done_pending.load(std::memory_order_acquire) || !st.done_ev) { return; }
-    ggml_cuda_set_device(device);
-    CUDA_CHECK(cudaEventSynchronize(st.done_ev));
-    st.done_pending.store(false, std::memory_order_release);
+    auto & tr = g_gdn_replay_trackers[device];
+    if (tr.pending_count.load(std::memory_order_acquire) == 0) { return; }
+    const uintptr_t a = (uintptr_t) ptr;
+    const uintptr_t b = a + size;
+    std::lock_guard<std::mutex> lock(tr.mtx);
+    gdn_replay_prune_locked(tr);
+    size_t write = 0;
+    for (size_t i = 0; i < tr.pending.size(); ++i) {
+        const auto & e = tr.pending[i];
+        if (b > e.lo && a < e.hi) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaEventSynchronize(e.ev));
+            continue;
+        }
+        tr.pending[write++] = e;
+    }
+    tr.pending.resize(write);
+    tr.pending_count.store((uint32_t) tr.pending.size(), std::memory_order_release);
 }
 
 void ggml_cuda_gdn_replay_sync_stream(int device, cudaStream_t stream) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return; }
-    auto & st = g_gdn_replay_state[device];
-    if (!st.done_pending.load(std::memory_order_acquire)) { return; }
-    std::lock_guard<std::mutex> lock(st.mtx);
-    if (!st.done_pending.load(std::memory_order_acquire)) { return; }
-    if (stream == st.last_launch_stream) {
-        st.done_pending.store(false, std::memory_order_release);
-    } else if (st.done_ev) {
-        ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaEventSynchronize(st.done_ev));
-        st.done_pending.store(false, std::memory_order_release);
+    auto & tr = g_gdn_replay_trackers[device];
+    if (tr.pending_count.load(std::memory_order_acquire) == 0) { return; }
+    std::lock_guard<std::mutex> lock(tr.mtx);
+    size_t write = 0;
+    for (size_t i = 0; i < tr.pending.size(); ++i) {
+        if (tr.pending[i].stream != stream) {
+            tr.pending[write++] = tr.pending[i];
+        }
     }
+    tr.pending.resize(write);
+    tr.pending_count.store((uint32_t) tr.pending.size(), std::memory_order_release);
 }
 
-bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params * p) {
+bool ggml_cuda_gdn_replay_layers(ggml_backend_cuda_context & ctx, const ggml_gdn_replay_params * p) {
+    const int device = ctx.device;
     if (!p || device < 0 || device >= GGML_CUDA_MAX_DEVICES) { return false; }
-    if (p->n_layers <= 0 || p->n_layers > GDN_REPLAY_MAX_LAYERS) { return false; }
-    if (p->n_seqs_replay <= 0 || p->n_seqs_replay > GDN_REPLAY_MAX_SEQS) { return false; }
-    if (p->n_tiny_tensors < 0 || p->n_tiny_tensors > GDN_REPLAY_MAX_TINY) { return false; }
+    if (p->n_layers <= 0 || p->n_layers > GGML_GDN_REPLAY_MAX_LAYERS) { return false; }
+    if (p->n_seqs_replay <= 0 || p->n_seqs_replay > GGML_GDN_REPLAY_MAX_SEQS) { return false; }
+    if (p->n_tiny_tensors < 0 || p->n_tiny_tensors > GGML_GDN_REPLAY_MAX_TINY) { return false; }
     if (p->S_v != 64 && p->S_v != 128) { return false; }
     if (p->H_v <= 0 || p->H_k <= 0 || (p->H_v % p->H_k) != 0) { return false; }
     if (p->n_rs_seq < 0 || p->conv_cols < 0 || p->conv_channels < 0) { return false; }
@@ -791,9 +860,15 @@ bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params *
     int32_t  max_k_step     = 0;
     uint32_t max_tiny_plane = 0;
     for (int i = 0; i < p->n_seqs_replay; ++i) {
-        if (p->h_cell_ids[i] < 0) { return false; }
+        const int32_t cid = p->h_cell_ids[i];
+        if (cid < 0) { return false; }
+        // Reject duplicate destination cells that would race concurrently on the same live state.
+        for (int j = 0; j < i; ++j) {
+            if (p->h_cell_ids[j] == cid) { return false; }
+        }
         if (p->h_k_steps[i] < 0 || p->h_k_steps[i] > p->n_rs_seq) { return false; }
-        if (p->h_cell_ids[i] > max_cell) { max_cell = p->h_cell_ids[i]; }
+        if (p->n_tiny_tensors > 0 && cid >= p->tiny_plane_stride) { return false; }
+        if (cid > max_cell) { max_cell = cid; }
         if (p->h_k_steps[i] > max_k_step) { max_k_step = p->h_k_steps[i]; }
         if (p->h_tiny_planes && p->h_tiny_planes[i] > max_tiny_plane) {
             max_tiny_plane = p->h_tiny_planes[i];
@@ -824,19 +899,26 @@ bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params *
         if (p->h_tiny_row_bytes[t] > 0 && !p->h_tiny_ptrs[t]) { return false; }
     }
 
-    auto & st = g_gdn_replay_state[device];
+    if (!gdn_replay_ensure_ctx_state(ctx)) {
+        return false;
+    }
+    auto & st = *ctx.gdn_replay_state;
     std::lock_guard<std::mutex> lock(st.mtx);
-    gdn_replay_ensure_init_locked(device, st);
     ggml_cuda_set_device(device);
 
-    cudaStream_t stream = st.registered_stream;
-    st.last_launch_stream = stream;
+    // Launch directly on this backend context's compute stream so producer GDN writes
+    // (including cached CUDA graph launches) are strictly ordered before replay reads.
+    cudaStream_t stream = ctx.stream();
+
+    // Order against any prior cross-stream replay on this device before touching live state.
+    ggml_cuda_gdn_replay_wait_stream(device, stream);
 
     const int slot = st.ring_idx;
     st.ring_idx ^= 1;
-    if (st.args_in_flight[slot]) {
-        CUDA_CHECK(cudaEventSynchronize(st.args_ev[slot]));
-        st.args_in_flight[slot] = false;
+    // Fence descriptor reuse through the completion of the last kernel reading d_args[slot].
+    if (st.slot_in_flight[slot]) {
+        CUDA_CHECK(cudaEventSynchronize(st.done_ev[slot]));
+        st.slot_in_flight[slot] = false;
     }
 
     gdn_replay_dev_args & h_args = *st.h_args[slot];
@@ -864,8 +946,6 @@ bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params *
     }
 
     CUDA_CHECK(cudaMemcpyAsync(st.d_args[slot], &h_args, sizeof(h_args), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaEventRecord(st.args_ev[slot], stream));
-    st.args_in_flight[slot] = true;
 
     const int warp_size       = ggml_cuda_info().devices[device].warp_size;
     const int eff_warp        = warp_size < p->S_v ? warp_size : p->S_v;
@@ -901,40 +981,46 @@ bool ggml_cuda_gdn_replay_layers(int device, const ggml_cuda_gdn_replay_params *
         CUDA_CHECK(cudaGetLastError());
     }
 
-    {
-        uintptr_t lo = UINTPTR_MAX;
-        uintptr_t hi = 0;
-        const size_t n_cells = (size_t) max_cell + 1u;
-        const size_t s_bytes = n_cells * (size_t) p->S_v * (size_t) p->S_v * (size_t) p->H_v * sizeof(float);
-        const size_t r_bytes = do_conv
-            ? (n_cells * (size_t) p->conv_cols * (size_t) p->conv_channels * sizeof(float))
-            : 0u;
-        auto track = [&](const void * ptr, size_t nb) {
-            if (!ptr || nb == 0) { return; }
-            const uintptr_t a = (uintptr_t) ptr;
-            if (a < lo) { lo = a; }
-            if (a + nb > hi) { hi = a + nb; }
-        };
-        for (int l = 0; l < p->n_layers; ++l) {
-            track(p->h_s_live[l], s_bytes);
-            if (do_conv) {
-                track(p->h_r_live[l], r_bytes);
-            }
-        }
-        for (int t = 0; t < p->n_tiny_tensors; ++t) {
-            const size_t rows = n_cells + (size_t) max_tiny_plane * (size_t) p->tiny_plane_stride;
-            track(p->h_tiny_ptrs[t], p->h_tiny_row_bytes[t] * rows);
-        }
-        st.min_state_addr.store(lo, std::memory_order_release);
-        st.max_state_addr.store(hi, std::memory_order_release);
+    // Record completion event AFTER the last kernel reading d_args[slot].
+    CUDA_CHECK(cudaEventRecord(st.done_ev[slot], stream));
+    st.slot_in_flight[slot] = true;
+
+    if (p->sync) {
+        CUDA_CHECK(cudaEventSynchronize(st.done_ev[slot]));
+        st.slot_in_flight[slot] = false;
+        return true;
     }
 
-    CUDA_CHECK(cudaEventRecord(st.done_ev, stream));
-    st.done_pending.store(true, std::memory_order_release);
+    uintptr_t lo = UINTPTR_MAX;
+    uintptr_t hi = 0;
+    const size_t n_cells = (size_t) max_cell + 1u;
+    const size_t s_bytes = n_cells * (size_t) p->S_v * (size_t) p->S_v * (size_t) p->H_v * sizeof(float);
+    const size_t r_bytes = do_conv
+        ? (n_cells * (size_t) p->conv_cols * (size_t) p->conv_channels * sizeof(float))
+        : 0u;
+    auto track = [&](const void * ptr, size_t nb) {
+        if (!ptr || nb == 0) { return; }
+        const uintptr_t a = (uintptr_t) ptr;
+        if (a < lo) { lo = a; }
+        if (a + nb > hi) { hi = a + nb; }
+    };
+    for (int l = 0; l < p->n_layers; ++l) {
+        track(p->h_s_live[l], s_bytes);
+        if (do_conv) {
+            track(p->h_r_live[l], r_bytes);
+        }
+    }
+    for (int t = 0; t < p->n_tiny_tensors; ++t) {
+        const size_t rows = n_cells + (size_t) max_tiny_plane * (size_t) p->tiny_plane_stride;
+        track(p->h_tiny_ptrs[t], p->h_tiny_row_bytes[t] * rows);
+    }
 
-    if (p->sync || stream == nullptr) {
-        CUDA_CHECK(cudaEventSynchronize(st.done_ev));
-        st.done_pending.store(false, std::memory_order_release);
+    auto & tr = g_gdn_replay_trackers[device];
+    {
+        std::lock_guard<std::mutex> tlock(tr.mtx);
+        gdn_replay_prune_locked(tr);
+        tr.pending.push_back({ &ctx, stream, st.done_ev[slot], lo, hi });
+        tr.pending_count.store((uint32_t) tr.pending.size(), std::memory_order_release);
     }
     return true;
 }

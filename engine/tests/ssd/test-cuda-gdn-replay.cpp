@@ -1,11 +1,13 @@
 // GPU regression test for strict-F32 CUDA/HIP Gated Delta Net rollback replay kernel.
 // Verifies 0-ULP bitwise parity against forward ggml_gated_delta_net across S_v={64,128},
-// k_step={0,1,2,3,5,7}, conv rolling buffer replay, tiny plane copies, async overlap sync,
-// and invalid-parameter rejection.
+// k_step={0,1,2,3,5,7}, conv rolling buffer replay, tiny plane copies, two-backend stream
+// isolation (including CUDA graph reuse), consecutive async overlap tracking (cell 1 -> cell 0),
+// whole-buffer clear fencing, and invalid-parameter / duplicate-cell / tiny-stride rejection.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-gdn-replay.h"
 
 #include <cmath>
 #include <cstdint>
@@ -15,35 +17,6 @@
 #include <vector>
 
 namespace {
-
-// Must match ggml_cuda_gdn_replay_params in engine/ggml/src/ggml-cuda/gated_delta_net.cuh.
-struct gdn_replay_params {
-    int32_t               n_layers;
-    int32_t               n_seqs_replay;
-    const int32_t *       h_cell_ids;
-    const int32_t *       h_k_steps;
-    int32_t               n_rs_seq;
-    int32_t               S_v;
-    int32_t               H_v;
-    int32_t               H_k;
-    int32_t               conv_cols;
-    int32_t               conv_channels;
-    float * const *       h_s_live;
-    const float * const * h_s_prev;
-    const float * const * h_kv_buf;
-    const float * const * h_gb_buf;
-    float * const *       h_r_live;
-    const float * const * h_r_prev;
-    const float * const * h_rx_buf;
-    int32_t               n_tiny_tensors;
-    int32_t               tiny_plane_stride;
-    const uint32_t *      h_tiny_planes;
-    void * const *        h_tiny_ptrs;
-    const size_t *        h_tiny_row_bytes;
-    int32_t               sync;
-};
-
-using gdn_replay_fn_t = bool (*)(ggml_backend_dev_t dev, const void * params);
 
 struct prng {
     uint64_t state;
@@ -60,10 +33,10 @@ std::vector<float> forward_gdn_state_gpu(
         ggml_backend_t backend,
         int32_t S_v, int32_t H_v, int32_t H_k, int32_t k_step,
         const std::vector<float> & s_init,
-        const std::vector<float> & k_seq,   // [k_step, H_k, S_v]
-        const std::vector<float> & v_seq,   // [k_step, H_v, S_v]
-        const std::vector<float> & g_seq,   // [k_step, H_v]
-        const std::vector<float> & b_seq) { // [k_step, H_v]
+        const std::vector<float> & k_seq,
+        const std::vector<float> & v_seq,
+        const std::vector<float> & g_seq,
+        const std::vector<float> & b_seq) {
     if (k_step == 0) {
         return s_init;
     }
@@ -107,10 +80,29 @@ std::vector<float> forward_gdn_state_gpu(
     return out_state;
 }
 
+void assert_bitwise_equal(const float * got, const float * ref, size_t n, const char * tag) {
+    size_t diffs = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t a = 0, b = 0;
+        std::memcpy(&a, &got[i], sizeof(a));
+        std::memcpy(&b, &ref[i], sizeof(b));
+        if (a != b) {
+            if (diffs < 5) {
+                std::fprintf(stderr, "%s idx=%zu mismatch: got=%.9g (0x%08x) ref=%.9g (0x%08x)\n",
+                    tag, i, got[i], a, ref[i], b);
+            }
+            ++diffs;
+        }
+    }
+    if (diffs > 0) {
+        std::fprintf(stderr, "FAIL %s: %zu / %zu non-bitwise elements\n", tag, diffs, n);
+        std::abort();
+    }
+}
+
 void test_replay_case(
-        ggml_backend_dev_t dev,
         ggml_backend_t backend,
-        gdn_replay_fn_t replay_fn,
+        ggml_gdn_replay_fn replay_fn,
         int32_t S_v, int32_t H_v, int32_t H_k,
         int32_t n_layers, int32_t n_cells, int32_t n_rs_seq,
         const std::vector<int32_t> & cell_ids,
@@ -149,7 +141,7 @@ void test_replay_case(
     }
 
     const int32_t tiny_planes_total = 3;
-    const size_t  tiny_row_bytes[2] = { 64u, 37u }; // aligned uint4 path + unaligned byte path
+    const size_t  tiny_row_bytes[2] = { 64u, 37u };
     ggml_tensor * t_tiny[2]         = { nullptr, nullptr };
     if (test_tiny) {
         t_tiny[0] = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (int64_t) tiny_row_bytes[0], (int64_t) n_cells * tiny_planes_total);
@@ -175,8 +167,8 @@ void test_replay_case(
             for (int t = 0; t < n_rs_seq; ++t) {
                 float * gb_t = h_gb[l].data() + ((size_t) c * (size_t) n_rs_seq + (size_t) t) * gb_dim;
                 for (int h = 0; h < H_v; ++h) {
-                    gb_t[h]       = rng.uniform(-1.5f, -0.05f); // log decay g
-                    gb_t[H_v + h] = rng.uniform(0.05f, 0.95f);  // beta
+                    gb_t[h]       = rng.uniform(-1.5f, -0.05f);
+                    gb_t[H_v + h] = rng.uniform(0.05f, 0.95f);
                 }
             }
         }
@@ -204,7 +196,7 @@ void test_replay_case(
     std::vector<uint32_t> tiny_planes(n_seqs_replay, 0u);
     if (test_tiny) {
         for (int i = 0; i < n_seqs_replay; ++i) {
-            tiny_planes[i] = (uint32_t) (i % tiny_planes_total); // includes 0, 1, 2
+            tiny_planes[i] = (uint32_t) (i % tiny_planes_total);
         }
         for (int ti = 0; ti < 2; ++ti) {
             h_tiny[ti].resize((size_t) n_cells * (size_t) tiny_planes_total * tiny_row_bytes[ti]);
@@ -231,7 +223,7 @@ void test_replay_case(
     }
     void * p_tiny[2] = { t_tiny[0] ? t_tiny[0]->data : nullptr, t_tiny[1] ? t_tiny[1]->data : nullptr };
 
-    gdn_replay_params rp = {};
+    ggml_gdn_replay_params rp = {};
     rp.n_layers          = n_layers;
     rp.n_seqs_replay     = n_seqs_replay;
     rp.h_cell_ids        = cell_ids.data();
@@ -256,20 +248,8 @@ void test_replay_case(
     rp.h_tiny_row_bytes  = test_tiny ? tiny_row_bytes : nullptr;
     rp.sync              = sync_flag;
 
-    // Warm up backend stream registration via one forward GDN op before async test.
-    if (sync_flag == 0) {
-        std::vector<float> dummy_s(state_elems, 0.0f);
-        std::vector<float> dummy_k(k_dim, 0.0f);
-        std::vector<float> dummy_v(v_dim, 0.0f);
-        std::vector<float> dummy_g(H_v, -0.5f);
-        std::vector<float> dummy_b(H_v, 0.5f);
-        (void) forward_gdn_state_gpu(backend, S_v, H_v, H_k, 1, dummy_s, dummy_k, dummy_v, dummy_g, dummy_b);
-    }
+    GGML_ASSERT(replay_fn(backend, &rp));
 
-    GGML_ASSERT(replay_fn(dev, &rp));
-
-    // Read back immediately without explicit backend sync when sync_flag == 0
-    // to exercise ggml_cuda_gdn_replay_sync_if_overlaps on tensor_get!
     for (int l = 0; l < n_layers; ++l) {
         std::vector<float> got_s((size_t) n_cells * state_elems);
         ggml_backend_tensor_get(t_s_live[l], got_s.data(), 0, got_s.size() * sizeof(float));
@@ -291,30 +271,12 @@ void test_replay_case(
                 const float * gb_t = h_gb[l].data() + ((size_t) cell * (size_t) n_rs_seq + (size_t) t) * gb_dim;
                 std::memcpy(k_seq.data() + (size_t) t * k_dim, kv_t,         k_dim * sizeof(float));
                 std::memcpy(v_seq.data() + (size_t) t * v_dim, kv_t + k_dim, v_dim * sizeof(float));
-                std::memcpy(g_seq.data() + (size_t) t * (size_t) H_v, gb_t,         (size_t) H_v * sizeof(float));
-                std::memcpy(b_seq.data() + (size_t) t * (size_t) H_v, gb_t + H_v,   (size_t) H_v * sizeof(float));
+                std::memcpy(g_seq.data() + (size_t) t * (size_t) H_v, gb_t,       (size_t) H_v * sizeof(float));
+                std::memcpy(b_seq.data() + (size_t) t * (size_t) H_v, gb_t + H_v, (size_t) H_v * sizeof(float));
             }
 
             const auto ref_s = forward_gdn_state_gpu(backend, S_v, H_v, H_k, k_step, s_init, k_seq, v_seq, g_seq, b_seq);
-            const float * got_cell = got_s.data() + (size_t) cell * state_elems;
-            size_t diffs = 0;
-            for (size_t i = 0; i < state_elems; ++i) {
-                uint32_t a = 0, b = 0;
-                std::memcpy(&a, &got_cell[i], sizeof(a));
-                std::memcpy(&b, &ref_s[i],    sizeof(b));
-                if (a != b) {
-                    if (diffs < 5) {
-                        std::fprintf(stderr, "S_v=%d l=%d cell=%d k=%d idx=%zu mismatch: got=%.9g (0x%08x) ref=%.9g (0x%08x)\n",
-                            S_v, l, cell, k_step, i, got_cell[i], a, ref_s[i], b);
-                    }
-                    ++diffs;
-                }
-            }
-            if (diffs > 0) {
-                std::fprintf(stderr, "FAIL: S_v=%d l=%d cell=%d k=%d had %zu / %zu non-bitwise elements\n",
-                    S_v, l, cell, k_step, diffs, state_elems);
-                std::abort();
-            }
+            assert_bitwise_equal(got_s.data() + (size_t) cell * state_elems, ref_s.data(), state_elems, "replay_s");
         }
 
         if (do_conv) {
@@ -324,22 +286,15 @@ void test_replay_case(
                 const int cell   = cell_ids[si];
                 const int k_step = k_steps[si];
                 for (int ch = 0; ch < conv_channels; ++ch) {
-                    const float * got_ch = got_r.data() + (size_t) cell * r_cell_elems + (size_t) ch * (size_t) conv_cols;
+                    const float * got_ch  = got_r.data()       + (size_t) cell * r_cell_elems + (size_t) ch * (size_t) conv_cols;
                     const float * prev_ch = h_r_prev[l].data() + (size_t) cell * r_cell_elems + (size_t) ch * (size_t) conv_cols;
-                    const float * rx_cell = h_rx[l].data() + (size_t) cell * (size_t) n_rs_seq * (size_t) conv_channels;
+                    const float * rx_cell = h_rx[l].data()     + (size_t) cell * (size_t) n_rs_seq * (size_t) conv_channels;
                     for (int j = 0; j < conv_cols; ++j) {
                         const int pos = k_step + j;
                         const float exp_v = (pos < conv_cols)
                             ? prev_ch[pos]
                             : rx_cell[(size_t) (pos - conv_cols) * (size_t) conv_channels + (size_t) ch];
-                        uint32_t a = 0, b = 0;
-                        std::memcpy(&a, &got_ch[j], sizeof(a));
-                        std::memcpy(&b, &exp_v,     sizeof(b));
-                        if (a != b) {
-                            std::fprintf(stderr, "FAIL conv: l=%d cell=%d k=%d ch=%d j=%d got=%.9g exp=%.9g\n",
-                                l, cell, k_step, ch, j, got_ch[j], exp_v);
-                            std::abort();
-                        }
+                        assert_bitwise_equal(&got_ch[j], &exp_v, 1, "replay_conv");
                     }
                 }
             }
@@ -356,10 +311,7 @@ void test_replay_case(
                 const size_t   rb    = tiny_row_bytes[ti];
                 const uint8_t * exp_row = h_tiny[ti].data() + ((size_t) cell + (size_t) plane * (size_t) n_cells) * rb;
                 const uint8_t * got_row = got_tiny.data() + (size_t) cell * rb;
-                if (std::memcmp(got_row, exp_row, rb) != 0) {
-                    std::fprintf(stderr, "FAIL tiny[%d]: cell=%d plane=%u mismatch\n", ti, cell, plane);
-                    std::abort();
-                }
+                GGML_ASSERT(std::memcmp(got_row, exp_row, rb) == 0);
             }
         }
     }
@@ -368,9 +320,217 @@ void test_replay_case(
     ggml_free(ctx);
 }
 
-void test_invalid_params(ggml_backend_dev_t dev, gdn_replay_fn_t replay_fn) {
+// F1 regression: two backends on the same GPU + cached CUDA graph reuse on backend A while backend B runs GDN.
+void test_two_backends_graph_reuse(ggml_backend_dev_t dev, ggml_gdn_replay_fn replay_fn) {
+    ggml_backend_t backend_a = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_t backend_b = ggml_backend_dev_init(dev, nullptr);
+    GGML_ASSERT(backend_a != nullptr && backend_b != nullptr);
+
+    constexpr int32_t S_v = 128, H_v = 4, H_k = 2, n_rs_seq = 4;
+    const size_t state_elems = (size_t) S_v * S_v * H_v;
+    const size_t k_dim       = (size_t) H_k * S_v;
+    const size_t v_dim       = (size_t) H_v * S_v;
+    const size_t kv_dim      = k_dim + v_dim;
+    const size_t gb_dim      = (size_t) (2 * H_v);
+
+    // Build a graph on backend A that writes s_prev via ggml_cpy (exercising cached graph replay on A's stream)
+    // and then immediately invokes replay_fn(backend_a, ...) with sync=0.
+    const size_t ctx_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead();
+    std::vector<uint8_t> mem(ctx_size);
+    ggml_init_params params = { ctx_size, mem.data(), true };
+    ggml_context * ctx = ggml_init(params);
+    GGML_ASSERT(ctx != nullptr);
+
+    ggml_tensor * t_src_s  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, 1);
+    ggml_tensor * t_s_prev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, 1);
+    ggml_tensor * t_s_live = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, 1);
+    ggml_tensor * t_kv     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) kv_dim, n_rs_seq, 1);
+    ggml_tensor * t_gb     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) gb_dim, n_rs_seq, 1);
+    ggml_tensor * t_cpy    = ggml_cpy(ctx, t_src_s, t_s_prev);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, t_cpy);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend_a);
+    GGML_ASSERT(buf != nullptr);
+
+    prng rng(0x5151ULL);
+    std::vector<float> h_s0(state_elems), h_kv(n_rs_seq * kv_dim), h_gb(n_rs_seq * gb_dim);
+    for (float & x : h_s0) { x = rng.uniform(-0.5f, 0.5f); }
+    for (float & x : h_kv) { x = rng.uniform(-0.25f, 0.25f); }
+    for (int t = 0; t < n_rs_seq; ++t) {
+        for (int h = 0; h < H_v; ++h) {
+            h_gb[(size_t) t * gb_dim + h]       = rng.uniform(-1.0f, -0.1f);
+            h_gb[(size_t) t * gb_dim + H_v + h] = rng.uniform(0.1f, 0.9f);
+        }
+    }
+    ggml_backend_tensor_set(t_src_s, h_s0.data(), 0, h_s0.size() * sizeof(float));
+    ggml_backend_tensor_set(t_kv,    h_kv.data(), 0, h_kv.size() * sizeof(float));
+    ggml_backend_tensor_set(t_gb,    h_gb.data(), 0, h_gb.size() * sizeof(float));
+
+    // Warm up CUDA graph on backend A (multiple runs to enter cached graph capture/launch).
+    for (int w = 0; w < 4; ++w) {
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, gf) == GGML_STATUS_SUCCESS);
+    }
+
+    // Run GDN on backend B on the same GPU to verify backend A's replay does NOT hijack B's stream.
+    {
+        std::vector<float> b_s(state_elems, 0.1f);
+        std::vector<float> b_k(k_dim, 0.1f), b_v(v_dim, 0.1f), b_g(H_v, -0.3f), b_b(H_v, 0.5f);
+        (void) forward_gdn_state_gpu(backend_b, S_v, H_v, H_k, 1, b_s, b_k, b_v, b_g, b_b);
+    }
+
+    // Update t_src_s with new values, launch A's cached graph, then immediately replay on A (sync=0).
+    for (float & x : h_s0) { x = rng.uniform(-0.5f, 0.5f); }
+    ggml_backend_tensor_set(t_src_s, h_s0.data(), 0, h_s0.size() * sizeof(float));
+    std::vector<float> poison(state_elems, -999.0f);
+    ggml_backend_tensor_set(t_s_live, poison.data(), 0, poison.size() * sizeof(float));
+
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend_a, gf) == GGML_STATUS_SUCCESS);
+
+    const int32_t cell = 0, k_step = 3;
+    float *       p_live[1] = { (float *) t_s_live->data };
+    const float * p_prev[1] = { (const float *) t_s_prev->data };
+    const float * p_kv[1]   = { (const float *) t_kv->data };
+    const float * p_gb[1]   = { (const float *) t_gb->data };
+
+    ggml_gdn_replay_params rp = {};
+    rp.n_layers = 1; rp.n_seqs_replay = 1;
+    rp.h_cell_ids = &cell; rp.h_k_steps = &k_step;
+    rp.n_rs_seq = n_rs_seq; rp.S_v = S_v; rp.H_v = H_v; rp.H_k = H_k;
+    rp.h_s_live = p_live; rp.h_s_prev = p_prev; rp.h_kv_buf = p_kv; rp.h_gb_buf = p_gb;
+    rp.sync = 0;
+
+    GGML_ASSERT(replay_fn(backend_a, &rp));
+
+    std::vector<float> got_s(state_elems);
+    ggml_backend_tensor_get(t_s_live, got_s.data(), 0, got_s.size() * sizeof(float));
+
+    std::vector<float> k_seq(k_step * k_dim), v_seq(k_step * v_dim), g_seq(k_step * H_v), b_seq(k_step * H_v);
+    for (int t = 0; t < k_step; ++t) {
+        const float * kv_t = h_kv.data() + (size_t) t * kv_dim;
+        const float * gb_t = h_gb.data() + (size_t) t * gb_dim;
+        std::memcpy(k_seq.data() + (size_t) t * k_dim, kv_t,         k_dim * sizeof(float));
+        std::memcpy(v_seq.data() + (size_t) t * v_dim, kv_t + k_dim, v_dim * sizeof(float));
+        std::memcpy(g_seq.data() + (size_t) t * H_v,   gb_t,         (size_t) H_v * sizeof(float));
+        std::memcpy(b_seq.data() + (size_t) t * H_v,   gb_t + H_v,   (size_t) H_v * sizeof(float));
+    }
+    const auto ref_s = forward_gdn_state_gpu(backend_a, S_v, H_v, H_k, k_step, h_s0, k_seq, v_seq, g_seq, b_seq);
+    assert_bitwise_equal(got_s.data(), ref_s.data(), state_elems, "two_backends_graph_reuse");
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend_b);
+    ggml_backend_free(backend_a);
+}
+
+// F2 & F3 regressions:
+// - F2: two consecutive async calls (cell 1 then cell 0, S_v=64, H_v=4, 1 layer, no optional outputs)
+//       followed by immediate read of cell 1 (must NOT drop cell 1's overlap fence!).
+// - F3: async replay followed immediately by ggml_backend_buffer_clear(buf, 0) must leave all zeros.
+void test_async_multi_overlap_and_clear(ggml_backend_t backend, ggml_gdn_replay_fn replay_fn) {
+    constexpr int32_t S_v = 64, H_v = 4, H_k = 2, n_cells = 2, n_rs_seq = 6;
+    const size_t state_elems = (size_t) S_v * S_v * H_v;
+    const size_t state_bytes = state_elems * sizeof(float);
+    const size_t k_dim       = (size_t) H_k * S_v;
+    const size_t v_dim       = (size_t) H_v * S_v;
+    const size_t kv_dim      = k_dim + v_dim;
+    const size_t gb_dim      = (size_t) (2 * H_v);
+
+    const size_t ctx_size = ggml_tensor_overhead() * 16;
+    std::vector<uint8_t> mem(ctx_size);
+    ggml_init_params params = { ctx_size, mem.data(), true };
+    ggml_context * ctx = ggml_init(params);
+    GGML_ASSERT(ctx != nullptr);
+
+    ggml_tensor * t_s_live = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, n_cells);
+    ggml_tensor * t_s_prev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, n_cells);
+    ggml_tensor * t_kv     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) kv_dim, n_rs_seq, n_cells);
+    ggml_tensor * t_gb     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) gb_dim, n_rs_seq, n_cells);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buf != nullptr);
+
+    prng rng(0x6262ULL);
+    std::vector<float> h_prev(n_cells * state_elems), h_kv(n_cells * n_rs_seq * kv_dim), h_gb(n_cells * n_rs_seq * gb_dim);
+    for (float & x : h_prev) { x = rng.uniform(0.1f, 0.9f); }
+    for (float & x : h_kv)   { x = rng.uniform(-0.25f, 0.25f); }
+    for (int c = 0; c < n_cells; ++c) {
+        for (int t = 0; t < n_rs_seq; ++t) {
+            float * gb_t = h_gb.data() + ((size_t) c * n_rs_seq + t) * gb_dim;
+            for (int h = 0; h < H_v; ++h) {
+                gb_t[h]       = rng.uniform(-1.0f, -0.1f);
+                gb_t[H_v + h] = rng.uniform(0.1f, 0.9f);
+            }
+        }
+    }
+    std::vector<float> poison(n_cells * state_elems, -555.0f);
+    ggml_backend_tensor_set(t_s_live, poison.data(), 0, poison.size() * sizeof(float));
+    ggml_backend_tensor_set(t_s_prev, h_prev.data(), 0, h_prev.size() * sizeof(float));
+    ggml_backend_tensor_set(t_kv,     h_kv.data(),   0, h_kv.size()   * sizeof(float));
+    ggml_backend_tensor_set(t_gb,     h_gb.data(),   0, h_gb.size()   * sizeof(float));
+
+    float *       p_live[1] = { (float *) t_s_live->data };
+    const float * p_prev[1] = { (const float *) t_s_prev->data };
+    const float * p_kv[1]   = { (const float *) t_kv->data };
+    const float * p_gb[1]   = { (const float *) t_gb->data };
+
+    // F2: enqueue cell 1 (k=5, sync=0) then cell 0 (k=2, sync=0), then read cell 1 immediately.
+    const int32_t c1 = 1, k1 = 5;
+    const int32_t c0 = 0, k0 = 2;
+    ggml_gdn_replay_params rp = {};
+    rp.n_layers = 1; rp.n_seqs_replay = 1;
+    rp.n_rs_seq = n_rs_seq; rp.S_v = S_v; rp.H_v = H_v; rp.H_k = H_k;
+    rp.h_s_live = p_live; rp.h_s_prev = p_prev; rp.h_kv_buf = p_kv; rp.h_gb_buf = p_gb;
+    rp.sync = 0;
+
+    rp.h_cell_ids = &c1; rp.h_k_steps = &k1;
+    GGML_ASSERT(replay_fn(backend, &rp));
+    rp.h_cell_ids = &c0; rp.h_k_steps = &k0;
+    GGML_ASSERT(replay_fn(backend, &rp));
+
+    // Read ONLY cell 1 (offset = 65536) right away — must sync cell 1's replay!
+    std::vector<float> got_c1(state_elems);
+    ggml_backend_tensor_get(t_s_live, got_c1.data(), state_bytes, state_bytes);
+
+    std::vector<float> s1_init(h_prev.begin() + (ptrdiff_t) state_elems, h_prev.end());
+    std::vector<float> k1_seq(k1 * k_dim), v1_seq(k1 * v_dim), g1_seq(k1 * H_v), b1_seq(k1 * H_v);
+    for (int t = 0; t < k1; ++t) {
+        const float * kv_t = h_kv.data() + ((size_t) 1 * n_rs_seq + t) * kv_dim;
+        const float * gb_t = h_gb.data() + ((size_t) 1 * n_rs_seq + t) * gb_dim;
+        std::memcpy(k1_seq.data() + (size_t) t * k_dim, kv_t,         k_dim * sizeof(float));
+        std::memcpy(v1_seq.data() + (size_t) t * v_dim, kv_t + k_dim, v_dim * sizeof(float));
+        std::memcpy(g1_seq.data() + (size_t) t * H_v,   gb_t,         (size_t) H_v * sizeof(float));
+        std::memcpy(b1_seq.data() + (size_t) t * H_v,   gb_t + H_v,   (size_t) H_v * sizeof(float));
+    }
+    const auto ref_c1 = forward_gdn_state_gpu(backend, S_v, H_v, H_k, k1, s1_init, k1_seq, v1_seq, g1_seq, b1_seq);
+    assert_bitwise_equal(got_c1.data(), ref_c1.data(), state_elems, "f2_cell1_after_cell0");
+
+    // F3: async replay writing nonzero state followed immediately by ggml_backend_buffer_clear(buf, 0).
+    for (int iter = 0; iter < 16; ++iter) {
+        ggml_backend_tensor_set(t_s_prev, h_prev.data(), 0, h_prev.size() * sizeof(float));
+        rp.h_cell_ids = &c1; rp.h_k_steps = &k1;
+        GGML_ASSERT(replay_fn(backend, &rp));
+        ggml_backend_buffer_clear(buf, 0);
+        ggml_backend_synchronize(backend);
+
+        std::vector<float> got_all(n_cells * state_elems, 1.0f);
+        ggml_backend_tensor_get(t_s_live, got_all.data(), 0, got_all.size() * sizeof(float));
+        for (size_t i = 0; i < got_all.size(); ++i) {
+            if (got_all[i] != 0.0f) {
+                std::fprintf(stderr, "FAIL F3 clear: iter=%d idx=%zu got=%.9g expected 0.0\n", iter, i, got_all[i]);
+                std::abort();
+            }
+        }
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
+void test_invalid_params(ggml_backend_t backend, ggml_gdn_replay_fn replay_fn) {
     GGML_ASSERT(!replay_fn(nullptr, nullptr));
-    GGML_ASSERT(!replay_fn(dev, nullptr));
+    GGML_ASSERT(!replay_fn(backend, nullptr));
 
     int32_t cell = 0;
     int32_t k    = 1;
@@ -380,7 +540,7 @@ void test_invalid_params(ggml_backend_dev_t dev, gdn_replay_fn_t replay_fn) {
     const float * kv_ptrs[1]     = { &dummy };
     const float * gb_ptrs[1]     = { &dummy };
 
-    gdn_replay_params base = {};
+    ggml_gdn_replay_params base = {};
     base.n_layers      = 1;
     base.n_seqs_replay = 1;
     base.h_cell_ids    = &cell;
@@ -394,16 +554,44 @@ void test_invalid_params(ggml_backend_dev_t dev, gdn_replay_fn_t replay_fn) {
     base.h_kv_buf      = kv_ptrs;
     base.h_gb_buf      = gb_ptrs;
 
-    { auto p = base; p.n_layers = 0;       GGML_ASSERT(!replay_fn(dev, &p)); }
-    { auto p = base; p.n_seqs_replay = 0;  GGML_ASSERT(!replay_fn(dev, &p)); }
-    { auto p = base; p.S_v = 96;           GGML_ASSERT(!replay_fn(dev, &p)); }
-    { auto p = base; p.H_v = 6; p.H_k = 4; GGML_ASSERT(!replay_fn(dev, &p)); }
-    { int32_t bad_c = -1; auto p = base; p.h_cell_ids = &bad_c; GGML_ASSERT(!replay_fn(dev, &p)); }
-    { int32_t bad_k = -1; auto p = base; p.h_k_steps  = &bad_k; GGML_ASSERT(!replay_fn(dev, &p)); }
-    { int32_t bad_k =  5; auto p = base; p.h_k_steps  = &bad_k; GGML_ASSERT(!replay_fn(dev, &p)); }
-    { auto p = base; p.h_kv_buf = nullptr; GGML_ASSERT(!replay_fn(dev, &p)); }
-    { auto p = base; p.conv_cols = 3; p.conv_channels = 16; GGML_ASSERT(!replay_fn(dev, &p)); }
-    { auto p = base; p.n_tiny_tensors = 1; GGML_ASSERT(!replay_fn(dev, &p)); }
+    { auto p = base; p.n_layers = 0;       GGML_ASSERT(!replay_fn(backend, &p)); }
+    { auto p = base; p.n_seqs_replay = 0;  GGML_ASSERT(!replay_fn(backend, &p)); }
+    { auto p = base; p.S_v = 96;           GGML_ASSERT(!replay_fn(backend, &p)); }
+    { auto p = base; p.H_v = 6; p.H_k = 4; GGML_ASSERT(!replay_fn(backend, &p)); }
+    { int32_t bad_c = -1; auto p = base; p.h_cell_ids = &bad_c; GGML_ASSERT(!replay_fn(backend, &p)); }
+    { int32_t bad_k = -1; auto p = base; p.h_k_steps  = &bad_k; GGML_ASSERT(!replay_fn(backend, &p)); }
+    { int32_t bad_k =  5; auto p = base; p.h_k_steps  = &bad_k; GGML_ASSERT(!replay_fn(backend, &p)); }
+    { auto p = base; p.h_kv_buf = nullptr; GGML_ASSERT(!replay_fn(backend, &p)); }
+    { auto p = base; p.conv_cols = 3; p.conv_channels = 16; GGML_ASSERT(!replay_fn(backend, &p)); }
+    { auto p = base; p.n_tiny_tensors = 1; GGML_ASSERT(!replay_fn(backend, &p)); }
+
+    // F4: reject duplicate destination cell IDs ({0, 0} with steps {0, 1}).
+    {
+        int32_t dup_cells[2] = { 0, 0 };
+        int32_t dup_steps[2] = { 0, 1 };
+        auto p = base;
+        p.n_seqs_replay = 2;
+        p.h_cell_ids    = dup_cells;
+        p.h_k_steps     = dup_steps;
+        GGML_ASSERT(!replay_fn(backend, &p));
+    }
+
+    // F4: reject tiny-plane cell ID >= tiny_plane_stride (prevents source/live row aliasing).
+    {
+        int32_t bad_cell      = 2;
+        uint32_t tiny_plane   = 1;
+        uint8_t tiny_buf[64]  = {};
+        void * tiny_ptrs[1]   = { tiny_buf };
+        size_t tiny_bytes[1]  = { 16 };
+        auto p = base;
+        p.h_cell_ids        = &bad_cell;
+        p.n_tiny_tensors    = 1;
+        p.tiny_plane_stride = 2; // cell 2 >= stride 2 -> invalid!
+        p.h_tiny_planes     = &tiny_plane;
+        p.h_tiny_ptrs       = tiny_ptrs;
+        p.h_tiny_row_bytes  = tiny_bytes;
+        GGML_ASSERT(!replay_fn(backend, &p));
+    }
 }
 
 } // namespace
@@ -415,7 +603,7 @@ int main() {
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-        auto replay_fn = (gdn_replay_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gdn_replay_v1");
+        auto replay_fn = (ggml_gdn_replay_fn) ggml_backend_reg_get_proc_address(reg, GGML_GDN_REPLAY_PROC);
         if (!replay_fn) {
             continue;
         }
@@ -424,33 +612,36 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
 
         // 1. S_v = 128, sync=1, GQA H_v=8/H_k=4, 2 layers, 4 cells, k={0,1,3,7}, conv + tiny planes
-        test_replay_case(dev, backend, replay_fn,
-            /*S_v=*/128, /*H_v=*/8, /*H_k=*/4, /*n_layers=*/2, /*n_cells=*/4, /*n_rs_seq=*/8,
-            /*cell_ids=*/{ 3, 0, 2, 1 }, /*k_steps=*/{ 0, 1, 3, 7 },
-            /*conv_cols=*/4, /*conv_channels=*/259, /*test_tiny=*/true, /*sync_flag=*/1, 0x1001ULL);
+        test_replay_case(backend, replay_fn,
+            128, 8, 4, 2, 4, 8, { 3, 0, 2, 1 }, { 0, 1, 3, 7 },
+            4, 259, true, 1, 0x1001ULL);
 
         // 2. S_v = 128, sync=0 (async + overlap sync verification via ggml_backend_tensor_get)
-        test_replay_case(dev, backend, replay_fn,
-            /*S_v=*/128, /*H_v=*/4, /*H_k=*/2, /*n_layers=*/2, /*n_cells=*/3, /*n_rs_seq=*/6,
-            /*cell_ids=*/{ 2, 0, 1 }, /*k_steps=*/{ 5, 0, 2 },
-            /*conv_cols=*/3, /*conv_channels=*/128, /*test_tiny=*/true, /*sync_flag=*/0, 0x2002ULL);
+        test_replay_case(backend, replay_fn,
+            128, 4, 2, 2, 3, 6, { 2, 0, 1 }, { 5, 0, 2 },
+            3, 128, true, 0, 0x2002ULL);
 
         // 3. S_v = 64, sync=1, no conv / no tiny tensors
-        test_replay_case(dev, backend, replay_fn,
-            /*S_v=*/64, /*H_v=*/4, /*H_k=*/2, /*n_layers=*/2, /*n_cells=*/3, /*n_rs_seq=*/6,
-            /*cell_ids=*/{ 1, 2, 0 }, /*k_steps=*/{ 0, 2, 5 },
-            /*conv_cols=*/0, /*conv_channels=*/0, /*test_tiny=*/false, /*sync_flag=*/1, 0x3003ULL);
+        test_replay_case(backend, replay_fn,
+            64, 4, 2, 2, 3, 6, { 1, 2, 0 }, { 0, 2, 5 },
+            0, 0, false, 1, 0x3003ULL);
 
-        // 4. Invalid parameter rejection
-        test_invalid_params(dev, replay_fn);
+        // 4. F1: two backends on same device + cached CUDA graph reuse
+        test_two_backends_graph_reuse(dev, replay_fn);
+
+        // 5. F2 & F3: consecutive async calls (cell 1 -> cell 0) + whole-buffer clear fence
+        test_async_multi_overlap_and_clear(backend, replay_fn);
+
+        // 6. F4: invalid params, duplicate cell IDs, tiny-plane stride overflow
+        test_invalid_params(backend, replay_fn);
 
         ggml_backend_free(backend);
-        std::printf("[%s] PASS (GDN F32 replay: S_v=64/128 0-ULP bitwise parity, k=0..7, conv, tiny, async sync, validation)\n", name);
+        std::printf("[%s] PASS (GDN F32 replay: S_v=64/128 0-ULP, k=0..7, conv, tiny, 2-ctx graph reuse, multi-async overlap, buffer clear, validation)\n", name);
         ++tested;
     }
 
     if (tested == 0) {
-        std::printf("SKIP: no CUDA/HIP device exposing ggml_backend_cuda_gdn_replay_v1\n");
+        std::printf("SKIP: no CUDA/HIP device exposing %s\n", GGML_GDN_REPLAY_PROC);
         return 77;
     }
     return 0;
