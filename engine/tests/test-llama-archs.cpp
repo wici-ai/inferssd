@@ -4852,8 +4852,8 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = 128;
         cparams.n_batch = 32;
-        cparams.n_threads = 4;
-        cparams.n_threads_batch = 4;
+        cparams.n_threads = 1;
+        cparams.n_threads_batch = 1;
         llama_context_ptr ctx(llama_init_from_model(m, cparams));
         if (!ctx) {
             throw std::runtime_error("failed to init context for muse-glimmer contract test");
@@ -5260,8 +5260,6 @@ static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_
                 }
             }
             llama_context_params cparams = get_ctx_params(false);
-            cparams.n_threads       = 2;
-            cparams.n_threads_batch = 2;
             cparams.ssd_options     = ssd_opts.get();
             llama_context_ptr c(llama_init_from_model(m.get(), cparams));
             if (!c) {
@@ -5719,8 +5717,8 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             cparams.kv_unified      = true;
             cparams.swa_full        = false;
             cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-            cparams.n_threads       = 4;
-            cparams.n_threads_batch = 4;
+            cparams.n_threads       = 1;
+            cparams.n_threads_batch = 1;
             cparams.cb_eval         = trace_cb;
             cparams.cb_eval_user_data = &tr;
             llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
@@ -5892,8 +5890,8 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             cparams.kv_unified        = true;
             cparams.swa_full          = false;
             cparams.flash_attn_type   = fa_type;
-            cparams.n_threads         = 4;
-            cparams.n_threads_batch   = 4;
+            cparams.n_threads         = 1;
+            cparams.n_threads_batch   = 1;
             cparams.cb_eval           = trace_cb;
             cparams.cb_eval_user_data = &tr;
             llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
@@ -6034,6 +6032,13 @@ static int test_inkling2_rel_bias_chunk(size_t seed, ggml_log_level log_level) {
             printf("%s: %s (dev=%s init failed) -> FAIL\n", __func__, label, ggml_backend_dev_name(dev));
             all_ok = false;
             return;
+        }
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            auto * set_n_threads = (ggml_backend_set_n_threads_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_set_n_threads");
+            if (set_n_threads) {
+                set_n_threads(backend, 1);
+            }
         }
         const size_t ctx_size = ggml_tensor_overhead() * 24 + ggml_graph_overhead();
         std::vector<uint8_t> ctx_buf(ctx_size);
@@ -6733,8 +6738,8 @@ static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed
             cparams.n_ubatch        = 64;
             cparams.n_seq_max       = 2;
             cparams.kv_unified      = tc.kv_unified;
-            cparams.n_threads       = 4;
-            cparams.n_threads_batch = 4;
+            cparams.n_threads       = 1;
+            cparams.n_threads_batch = 1;
             cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
             cparams.offload_kqv     = false;
 
@@ -6937,8 +6942,8 @@ static int test_dsa_tiled_select(const llm_arch target_arch, const size_t seed, 
             cparams.n_ubatch        = 64;
             cparams.n_seq_max       = 2;
             cparams.kv_unified      = kv_unified;
-            cparams.n_threads       = 4;
-            cparams.n_threads_batch = 4;
+            cparams.n_threads       = 1;
+            cparams.n_threads_batch = 1;
             cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
             cparams.offload_kqv     = false;
 
@@ -7130,8 +7135,8 @@ static int test_dsv4_tiled_select(const size_t seed, const ggml_log_level log_le
         cparams.n_seq_max       = 2;
         cparams.kv_unified      = false;
         cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-        cparams.n_threads       = 2;
-        cparams.n_threads_batch = 2;
+        cparams.n_threads       = 1;
+        cparams.n_threads_batch = 1;
         cparams.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
             if (ask && t) {
                 auto * s = (cb_state *) ud;
