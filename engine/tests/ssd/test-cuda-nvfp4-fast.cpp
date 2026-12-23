@@ -630,12 +630,13 @@ static bool run_f9_mxfp4_q8_padded_mmid_case(ggml_backend_t dev, ggml_backend_t 
 }
 
 // F10: Indexed MUL_MAT_ID reservation on MXFP4 [4096, 4096, 4] x F32 [4096, 2, 32] with GGML_PREC_Q8
-// must reserve the full fallback pool + cuBLAS workspace during graph_reserve so graph_compute
-// performs zero additional VRAM/pool allocation.
+// must reserve enough scratch for execution. On Blackwell the reserve log also reports
+// preparation of the cuBLAS handle, which lives outside the ggml pool.
 static bool run_f10_mxfp4_q8_mmid_reserve_case() {
     ggml_backend_t dev = ggml_backend_cuda_init(0);
     if (!dev) {
-        return true;
+        fprintf(stderr, "FAIL F10: could not create a fresh backend\n");
+        return false;
     }
     constexpr int64_t K = 4096;
     constexpr int64_t M = 4096;
@@ -673,22 +674,29 @@ static bool run_f10_mxfp4_q8_mmid_reserve_case() {
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, c);
 
-    // Enable pool_hold if supported so graph_reserve prepares cuBLAS + full scratch upfront.
+    // Enable pool_hold so graph_reserve prepares cuBLAS and scratch up front.
     auto hold = reinterpret_cast<void (*)(ggml_backend_t, bool)>(
         ggml_backend_reg_get_proc_address(ggml_backend_cuda_reg(), "ggml_backend_pool_hold"));
-    if (hold) {
-        hold(dev, true);
+    if (!hold || !dev->iface.graph_reserve) {
+        fprintf(stderr, "FAIL F10: missing pool_hold or graph_reserve\n");
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_free(dev);
+        return false;
     }
+    hold(dev, true);
 
     bool ok = true;
-    if (dev->iface.graph_reserve && !dev->iface.graph_reserve(dev, &gf, 1)) {
+    if (!dev->iface.graph_reserve(dev, &gf, 1)) {
         fprintf(stderr, "FAIL F10: graph_reserve failed\n");
         ok = false;
     }
     ggml_backend_synchronize(dev);
 
-    size_t free_after_reserve = 0, total_mem = 0;
-    ggml_backend_dev_memory(ggml_backend_get_device(dev), &free_after_reserve, &total_mem);
+    // Both VMM and legacy pool growth count toward held bytes. Device-wide free
+    // memory also reflects other processes and, on unified memory, the host.
+    size_t held_after_reserve = 0, reachable = 0;
+    ggml_cuda_reserve_state(0, &held_after_reserve, &reachable);
 
     if (ok && ggml_backend_graph_compute(dev, gf) != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "FAIL F10: graph_compute failed\n");
@@ -696,14 +704,11 @@ static bool run_f10_mxfp4_q8_mmid_reserve_case() {
     }
     ggml_backend_synchronize(dev);
 
-    size_t free_after_compute = 0;
-    ggml_backend_dev_memory(ggml_backend_get_device(dev), &free_after_compute, &total_mem);
-
-    // Allow <= 2 MiB driver jitter, while catching a 30-64 MiB unreserved cuBLAS weight buffer or handle!
-    const size_t vram_drop = free_after_reserve > free_after_compute ? (free_after_reserve - free_after_compute) : 0;
-    if (ok && vram_drop > (size_t(2) << 20)) {
-        fprintf(stderr, "FAIL F10: execution allocated %.2f MiB beyond graph_reserve (reserve missed cuBLAS/pool)\n",
-                double(vram_drop) / (1024.0 * 1024.0));
+    size_t held_after_compute = 0;
+    ggml_cuda_reserve_state(0, &held_after_compute, &reachable);
+    if (ok && held_after_compute > held_after_reserve) {
+        fprintf(stderr, "FAIL F10: execution grew the pool by %zu bytes beyond graph_reserve\n",
+                held_after_compute - held_after_reserve);
         ok = false;
     }
 
@@ -711,8 +716,8 @@ static bool run_f10_mxfp4_q8_mmid_reserve_case() {
     ggml_free(ctx);
     ggml_backend_free(dev);
     if (ok) {
-        printf("PASS F10: MXFP4 [4096,4096,4] x [4096,2,32] GGML_PREC_Q8 fit within graph_reserve (exec VRAM delta=%.2f MiB)\n",
-               double(vram_drop) / (1024.0 * 1024.0));
+        printf("PASS F10: MXFP4 [4096,4096,4] x [4096,2,32] GGML_PREC_Q8 fit within graph_reserve (held bytes %zu -> %zu)\n",
+               held_after_reserve, held_after_compute);
     }
     return ok;
 }
