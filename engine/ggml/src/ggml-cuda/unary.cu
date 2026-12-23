@@ -1244,6 +1244,46 @@ static void scale_unary_f32_cuda(
     }
 }
 
+template <float (*op)(float), bool has_post_scale>
+static __global__ void scale_unary_f32_2d_kernel(
+        const float * __restrict__ x, float * __restrict__ dst,
+        const float pre_scale, const float post_scale,
+        const int64_t ne0, const int64_t ne1, const int64_t sx1) {
+    const int64_t total  = ne0 * ne1;
+    const int64_t tid    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    for (int64_t i = tid; i < total; i += stride) {
+        const int64_t i1 = i / ne0;
+        const int64_t i0 = i - i1 * ne0;
+        float v = op(pre_scale * x[i1 * sx1 + i0]);
+        if constexpr (has_post_scale) {
+            v *= post_scale;
+        } else {
+            (void) post_scale;
+        }
+        dst[i] = v;
+    }
+}
+
+template <float (*op)(float)>
+static void scale_unary_f32_2d_cuda(
+        const float * x, float * dst, const float pre_scale, const bool has_post_scale,
+        const float post_scale, const int64_t ne0, const int64_t ne1, const int64_t sx1, cudaStream_t stream) {
+    const int64_t k = ne0 * ne1;
+    if (k <= 0) {
+        return;
+    }
+    const int block_size = k <= 256 ? 64 : CUDA_NEG_BLOCK_SIZE;
+    const int64_t max_grid = 0x7FFFFFFF;
+    const int64_t num_blocks = (k + block_size - 1) / block_size;
+    const unsigned int grid_x = (unsigned int) (num_blocks < max_grid ? num_blocks : max_grid);
+    if (has_post_scale) {
+        scale_unary_f32_2d_kernel<op, true><<<grid_x, block_size, 0, stream>>>(x, dst, pre_scale, post_scale, ne0, ne1, sx1);
+    } else {
+        scale_unary_f32_2d_kernel<op, false><<<grid_x, block_size, 0, stream>>>(x, dst, pre_scale, 1.0f, ne0, ne1, sx1);
+    }
+}
+
 void ggml_cuda_op_scale_unary(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * scale_node,
@@ -1253,13 +1293,30 @@ void ggml_cuda_op_scale_unary(
     ggml_tensor * dst = post_scale_node ? post_scale_node : unary_node;
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst));
+    const bool src0_2d_strided = !ggml_is_contiguous(src0) &&
+        src0->nb[0] == sizeof(float) && src0->ne[2] == 1 && src0->ne[3] == 1;
+    GGML_ASSERT((ggml_is_contiguous(src0) || src0_2d_strided) && ggml_is_contiguous(dst));
 
     const float pre_scale  = ggml_get_op_params_f32(scale_node, 0);
     const bool  has_post   = post_scale_node != nullptr;
     const float post_scale = has_post ? ggml_get_op_params_f32(post_scale_node, 0) : 1.0f;
     const int64_t k        = ggml_nelements(src0);
     cudaStream_t stream    = ctx.stream();
+
+    if (src0_2d_strided) {
+        const int64_t sx1 = (int64_t) (src0->nb[1] / sizeof(float));
+        switch (ggml_get_unary_op(unary_node)) {
+            case GGML_UNARY_OP_SILU:
+                scale_unary_f32_2d_cuda<op_silu>((const float *) src0->data, (float *) dst->data, pre_scale, has_post, post_scale, src0->ne[0], src0->ne[1], sx1, stream);
+                break;
+            case GGML_UNARY_OP_SIGMOID:
+                scale_unary_f32_2d_cuda<op_sigmoid>((const float *) src0->data, (float *) dst->data, pre_scale, has_post, post_scale, src0->ne[0], src0->ne[1], sx1, stream);
+                break;
+            default:
+                GGML_ABORT("Unsupported unary op for fused scale+unary");
+        }
+        return;
+    }
 
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:

@@ -154,11 +154,81 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
     dst_row[i0] = (dst_t) result;
 }
 
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_cont_vec4(
+        const float4 * __restrict__ src0,
+        const float4 * __restrict__ src1,
+        float4 * __restrict__ dst,
+        const int64_t n4) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n4) { return; }
+    const float4 a = src0[idx];
+    const float4 b = src1[idx];
+    dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+}
+
+template <float (*bin_op)(const float, const float)>
+static __global__ void k_bin_bcast_row_vec4(
+        const float4 * __restrict__ src0,
+        const float4 * __restrict__ src1,
+        float4 * __restrict__ dst,
+        const int64_t nrows,
+        const int64_t ncols4) {
+    const int64_t col4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row  = (int64_t) blockIdx.y;
+    if (col4 >= ncols4 || row >= nrows) { return; }
+    const int64_t idx = row * ncols4 + col4;
+    const float4 a = src0[idx];
+    const float4 b = src1[col4];
+    dst[idx] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+}
+
 template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
 static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
                                   cudaStream_t stream, std::index_sequence<I...>) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if constexpr (sizeof...(I) == 1 &&
+                  std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
+        if (src0_dd != nullptr && src1_dd != nullptr && dst_dd != nullptr &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+            !ggml_is_permuted(src0) && !ggml_is_permuted(src1) && !ggml_is_permuted(dst) &&
+            (((uintptr_t) src0_dd) & 15u) == 0 && (((uintptr_t) src1_dd) & 15u) == 0 && (((uintptr_t) dst_dd) & 15u) == 0) {
+            if (ne00 == ne10 && ne01 == ne11 && ne02 == ne12 && ne03 == ne13 &&
+                ne00 == ne0  && ne01 == ne1  && ne02 == ne2  && ne03 == ne3) {
+                const int64_t n = ne0 * ne1 * ne2 * ne3;
+                if ((n & 3) == 0 && n > 0) {
+                    const int64_t n4 = n >> 2;
+                    constexpr int kBlock = 256;
+                    const int64_t grid = (n4 + kBlock - 1) / kBlock;
+                    if (grid <= 2147483647LL) {
+                        k_bin_bcast_cont_vec4<bin_op><<<(unsigned) grid, kBlock, 0, stream>>>(
+                            reinterpret_cast<const float4 *>(src0_dd),
+                            reinterpret_cast<const float4 *>(src1_dd),
+                            reinterpret_cast<float4 *>(dst_dd),
+                            n4);
+                        return;
+                    }
+                }
+            } else if (ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
+                       ne10 == ne0 && ne11 == 1   && ne12 == 1   && ne13 == 1 &&
+                       (ne0 & 3) == 0 && ne0 > 0) {
+                const int64_t ncols4 = ne0 >> 2;
+                const int64_t nrows  = ne1 * ne2 * ne3;
+                if (nrows > 0 && nrows <= 65535LL) {
+                    constexpr int kBlock = 256;
+                    const dim3 grid((unsigned) ((ncols4 + kBlock - 1) / kBlock), (unsigned) nrows, 1);
+                    k_bin_bcast_row_vec4<bin_op><<<grid, kBlock, 0, stream>>>(
+                        reinterpret_cast<const float4 *>(src0_dd),
+                        reinterpret_cast<const float4 *>(src1_dd),
+                        reinterpret_cast<float4 *>(dst_dd),
+                        nrows, ncols4);
+                    return;
+                }
+            }
+        }
+    }
 
     int nr0 = ne10 / ne0;
     int nr1 = ne11 / ne1;

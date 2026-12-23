@@ -11,6 +11,20 @@ static __global__ void scale_f32(const float * x, float * dst, const float scale
     }
 }
 
+static __global__ void scale_f32_2d(
+        const float * __restrict__ x, float * __restrict__ dst,
+        const float scale, const float bias,
+        const int64_t ne0, const int64_t ne1, const int64_t sx1) {
+    const int64_t total  = ne0 * ne1;
+    const int64_t tid    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) blockDim.x * gridDim.x;
+    for (int64_t i = tid; i < total; i += stride) {
+        const int64_t i1 = i / ne0;
+        const int64_t i0 = i - i1 * ne0;
+        dst[i] = scale * x[i1 * sx1 + i0] + bias;
+    }
+}
+
 static void scale_f32_cuda(const float * x, float * dst, const float scale, const float bias, const int64_t nelements, cudaStream_t stream) {
     const int64_t num_blocks = (nelements + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
     scale_f32<<<MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, stream>>>(x, dst, scale, bias, nelements);
@@ -29,6 +43,15 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     float bias;
     memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
     memcpy(&bias,  (float *) dst->op_params + 1, sizeof(float));
+
+    if (!ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+        src0->nb[0] == sizeof(float) && src0->ne[2] == 1 && src0->ne[3] == 1) {
+        const int64_t total = src0->ne[0] * src0->ne[1];
+        const int64_t num_blocks = (total + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
+        scale_f32_2d<<<MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, stream>>>(
+            src0_d, dst_d, scale, bias, src0->ne[0], src0->ne[1], (int64_t) (src0->nb[1] / sizeof(float)));
+        return;
+    }
 
     scale_f32_cuda(src0_d, dst_d, scale, bias, ggml_nelements(src0), stream);
 }

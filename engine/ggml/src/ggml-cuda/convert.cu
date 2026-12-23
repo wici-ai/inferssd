@@ -830,6 +830,53 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
     }
 }
 
+
+static __global__ void dequantize_block_q8_0_f16_nc_kernel(
+        const void * __restrict__ vx, half * __restrict__ y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne0203, const uint3 ne02_fdv,
+        const int64_t s01, const int64_t s02, const int64_t s03) {
+    // 1 warp per row (ne00 % 32 == 0): 32 threads cooperatively dequantize each 32-elem block_q8_0
+    // with 100% active lanes and coalesced half writes.
+    const int64_t total_rows = ne01 * ne0203;
+    const int64_t row = (int64_t) blockIdx.x * (blockDim.x / WARP_SIZE) + (threadIdx.x / WARP_SIZE);
+    if (row >= total_rows) {
+        return;
+    }
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int64_t i01    = row % ne01;
+    const int64_t i0203  = row / ne01;
+    const uint2   i0203p = fast_div_modulo((uint32_t) i0203, ne02_fdv);
+    const int64_t i03    = i0203p.x;
+    const int64_t i02    = i0203p.y;
+
+    const block_q8_0 * bx = (const block_q8_0 *) vx + i03 * s03 + i02 * s02 + i01 * s01;
+    half * y_row          = y + row * ne00;
+    const int nblocks     = (int) (ne00 / QK8_0);
+    for (int b = 0; b < nblocks; ++b) {
+        const float d = __half2float(bx[b].d);
+        const float v = float(bx[b].qs[lane]) * d;
+        y_row[b * QK8_0 + lane] = __float2half(v);
+    }
+}
+
+static void dequantize_block_q8_0_f16_nc_cuda(const void * vx, half * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    if (WARP_SIZE == QK8_0 && ne00 > 0 && (ne00 % QK8_0) == 0 && (ne02 * ne03) <= INT32_MAX) {
+        const int64_t ne0203 = ne02 * ne03;
+        const int64_t total_rows = ne01 * ne0203;
+        constexpr int warps_per_block = 8;
+        const int64_t nblocks = (total_rows + warps_per_block - 1) / warps_per_block;
+        if (nblocks <= 65535) {
+            const uint3 ne02_fdv = init_fastdiv_values((uint32_t) ne02);
+            dequantize_block_q8_0_f16_nc_kernel<<<(unsigned int) nblocks, warps_per_block * WARP_SIZE, 0, stream>>>(
+                vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
+            return;
+        }
+    }
+    dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0, half>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, stream);
+}
+
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
@@ -847,7 +894,7 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
-            return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+            return dequantize_block_q8_0_f16_nc_cuda;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16>;
         default:

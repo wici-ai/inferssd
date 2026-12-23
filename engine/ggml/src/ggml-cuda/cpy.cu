@@ -11,6 +11,81 @@ const int CUDA_CPY_TILE_DIM_2D = 16; // 2D tile dimension for transposed blocks
 const int CUDA_CPY_BLOCK_NM = 8;     // block size of 3rd dimension if available
 const int CUDA_CPY_BLOCK_ROWS = 8;   // block dimension for marching through rows
 
+static __global__ void cpy_scalar_f32_f16_vec4(
+        const char * __restrict__ cx, char * __restrict__ cdst, const uint32_t ne4,
+        const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const uint3 ne10_fd, const uint3 ne11_fd, const uint3 ne12_fd,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne4) {
+        return;
+    }
+    const uint2 d00 = fast_div_modulo(i, ne00_fd);
+    const uint2 d01 = fast_div_modulo(d00.x, ne01_fd);
+    const uint2 d02 = fast_div_modulo(d01.x, ne02_fd);
+    const int64_t x_offset = (int64_t) d00.y * 16 + (int64_t) d01.y * nb01 + (int64_t) d02.y * nb02 + (int64_t) d02.x * nb03;
+
+    const uint2 d10 = fast_div_modulo(i, ne10_fd);
+    const uint2 d11 = fast_div_modulo(d10.x, ne11_fd);
+    const uint2 d12 = fast_div_modulo(d11.x, ne12_fd);
+    const int64_t dst_offset = (int64_t) d10.y * 8 + (int64_t) d11.y * nb11 + (int64_t) d12.y * nb12 + (int64_t) d12.x * nb13;
+
+    const float4 v = *reinterpret_cast<const float4 *>(cx + x_offset);
+    half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+    half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t *>(&h0);
+    out.y = *reinterpret_cast<const uint32_t *>(&h1);
+    *reinterpret_cast<uint2 *>(cdst + dst_offset) = out;
+}
+
+static __global__ void cpy_scalar_f32_vec4(
+        const char * __restrict__ cx, char * __restrict__ cdst, const uint32_t ne4,
+        const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const uint3 ne10_fd, const uint3 ne11_fd, const uint3 ne12_fd,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne4) {
+        return;
+    }
+    const uint2 d00 = fast_div_modulo(i, ne00_fd);
+    const uint2 d01 = fast_div_modulo(d00.x, ne01_fd);
+    const uint2 d02 = fast_div_modulo(d01.x, ne02_fd);
+    const int64_t x_offset = (int64_t) d00.y * 16 + (int64_t) d01.y * nb01 + (int64_t) d02.y * nb02 + (int64_t) d02.x * nb03;
+
+    const uint2 d10 = fast_div_modulo(i, ne10_fd);
+    const uint2 d11 = fast_div_modulo(d10.x, ne11_fd);
+    const uint2 d12 = fast_div_modulo(d11.x, ne12_fd);
+    const int64_t dst_offset = (int64_t) d10.y * 16 + (int64_t) d11.y * nb11 + (int64_t) d12.y * nb12 + (int64_t) d12.x * nb13;
+
+    *reinterpret_cast<float4 *>(cdst + dst_offset) = *reinterpret_cast<const float4 *>(cx + x_offset);
+}
+
+static __global__ void cpy_scalar_f32_fastdiv(
+        const char * __restrict__ cx, char * __restrict__ cdst, const uint32_t ne,
+        const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const uint3 ne10_fd, const uint3 ne11_fd, const uint3 ne12_fd,
+        const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= ne) {
+        return;
+    }
+    const uint2 d00 = fast_div_modulo(i, ne00_fd);
+    const uint2 d01 = fast_div_modulo(d00.x, ne01_fd);
+    const uint2 d02 = fast_div_modulo(d01.x, ne02_fd);
+    const int64_t x_offset = (int64_t) d00.y * nb00 + (int64_t) d01.y * nb01 + (int64_t) d02.y * nb02 + (int64_t) d02.x * nb03;
+
+    const uint2 d10 = fast_div_modulo(i, ne10_fd);
+    const uint2 d11 = fast_div_modulo(d10.x, ne11_fd);
+    const uint2 d12 = fast_div_modulo(d11.x, ne12_fd);
+    const int64_t dst_offset = (int64_t) d10.y * nb10 + (int64_t) d11.y * nb11 + (int64_t) d12.y * nb12 + (int64_t) d12.x * nb13;
+
+    *reinterpret_cast<float *>(cdst + dst_offset) = *reinterpret_cast<const float *>(cx + x_offset);
+}
+
 template <cpy_kernel_t cpy_1>
 static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne,
                                   const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t nb00, const int64_t nb01, const int64_t nb02,
@@ -226,11 +301,107 @@ static void ggml_cpy_scalar_cuda(
         cpy_scalar_transpose<dst_t><<<dimGrid, dimBlock, 0, stream>>>
             (cx, cdst, ne, ne00n, ne01n, ne02n, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
     } else {
+        if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, half>) {
+            const bool aligned_vec4 = (ne > 0) && (ne <= ((int64_t) UINT_MAX) * 4) &&
+                (nb00 == (int64_t) sizeof(float)) && (nb10 == (int64_t) sizeof(half)) &&
+                ((ne00 & 3) == 0) && ((ne10 & 3) == 0) &&
+                (((uintptr_t) cx & 15) == 0) && (((uintptr_t) cdst & 7) == 0) &&
+                ((nb01 & 15) == 0) && ((nb02 & 15) == 0) && ((nb03 & 15) == 0) &&
+                ((nb11 & 7) == 0) && ((nb12 & 7) == 0) && ((nb13 & 7) == 0);
+            if (aligned_vec4) {
+                const uint32_t ne4 = (uint32_t) (ne / 4);
+                constexpr uint32_t vec_block = 256u;
+                const uint32_t num_blocks = (ne4 + vec_block - 1u) / vec_block;
+                cpy_scalar_f32_f16_vec4<<<num_blocks, vec_block, 0, stream>>>(
+                    cx, cdst, ne4,
+                    init_fastdiv_values((uint32_t) (ne00 / 4)),
+                    init_fastdiv_values((uint32_t) ne01),
+                    init_fastdiv_values((uint32_t) ne02),
+                    nb01, nb02, nb03,
+                    init_fastdiv_values((uint32_t) (ne10 / 4)),
+                    init_fastdiv_values((uint32_t) ne11),
+                    init_fastdiv_values((uint32_t) ne12),
+                    nb11, nb12, nb13);
+                return;
+            }
+        }
+        if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, float>) {
+            const bool aligned_vec4 = (ne > 0) && (ne <= ((int64_t) UINT_MAX) * 4) &&
+                (nb00 == (int64_t) sizeof(float)) && (nb10 == (int64_t) sizeof(float)) &&
+                ((ne00 & 3) == 0) && ((ne10 & 3) == 0) &&
+                (((uintptr_t) cx & 15) == 0) && (((uintptr_t) cdst & 15) == 0) &&
+                ((nb01 & 15) == 0) && ((nb02 & 15) == 0) && ((nb03 & 15) == 0) &&
+                ((nb11 & 15) == 0) && ((nb12 & 15) == 0) && ((nb13 & 15) == 0);
+            if (aligned_vec4) {
+                const uint32_t ne4 = (uint32_t) (ne / 4);
+                constexpr uint32_t vec_block = 256u;
+                const uint32_t num_blocks = (ne4 + vec_block - 1u) / vec_block;
+                cpy_scalar_f32_vec4<<<num_blocks, vec_block, 0, stream>>>(
+                    cx, cdst, ne4,
+                    init_fastdiv_values((uint32_t) (ne00 / 4)),
+                    init_fastdiv_values((uint32_t) ne01),
+                    init_fastdiv_values((uint32_t) ne02),
+                    nb01, nb02, nb03,
+                    init_fastdiv_values((uint32_t) (ne10 / 4)),
+                    init_fastdiv_values((uint32_t) ne11),
+                    init_fastdiv_values((uint32_t) ne12),
+                    nb11, nb12, nb13);
+                return;
+            }
+            if (ne > 0 && ne <= (int64_t) UINT_MAX) {
+                constexpr uint32_t fd_block = 256u;
+                const uint32_t num_blocks = ((uint32_t) ne + fd_block - 1u) / fd_block;
+                cpy_scalar_f32_fastdiv<<<num_blocks, fd_block, 0, stream>>>(
+                    cx, cdst, (uint32_t) ne,
+                    init_fastdiv_values((uint32_t) ne00),
+                    init_fastdiv_values((uint32_t) ne01),
+                    init_fastdiv_values((uint32_t) ne02),
+                    nb00, nb01, nb02, nb03,
+                    init_fastdiv_values((uint32_t) ne10),
+                    init_fastdiv_values((uint32_t) ne11),
+                    init_fastdiv_values((uint32_t) ne12),
+                    nb10, nb11, nb12, nb13);
+                return;
+            }
+        }
         const int64_t num_blocks = (ne + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
         GGML_ASSERT(num_blocks < UINT_MAX);
         cpy_scalar<cpy_1_scalar<src_t, dst_t>><<<num_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>
             (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
     }
+}
+
+
+static __global__ void cpy_f32_q8_0_warp_kernel(
+        const char * __restrict__ cx, char * __restrict__ cdst,
+        const int64_t n_blocks,
+        const int64_t n_blks_0, const int64_t ne01, const int64_t ne02,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const int64_t nb11, const int64_t nb12, const int64_t nb13) {
+    const int64_t blk = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (blk >= n_blocks) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    const int64_t i00_blk = blk % n_blks_0;
+    int64_t rem = blk / n_blks_0;
+    const int64_t i01 = rem % ne01;
+    rem /= ne01;
+    const int64_t i02 = rem % ne02;
+    const int64_t i03 = rem / ne02;
+
+    const float * x = (const float *) (cx + i03 * nb03 + i02 * nb02 + i01 * nb01) + i00_blk * QK8_0;
+    block_q8_0 * y  = (block_q8_0 *) (cdst + i03 * nb13 + i02 * nb12 + i01 * nb11) + i00_blk;
+
+    const float v = x[lane];
+    float amax = fabsf(v);
+    amax = warp_reduce_max<QK8_0>(amax);
+    const float d  = amax / 127.0f;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    if (lane == 0) {
+        y->d = __float2half(d);
+    }
+    y->qs[lane] = (int8_t) roundf(v * id);
 }
 
 static void ggml_cpy_f32_q8_0_cuda(
@@ -241,6 +412,16 @@ static void ggml_cpy_f32_q8_0_cuda(
     GGML_ASSERT(ne % QK8_0 == 0);
     const int64_t num_blocks = ne / QK8_0;
     GGML_ASSERT(num_blocks < UINT_MAX);
+    if (WARP_SIZE == QK8_0 && nb00 == (int64_t) sizeof(float) && nb10 == (int64_t) sizeof(block_q8_0) &&
+            ne00 % QK8_0 == 0 && ne10 == ne00 && ne01 == ne11 && ne02 == ne12) {
+        const int64_t n_blks_0 = ne00 / QK8_0;
+        constexpr int warps_per_block = 8;
+        const dim3 block_dims(WARP_SIZE, warps_per_block, 1);
+        const dim3 grid_dims((unsigned) ((num_blocks + warps_per_block - 1) / warps_per_block), 1, 1);
+        cpy_f32_q8_0_warp_kernel<<<grid_dims, block_dims, 0, stream>>>(
+            cx, cdst, num_blocks, n_blks_0, ne01, ne02, nb01, nb02, nb03, nb11, nb12, nb13);
+        return;
+    }
     cpy_f32_q<cpy_blck_f32_q8_0, QK8_0><<<num_blocks, 1, 0, stream>>>
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
