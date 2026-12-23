@@ -1562,6 +1562,48 @@ bool is_linux_ram_fs(const std::filesystem::path & dir) {
 #endif
 
 // Test 11: ssd::kv_backing Direct I/O, mixed mmap + Direct I/O coherency, partial RMW, and mincore() eviction.
+bool test_kv_backing_sparse_virtual(const std::filesystem::path & directory) {
+    bool ok = true;
+    const size_t virt_bytes = size_t(256) << 20; // 256 MiB sparse virtual extent
+    const size_t chunk      = 65536;
+    const size_t far_off    = size_t(200) << 20;
+    const size_t mid_off    = size_t(100) << 20;
+
+    ssd::kv_backing backing(directory, virt_bytes, /*allow_sparse=*/true);
+    ok = require(backing.data() != nullptr && backing.size() == virt_bytes,
+                 "sparse: backing created with exact virtual size") && ok;
+
+    std::vector<uint8_t> pat0(chunk), pat1(chunk), got(chunk);
+    for (size_t i = 0; i < chunk; ++i) {
+        pat0[i] = uint8_t((i * 131 + 7) & 0xFF);
+        pat1[i] = uint8_t((i * 197 + 31) & 0xFF);
+    }
+
+    ok = require(backing.write_direct(0, pat0.data(), chunk), "sparse: write_direct at offset 0") && ok;
+    ok = require(backing.write_direct(far_off, pat1.data(), chunk), "sparse: write_direct at far offset") && ok;
+
+    ok = require(backing.read_direct(0, got.data(), chunk) && got == pat0, "sparse: read_direct offset 0 matches") && ok;
+    ok = require(backing.read_direct(far_off, got.data(), chunk) && got == pat1, "sparse: read_direct far offset matches") && ok;
+
+    std::fill(got.begin(), got.end(), 0xAA);
+    ok = require(backing.read_direct(mid_off, got.data(), chunk), "sparse: read_direct unwritten hole succeeds") && ok;
+    bool all_zero = true;
+    for (uint8_t b : got) {
+        if (b != 0) { all_zero = false; break; }
+    }
+    ok = require(all_zero, "sparse: unwritten hole reads as zero via direct I/O") && ok;
+
+    const auto * mapped = static_cast<const uint8_t *>(backing.data());
+    ok = require(std::memcmp(mapped, pat0.data(), chunk) == 0, "sparse: mmap offset 0 matches") && ok;
+    ok = require(std::memcmp(mapped + far_off, pat1.data(), chunk) == 0, "sparse: mmap far offset matches") && ok;
+    bool mmap_zero = true;
+    for (size_t i = 0; i < chunk; ++i) {
+        if (mapped[mid_off + i] != 0) { mmap_zero = false; break; }
+    }
+    ok = require(mmap_zero, "sparse: unwritten hole reads as zero via mmap") && ok;
+    return ok;
+}
+
 bool test_kv_backing_direct_io_and_coherency(const std::filesystem::path & directory, const char * tag) {
     bool ok = true;
     const size_t align = ssd::kv_backing::alignment();
@@ -4053,6 +4095,7 @@ int main() {
         ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
         ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
         ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;
+        ok = test_kv_backing_sparse_virtual(directory) && ok;
         ok = test_kv_cache_ssd_direct_io_lifecycle(cpu, gpu, directory) && ok;
         ok = test_kv_backing_async_read_ring_and_zero_direct(directory, "tempdir") && ok;
         ok = test_adaptive_kv_page_cache_policy() && ok;

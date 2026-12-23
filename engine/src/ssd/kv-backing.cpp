@@ -949,7 +949,7 @@ size_t kv_backing::alignment() noexcept {
     return system_page_size();
 }
 
-kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes) : pimpl(new impl) {
+kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes, bool allow_sparse) : pimpl(new impl) {
     if (!bytes) { throw std::invalid_argument("SSD-backed KV cache: mapping size must be positive"); }
     pimpl->logical_bytes = bytes;
     pimpl->page_size     = system_page_size();
@@ -1024,10 +1024,20 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes) : 
     }
     pimpl->alloc_bytes = align_up(bytes, effective_align);
 
-    FILE_ALLOCATION_INFO allocation{};
-    allocation.AllocationSize.QuadPart = LONGLONG(pimpl->alloc_bytes);
-    if (!SetFileInformationByHandle(pimpl->file, FileAllocationInfo, &allocation, sizeof(allocation))) {
-        throw backing_error(directory, "cannot reserve disk space", int(GetLastError()));
+    bool sparse_active = false;
+    if (allow_sparse) {
+        DWORD sparse_ret = 0;
+        if (DeviceIoControl(pimpl->file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &sparse_ret, nullptr)) {
+            sparse_active = true;
+            LLAMA_LOG_INFO("[ssd_kv_backing] using sparse on-demand SSD backing for %zu virtual bytes\n", pimpl->alloc_bytes);
+        }
+    }
+    if (!sparse_active) {
+        FILE_ALLOCATION_INFO allocation{};
+        allocation.AllocationSize.QuadPart = LONGLONG(pimpl->alloc_bytes);
+        if (!SetFileInformationByHandle(pimpl->file, FileAllocationInfo, &allocation, sizeof(allocation))) {
+            throw backing_error(directory, "cannot reserve disk space", int(GetLastError()));
+        }
     }
     LARGE_INTEGER end{};
     end.QuadPart = LONGLONG(pimpl->alloc_bytes);
@@ -1043,13 +1053,15 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes) : 
             nullptr, 0, &returned, nullptr)) {
         throw backing_error(directory, "cannot zero the backing file", int(GetLastError()));
     }
-    FILE_STANDARD_INFO info{};
-    if (!GetFileInformationByHandleEx(pimpl->file, FileStandardInfo, &info, sizeof(info))) {
-        throw backing_error(directory, "cannot verify reserved disk space", int(GetLastError()));
-    }
-    if (info.AllocationSize.QuadPart < LONGLONG(pimpl->alloc_bytes)) {
-        throw std::runtime_error("SSD-backed KV cache: backing file is not fully allocated; "
-            "use an uncompressed, non-sparse local SSD directory");
+    if (!sparse_active) {
+        FILE_STANDARD_INFO info{};
+        if (!GetFileInformationByHandleEx(pimpl->file, FileStandardInfo, &info, sizeof(info))) {
+            throw backing_error(directory, "cannot verify reserved disk space", int(GetLastError()));
+        }
+        if (info.AllocationSize.QuadPart < LONGLONG(pimpl->alloc_bytes)) {
+            throw std::runtime_error("SSD-backed KV cache: backing file is not fully allocated; "
+                "use an uncompressed, non-sparse local SSD directory");
+        }
     }
     pimpl->mapping = CreateFileMappingW(pimpl->file, nullptr, PAGE_READWRITE, 0, 0, nullptr);
     if (!pimpl->mapping) {
@@ -1123,24 +1135,30 @@ kv_backing::kv_backing(const std::filesystem::path & directory, size_t bytes) : 
     }
     pimpl->alloc_bytes = align_up(bytes, effective_align);
 
+    if (!allow_sparse) {
 #ifdef __APPLE__
-    fstore_t store{};
-    store.fst_flags = F_ALLOCATECONTIG | F_ALLOCATEALL;
-    store.fst_posmode = F_PEOFPOSMODE;
-    store.fst_length = off_t(pimpl->alloc_bytes);
-    if (fcntl(pimpl->file, F_PREALLOCATE, &store) == -1) {
-        store.fst_flags = F_ALLOCATEALL;
+        fstore_t store{};
+        store.fst_flags = F_ALLOCATECONTIG | F_ALLOCATEALL;
+        store.fst_posmode = F_PEOFPOSMODE;
+        store.fst_length = off_t(pimpl->alloc_bytes);
         if (fcntl(pimpl->file, F_PREALLOCATE, &store) == -1) {
-            throw backing_error(directory, "cannot reserve disk space", errno);
+            store.fst_flags = F_ALLOCATEALL;
+            if (fcntl(pimpl->file, F_PREALLOCATE, &store) == -1) {
+                throw backing_error(directory, "cannot reserve disk space", errno);
+            }
         }
-    }
-    if (store.fst_bytesalloc < off_t(pimpl->alloc_bytes)) {
-        throw std::runtime_error("SSD-backed KV cache: filesystem did not reserve the entire backing file");
-    }
+        if (store.fst_bytesalloc < off_t(pimpl->alloc_bytes)) {
+            throw std::runtime_error("SSD-backed KV cache: filesystem did not reserve the entire backing file");
+        }
 #else
-    const int allocated = posix_fallocate(pimpl->file, 0, off_t(pimpl->alloc_bytes));
-    if (allocated) { throw backing_error(directory, "cannot reserve disk space", allocated); }
+        const int allocated = posix_fallocate(pimpl->file, 0, off_t(pimpl->alloc_bytes));
+        if (allocated) { throw backing_error(directory, "cannot reserve disk space", allocated); }
 #endif
+    } else {
+        // Unified multi-sequence virtual KV backing: reserve sparse extents on demand via
+        // ftruncate so physical SSD space is consumed only as KV cells are written.
+        LLAMA_LOG_INFO("[ssd_kv_backing] using sparse on-demand SSD backing for %zu virtual bytes\n", pimpl->alloc_bytes);
+    }
     // Extending a fresh POSIX file supplies zero bytes, including allocated but unwritten extents.
     if (ftruncate(pimpl->file, off_t(pimpl->alloc_bytes)) != 0) {
         throw backing_error(directory, "cannot set the backing file size", errno);

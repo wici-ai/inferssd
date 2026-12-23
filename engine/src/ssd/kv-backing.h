@@ -12,7 +12,10 @@ namespace ssd {
 // creating the mapping does not fault in its pages.
 class kv_backing {
 public:
-    kv_backing(const std::filesystem::path & directory, size_t bytes);
+    // When allow_sparse is true, reserves virtual file size on demand (FSCTL_SET_SPARSE on Windows,
+    // ftruncate without fallocate/F_PREALLOCATE on POSIX) so unified multi-sequence caches only
+    // consume physical SSD space for written extents.
+    kv_backing(const std::filesystem::path & directory, size_t bytes, bool allow_sparse = false);
     ~kv_backing();
 
     kv_backing(const kv_backing &) = delete;
