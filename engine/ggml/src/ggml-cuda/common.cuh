@@ -1095,6 +1095,7 @@ struct ggml_cuda_device_info {
     struct cuda_device_info {
         int     cc;                             // compute capability
         int     nsm;                            // number of streaming multiprocessors
+        int     l2_cache_size;                  // L2 cache size in bytes
         size_t  smpb;                           // max. shared memory per block
         size_t  smpbo;                          // max. shared memory per block (with opt-in)
         bool    integrated;                     // Device is integrated as opposed to discrete

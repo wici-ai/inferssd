@@ -384,6 +384,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
         total_vram += prop.totalGlobalMem;
         info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
         info.devices[id].nsm        = prop.multiProcessorCount;
+#ifndef GGML_USE_MUSA
+        info.devices[id].l2_cache_size = prop.l2CacheSize;
+#else
+        info.devices[id].l2_cache_size = 0;
+#endif // !(GGML_USE_MUSA)
         info.devices[id].smpb       = prop.sharedMemPerBlock;
         info.devices[id].warp_size  = prop.warpSize;
 

@@ -93,12 +93,23 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     }
 
     if constexpr (DKQ == 128 && DV == 128) {
-        // ncols2=16 halves K/V traffic for GQA-16 decode (nb=1) and 2-row verification when
-        // KV volume is large enough to saturate SMs; wider query tiles (nb>=3, ncols=64) hit
-        // register/smem pressure and stay on ncols2=8.
-        const int64_t kv_work = K->ne[1] * K->ne[2] * K->ne[3];
+        // ncols2=16 halves K/V reads for GQA-16 decode (nb=1) and 2-row verification (nb=2),
+        // but halves output-tile parallelism (ntiles_dst) and cuts nb=1 nbatch_fa from 128 to 64.
+        // Dispatch ncols2=16 only when:
+        //  - Q->ne[1] <= 2 (nb >= 3, ncols = 64 hits register/smem pressure),
+        //  - ntiles_dst_16 >= 2 (avoid single-tile stream-K split/fixup overhead),
+        //  - kv_work >= 32768 (enough KV tiles to amortize smaller nbatch_fa / wider fixup), and
+        //  - F16 K+V footprint fits in device L2 cache (beyond L2, ncols2=8 already shares K/V
+        //    in L2 across concurrent head groups and wins on larger nbatch_fa / tile parallelism).
+        const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+        const int64_t kv_work       = K->ne[1] * K->ne[2] * K->ne[3];
+        const int64_t ntiles_dst_16 = (Q->ne[2] / 16) * Q->ne[3];
+        const size_t  kv_bytes      = (size_t) kv_work * (size_t) (DKQ + DV) * sizeof(half);
         if (use_gqa_opt && gqa_ratio > 8 && gqa_ratio % 16 == 0 &&
-            (Q->ne[1] == 1 || (Q->ne[1] == 2 && kv_work >= 32768))) {
+            Q->ne[1] <= 2 &&
+            ntiles_dst_16 >= 2 &&
+            kv_work >= 32768 &&
+            dev.l2_cache_size > 0 && kv_bytes <= (size_t) dev.l2_cache_size) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16>(ctx, dst);
             return;
         }
