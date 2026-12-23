@@ -1,14 +1,18 @@
 // Regression tests for pre-load Dense GPU placement via common_fit_params():
 // 1. A parsed server launch (with 4096-padded tensor_buft_overrides) on a non-streaming discrete
 //    GPU with ample host RAM and insufficient VRAM fits n_gpu_layers to actual free VRAM before
-//    load, keeps cparams.n_ctx == 0 for elastic SSD KV sizing, and loads cleanly.
+//    load, keeps cparams.n_ctx == 0 for elastic SSD KV sizing, and initializes a live context.
 // 2. Explicit --fit off leaves params.fit_params == false and user -ngl untouched.
 // 3. Explicit -ngl N is preserved (common_fit_params() refuses to overwrite user layer count).
 // 4. A single streaming GPU (llama_ssd_device_streams() == true) with ssd_homes=true keeps all
-//    layers eligible (n_gpu_layers == -1) and cparams.n_ctx == 0 even under tight VRAM so
-//    llama_dense_homes can home and stream layers dynamically after graph reservation.
-// 5. A non-streaming GPU with ample VRAM for weights + working KV keeps all layers on GPU and
-//    preserves cparams.n_ctx == 0 even when n_ctx_train (131072) would overflow VRAM if static.
+//    layers eligible when non-homed weights + initial KV fit (4a), yet still lets the fitter
+//    offload layers when a fixed explicit context exceeds VRAM (4b).
+// 5. A non-streaming GPU with ample VRAM for weights + initial 8,192-cell KV keeps all layers on
+//    GPU and preserves cparams.n_ctx == 0 even when n_ctx_train (131072) would overflow if static.
+// 6. Multi-sequence fixed KV (-np 2 --no-kv-unified -c 0) is NOT treated as elastic.
+// 7. A VRAM budget between 4,096-cell and 8,192-cell KV offloads layers so live context init
+//    (which commits llama_ssd_kv_initial_cells() = 8,192 cells up front) fits within VRAM.
+// 8. Larger --fit-ctx minima and smaller model n_ctx_train limits are both respected.
 
 #include "arg.h"
 #include "common.h"
@@ -23,12 +27,14 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -120,8 +126,9 @@ struct fake_fit_device {
         }();
         return &provider;
     }
-    static void * reg_get_proc_address(ggml_backend_reg_t, const char * proc) {
-        if (std::strcmp(proc, "ggml_backend_ssd_dev_provider_v1") == 0) {
+    static void * reg_get_proc_address(ggml_backend_reg_t reg, const char * proc) {
+        auto * self = from_reg(reg);
+        if (self && self->streams && std::strcmp(proc, "ggml_backend_ssd_dev_provider_v1") == 0) {
             return reinterpret_cast<void *>(&get_stream_provider);
         }
         return nullptr;
@@ -160,10 +167,13 @@ struct fake_fit_device {
     }
 };
 
-// Write an 8-layer dense LLaMA GGUF (~105 MiB total weights, ~13 MiB/layer) with a large
-// trained context (131072) so static full-context KV (~2 GiB) would exceed tight test VRAM while
-// working KV (n_ctx=4096, ~64 MiB) fits comfortably.
-void write_dense_test_gguf(const fs::path & path, uint32_t n_layer = 8) {
+// Write an 8-layer dense LLaMA GGUF (~105 MiB total weights, ~13 MiB/layer) with configurable
+// trained context length. At F16 K/V (n_embd=512, 8 layers), KV is 16 KiB/cell:
+//   - 4,096 cells   =    64 MiB
+//   - 8,192 cells   =   128 MiB (llama_ssd_kv_initial_cells())
+//   - 16,384 cells  =   256 MiB
+//   - 131,072 cells = 2,048 MiB
+void write_dense_test_gguf(const fs::path & path, uint32_t n_layer = 8, uint32_t n_ctx_train = 131072) {
     constexpr int n_embd   = 512;
     constexpr int n_ff     = 1536;
     constexpr int n_head   = 4;
@@ -176,7 +186,7 @@ void write_dense_test_gguf(const fs::path & path, uint32_t n_layer = 8) {
 
     gguf_set_val_str(model.get(), "general.architecture", "llama");
     gguf_set_val_str(model.get(), "tokenizer.ggml.model", "llama");
-    gguf_set_val_u32(model.get(), "llama.context_length", 131072);
+    gguf_set_val_u32(model.get(), "llama.context_length", n_ctx_train);
     gguf_set_val_u32(model.get(), "llama.embedding_length", n_embd);
     gguf_set_val_u32(model.get(), "llama.block_count", n_layer);
     gguf_set_val_u32(model.get(), "llama.feed_forward_length", n_ff);
@@ -266,32 +276,39 @@ int main() {
     constexpr size_t MiB = size_t(1) << 20;
     constexpr uint32_t N_LAYER = 8;
 
-    temp_dir_guard tmp{ fs::temp_directory_path() / "inferssd-test-ssd-dense-fit" };
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    std::random_device rd;
+    const std::string unique_suffix = std::to_string(stamp) + "-" + std::to_string(rd());
+    temp_dir_guard tmp{ fs::temp_directory_path() / ("inferssd-test-ssd-dense-fit-" + unique_suffix) };
     std::error_code ec;
-    fs::remove_all(tmp.path, ec);
-    require(fs::create_directories(tmp.path, ec), "failed to create temp directory");
+    require(fs::create_directories(tmp.path, ec), "failed to create unique temp directory");
 
-    const fs::path model_path    = tmp.path / "dense-8l.gguf";
-    const fs::path settings_path = tmp.path / "settings.ssd";
-    write_dense_test_gguf(model_path, N_LAYER);
+    const fs::path model_path     = tmp.path / "dense-8l.gguf";
+    const fs::path model_4k_path  = tmp.path / "dense-8l-4k.gguf";
+    const fs::path settings_path  = tmp.path / "settings.ssd";
+    write_dense_test_gguf(model_path, N_LAYER, 131072);
+    write_dense_test_gguf(model_4k_path, N_LAYER, 4096);
     {
         std::ofstream out(settings_path);
         out << "inferssd-settings 1\n";
     }
 
-    // Check host RAM is ample compared to the 20 MiB test model (sanity check for Case 1).
+    // Check host RAM is ample compared to the ~105 MiB test model (sanity check for Case 1).
     size_t cpu_free = 0, cpu_total = 0;
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_dev_memory(cpu_dev, &cpu_free, &cpu_total);
-    require(cpu_free > 64 * MiB, "expected ample host RAM for dense fit test");
+    require(cpu_free > 256 * MiB, "expected ample host RAM for dense fit test");
+    require(llama_ssd_kv_initial_cells() == 8192,
+            "expected llama_ssd_kv_initial_cells() to match llama_kv_cache::n_grow_default (8192)");
 
     // Case 1: Parsed server launch on a non-streaming discrete GPU with ample host RAM and
-    // insufficient VRAM (free = 1120 MiB with default 1024 MiB --fit-target => 96 MiB usable,
-    // less than full 8-layer weights + working KV (~170 MiB), but enough for a partial subset of
-    // layers). Verify 4096-padded tensor_buft_overrides works, n_gpu_layers is fitted strictly
-    // within (0, N_LAYER + 1), cparams.n_ctx remains 0, and model loads cleanly.
+    // insufficient VRAM (free = 1200 MiB with default 1024 MiB --fit-target => 176 MiB usable,
+    // less than full 8-layer weights + 8,192-cell initial KV + compute (~245 MiB), but enough
+    // for a partial subset of layers). Verify 4096-padded tensor_buft_overrides works,
+    // n_gpu_layers is fitted strictly within (0, N_LAYER + 1), cparams.n_ctx remains 0, and
+    // model loads cleanly.
     {
-        fake_fit_device non_stream_gpu("FakeNonStreamGPU", 1120 * MiB, 1536 * MiB, /*streams=*/false);
+        fake_fit_device non_stream_gpu("FakeNonStreamGPU", 1200 * MiB, 1536 * MiB, /*streams=*/false);
         require(!llama_ssd_device_streams(&non_stream_gpu.device),
                 "Case 1: fake non-streaming GPU must report llama_ssd_device_streams() == false");
 
@@ -385,13 +402,15 @@ int main() {
                 "Case 3: elastic n_ctx == 0 must stay untouched when fitting aborts");
     }
 
-    // Case 4: Single streaming GPU (CUDA/ROCm with llama_ssd_device_streams() == true) keeps
-    // all layers eligible (n_gpu_layers == -1) and cparams.n_ctx == 0 even under tight VRAM
-    // where a non-streaming GPU would offload layers, because llama_dense_homes streams matrices.
+    // Case 4a: Single streaming GPU (CUDA/ROCm with llama_ssd_device_streams() == true) with
+    // free = 1200 MiB (176 MiB usable above 1024 MiB margin): eligible repeating MUL_MAT matrices
+    // (~104 MiB) are homed on CPU via llama_dense_homes, so non-homed GPU weights (~1 MiB) +
+    // 8,192-cell initial KV (128 MiB) + compute fit within 176 MiB and all layers stay eligible
+    // (n_gpu_layers == -1), whereas a non-streaming GPU at the same 1200 MiB must offload layers.
     {
-        fake_fit_device stream_gpu("FakeStreamGPU", 1120 * MiB, 1536 * MiB, /*streams=*/true);
+        fake_fit_device stream_gpu("FakeStreamGPU", 1200 * MiB, 1536 * MiB, /*streams=*/true);
         require(llama_ssd_device_streams(&stream_gpu.device),
-                "Case 4: fake streaming GPU must report llama_ssd_device_streams() == true");
+                "Case 4a: fake streaming GPU must report llama_ssd_device_streams() == true");
 
         common_params params = parse_server_args({
             "inferssd-server",
@@ -414,18 +433,81 @@ int main() {
             params.fit_params_min_ctx,
             GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
         require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
-                "Case 4: streaming GPU fit must succeed immediately");
+                "Case 4a: streaming GPU fit must succeed when non-homed weights + initial KV fit");
         require(mparams.n_gpu_layers == -1,
-                "Case 4: streaming GPU must keep n_gpu_layers == -1 (all layers eligible for dense_homes)");
+                "Case 4a: streaming GPU must keep n_gpu_layers == -1 (all layers eligible for dense_homes)");
         require(cparams.n_ctx == 0,
-                "Case 4: streaming GPU must preserve elastic n_ctx == 0");
+                "Case 4a: streaming GPU must preserve elastic n_ctx == 0");
+
+        // Control: non-streaming GPU at identical 1200 MiB free cannot keep all 8 layers (~248 MiB > 176 MiB).
+        fake_fit_device non_stream_ctrl("FakeNonStream1200", 1200 * MiB, 1536 * MiB, /*streams=*/false);
+        common_params ctrl = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "0",
+            "-np", "1",
+        });
+        ctrl.devices = { &non_stream_ctrl.device, nullptr };
+        auto ctrl_mp = common_model_params_to_llama(ctrl);
+        auto ctrl_cp = common_context_params_to_llama(ctrl);
+        const auto ctrl_st = common_fit_params(
+            ctrl.model.get_paths(), &ctrl_mp, &ctrl_cp,
+            ctrl.tensor_split,
+            ctrl.tensor_buft_overrides.data(),
+            ctrl.fit_params_target.data(),
+            ctrl.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, ctrl.model.mtp_path);
+        require(ctrl_st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 4a control: non-streaming fit must succeed");
+        require(ctrl_mp.n_gpu_layers > 0 && ctrl_mp.n_gpu_layers < int32_t(N_LAYER + 1),
+                "Case 4a control: non-streaming GPU at 1200 MiB must offload layers (got ngl=" +
+                std::to_string(ctrl_mp.n_gpu_layers) + ")");
     }
 
-    // Case 5: Non-streaming GPU with enough VRAM for all weights + 4K working KV (1280 MiB free =>
-    // 256 MiB usable), but far less than static 131072-token KV (~2 GiB). Under SSD elastic KV,
-    // all layers must stay on GPU and cparams.n_ctx must remain 0.
+    // Case 4b: Same streaming GPU with explicit fixed context (-c 131072 -fa off -np 1 -ngl auto):
+    // transposed V disables KV growth so fixed KV needs 2,048 MiB >> 176 MiB usable. Streaming
+    // must NOT bypass the budget for fixed allocations; the fitter must reduce n_gpu_layers.
     {
-        fake_fit_device roomy_gpu("FakeRoomyNonStreamGPU", 1280 * MiB, 1536 * MiB, /*streams=*/false);
+        fake_fit_device stream_gpu("FakeStreamGPUFixedKV", 1200 * MiB, 1536 * MiB, /*streams=*/true);
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "131072",
+            "-fa", "off",
+            "-np", "1",
+        });
+        params.devices = { &stream_gpu.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 4b: streaming GPU with oversized fixed KV must fit by adjusting placement");
+        require(mparams.n_gpu_layers >= 0 && mparams.n_gpu_layers < int32_t(N_LAYER + 1),
+                "Case 4b: streaming GPU must NOT keep all layers when fixed KV exceeds VRAM (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+        require(cparams.n_ctx == 131072,
+                "Case 4b: explicit -c 131072 must remain unchanged");
+    }
+
+    // Case 5: Non-streaming GPU with enough VRAM for all weights (~105 MiB) + 8,192-cell initial
+    // KV (128 MiB) + compute (~15 MiB) => 1320 MiB free (296 MiB usable), far below static
+    // 131,072-cell KV (2,048 MiB). Under single-sequence elastic SSD KV, all layers stay on GPU
+    // and cparams.n_ctx remains 0.
+    {
+        fake_fit_device roomy_gpu("FakeRoomyNonStreamGPU", 1320 * MiB, 1536 * MiB, /*streams=*/false);
         common_params params = parse_server_args({
             "inferssd-server",
             "-m", model_path.string(),
@@ -449,10 +531,168 @@ int main() {
         require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
                 "Case 5: roomy non-streaming GPU must succeed");
         require(mparams.n_gpu_layers == -1,
-                "Case 5: all layers must stay on GPU when weights + working KV fit (got ngl=" +
+                "Case 5: all layers must stay on GPU when weights + 8192-cell KV fit (got ngl=" +
                 std::to_string(mparams.n_gpu_layers) + ")");
         require(cparams.n_ctx == 0,
                 "Case 5: elastic n_ctx == 0 must not be clamped when static n_ctx_train KV would overflow");
+    }
+
+    // Case 6: Fixed multi-sequence KV (-np 2 --no-kv-unified -c 0) on the same 1320 MiB GPU must
+    // NOT be treated as elastic: live llama_context allocates all 2 * 65,536 cells up front
+    // (2,048 MiB F16 KV alone), so the fitter must offload layers rather than keeping all 8 on GPU.
+    {
+        fake_fit_device roomy_gpu("FakeRoomyFixedMultiSeq", 1320 * MiB, 1536 * MiB, /*streams=*/false);
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "0",
+            "-np", "2",
+            "--no-kv-unified",
+        });
+        params.devices = { &roomy_gpu.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 6: multi-sequence fixed-KV fit must succeed");
+        require(mparams.n_gpu_layers >= 0 && mparams.n_gpu_layers < int32_t(N_LAYER + 1),
+                "Case 6: fixed multi-sequence KV must NOT keep all layers on GPU (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+    }
+
+    // Case 7: VRAM budget strictly between 4,096-cell KV (~184 MiB total) and 8,192-cell initial
+    // KV (~248 MiB total): 1232 MiB free (208 MiB usable above 1024 MiB margin). The fitter must
+    // account for the 8,192-cell initial KV allocation and offload layers; loading the model and
+    // initializing a live SSD context must succeed with actual GPU allocation <= 208 MiB.
+    {
+        constexpr size_t margin_bytes = size_t(1024) * MiB;
+        constexpr size_t usable_bytes = size_t(208) * MiB;
+        fake_fit_device mid_gpu("FakeMidNonStreamGPU", margin_bytes + usable_bytes, 1536 * MiB, /*streams=*/false);
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "0",
+            "-b", "512",
+            "-ub", "512",
+            "-np", "1",
+        });
+        params.devices = { &mid_gpu.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+        cparams.n_threads       = 1;
+        cparams.n_threads_batch = 1;
+
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 7: fit between 4096-cell and 8192-cell budgets must succeed");
+        require(mparams.n_gpu_layers > 0 && mparams.n_gpu_layers < int32_t(N_LAYER + 1),
+                "Case 7: must offload layers for 8192-cell initial KV (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+        require(cparams.n_ctx == 0,
+                "Case 7: elastic n_ctx == 0 must be preserved");
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            common_model_load(params.model.get_paths(), mparams, params.model.mtp_path),
+            llama_model_free);
+        require(model != nullptr, "Case 7: fitted model must load cleanly");
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cparams), llama_free);
+        require(ctx != nullptr, "Case 7: live SSD context must initialize cleanly after fitting");
+
+        const auto breakdown = llama_get_memory_breakdown(ctx.get());
+        size_t gpu_total = 0;
+        for (const auto & [buft, mb] : breakdown) {
+            if (!ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == &mid_gpu.device) {
+                gpu_total += mb.total();
+            }
+        }
+        require(gpu_total > 0 && gpu_total <= usable_bytes,
+                "Case 7: live GPU footprint (" + std::to_string(gpu_total / MiB) +
+                " MiB) must stay within usable VRAM budget (" + std::to_string(usable_bytes / MiB) + " MiB)");
+
+        llama_token toks[4] = { 1, 2, 3, 4 };
+        llama_batch batch = llama_batch_get_one(toks, 4);
+        require(llama_decode(ctx.get(), batch) == 0, "Case 7: llama_decode must succeed on fitted live context");
+    }
+
+    // Case 8: Respect both larger requested --fit-ctx minima and smaller model n_ctx_train limits.
+    // 8a: With --fit-ctx 16384 (256 MiB KV + 105 MiB weights > 296 MiB usable on 1320 MiB GPU),
+    //     fitter must honor the larger minimum and offload layers.
+    // 8b: On a 4,096-context model (64 MiB KV + 105 MiB weights + ~15 MiB compute <= 208 MiB usable
+    //     on 1232 MiB GPU), probing clamps to n_ctx_train (4,096) so all layers stay on GPU.
+    {
+        fake_fit_device roomy_gpu("FakeRoomyMinCtx", 1320 * MiB, 1536 * MiB, /*streams=*/false);
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "0",
+            "--fit-ctx", "16384",
+            "-np", "1",
+        });
+        params.devices = { &roomy_gpu.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS, "Case 8a: fit with --fit-ctx 16384 must succeed");
+        require(mparams.n_gpu_layers > 0 && mparams.n_gpu_layers < int32_t(N_LAYER + 1),
+                "Case 8a: larger --fit-ctx 16384 must offload layers (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+    }
+    {
+        fake_fit_device mid_gpu("FakeMid4kModel", 1232 * MiB, 1536 * MiB, /*streams=*/false);
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_4k_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "0",
+            "-np", "1",
+        });
+        params.devices = { &mid_gpu.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS, "Case 8b: fit on 4K-trained model must succeed");
+        require(mparams.n_gpu_layers == -1,
+                "Case 8b: probe must clamp to n_ctx_train=4096 so all layers fit in 208 MiB (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+        require(cparams.n_ctx == 0, "Case 8b: elastic n_ctx == 0 must be preserved");
     }
 
     llama_backend_free();

@@ -4,6 +4,7 @@
 #include "llama-kv-working-set.h"
 
 #include "llama-impl.h"
+#include "llama-ext.h"
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
@@ -9029,3 +9030,7 @@ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const { return v_cells.at(seq_to_stream.at(seq_id)); }
+
+uint32_t llama_ssd_kv_initial_cells(void) {
+    return llama_kv_cache::n_grow_default;
+}
