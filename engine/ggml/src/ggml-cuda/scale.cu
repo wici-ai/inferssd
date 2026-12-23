@@ -44,7 +44,7 @@ static void scale_f32_2d_cuda(
     if (total <= 0) {
         return;
     }
-    constexpr int64_t kBlock = 128;
+    constexpr int64_t kBlock = CUDA_SCALE_BLOCK_SIZE;
     const int64_t bx = std::min<int64_t>(ne0, kBlock);
     const int64_t by = std::min<int64_t>(ne1, std::max<int64_t>(1, kBlock / bx));
     const int64_t gx = (ne0 + bx - 1) / bx;
