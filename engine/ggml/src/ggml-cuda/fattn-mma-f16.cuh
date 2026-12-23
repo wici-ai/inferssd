@@ -395,6 +395,28 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
     }
 }
 
+template <int ncols1, int nwarps, int nbatch_fa>
+static __device__ __forceinline__ bool flash_attn_ext_f16_mask_tile_all_neg_inf(
+        const half * const __restrict__ mask_h_kb,
+        const int stride_mask, const int j0, const int nvalid) {
+    constexpr int warp_size  = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads   = nwarps * warp_size;
+    constexpr int v4_per_row = nbatch_fa / 8;
+    const int total_v4 = nvalid * v4_per_row;
+    const int tid = threadIdx.y * warp_size + threadIdx.x;
+    bool has_active = false;
+    for (int idx = tid; idx < total_v4; idx += nthreads) {
+        const int j  = idx / v4_per_row;
+        const int i8 = (idx % v4_per_row) * 8;
+        const uint4 v = *reinterpret_cast<const uint4 *>(mask_h_kb + int64_t(j0 + j)*stride_mask + i8);
+        if (((v.x ^ 0xFC00FC00u) | (v.y ^ 0xFC00FC00u) | (v.z ^ 0xFC00FC00u) | (v.w ^ 0xFC00FC00u)) != 0u) {
+            has_active = true;
+            break;
+        }
+    }
+    return !__syncthreads_or(has_active);
+}
+
 template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
@@ -517,7 +539,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int64_t rb_s2 = 0,
         const int zt_gqa = 0,
         const int gqa_ratio = 1,
-        const int32_t min_q_pos = INT32_MAX) {
+        const int32_t min_q_pos = INT32_MAX,
+        const int kb0_next = -1) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)) || defined(AMD_MFMA_AVAILABLE)
     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int  ncols           = ncols1 * ncols2;
@@ -997,12 +1020,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         cp_async_wait_all();
         __syncthreads();
         if (!last_iter) {
+            const int k_VKQ_next = (!sparse && kb0_next >= 0) ? kb0_next*nbatch_fa : (k_VKQ_0 + nbatch_fa);
             if (!is_range_mask && ((!sparse && ncols2 > 1) || mask_h)) {
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
-                    (mask_h + k_VKQ_0 + nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
+                    (mask_h + k_VKQ_next, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
             }
             flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, sparse>
-                (sparse ? K_h2 : K_h2 + int64_t(k_VKQ_0 + nbatch_fa)*stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup,
+                (sparse ? K_h2 : K_h2 + int64_t(k_VKQ_next)*stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup,
                  sparse ? sp_row_idx + k_VKQ_0 + nbatch_fa : nullptr);
         }
     }
@@ -1384,64 +1408,89 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, sp_row_idx);
         }
     } else if (kb0_lo < kb0_hi) {
-        // Preload mask and K data for first iteration when using cp_async with multiple stages:
-        if constexpr (nstages > 1) {
-            static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi-stage pipeline");
-            constexpr bool use_cp_async = true;
-            constexpr bool oob_check    = false;
-            constexpr int  k_VKQ_sup    = nbatch_fa;
-            if (!is_range_mask && ((!sparse && ncols2 > 1) || mask_h)) {
-                flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
-                    (mask_h + kb0*nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
+        const bool can_skip_mask = (ncols2 > 1) && !is_range_mask && mask_h != nullptr &&
+            (nbatch_fa % 8 == 0) && ((stride_mask & 7) == 0) && ((reinterpret_cast<uintptr_t>(mask_h) & 15u) == 0u);
+        const int  nvalid_skip   = min(ncols1, int(ne01.z) - jt*ncols1);
+        if constexpr (ncols2 > 1) {
+            if (can_skip_mask) {
+                while (kb0 < kb0_hi && flash_attn_ext_f16_mask_tile_all_neg_inf<ncols1, nwarps, nbatch_fa>(
+                        mask_h + kb0*nbatch_fa, stride_mask, jt*ncols1, nvalid_skip)) {
+                    ++kb0;
+                }
             }
-            flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check>
-                (K_h2 + int64_t(kb0)*nbatch_fa*stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup);
         }
+        if (kb0 < kb0_hi) {
+            // Preload mask and K data for first active iteration when using cp_async with multiple stages:
+            if constexpr (nstages > 1) {
+                static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi-stage pipeline");
+                constexpr bool use_cp_async = true;
+                constexpr bool oob_check    = false;
+                constexpr int  k_VKQ_sup    = nbatch_fa;
+                if (!is_range_mask && ((!sparse && ncols2 > 1) || mask_h)) {
+                    flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
+                        (mask_h + kb0*nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
+                }
+                flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check>
+                    (K_h2 + int64_t(kb0)*nbatch_fa*stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup);
+            }
 
-        if constexpr (ncols2 == 1) {
-            constexpr bool oob_check = true;
-            for (; kb0 < kb0_hi - 1; ++kb0) {
-                constexpr bool last_iter = false;
-                constexpr int  k_VKQ_sup = nbatch_fa;
+            if constexpr (ncols2 == 1) {
+                constexpr bool oob_check = true;
+                for (; kb0 < kb0_hi - 1; ++kb0) {
+                    constexpr bool last_iter = false;
+                    constexpr int  k_VKQ_sup = nbatch_fa;
+                    flash_attn_ext_f16_iter
+                        <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
+                         T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
+                        (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
+                         ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                         KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi,
+                         rel_bias_s, kv_pos_s, q_pos_s, n_rel_extent, rb_s1, rb_s2, zt_gqa, gqa_ratio, min_q_pos);
+                }
+                constexpr bool last_iter = true;
+                const     int  k_VKQ_sup = min(nbatch_fa, ne11 - kb0*nbatch_fa);
                 flash_attn_ext_f16_iter
                     <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
-                     T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
+                      T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                     (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
                      ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                      KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi,
                      rel_bias_s, kv_pos_s, q_pos_s, n_rel_extent, rb_s1, rb_s2, zt_gqa, gqa_ratio, min_q_pos);
+            } else {
+                constexpr bool oob_check = false;
+                for (;;) {
+                    int kb0_next = kb0 + 1;
+                    if (can_skip_mask) {
+                        while (kb0_next < kb0_hi && flash_attn_ext_f16_mask_tile_all_neg_inf<ncols1, nwarps, nbatch_fa>(
+                                mask_h + kb0_next*nbatch_fa, stride_mask, jt*ncols1, nvalid_skip)) {
+                            ++kb0_next;
+                        }
+                    }
+                    if (kb0_next < kb0_hi) {
+                        constexpr bool last_iter = false;
+                        constexpr int  k_VKQ_sup = nbatch_fa;
+                        flash_attn_ext_f16_iter
+                            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
+                             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
+                            (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
+                             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                             KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi,
+                             rel_bias_s, kv_pos_s, q_pos_s, n_rel_extent, rb_s1, rb_s2, zt_gqa, gqa_ratio, min_q_pos, kb0_next);
+                        kb0 = kb0_next;
+                    } else {
+                        constexpr bool last_iter = true;
+                        constexpr int  k_VKQ_sup = nbatch_fa;
+                        flash_attn_ext_f16_iter
+                            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
+                             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
+                            (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
+                             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                             KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi,
+                             rel_bias_s, kv_pos_s, q_pos_s, n_rel_extent, rb_s1, rb_s2, zt_gqa, gqa_ratio, min_q_pos, kb0_hi);
+                        break;
+                    }
+                }
             }
-            constexpr bool last_iter = true;
-            const     int  k_VKQ_sup = min(nbatch_fa, ne11 - kb0*nbatch_fa);
-            flash_attn_ext_f16_iter
-                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
-                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
-                (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
-                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi,
-                 rel_bias_s, kv_pos_s, q_pos_s, n_rel_extent, rb_s1, rb_s2, zt_gqa, gqa_ratio, min_q_pos);
-        } else {
-            constexpr bool oob_check = false;
-            for (; kb0 < kb0_hi - 1; ++kb0) {
-                constexpr bool last_iter = false;
-                constexpr int  k_VKQ_sup = nbatch_fa;
-                flash_attn_ext_f16_iter
-                    <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
-                     T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
-                    (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
-                     ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                     KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi,
-                     rel_bias_s, kv_pos_s, q_pos_s, n_rel_extent, rb_s1, rb_s2, zt_gqa, gqa_ratio, min_q_pos);
-            }
-            constexpr bool last_iter = true;
-            constexpr int  k_VKQ_sup = nbatch_fa;
-            flash_attn_ext_f16_iter
-                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
-                (Q_f2, K_h2, V_h2, mask_h, dstk, dstk_fixup, scale, slope, logit_softcap,
-                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, nullptr, is_range_mask, range_max_lo, range_min_hi,
-                 rel_bias_s, kv_pos_s, q_pos_s, n_rel_extent, rb_s1, rb_s2, zt_gqa, gqa_ratio, min_q_pos);
         }
     }
 
