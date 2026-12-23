@@ -171,7 +171,6 @@ gated_delta_net_cuda(const float * q,
 // Processes 4 state columns per warp (8 cols/CTA with 2 warps/CTA), cutting q/k/g/beta
 // global reads and expf 4x while preserving the exact element-to-lane mapping (r * 32 + lane)
 // and arithmetic order of gated_delta_net_cuda for bitwise-identical F32 outputs.
-template <bool planes_t>
 static __global__ void __launch_bounds__(64, 4)
 gated_delta_net_cuda_128_4col(
         const float * __restrict__ q,
@@ -197,10 +196,7 @@ gated_delta_net_cuda_128_4col(
         int64_t       sb3,
         const uint3   neqk1_magic,
         const uint3   rq3_magic,
-        float         scale,
-        float *       planes,
-        int64_t       sp1,
-        int64_t       sp2) {
+        float         scale) {
     constexpr int S_v  = 128;
     constexpr int COLS = 4;
     constexpr int R    = S_v / 32; // 4
@@ -215,7 +211,7 @@ gated_delta_net_cuda_128_4col(
 
     float *       attn_data    = dst + (sequence * n_tokens * H + h_idx) * S_v + t_begin * S_v * H;
     const int64_t state_offset = (sequence * H + h_idx) * S_v * S_v;
-    const float * state_in_v   = curr_state + (planes_t && t_begin > 0 ? sequence * sp2 + h_idx * S_v * S_v : state_offset);
+    const float * state_in_v   = curr_state + state_offset;
 
     float s_shard[COLS][R];
 #pragma unroll
@@ -290,26 +286,14 @@ gated_delta_net_cuda_128_4col(
         }
         attn_data += S_v * H;
 
-        if constexpr (planes_t) {
-            float * plane_base = planes + (n_tokens - 1 - t) * sp1 + sequence * sp2 + h_idx * S_v * S_v;
-#pragma unroll
-            for (int c = 0; c < COLS; ++c) {
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    plane_base[(col0 + c) * S_v + r * 32 + lane] = s_shard[c][r];
-                }
-            }
-        }
     }
 
-    if constexpr (!planes_t) {
-        float * state_out_v = dst + S_v * H * n_tokens * n_seqs + state_offset;
+    float * state_out_v = dst + S_v * H * n_tokens * n_seqs + state_offset;
 #pragma unroll
-        for (int c = 0; c < COLS; ++c) {
+    for (int c = 0; c < COLS; ++c) {
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                state_out_v[(col0 + c) * S_v + r * 32 + lane] = s_shard[c][r];
-            }
+        for (int r = 0; r < R; ++r) {
+            state_out_v[(col0 + c) * S_v + r * 32 + lane] = s_shard[c][r];
         }
     }
 }
@@ -362,7 +346,10 @@ static void launch_gated_delta_net(
                 break;
             }
             case 128: {
-                if constexpr (!KDA) {
+                // Only use 4-col for final-state (!planes_t) dispatches: when rollback planes
+                // are enabled, every token writes the entire S_v*S_v state (2 MiB/token at H=32),
+                // making the kernel global-store-bound where 1-col's 4x higher block count wins.
+                if constexpr (!KDA && !planes_t) {
                     const int nsm = ggml_cuda_info().devices[dev_id].nsm;
                     // Query how many 1-col blocks fit simultaneously in one full GPU wave.
                     // When the 1-col grid (H * n_seqs * 32 blocks) fits inside a single wave,
@@ -392,11 +379,11 @@ static void launch_gated_delta_net(
                         constexpr int num_warps_4col = 2;
                         const dim3 grid4(H, n_seqs, 128 / (num_warps_4col * 4));
                         const dim3 block4(32, num_warps_4col, 1);
-                        gated_delta_net_cuda_128_4col<planes_t><<<grid4, block4, 0, stream>>>(
+                        gated_delta_net_cuda_128_4col<<<grid4, block4, 0, stream>>>(
                             q_d, k_d, v_d, g_d, b_d, state_d, dst_d,
                             H, n_tokens, t0, t1, n_seqs,
                             sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
-                            neqk1_magic, rq3_magic, scale, planes_d, sp1, sp2);
+                            neqk1_magic, rq3_magic, scale);
                         break;
                     }
                 }
