@@ -12814,10 +12814,16 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                     const int fc_flags = hparams.dflash_context_mix ? TENSOR_NOT_REQUIRED : 0;
                     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+                    if (fc) {
+                        fc_s        = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
+                    }
                     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags);
                     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,     "weight"), { n_embd }, 0);
                     tok_norm        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
                     output          = create_tensor(tn(LLM_TENSOR_OUTPUT,          "weight"), { n_embd, n_vocab_draft }, TENSOR_NOT_REQUIRED);
+                    if (output) {
+                        output_s    = create_tensor(tn(LLM_TENSOR_OUTPUT,          "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
+                    }
 
                     for (int i = 0; i < n_layer; ++i) {
                         auto & layer = layers[i];

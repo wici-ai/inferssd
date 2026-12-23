@@ -741,6 +741,7 @@ struct llama_model {
 
     // DFlash/DFlash2/DSpark feature fusion, selector, and semi-autoregressive heads.
     struct ggml_tensor * fc                      = nullptr;
+    struct ggml_tensor * fc_s                    = nullptr;
     struct ggml_tensor * d2t                     = nullptr;
     struct ggml_tensor * dflash_selector_prev    = nullptr;
     struct ggml_tensor * dflash_selector_next    = nullptr;
