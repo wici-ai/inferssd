@@ -170,6 +170,7 @@ struct llama_context {
     // so the replacement scheduler reuses pinned allocations instead of re-locking them.
     void drop_scheduler(bool keep_kv_stage = false);
     uint64_t sched_compute_bytes() const;
+    uint64_t sched_device_compute_bytes() const;
     bool shrink_idle_compute_buffers();
     // A new scheduler and graph results holding graphs of up to `max_nodes` nodes, nothing reserved yet.
     void make_scheduler(size_t max_nodes);

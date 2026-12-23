@@ -2480,12 +2480,33 @@ bool llama_context::reclaim_device_homes(size_t bytes) {
     if (shrink_idle_compute_buffers()) {
         return true;
     }
+    // Between text and media chunks of a multimodal prompt, the LLM scheduler can still hold
+    // active (non-retained) device compute buffers and prefill pass scratch from the preceding
+    // text decode. Release them before evicting elastic weights or failing vision encoding.
+    if (!in_reserve_compute_graph && sched) {
+        const uint64_t dev_bytes = sched_device_compute_bytes();
+        if (dev_bytes > 0) {
+            drop_scheduler(/*keep_kv_stage=*/false);
+            if (cpu_sink_runtime) {
+                cpu_sink_runtime->release_workspace();
+                cpu_sink_runtime->release_pass();
+            }
+            (void) trim_backend_graph_caches();
+            LLAMA_LOG_INFO("[ssd_cpu_prefill_graph] event=external_oom_reclaim freed_mib=%.1f\n",
+                dev_bytes / 1048576.0);
+            return true;
+        }
+    }
+    if (!in_reserve_compute_graph && trim_backend_graph_caches() > 0) {
+        return true;
+    }
     if (cpu_sink_runtime) {
         const uint64_t before = cpu_sink_runtime->tier_device_bytes_for(nullptr);
         if (before > 0) {
             if (sched) {
                 ggml_backend_sched_synchronize(sched.get());
             }
+            cpu_sink_runtime->release_pass();
             (void) cpu_sink_runtime->release_tier();
             const uint64_t after = cpu_sink_runtime->tier_device_bytes_for(nullptr);
             if (after < before) {
@@ -2503,6 +2524,17 @@ bool llama_context::reclaim_device_homes(size_t bytes) {
     }
     if (give_dense_layers(want)) {
         return true;
+    }
+    if (!in_reserve_compute_graph && memory && kv_spill_budget) {
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        if (memory->spill_one_device_layer()) {
+            clear_gf_cache();
+            sched_need_reserve = true;
+            host_note_memory_change();
+            return true;
+        }
     }
     return false;
 }
@@ -3874,6 +3906,19 @@ uint64_t llama_context::sched_compute_bytes() const {
     uint64_t total = 0;
     for (ggml_backend_t backend : backend_ptrs) {
         total += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+    }
+    return total;
+}
+
+uint64_t llama_context::sched_device_compute_bytes() const {
+    if (!sched) {
+        return 0;
+    }
+    uint64_t total = 0;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (!ggml_backend_buft_is_host(backend_buft[i])) {
+            total += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        }
     }
     return total;
 }

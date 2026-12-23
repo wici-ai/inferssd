@@ -537,6 +537,89 @@ int main() {
         require(llama_init->context() == nullptr, "context must not be created when before_context returns false");
     }
 
+    // 6. Active (non-retained) LLM device compute buffers are reclaimed when multimodal vision
+    //    encoding hits compute OOM mid-prompt, and subsequent LLM decoding re-reserves cleanly.
+    {
+        mock.budget_bytes.store(16ULL << 20);
+        mock.failed_allocs.store(0);
+
+        common_params params;
+        params.model.path   = text_path.string();
+        params.devices      = { &mock.device };
+        params.n_gpu_layers = 99;
+        params.n_ctx        = 64;
+        params.n_batch      = 32;
+        params.n_ubatch     = 32;
+        params.warmup       = false;
+        params.fit_params   = false;
+
+        mtmd::context_ptr mctx;
+        auto llama_init = common_init_from_params(params, [&](llama_model * loaded_model) {
+            mtmd_context_params mp = mtmd_context_params_default();
+            mp.use_gpu         = true;
+            mp.warmup          = false;
+            mp.n_threads       = 1;
+            mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+            mp.print_timings   = false;
+            mctx.reset(mtmd_init_from_file(mmproj_path.string().c_str(), loaded_model, mp));
+            return mctx != nullptr;
+        });
+        require(llama_init->model() != nullptr && llama_init->context() != nullptr,
+                "case 6: text model and GPU context should initialize");
+        require(mctx != nullptr, "case 6: mmproj should initialize");
+
+        // Run a text decode step so the LLM scheduler holds active device compute buffers
+        // (with cpu_prefill_compute_retained == false).
+        llama_batch batch = llama_batch_init(4, 0, 1);
+        for (int i = 0; i < 4; ++i) {
+            common_batch_add(batch, 1, i, { 0 }, i == 3);
+        }
+        require(llama_decode(llama_init->context(), batch) == 0, "case 6: initial text decode must succeed");
+        llama_batch_free(batch);
+
+        const size_t used_before = mock.used_bytes.load();
+        require(used_before > weight_bytes, "case 6: LLM context must hold device memory on MockClip0");
+
+        const std::vector<unsigned char> pixels(4 * 4 * 3, 128);
+        mtmd::bitmap bmp(4, 4, pixels.data());
+        const mtmd_bitmap * bmp_ptr = bmp.ptr.get();
+        mtmd_input_text inp = {};
+        inp.text          = mtmd_default_marker();
+        inp.add_special   = false;
+        inp.parse_special = true;
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        require(mtmd_tokenize(mctx.get(), chunks.ptr.get(), &inp, &bmp_ptr, 1) == 0, "case 6: mtmd_tokenize must succeed");
+        require(chunks.size() == 1, "case 6: expected a single image chunk");
+
+        // Cap device budget to current usage so mmproj compute allocation hits OOM unless the
+        // LLM context reclaims its active device compute buffers.
+        mock.budget_bytes.store(used_before);
+        mock.failed_allocs.store(0);
+        require(mtmd_encode_chunk(mctx.get(), chunks[0]) == 2,
+                "case 6: mtmd_encode_chunk must return 2 before reclaiming LLM compute buffers");
+        require(mock.failed_allocs.load() > 0, "case 6: OOM must exercise mock alloc refusal");
+
+        require(llama_ssd_reclaim_device_homes(llama_init->context(), 256ULL << 20),
+                "case 6: llama_ssd_reclaim_device_homes must reclaim active device compute buffers");
+        const size_t used_after = mock.used_bytes.load();
+        require(used_after < used_before, "case 6: reclaim must release device bytes on MockClip0");
+
+        const int32_t retry_ret = mtmd_encode_chunk(mctx.get(), chunks[0]);
+        require(retry_ret == 0, "case 6: mtmd_encode_chunk must succeed after reclaiming LLM compute buffers, got " +
+                std::to_string(retry_ret));
+
+        // Verify the LLM context cleanly re-reserves its scheduler on the following decode step.
+        mock.budget_bytes.store(16ULL << 20);
+        llama_batch next_batch = llama_batch_init(1, 0, 1);
+        common_batch_add(next_batch, 1, 4, { 0 }, true);
+        require(llama_decode(llama_init->context(), next_batch) == 0,
+                "case 6: follow-up llama_decode after scheduler reclaim must succeed");
+        llama_batch_free(next_batch);
+
+        mctx.reset();
+    }
+    require(mock.used_bytes.load() == 0, "case 6: all mock device bytes should be released after teardown");
+
     set_env_var("MTMD_BACKEND_DEVICE", nullptr);
     llama_backend_free();
     std::printf("test-mmproj-elastic-headroom: PASS\n");
