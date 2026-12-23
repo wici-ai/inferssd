@@ -2130,7 +2130,13 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
 
                 hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
-                if (!ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, false)) {
+                if (ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, false)) {
+                    uint32_t n_pattern = 0;
+                    ml.get_arr_n(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, n_pattern);
+                    if (n_pattern != hparams.n_block()) {
+                        throw std::runtime_error("muse-glimmer requires one sliding window flag per block");
+                    }
+                } else {
                     uint32_t n_pattern = 4;
                     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, n_pattern, false);
                     hparams.set_swa_pattern(n_pattern, /* dense_first = */ false);

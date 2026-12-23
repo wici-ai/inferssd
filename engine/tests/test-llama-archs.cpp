@@ -4812,11 +4812,6 @@ static int test_gpu_splits(const llm_arch target_arch, const size_t seed, const 
     return all_ok ? 0 : 1;
 }
 
-// Regression test for merged gate_up per-expert scales (e.g. Inkling2 NVFP4 GGUFs with
-// blk.<i>.ffn_gate_up_exps.scale and blk.<i>.ffn_down_exps.scale): verifies all tensors load,
-// scales affect the model graph output, and the native SSD deferred-expert path (prefill + decode)
-// matches the non-deferred reference graph.
-
 static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         ggml_log_callback callback;
@@ -4900,7 +4895,7 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         }
     };
 
-    // --- Contract 1 (F1): Separate Q/K/V + nonzero biases == Merged attn_qkv + nonzero bias ---
+    // Separate and merged projections with the same nonzero biases must agree.
     {
         const int64_t n_embd = base_model->hparams.n_embd;
         const int64_t n_q    = base_model->hparams.n_embd_head_k() * base_model->hparams.n_head(0);
@@ -4969,14 +4964,14 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         const auto l_sep    = eval_logits(m_sep.get());
         const auto l_merged = eval_logits(m_merged.get());
         const double err    = nmse(l_sep, l_merged);
-        printf("muse-glimmer F1 merged vs separate QKV+bias NMSE = %.3e\n", err);
-        if (err > 1e-6) {
-            fprintf(stderr, "FAIL: merged vs separate QKV+bias NMSE %.3e > 1e-6\n", err);
+        printf("muse-glimmer merged vs separate QKV+bias NMSE = %.3e\n", err);
+        if (!std::isfinite(err) || err > 1e-6) {
+            fprintf(stderr, "FAIL: merged vs separate QKV+bias NMSE %.3e (limit 1e-6)\n", err);
             return 1;
         }
     }
 
-    // --- Contract 2 (F2): Scalar period 4 == explicit [1,1,1,0] == omitted default ---
+    // Scalar period 4, explicit [1,1,1,0] and the omitted default must agree.
     {
         const uint32_t pat[4] = { 1, 1, 1, 0 };
         gguf_context_ptr kv_omit(gguf_init_empty());
@@ -5014,10 +5009,18 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         const auto l_scalar = eval_logits(m_scalar.get());
         const auto l_arr    = eval_logits(m_arr.get());
         GGML_ASSERT(l_omit == l_scalar && l_scalar == l_arr);
-        printf("muse-glimmer F2 scalar-4 == explicit [1,1,1,0] == omitted OK\n");
+        // A partial array would silently turn the remaining layers into global NoPE layers.
+        const uint32_t flags[] = { 1, 0, 1, 0, 1 };
+        for (int count : { 2, 5 }) {
+            gguf_set_arr_data(kv_arr.get(), "muse-glimmer.attention.sliding_window_pattern", GGUF_TYPE_UINT32, flags, count);
+            const std::string path = "test-muse-glimmer-swa-invalid-" + std::to_string(count) + ".gguf";
+            write_filtered_gguf(path, kv_arr.get(), skip_out_s, {});
+            GGML_ASSERT(load_cpu_model(path) == nullptr);
+        }
+        printf("muse-glimmer scalar-4 == explicit [1,1,1,0] == omitted OK\n");
     }
 
-    // --- Contract 3 (F3) & 4 (F4): Scoped output.scale + saver roundtrip on nondefault pattern ---
+    // Scoped output.scale and saver roundtrip with a nondefault pattern.
     {
         const uint32_t nondefault_pat[4] = { 1, 0, 1, 0 };
         gguf_context_ptr kv_nd(gguf_init_empty());
@@ -5047,17 +5050,18 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         GGML_ASSERT(l_plain.size() == l_scaled.size());
         double max_rel = 0.0;
         for (size_t j = 0; j < l_plain.size(); ++j) {
+            GGML_ASSERT(std::isfinite(l_plain[j]) && std::isfinite(l_scaled[j]));
             const double diff = std::abs(double(l_scaled[j]) - 2.0 * double(l_plain[j]));
             const double denom = std::max(1.0, std::abs(2.0 * double(l_plain[j])));
             max_rel = std::max(max_rel, diff / denom);
         }
-        printf("muse-glimmer F3 output.scale=2.0 max_rel_err = %.3e\n", max_rel);
+        printf("muse-glimmer output.scale=2.0 max_rel_err = %.3e\n", max_rel);
         if (max_rel > 1e-5) {
             fprintf(stderr, "FAIL: output.scale=2.0 max_rel_err %.3e > 1e-5\n", max_rel);
             return 1;
         }
 
-        // F4: Save via llama_model_saver and reload; verify identical pattern + output_s + logits.
+        // Save and reload, then verify the pattern, output scale and logits.
         GGML_ASSERT(llama_model_saver_supports_arch(LLM_ARCH_MUSE_GLIMMER));
         cleanup_paths.push_back(p_saved);
         {
@@ -5075,9 +5079,9 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         }
         const auto l_rt = eval_logits(m_rt.get());
         GGML_ASSERT(l_rt == l_scaled);
-        printf("muse-glimmer F4 saver roundtrip (nondefault pattern + output.scale) OK\n");
+        printf("muse-glimmer saver roundtrip (nondefault pattern + output.scale) OK\n");
 
-        // F3 negative check: adding output.scale to a Llama GGUF must still fail load.
+        // Adding output.scale to a Llama GGUF must still fail load.
         gguf_context_ptr llama_kv = get_gguf_ctx(LLM_ARCH_LLAMA, false);
         auto llama_base = get_model_and_ctx(llama_kv.get(), nullptr, seed, {});
         const std::string p_llama_bad = "test-llama-unexpected-output-scale.gguf";
@@ -5097,12 +5101,16 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         }
         auto m_llama_bad = load_cpu_model(p_llama_bad);
         GGML_ASSERT(m_llama_bad == nullptr);
-        printf("muse-glimmer F3 non-glimmer unexpected output.scale rejection OK\n");
+        printf("muse-glimmer non-glimmer unexpected output.scale rejection OK\n");
     }
 
     return 0;
 }
 
+// Regression test for merged gate_up per-expert scales (e.g. Inkling2 NVFP4 GGUFs with
+// blk.<i>.ffn_gate_up_exps.scale and blk.<i>.ffn_down_exps.scale): verifies all tensors load,
+// scales affect the model graph output, and the native SSD deferred-expert path (prefill + decode)
+// matches the non-deferred reference graph.
 static int test_inkling2_exps_scale(const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         ggml_log_callback callback;
