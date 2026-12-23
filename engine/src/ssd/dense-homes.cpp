@@ -343,7 +343,9 @@ size_t llama_dense_homes::give_back(size_t bytes, bool unified_only) {
 
 uint64_t llama_dense_homes::attach_consumer(consumer_callbacks cb) {
     uint64_t id = 0;
-    std::function<void()> initial_publish_cb;
+    uint64_t initial_unified = 0;
+    std::function<void(uint64_t)> initial_publish_cb;
+    std::lock_guard<std::mutex> pub_lock(publish_mutex_);
     {
         std::lock_guard<std::mutex> lock(coord_mutex_);
         id = next_consumer_id_++;
@@ -355,12 +357,13 @@ uint64_t llama_dense_homes::attach_consumer(consumer_callbacks cb) {
             if (entry.cb.on_publish_change) {
                 ++entry.inflight_cbs;
                 initial_publish_cb = entry.cb.on_publish_change;
+                initial_unified = uint64_t(held_unified_bytes());
             }
         }
     }
     if (initial_publish_cb) {
         try {
-            initial_publish_cb();
+            initial_publish_cb(initial_unified);
         } catch (...) {
             std::lock_guard<std::mutex> lock(coord_mutex_);
             for (auto & e : consumers_) {
@@ -394,9 +397,33 @@ size_t llama_dense_homes::detach_consumer(uint64_t id) {
         return nullptr;
     };
 
+    auto erase_self_locked = [this, id]() -> size_t {
+        consumers_.erase(
+            std::remove_if(consumers_.begin(), consumers_.end(),
+                [id](const consumer_entry & c) { return c.id == id; }),
+            consumers_.end());
+        return consumers_.size();
+    };
+
+    // Acquire exclusive mutation rights only when this consumer is the publisher or appears to be
+    // the last live consumer; RAII guarantees mutating_ is ALWAYS cleared on every exit path (F13).
+    struct scoped_detach_mutating {
+        llama_dense_homes * self = nullptr;
+        void engage(llama_dense_homes * s) noexcept { self = s; }
+        ~scoped_detach_mutating() {
+            if (self) {
+                std::lock_guard<std::mutex> lock(self->coord_mutex_);
+                self->mutating_ = false;
+                self->mutating_thread_ = {};
+                self->coord_cv_.notify_all();
+            }
+        }
+    } mut_guard;
+
     bool was_publisher = false;
     uint64_t promoted_id = 0;
-    std::function<void()> promote_cb;
+    uint64_t promoted_unified = 0;
+    std::function<void(uint64_t)> promote_cb;
     bool need_free_all = false;
     bool need_free_unified = false;
     std::vector<std::pair<uint64_t, std::function<void()>>> peer_cbs;
@@ -417,6 +444,31 @@ size_t llama_dense_homes::detach_consumer(uint64_t id) {
 
         was_publisher = (publisher_id_ == id);
         size_t other_live = 0;
+        for (const auto & e : consumers_) {
+            if (e.id != id && !e.detaching) {
+                ++other_live;
+            }
+        }
+
+        if (!was_publisher && other_live > 0) {
+            const size_t remaining = erase_self_locked();
+            coord_cv_.notify_all();
+            return remaining;
+        }
+
+        // Either `id` is the publisher (handoff or last publisher free) or `id` appears to be the
+        // last live consumer. Serialize with all mutations and active readers via mutating_ so:
+        //  - publisher handoff cannot race with a promoted peer's hold()/notify_publisher() (F9)
+        //  - freeing unified/all copies keeps `id` as publisher until the actual free finishes (F9)
+        //  - concurrent attach while waiting never leaks mutating_ (F13 via mut_guard).
+        coord_cv_.wait(lock, [this]() { return !mutating_ && active_uses_ == 0; });
+        mutating_ = true;
+        mutating_thread_ = std::this_thread::get_id();
+        mut_guard.engage(this);
+
+        // Re-check publisher role and surviving peers after waiting.
+        was_publisher = (publisher_id_ == id);
+        other_live = 0;
         consumer_entry * next_pub = nullptr;
         for (auto & e : consumers_) {
             if (e.id != id && !e.detaching) {
@@ -428,64 +480,42 @@ size_t llama_dense_homes::detach_consumer(uint64_t id) {
         }
 
         if (was_publisher && next_pub != nullptr) {
-            // Hand off publication to another live host-backed consumer before `id` clears its debit.
+            // Hand off publication under mutating_ + publish_mutex_ before `id` clears its debit.
             publisher_id_ = next_pub->id;
             promoted_id = next_pub->id;
+            promoted_unified = uint64_t(held_unified_bytes());
             if (next_pub->cb.on_publish_change) {
                 ++next_pub->inflight_cbs;
                 promote_cb = next_pub->cb.on_publish_change;
             }
-        } else if (other_live == 0 || (was_publisher && next_pub == nullptr)) {
-            // Either `id` is the last live consumer or the last host-backed publisher. Keep `id`
-            // as publisher while acquiring exclusive mutation rights and freeing buffers so unified
-            // holds never drop out of the process arbiter before the actual free completes.
-            coord_cv_.wait(lock, [this]() { return !mutating_ && active_uses_ == 0; });
-            mutating_ = true;
-            // Re-check peers after waiting in case another consumer attached/detached in the meantime.
-            other_live = 0;
-            next_pub = nullptr;
+        } else if (other_live == 0 || was_publisher) {
+            need_free_all = (other_live == 0);
+            need_free_unified = (!need_free_all && was_publisher);
             for (auto & e : consumers_) {
-                if (e.id != id && !e.detaching) {
-                    ++other_live;
-                    if (!next_pub && e.can_publish) {
-                        next_pub = &e;
-                    }
+                if (e.id != id && !e.detaching && e.cb.before_mutate) {
+                    ++e.inflight_cbs;
+                    peer_cbs.emplace_back(e.id, e.cb.before_mutate);
                 }
             }
-            if (was_publisher && next_pub != nullptr) {
-                mutating_ = false;
-                coord_cv_.notify_all();
-                publisher_id_ = next_pub->id;
-                promoted_id = next_pub->id;
-                if (next_pub->cb.on_publish_change) {
-                    ++next_pub->inflight_cbs;
-                    promote_cb = next_pub->cb.on_publish_change;
-                }
-            } else {
-                need_free_all = (other_live == 0);
-                need_free_unified = (!need_free_all && was_publisher);
-                for (auto & e : consumers_) {
-                    if (e.id != id && !e.detaching && e.cb.before_mutate) {
-                        ++e.inflight_cbs;
-                        peer_cbs.emplace_back(e.id, e.cb.before_mutate);
-                    }
-                }
-            }
+        } else {
+            // Another consumer attached while we waited and we were not publisher: erase cleanly;
+            // mut_guard clears mutating_ and notifies waiters on scope exit.
+            const size_t remaining = erase_self_locked();
+            coord_cv_.notify_all();
+            return remaining;
         }
     }
 
     if (promote_cb) {
+        std::lock_guard<std::mutex> pub_lock(publish_mutex_);
         try {
-            promote_cb();
+            promote_cb(promoted_unified);
         } catch (...) {
             std::lock_guard<std::mutex> lock(coord_mutex_);
             if (auto * e = find_entry(promoted_id); e && e->inflight_cbs > 0) {
                 --e->inflight_cbs;
             }
-            consumers_.erase(
-                std::remove_if(consumers_.begin(), consumers_.end(),
-                    [id](const consumer_entry & c) { return c.id == id; }),
-                consumers_.end());
+            (void) erase_self_locked();
             coord_cv_.notify_all();
             throw;
         }
@@ -493,11 +523,7 @@ size_t llama_dense_homes::detach_consumer(uint64_t id) {
         if (auto * e = find_entry(promoted_id); e && e->inflight_cbs > 0) {
             --e->inflight_cbs;
         }
-        consumers_.erase(
-            std::remove_if(consumers_.begin(), consumers_.end(),
-                [id](const consumer_entry & c) { return c.id == id; }),
-            consumers_.end());
-        const size_t remaining = consumers_.size();
+        const size_t remaining = erase_self_locked();
         coord_cv_.notify_all();
         return remaining;
     }
@@ -532,12 +558,7 @@ size_t llama_dense_homes::detach_consumer(uint64_t id) {
                 }
             }
         }
-        consumers_.erase(
-            std::remove_if(consumers_.begin(), consumers_.end(),
-                [id](const consumer_entry & c) { return c.id == id; }),
-            consumers_.end());
-        mutating_ = false;
-        const size_t remaining = consumers_.size();
+        const size_t remaining = erase_self_locked();
         coord_cv_.notify_all();
         return remaining;
     }
@@ -546,11 +567,7 @@ size_t llama_dense_homes::detach_consumer(uint64_t id) {
     if (publisher_id_ == id) {
         publisher_id_ = 0;
     }
-    consumers_.erase(
-        std::remove_if(consumers_.begin(), consumers_.end(),
-            [id](const consumer_entry & c) { return c.id == id; }),
-        consumers_.end());
-    const size_t remaining = consumers_.size();
+    const size_t remaining = erase_self_locked();
     coord_cv_.notify_all();
     return remaining;
 }
@@ -573,13 +590,16 @@ bool llama_dense_homes::is_publisher(uint64_t id) const {
 
 void llama_dense_homes::notify_publisher() {
     uint64_t pub_id = 0;
-    std::function<void()> cb;
+    uint64_t unified_bytes = 0;
+    std::function<void(uint64_t)> cb;
+    std::lock_guard<std::mutex> pub_lock(publish_mutex_);
     {
         std::lock_guard<std::mutex> lock(coord_mutex_);
         for (auto & e : consumers_) {
             if (e.id == publisher_id_ && !e.detaching && e.cb.on_publish_change) {
                 ++e.inflight_cbs;
                 pub_id = e.id;
+                unified_bytes = uint64_t(held_unified_bytes());
                 cb = e.cb.on_publish_change;
                 break;
             }
@@ -587,7 +607,7 @@ void llama_dense_homes::notify_publisher() {
     }
     if (cb) {
         try {
-            cb();
+            cb(unified_bytes);
         } catch (...) {
             std::lock_guard<std::mutex> lock(coord_mutex_);
             for (auto & e : consumers_) {
@@ -611,11 +631,39 @@ void llama_dense_homes::notify_publisher() {
 }
 
 void llama_dense_homes::begin_mutate(uint64_t caller_id) {
+    const bool acquired = try_begin_mutate(caller_id);
+    GGML_ASSERT(acquired);
+}
+
+bool llama_dense_homes::try_begin_mutate(uint64_t caller_id) {
+    const auto self_tid = std::this_thread::get_id();
     std::vector<std::pair<uint64_t, std::function<void()>>> peer_cbs;
     {
         std::unique_lock<std::mutex> lock(coord_mutex_);
-        coord_cv_.wait(lock, [this]() { return !mutating_ && active_uses_ == 0; });
+        const auto rit = reader_threads_.find(self_tid);
+        const size_t self_uses = rit != reader_threads_.end() ? rit->second : 0;
+        if (self_uses == 0) {
+            coord_cv_.wait(lock, [this]() { return !mutating_ && active_uses_ == 0; });
+        } else {
+            // Same-thread read->write upgrade for synchronous reclaim during graph preparation or
+            // CPU work allocation. Reject a second concurrent upgrader to prevent AB-BA deadlock.
+            if (!upgrading_threads_.empty() && active_uses_ > self_uses) {
+                return false;
+            }
+            upgrading_threads_.insert(self_tid);
+            try {
+                coord_cv_.wait(lock, [this, self_uses]() {
+                    return !mutating_ && active_uses_ == self_uses;
+                });
+            } catch (...) {
+                upgrading_threads_.erase(self_tid);
+                coord_cv_.notify_all();
+                throw;
+            }
+            upgrading_threads_.erase(self_tid);
+        }
         mutating_ = true;
+        mutating_thread_ = self_tid;
         for (auto & e : consumers_) {
             if (e.id != caller_id && !e.detaching && e.cb.before_mutate) {
                 ++e.inflight_cbs;
@@ -646,23 +694,40 @@ void llama_dense_homes::begin_mutate(uint64_t caller_id) {
         }
         coord_cv_.notify_all();
     }
+    return true;
 }
 
 void llama_dense_homes::end_mutate() {
     std::lock_guard<std::mutex> lock(coord_mutex_);
     mutating_ = false;
+    mutating_thread_ = {};
     coord_cv_.notify_all();
 }
 
 void llama_dense_homes::begin_use() {
+    const auto self_tid = std::this_thread::get_id();
     std::unique_lock<std::mutex> lock(coord_mutex_);
-    coord_cv_.wait(lock, [this]() { return !mutating_; });
+    const auto rit = reader_threads_.find(self_tid);
+    const size_t self_uses = rit != reader_threads_.end() ? rit->second : 0;
+    coord_cv_.wait(lock, [this, self_tid, self_uses]() {
+        return (!mutating_ || mutating_thread_ == self_tid) &&
+               (upgrading_threads_.empty() || self_uses > 0);
+    });
+    ++reader_threads_[self_tid];
     ++active_uses_;
 }
 
 void llama_dense_homes::end_use() {
+    const auto self_tid = std::this_thread::get_id();
     std::lock_guard<std::mutex> lock(coord_mutex_);
-    if (active_uses_ > 0 && --active_uses_ == 0) {
-        coord_cv_.notify_all();
+    auto rit = reader_threads_.find(self_tid);
+    if (rit != reader_threads_.end()) {
+        if (--rit->second == 0) {
+            reader_threads_.erase(rit);
+        }
     }
+    if (active_uses_ > 0) {
+        --active_uses_;
+    }
+    coord_cv_.notify_all();
 }

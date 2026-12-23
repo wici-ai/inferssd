@@ -28,9 +28,12 @@ void require(bool ok, const std::string & msg) {
     }
 }
 
+struct mock_gpu_state;
+
 struct mock_buf_ctx {
     std::vector<uint8_t> storage;
     std::atomic<int> * live_buffers = nullptr;
+    mock_gpu_state * owner = nullptr;
 };
 
 struct mock_gpu_state {
@@ -41,6 +44,7 @@ struct mock_gpu_state {
     int alloc_count = 0;
     std::atomic<int> live_dev_buffers{0};
     std::atomic<int> live_pin_buffers{0};
+    std::function<void()> on_free_dev_buffer;
     ggml_backend_reg reg{};
     ggml_backend_device dev{};
     ggml_backend_buffer_type dev_buft{};
@@ -91,6 +95,9 @@ static ggml_backend_buffer_type_t mock_dev_get_host_buft(ggml_backend_dev_t dev)
 static void mock_buf_free(ggml_backend_buffer_t buffer) {
     auto * ctx = static_cast<mock_buf_ctx *>(buffer->context);
     if (ctx) {
+        if (ctx->owner && ctx->owner->on_free_dev_buffer) {
+            ctx->owner->on_free_dev_buffer();
+        }
         if (ctx->live_buffers) {
             ctx->live_buffers->fetch_sub(1, std::memory_order_relaxed);
         }
@@ -129,6 +136,7 @@ static ggml_backend_buffer_t mock_dev_buft_alloc(ggml_backend_buffer_type_t buft
     auto * ctx = new mock_buf_ctx();
     ctx->storage.resize(size, 0);
     ctx->live_buffers = &st->live_dev_buffers;
+    ctx->owner = st;
     st->live_dev_buffers.fetch_add(1, std::memory_order_relaxed);
     ggml_backend_buffer_i iface{};
     iface.free_buffer = mock_buf_free;
@@ -608,14 +616,13 @@ void test_arbiter_reclaims_pinned_and_uma_dense_homes() {
                 // the unified copies: B's debit must STILL be visible to peer on the arbiter!
                 peer_surplus_during_detach.store(peer->measure(0).value.surplus(), std::memory_order_release);
             },
-            []() {},
+            [](uint64_t) {},
             /*can_publish=*/false,
         });
         id_owner = mhomes.attach_consumer({
             []() {},
-            [&]() {
-                const uint64_t pub = (mhomes.is_publisher(id_owner) && mhomes.held_unified_bytes() > 0)
-                    ? sim_held_debit : 0;
+            [&](uint64_t bytes) {
+                const uint64_t pub = (bytes > 0) ? sim_held_debit : 0;
                 (void) owner->set_homes_device_held(pub);
             },
             /*can_publish=*/true,
@@ -668,7 +675,7 @@ static void test_dense_homes_consumer_coordination() {
     std::atomic<int> mut_a{ 0 }, mut_b{ 0 }, pub_a{ 0 }, pub_b{ 0 };
     const uint64_t id_a = homes.attach_consumer({
         [&]() { ++mut_a; },
-        [&]() { ++pub_a; },
+        [&](uint64_t) { ++pub_a; },
         /*can_publish=*/false,
     });
     require(homes.consumer_count() == 1 && !homes.is_publisher(id_a),
@@ -676,7 +683,7 @@ static void test_dense_homes_consumer_coordination() {
 
     const uint64_t id_b = homes.attach_consumer({
         [&]() { ++mut_b; },
-        [&]() { ++pub_b; },
+        [&](uint64_t) { ++pub_b; },
         /*can_publish=*/true,
     });
     require(homes.consumer_count() == 2 && !homes.is_publisher(id_a) && homes.is_publisher(id_b) && pub_b.load() == 1,
@@ -699,7 +706,7 @@ static void test_dense_homes_consumer_coordination() {
                 bcv.notify_all();
                 bcv.wait(lk, [&]() { return release_cb; });
             },
-            []() {},
+            [](uint64_t) {},
             /*can_publish=*/false,
         });
 
@@ -794,7 +801,7 @@ static void test_dense_homes_consumer_coordination() {
                 }
                 saw_alive_at_end.store(target_alive.load(std::memory_order_acquire), std::memory_order_release);
             },
-            []() {},
+            [](uint64_t) {},
             /*can_publish=*/false,
         });
 
@@ -844,8 +851,8 @@ static void test_dense_homes_consumer_coordination() {
 
     // 5. Publisher handoff between two host-backed consumers, then last consumer detach frees all.
     std::atomic<int> pub_e{ 0 }, pub_f{ 0 };
-    const uint64_t id_e = homes.attach_consumer({ []() {}, [&]() { ++pub_e; }, /*can_publish=*/true });
-    const uint64_t id_f = homes.attach_consumer({ []() {}, [&]() { ++pub_f; }, /*can_publish=*/true });
+    const uint64_t id_e = homes.attach_consumer({ []() {}, [&](uint64_t) { ++pub_e; }, /*can_publish=*/true });
+    const uint64_t id_f = homes.attach_consumer({ []() {}, [&](uint64_t) { ++pub_f; }, /*can_publish=*/true });
     require(homes.is_publisher(id_e) && !homes.is_publisher(id_f), "E should be publisher over F");
     require(homes.hold(SIZE_MAX) > 0, "re-hold unified layers for handoff check");
     const int pub_f_before = pub_f.load();
@@ -855,6 +862,212 @@ static void test_dense_homes_consumer_coordination() {
     require(homes.detach_consumer(id_a) == 1, "detaching non-SSD A leaves F");
     require(homes.detach_consumer(id_f) == 0 && homes.held_bytes() == 0 && !homes.is_publisher(id_f),
             "F9: last detach frees all held copies before caller clears its ledger debit");
+
+    // 6. Barrier test (F9): Publisher handoff serialized against concurrent promotion on real process_arbiter.
+    //    Pause A's handoff inside B's on_publish_change callback (with old held total), start B
+    //    promoting more layers + publishing + committing, and verify B serializes behind handoff so
+    //    A's callback never overwrites B's newer debit in arbiter state().value.all_device_held.
+    {
+        auto arbiter = std::make_shared<ssd::host::process_arbiter>();
+        auto client_a = arbiter->make_client().value;
+        auto client_b = arbiter->make_client().value;
+        ssd::host::client_config cfg;
+        cfg.unified = true;
+        cfg.budget_bytes = 4ull << 30;
+        require(bool(client_a->configure(cfg)) && bool(client_b->configure(cfg)),
+                "F9 barrier: configured arbiter clients A and B");
+
+        std::mutex fmtx;
+        std::condition_variable fcv;
+        bool pause_next_b_publish = false;
+        bool b_pub_paused = false;
+        bool allow_b_pub_finish = false;
+
+        const uint64_t cid_a = homes.attach_consumer({
+            []() {},
+            [&](uint64_t bytes) { (void) client_a->set_homes_device_held(bytes); },
+            /*can_publish=*/true,
+        });
+        const uint64_t cid_b = homes.attach_consumer({
+            []() {},
+            [&](uint64_t bytes) {
+                {
+                    std::unique_lock<std::mutex> lk(fmtx);
+                    if (pause_next_b_publish) {
+                        pause_next_b_publish = false;
+                        b_pub_paused = true;
+                        fcv.notify_all();
+                        fcv.wait(lk, [&]() { return allow_b_pub_finish; });
+                    }
+                }
+                (void) client_b->set_homes_device_held(bytes);
+            },
+            /*can_publish=*/true,
+        });
+        require(homes.is_publisher(cid_a), "F9 barrier: A starts as publisher");
+
+        // Hold only 1 of the 2 layers first so B can promote the 2nd layer concurrently with handoff.
+        const size_t one_layer = homes.next_bytes();
+        require(one_layer > 0, "F9 barrier: expected non-zero first layer size");
+        {
+            llama_dense_homes::scoped_mutate g(&homes, cid_a);
+            require(homes.hold(one_layer) == one_layer, "F9 barrier: held first layer");
+            homes.notify_publisher();
+        }
+        const uint64_t held1 = uint64_t(homes.held_unified_bytes());
+        require(held1 == one_layer && client_b->state().value.all_device_held == held1,
+                "F9 barrier: peer sees first-layer debit before handoff");
+
+        {
+            std::lock_guard<std::mutex> lk(fmtx);
+            pause_next_b_publish = true;
+        }
+        std::thread detacher_a([&]() {
+            (void) homes.detach_consumer(cid_a);
+            (void) client_a->set_homes_device_held(0);
+        });
+
+        // Wait until A's handoff is paused inside B's on_publish_change(held1).
+        {
+            std::unique_lock<std::mutex> lk(fmtx);
+            fcv.wait(lk, [&]() { return b_pub_paused; });
+        }
+
+        // Now B attempts to promote the remaining layer, publish, and commit.
+        std::atomic<bool> b_promoted{ false };
+        std::thread promoter_b([&]() {
+            auto tkt = client_b->try_take_free(0, homes.next_bytes(), ssd::host::requester::gpu_tier,
+                false, ssd::host::allocation_class::tracked);
+            {
+                llama_dense_homes::scoped_mutate g(&homes, cid_b);
+                const size_t more = homes.hold(SIZE_MAX);
+                require(more > 0, "F9 barrier: B promoted second layer");
+                homes.notify_publisher();
+                if (tkt) { tkt.value.commit(); }
+            }
+            b_promoted.store(true, std::memory_order_release);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        require(!b_promoted.load(std::memory_order_acquire),
+                "F9 barrier: B's promotion must serialize behind A's in-flight publisher handoff");
+
+        // Release A's handoff callback; both threads finish cleanly without overwriting B's debit.
+        {
+            std::lock_guard<std::mutex> lk(fmtx);
+            allow_b_pub_finish = true;
+            fcv.notify_all();
+        }
+        detacher_a.join();
+        promoter_b.join();
+
+        const uint64_t held2 = uint64_t(homes.held_unified_bytes());
+        const auto st_b = client_b->state();
+        require(held2 > held1 && st_b && st_b.value.all_device_held == held2,
+                "F9 barrier: arbiter all_device_held must equal final held total after handoff + promotion");
+
+        (void) homes.detach_consumer(cid_b);
+        (void) client_b->set_homes_device_held(0);
+        require(homes.held_unified_bytes() == 0 && client_b->state().value.all_device_held == 0,
+                "F9 barrier: final detach freed unified copies and cleared arbiter debit");
+        client_a->close();
+        client_b->close();
+    }
+
+    // 7. Barrier test (F13): Three-consumer concurrent-attach during plain consumer detach.
+    //    Sole publisher A starts freeing unified copies under mutating_ (paused inside give_back's
+    //    buffer free AFTER B's before_mutate has already completed, so B.inflight_cbs == 0). Plain
+    //    consumer B enters detach_consumer(), sees 0 other live consumers (A is detaching), and
+    //    blocks on !mutating_. Attach third consumer C before releasing A's free. When B resumes,
+    //    B acquires mutating_, re-checks peers, sees C alive, exits without freeing, and MUST
+    //    release mutating_ so C never hangs on scoped_use or scoped_mutate.
+    {
+        std::mutex xmtx;
+        std::condition_variable xcv;
+        bool arm_free_pause = false;
+        bool a_in_free = false;
+        bool allow_a_free_exit = false;
+
+        const uint64_t cid_a = homes.attach_consumer({
+            []() {},
+            [](uint64_t) {},
+            /*can_publish=*/true,
+        });
+        const uint64_t cid_b = homes.attach_consumer({
+            []() {},
+            [](uint64_t) {},
+            /*can_publish=*/false,
+        });
+        {
+            llama_dense_homes::scoped_mutate g(&homes, cid_a);
+            require(homes.hold(SIZE_MAX) > 0, "F13: held unified layers with A as sole publisher");
+        }
+
+        gpu.on_free_dev_buffer = [&]() {
+            std::unique_lock<std::mutex> lk(xmtx);
+            if (arm_free_pause) {
+                arm_free_pause = false;
+                a_in_free = true;
+                xcv.notify_all();
+                xcv.wait(lk, [&]() { return allow_a_free_exit; });
+            }
+        };
+        {
+            std::lock_guard<std::mutex> lk(xmtx);
+            arm_free_pause = true;
+        }
+
+        // Start detaching sole publisher A: acquires mutating_, drains B's before_mutate, and
+        // pauses inside give_back() freeing unified buffers.
+        std::thread detach_a([&]() {
+            (void) homes.detach_consumer(cid_a);
+        });
+        {
+            std::unique_lock<std::mutex> lk(xmtx);
+            xcv.wait(lk, [&]() { return a_in_free; });
+        }
+
+        // Start detaching plain consumer B while A holds mutating_ inside give_back(): B has
+        // inflight_cbs == 0, sees other_live == 0 (A is detaching), and parks on wait(!mutating_).
+        std::atomic<bool> b_detached{ false };
+        std::thread detach_b([&]() {
+            (void) homes.detach_consumer(cid_b);
+            b_detached.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        require(!b_detached.load(std::memory_order_acquire),
+                "F13: plain consumer B must wait behind A's active mutating_");
+
+        // Attach a third consumer C BEFORE releasing A so when B resumes after A finishes, B acquires
+        // mutating_, sees C alive (other_live == 1, !was_publisher), and must release mutating_ cleanly!
+        const uint64_t cid_c = homes.attach_consumer({
+            []() {},
+            [](uint64_t) {},
+            /*can_publish=*/true,
+        });
+
+        {
+            std::lock_guard<std::mutex> lk(xmtx);
+            allow_a_free_exit = true;
+            xcv.notify_all();
+        }
+        detach_a.join();
+        detach_b.join();
+        gpu.on_free_dev_buffer = nullptr;
+        require(b_detached.load() && homes.consumer_count() == 1,
+                "F13: A and B detached cleanly leaving newly attached C");
+
+        // Verify mutating_ was NOT leaked: C can immediately acquire scoped_use and scoped_mutate!
+        {
+            llama_dense_homes::scoped_use use(&homes);
+        }
+        {
+            llama_dense_homes::scoped_mutate mut(&homes, cid_c);
+            require(homes.hold(SIZE_MAX) > 0, "F13: C acquired scoped_mutate and held layers cleanly");
+        }
+        require(homes.detach_consumer(cid_c) == 0 && homes.held_bytes() == 0,
+                "F13: final detach of C freed all held layers cleanly");
+    }
 }
 
 } // namespace

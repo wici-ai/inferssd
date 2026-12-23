@@ -9,6 +9,9 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Whether a GPU's backend streams the weights a context keeps in host memory to it (the SSD provider's transport):
@@ -88,13 +91,14 @@ public:
 
     // Multi-context consumer coordination: multiple llama_context instances may share one model's
     // llama_dense_homes. Readers hold scoped_use across graph preparation/submission/compute;
-    // writers hold scoped_mutate across peer invalidation AND the actual buffer mutations;
-    // detach_consumer drains outstanding callbacks before destroying targets, hands off
-    // unified-memory publication only to host-backed publishers, and releases unified/model
-    // buffers while the last publisher's host ledger still accounts for them.
+    // writers hold scoped_mutate across peer invalidation, buffer mutations, and serialized
+    // unified-memory publication; detach_consumer drains outstanding callbacks before destroying
+    // targets, hands off unified-memory publication under mutation exclusion only to host-backed
+    // publishers, and releases unified/model buffers while the last publisher's host ledger still
+    // accounts for them.
     struct consumer_callbacks {
         std::function<void()> before_mutate;
-        std::function<void()> on_publish_change;
+        std::function<void(uint64_t unified_bytes)> on_publish_change;
         bool can_publish = false;
     };
     class scoped_use {
@@ -145,6 +149,15 @@ public:
                 homes_ = h;
             }
         }
+        bool try_acquire(llama_dense_homes * h, uint64_t caller_id) {
+            if (homes_) { return true; }
+            if (!h) { return false; }
+            if (h->try_begin_mutate(caller_id)) {
+                homes_ = h;
+                return true;
+            }
+            return false;
+        }
         void reset() noexcept {
             if (homes_) {
                 homes_->end_mutate();
@@ -156,10 +169,10 @@ public:
         llama_dense_homes * homes_ = nullptr;
     };
     uint64_t attach_consumer(consumer_callbacks cb);
-    // Drains in-flight callbacks targeting `id`, hands off publisher ownership to another
-    // host-backed consumer if one exists (or frees unified/all held copies while `id` still
-    // accounts for them when `id` is the last publisher/consumer), and returns the number of
-    // remaining live consumers.
+    // Drains in-flight callbacks targeting `id`, hands off publisher ownership under mutation
+    // exclusion to another host-backed consumer if one exists (or frees unified/all held copies
+    // while `id` still accounts for them when `id` is the last publisher/consumer), and returns
+    // the number of remaining live consumers.
     size_t detach_consumer(uint64_t id);
     size_t consumer_count() const;
     bool is_publisher(uint64_t id) const;
@@ -167,6 +180,10 @@ public:
     void begin_use();
     void end_use();
     void begin_mutate(uint64_t caller_id);
+    // Acquires exclusive mutation rights; supports safe same-thread upgrade when the caller holds
+    // scoped_use (e.g., synchronous reclaim during graph reservation/CPU work allocation), returning
+    // false instead of deadlocking if another active reader is already upgrading.
+    bool try_begin_mutate(uint64_t caller_id);
     void end_mutate();
 
 private:
@@ -197,10 +214,15 @@ private:
         size_t inflight_cbs = 0;
         consumer_callbacks cb;
     };
+    // Strict lock order: mutating_ -> publish_mutex_ -> coord_mutex_ -> consumer publish lock.
+    mutable std::mutex publish_mutex_;
     mutable std::mutex coord_mutex_;
     std::condition_variable coord_cv_;
     size_t active_uses_ = 0;
+    std::unordered_map<std::thread::id, size_t> reader_threads_;
+    std::unordered_set<std::thread::id> upgrading_threads_;
     bool mutating_ = false;
+    std::thread::id mutating_thread_{};
     uint64_t next_consumer_id_ = 1;
     uint64_t publisher_id_ = 0;
     std::vector<consumer_entry> consumers_;

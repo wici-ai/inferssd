@@ -4797,6 +4797,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         int stream_use_calls = 0;
         int stream_use_empty_failures = 0;
         std::function<void(size_t & free_bytes)> on_memory_query;
+        std::function<bool(const ggml_tensor * op)> on_supports_op;
 
         struct dummy_transport_state {
             gov_streaming_gpu * owner = nullptr;
@@ -4911,6 +4912,13 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             }
             return fake_fit_gpu::reg_get_proc_address(reg, proc);
         }
+        static bool dev_supports_op_hook(ggml_backend_dev_t dev, const ggml_tensor * op) {
+            auto * self = static_cast<gov_streaming_gpu *>(dev->context);
+            if (self->on_supports_op) {
+                return self->on_supports_op(op);
+            }
+            return fake_fit_gpu::dev_supports_op(dev, op);
+        }
         std::string growable_name;
         gov_streaming_gpu(std::string dev_name_in, bool is_unified, size_t free_bytes, size_t total_bytes)
             : fake_fit_gpu(std::move(dev_name_in), GGML_BACKEND_DEVICE_TYPE_GPU, free_bytes, total_bytes),
@@ -4920,6 +4928,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             growable_buft.iface.get_name = growable_buft_name;
             reg.iface.get_proc_address   = gov_proc_address;
             device.iface.get_memory      = dev_memory_hook;
+            device.iface.supports_op     = dev_supports_op_hook;
             active_owner() = this;
         }
     };
@@ -4948,9 +4957,9 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
         llama_ssd_options_create(nullptr, base_ovs, 1, nullptr, err, sizeof(err)),
         llama_ssd_options_free);
-    ok = require(opts != nullptr, "15: created SSD options for dense governance tests") && ok;
+    ok = require(opts != nullptr, "gov: created SSD options for dense governance tests") && ok;
 
-    // --- 15c (F6): CPU split followed by streamed GPU weights under host pressure ---
+    // --- gov-c (F6): CPU split followed by streamed GPU weights under host pressure ---
     if (opts) {
         // Discrete streaming GPU with 0 free VRAM so all GPU layers stream via stream ring;
         // layer 0 stays on CPU (n_gpu_layers = 4 out of 5 => layer 0 CPU, layers 1..3 + output GPU)
@@ -4967,7 +4976,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
             llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
         ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
-                     "15c: model loaded with CPU layer 0 and streamed GPU layers 1..3") && ok;
+                     "gov-c: model loaded with CPU layer 0 and streamed GPU layers 1..3") && ok;
 
         if (model) {
             llama_context_params cp = llama_context_default_params();
@@ -4979,26 +4988,177 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             cp.ssd_options     = opts.get();
             std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
                 llama_init_from_model(model.get(), cp), llama_free);
-            ok = require(ctx != nullptr, "15c: SSD context created for mixed CPU + streamed GPU graph") && ok;
+            ok = require(ctx != nullptr, "gov-c: SSD context created for mixed CPU + streamed GPU graph") && ok;
             if (ctx) {
                 // First pass at 1 thread, then grow thread count (growing CPU scratch via
                 // ggml_backend_sched_reserve_cpu_work at the safe boundary) and decode again.
                 llama_token t1[4] = { 1, 2, 3, 4 };
                 ok = require(llama_decode(ctx.get(), llama_batch_get_one(t1, 4)) == 0 &&
                              sgpu.stream_use_calls > 0 && sgpu.stream_use_empty_failures == 0,
-                             "15c: initial CPU split + streamed GPU weights decode succeeded") && ok;
+                             "gov-c: initial CPU split + streamed GPU weights decode succeeded") && ok;
 
                 llama_set_n_threads(ctx.get(), 4, 4);
                 const int uses_before = sgpu.stream_use_calls;
                 llama_token t2[4] = { 5, 6, 7, 8 };
                 ok = require(llama_decode(ctx.get(), llama_batch_get_one(t2, 4)) == 0 &&
                              sgpu.stream_use_calls > uses_before && sgpu.stream_use_empty_failures == 0,
-                             "15c: subsequent decode with grown CPU threads reserved scratch safely before streamed splits") && ok;
+                             "gov-c: subsequent decode with grown CPU threads reserved scratch safely before streamed splits") && ok;
             }
         }
     }
 
-    // --- 15d (F7): Two live contexts sharing one llama_model with llama_dense_homes ---
+    // --- gov-c-grown (F6): Dense reclaim on early CPU split of a GROWN graph with another CPU split remaining ---
+    // Build a 4-layer dense model with Q4_K FFN weights (n_embd=256, n_ff=256), placing layer 0 and
+    // layer 2 on CPU (2 separate CPU splits with non-zero cplan.work_size) and layers 1 and 3 held on
+    // a unified streaming GPU. Attach a deep backend sampler chain so the graph genuinely exceeds
+    // max_nodes (1024) and ggml_graph_grow() allocates extra slabs in ctx_compute. Raising a 1 TiB
+    // host reserve and growing threads 1 -> 16 triggers give_dense_layers() synchronously inside CPU
+    // split 0's host->take() while CPU split 1 is still pending in ggml_backend_sched_reserve_cpu_work();
+    // deferred invalidation must keep gf_res_prev's extra slabs alive until traversal exits, then rebuild cleanly.
+    {
+        gov_streaming_gpu sgpu("FakeGovStreamF6Grown", /*is_unified=*/true, 64 * MiB, 256 * MiB);
+        gguf_context_ptr gguf_q4k(gguf_init_empty());
+        llama_model_saver ms(LLM_ARCH_LLAMA, gguf_q4k.get());
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(512));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(256));
+        ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(4));
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(256));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+        const auto q4k_path = directory / "dense-f6-grown-q4k.gguf";
+        {
+            constexpr uint32_t n_embd = 256, n_ff = 256, n_vocab = 64, n_layer = 4;
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> w(
+                ggml_init({ size_t(32) << 20, nullptr, false }), ggml_free);
+            auto add1 = [&](const std::string & nm, int64_t ne0) {
+                auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+                ggml_set_name(t, nm.c_str());
+                std::fill_n(static_cast<float *>(t->data), ne0, 1.0f);
+                gguf_add_tensor(gguf_q4k.get(), t);
+            };
+            auto add2 = [&](const std::string & nm, int64_t ne0, int64_t ne1, ggml_type tp) {
+                auto * t = ggml_new_tensor_2d(w.get(), tp, ne0, ne1);
+                ggml_set_name(t, nm.c_str());
+                std::memset(t->data, 0, ggml_nbytes(t));
+                gguf_add_tensor(gguf_q4k.get(), t);
+            };
+            add2("token_embd.weight", n_embd, n_vocab, GGML_TYPE_F32);
+            add1("output_norm.weight", n_embd);
+            add2("output.weight", n_embd, n_vocab, GGML_TYPE_F32);
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add1(p + "attn_norm.weight", n_embd);
+                add1(p + "ffn_norm.weight", n_embd);
+                add2(p + "attn_q.weight", n_embd, n_embd, GGML_TYPE_F32);
+                add2(p + "attn_k.weight", n_embd, n_embd, GGML_TYPE_F32);
+                add2(p + "attn_v.weight", n_embd, n_embd, GGML_TYPE_F32);
+                add2(p + "attn_output.weight", n_embd, n_embd, GGML_TYPE_F32);
+                add2(p + "ffn_gate.weight", n_embd, n_ff, GGML_TYPE_Q4_K);
+                add2(p + "ffn_up.weight", n_embd, n_ff, GGML_TYPE_Q4_K);
+                add2(p + "ffn_down.weight", n_ff, n_embd, GGML_TYPE_Q4_K);
+            }
+            ok = require(gguf_write_to_file(gguf_q4k.get(), q4k_path.string().c_str(), false),
+                         "gov-c-grown: wrote 4-layer Q4_K dense GGUF") && ok;
+        }
+
+        char gerr[256] = {};
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> plain_opts(
+            llama_ssd_options_create(nullptr, nullptr, 0, nullptr, gerr, sizeof(gerr)),
+            llama_ssd_options_free);
+
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+        mp.devices      = devs;
+        mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+        mp.n_gpu_layers = 999;
+        mp.ssd_homes    = true;
+        // Put blk.0.ffn_down and blk.2.ffn_down on CPU -> 2 disjoint Q4_K CPU splits separated by
+        // GPU-homed layers 1 and 3.
+        const llama_model_tensor_buft_override cpu_ovs[] = {
+            { "blk\\.(0|2)\\.ffn_down\\.weight", ggml_backend_cpu_buffer_type() },
+            { nullptr, nullptr },
+        };
+        mp.tensor_buft_overrides = cpu_ovs;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(q4k_path.string().c_str(), mp), llama_model_free);
+        ok = require(model != nullptr && plain_opts != nullptr &&
+                     model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                     "gov-c-grown: loaded 4-layer Q4_K model with 2 CPU splits + unified GPU dense_homes") && ok;
+        if (model && plain_opts) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 256;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = plain_opts.get();
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            ok = require(ctx != nullptr && model->dense_homes()->held_bytes() > 0,
+                         "gov-c-grown: context initialized with unified dense layers held") && ok;
+            if (ctx) {
+                // Attach a backend sampler chain with 1200 temp stages + greedy so gf->n_nodes
+                // exceeds max_nodes (1024) and forces ggml_graph_grow() onto extra slabs.
+                std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> smpl(
+                    llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
+                for (int i = 0; i < 1200; ++i) {
+                    llama_sampler_chain_add(smpl.get(), llama_sampler_init_temp(0.999f));
+                }
+                llama_sampler_chain_add(smpl.get(), llama_sampler_init_greedy());
+                ok = require(llama_set_sampler(ctx.get(), 0, smpl.get()),
+                             "gov-c-grown: attached backend sampler chain to grow graph beyond max_nodes") && ok;
+
+                auto run_tok = [&](llama_token tok, llama_pos pos) -> int {
+                    llama_batch batch = llama_batch_init(1, 0, 1);
+                    batch.token[0]     = tok;
+                    batch.pos[0]       = pos;
+                    batch.n_seq_id[0]  = 1;
+                    batch.seq_id[0][0] = 0;
+                    batch.logits[0]    = 1;
+                    batch.n_tokens     = 1;
+                    const int rc = llama_decode(ctx.get(), batch);
+                    llama_batch_free(batch);
+                    return rc;
+                };
+                // First pass builds and caches the grown graph (>1024 nodes -> extra slabs).
+                ok = require(run_tok(1, 0) == 0, "gov-c-grown: initial grown graph decoded at 1 thread") && ok;
+                auto * prev = ctx->get_gf_res_prev();
+                ok = require(prev != nullptr && prev->get_gf() != nullptr && prev->get_ctx() != nullptr &&
+                             ggml_graph_n_nodes(prev->get_gf()) > prev->get_max_nodes() &&
+                             ggml_get_total_mem_size(prev->get_ctx()) > ggml_get_mem_size(prev->get_ctx()),
+                             "gov-c-grown: cached graph genuinely grew onto extra slabs in ctx_compute") && ok;
+
+                // Raise host pressure on the shared unified arbiter so growing threads 1 -> 16
+                // triggers give_dense_layers() inside CPU split 0 while CPU split 1 is still pending.
+                {
+                    llama_ssd_context pressure_peer(*plain_opts);
+                    ssd::host::client_config pcfg;
+                    pcfg.unified       = true;
+                    pcfg.reserve_bytes = 1024ull << 30;
+                    ok = require(bool(pressure_peer.host->configure(pcfg)),
+                                 "gov-c-grown: configured 1 TiB host-pressure peer") && ok;
+
+                    llama_set_n_threads(ctx.get(), 16, 16);
+                    const int uses_before = sgpu.stream_use_calls;
+                    ok = require(run_tok(2, 1) == 0 && model->dense_homes()->held_bytes() == 0 &&
+                                 sgpu.stream_use_calls > uses_before && sgpu.stream_use_empty_failures == 0,
+                                 "gov-c-grown (F6): early-split dense reclaim deferred reset until traversal exited and rebuilt cleanly") && ok;
+                }
+                llama_set_sampler(ctx.get(), 0, nullptr);
+                llama_set_n_threads(ctx.get(), 1, 1);
+            }
+        }
+    }
+
+    // --- gov-d (F7): Two live contexts sharing one llama_model with llama_dense_homes ---
     if (opts) {
         gov_streaming_gpu sgpu("FakeGovStreamF7", /*is_unified=*/false, 64 * MiB, 256 * MiB);
         auto gguf = make_dense_gguf();
@@ -5012,7 +5172,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
             llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
         ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
-                     "15d: model loaded with dense_homes for multi-context test") && ok;
+                     "gov-d: model loaded with dense_homes for multi-context test") && ok;
         if (model) {
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx           = 256;
@@ -5029,22 +5189,22 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             ok = require(ctx_a != nullptr && ctx_b != nullptr &&
                          model->dense_homes()->held_bytes() > 0 &&
                          model->dense_homes()->consumer_count() == 2,
-                         "15d: both contexts attached while dense_homes holds GPU weights") && ok;
+                         "gov-d: both contexts attached while dense_homes holds GPU weights") && ok;
             if (ctx_a && ctx_b) {
                 llama_token toks[4] = { 1, 2, 3, 4 };
                 ok = require(llama_decode(ctx_b.get(), llama_batch_get_one(toks, 4)) == 0,
-                             "15d: context B initial decode succeeded with GPU-held weights") && ok;
+                             "gov-d: context B initial decode succeeded with GPU-held weights") && ok;
 
                 // Destroy context A while context B stays alive!
                 ctx_a.reset();
                 ok = require(model->dense_homes()->held_bytes() > 0 &&
                              model->dense_homes()->consumer_count() == 1,
-                             "15d: destroying context A preserved held weights for surviving context B") && ok;
+                             "gov-d: destroying context A preserved held weights for surviving context B") && ok;
 
                 // Same-shape decode on surviving context B must succeed cleanly.
                 llama_token toks2[4] = { 5, 6, 7, 8 };
                 ok = require(llama_decode(ctx_b.get(), llama_batch_get_one(toks2, 4)) == 0,
-                             "15d: context B continued decoding cleanly after context A teardown") && ok;
+                             "gov-d: context B continued decoding cleanly after context A teardown") && ok;
 
                 // Simulate peer eviction mutating dense_homes while B holds a cached graph:
                 // scoped_mutate invalidates B and dense_homes_gen prevents stale GPU reuse!
@@ -5052,25 +5212,219 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                     llama_dense_homes::scoped_mutate guard(model->dense_homes(), 0);
                     ok = require(model->dense_homes()->give_back(SIZE_MAX) > 0 &&
                                  model->dense_homes()->held_bytes() == 0,
-                                 "15d: evicted dense_homes while context B remained live") && ok;
+                                 "gov-d: evicted dense_homes while context B remained live") && ok;
                 }
                 const int uses_before = sgpu.stream_use_calls;
                 llama_token toks3[4] = { 9, 10, 11, 12 };
                 ok = require(llama_decode(ctx_b.get(), llama_batch_get_one(toks3, 4)) == 0 &&
                              sgpu.stream_use_calls > uses_before && sgpu.stream_use_empty_failures == 0,
-                             "15d: context B invalidated cached graph via dense_homes_gen and streamed cleanly") && ok;
+                             "gov-d: context B invalidated cached graph via dense_homes_gen and streamed cleanly") && ok;
 
                 // Destroying the last consumer frees all held/pinned copies.
                 ctx_b.reset();
                 ok = require(model->dense_homes()->consumer_count() == 0 &&
                              model->dense_homes()->held_bytes() == 0 &&
                              model->dense_homes()->pinned_bytes() == 0,
-                             "15d: destroying last context freed all dense_homes copies") && ok;
+                             "gov-d: destroying last context freed all dense_homes copies") && ok;
             }
         }
     }
 
-    // --- 15e (F8): Refused promotion after ring release followed by same-shape reuse ---
+    // --- gov-d-prep & gov-d-attach (F7): Real-context preparation & late-attach interleavings ---
+    if (opts) {
+        gov_streaming_gpu sgpu("FakeGovStreamF7Real", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+        auto gguf = make_dense_gguf();
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+        mp.devices      = devs;
+        mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+        mp.n_gpu_layers = 999;
+        mp.ssd_homes    = true;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+        ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                     "gov-d-real: model loaded with dense_homes") && ok;
+        if (model) {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx           = 256;
+            cp.n_batch         = 64;
+            cp.n_ubatch        = 64;
+            cp.n_threads       = 1;
+            cp.n_threads_batch = 1;
+            cp.ssd_options     = opts.get();
+
+            // gov-d-prep: Pause context A inside ggml_backend_sched_split_graph (supports_op on a
+            // weight-backed MUL_MAT) while peer B attempts scoped_mutate + give_back(SIZE_MAX).
+            // B MUST block until A finishes preparation + compute so tensor->buffer is never freed mid-prep.
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx_a(
+                llama_init_from_model(model.get(), cp), llama_free);
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx_b(
+                llama_init_from_model(model.get(), cp), llama_free);
+            ok = require(ctx_a != nullptr && ctx_b != nullptr && model->dense_homes()->held_bytes() > 0,
+                         "gov-d-prep: two contexts live with held GPU weights") && ok;
+            if (ctx_a && ctx_b) {
+                std::mutex pmtx;
+                std::condition_variable pcv;
+                bool pause_armed = true;
+                bool in_prep = false;
+                bool release_prep = false;
+                const std::thread::id main_tid = std::this_thread::get_id();
+
+                sgpu.on_supports_op = [&](const ggml_tensor * op) -> bool {
+                    if (std::this_thread::get_id() != main_tid &&
+                            op && op->op == GGML_OP_MUL_MAT && op->src[0] && op->src[0]->buffer) {
+                        std::unique_lock<std::mutex> lk(pmtx);
+                        if (pause_armed) {
+                            pause_armed = false;
+                            in_prep = true;
+                            pcv.notify_all();
+                            pcv.wait(lk, [&]() { return release_prep; });
+                        }
+                    }
+                    return fake_fit_gpu::dev_supports_op(&sgpu.device, op);
+                };
+
+                std::atomic<int> rc_a{ -1 };
+                std::thread thread_a([&]() {
+                    llama_token toks[4] = { 1, 2, 3, 4 };
+                    rc_a.store(llama_decode(ctx_a.get(), llama_batch_get_one(toks, 4)), std::memory_order_release);
+                });
+                {
+                    std::unique_lock<std::mutex> lk(pmtx);
+                    pcv.wait(lk, [&]() { return in_prep; });
+                }
+
+                std::atomic<bool> b_mutated{ false };
+                std::thread thread_b([&]() {
+                    llama_dense_homes::scoped_mutate guard(model->dense_homes(), 0);
+                    (void) model->dense_homes()->give_back(SIZE_MAX);
+                    b_mutated.store(true, std::memory_order_release);
+                });
+
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                ok = require(!b_mutated.load(std::memory_order_acquire) && model->dense_homes()->held_bytes() > 0,
+                             "gov-d-prep (F7): peer mutator blocked while context A was paused mid-preparation") && ok;
+
+                {
+                    std::lock_guard<std::mutex> lk(pmtx);
+                    release_prep = true;
+                    pcv.notify_all();
+                }
+                thread_a.join();
+                thread_b.join();
+                sgpu.on_supports_op = nullptr;
+                ok = require(rc_a.load() == 0 && b_mutated.load() && model->dense_homes()->held_bytes() == 0,
+                             "gov-d-prep (F7): context A finished cleanly, then peer B evicted held weights") && ok;
+
+                // Subsequent decode on A rebuilds and streams cleanly.
+                llama_token toks2[4] = { 5, 6, 7, 8 };
+                ok = require(llama_decode(ctx_a.get(), llama_batch_get_one(toks2, 4)) == 0,
+                             "gov-d-prep (F7): context A decoded cleanly after peer eviction") && ok;
+            }
+            ctx_b.reset();
+            ctx_a.reset();
+
+            // gov-d-attach: Single consumer A starts compute (consumer_count == 1). While A is paused
+            // mid-compute inside cb_eval, a brand-new peer context C attaches and tries to evict
+            // dense_homes. C MUST attach cleanly (consumer_count == 2) and wait until A completes
+            // execution and synchronizes before freeing!
+            struct compute_pause_state {
+                std::mutex mtx;
+                std::condition_variable cv;
+                bool armed = false;
+                bool paused = false;
+                bool release = false;
+                bool peer_attached = false;
+            } cpause;
+
+            llama_context_params cp_single = cp;
+            cp_single.cb_eval = [](ggml_tensor *, bool ask, void * ud) -> bool {
+                if (ask) {
+                    return true;
+                }
+                auto * st = static_cast<compute_pause_state *>(ud);
+                {
+                    std::unique_lock<std::mutex> lk(st->mtx);
+                    if (st->armed) {
+                        st->armed = false;
+                        st->paused = true;
+                        st->cv.notify_all();
+                        st->cv.wait(lk, [&]() { return st->release; });
+                    }
+                }
+                return true;
+            };
+            cp_single.cb_eval_user_data = &cpause;
+
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx_solo(
+                llama_init_from_model(model.get(), cp_single), llama_free);
+            ok = require(ctx_solo != nullptr && model->dense_homes()->consumer_count() == 1 &&
+                         model->dense_homes()->held_bytes() > 0,
+                         "gov-d-attach: sole context A initialized with consumer_count == 1 and held weights") && ok;
+            if (ctx_solo) {
+                {
+                    std::lock_guard<std::mutex> lk(cpause.mtx);
+                    cpause.armed = true;
+                }
+                std::atomic<int> rc_solo{ -1 };
+                std::thread t_solo([&]() {
+                    llama_token toks[4] = { 1, 2, 3, 4 };
+                    rc_solo.store(llama_decode(ctx_solo.get(), llama_batch_get_one(toks, 4)), std::memory_order_release);
+                });
+                {
+                    std::unique_lock<std::mutex> lk(cpause.mtx);
+                    cpause.cv.wait(lk, [&]() { return cpause.paused; });
+                }
+
+                // While sole consumer A is mid-compute, attach brand-new peer C and try to mutate!
+                std::atomic<bool> peer_attached_ok{ false };
+                std::atomic<bool> peer_evicted{ false };
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx_late(nullptr, llama_free);
+                std::thread t_late([&]() {
+                    // Use non-SSD peer context so constructor doesn't call hold_dense_layers() before attach;
+                    // attach_consumer() succeeds immediately and consumer_count becomes 2 while A is in flight.
+                    llama_context_params cp_late = cp;
+                    cp_late.ssd_options = nullptr;
+                    ctx_late.reset(llama_init_from_model(model.get(), cp_late));
+                    peer_attached_ok.store(ctx_late != nullptr, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(cpause.mtx);
+                        cpause.peer_attached = true;
+                        cpause.cv.notify_all();
+                    }
+                    llama_dense_homes::scoped_mutate guard(model->dense_homes(), 0);
+                    (void) model->dense_homes()->give_back(SIZE_MAX);
+                    peer_evicted.store(true, std::memory_order_release);
+                });
+
+                // Wait deterministically until peer C has finished attaching while A is still paused.
+                {
+                    std::unique_lock<std::mutex> lk(cpause.mtx);
+                    cpause.cv.wait(lk, [&]() { return cpause.peer_attached; });
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                ok = require(peer_attached_ok.load(std::memory_order_acquire) &&
+                             model->dense_homes()->consumer_count() == 2 &&
+                             !peer_evicted.load(std::memory_order_acquire) &&
+                             model->dense_homes()->held_bytes() > 0,
+                             "gov-d-attach (F7): late-attaching peer attached cleanly and blocked from freeing buffers while sole context A executed") && ok;
+
+                {
+                    std::lock_guard<std::mutex> lk(cpause.mtx);
+                    cpause.release = true;
+                    cpause.cv.notify_all();
+                }
+                t_solo.join();
+                t_late.join();
+                ok = require(rc_solo.load() == 0 && peer_evicted.load() &&
+                             model->dense_homes()->held_bytes() == 0,
+                             "gov-d-attach (F7): sole context A drained cleanly before late peer C mutated dense_homes") && ok;
+            }
+        }
+    }
+
+    // --- gov-e (F8): Refused promotion after ring release followed by same-shape reuse ---
     if (opts) {
         // Unified streaming GPU starting with 512 KiB free VRAM (> 0.2 MiB compute, < keep + 1 layer) so all layers stream through the ring.
         gov_streaming_gpu sgpu("FakeGovStreamF8", /*is_unified=*/true, 512 * 1024, 256 * MiB);
@@ -5085,7 +5439,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
             llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
         ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
-                     "15e: model loaded on unified streaming GPU for F8 test") && ok;
+                     "gov-e: model loaded on unified streaming GPU for F8 test") && ok;
         if (model) {
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx           = 256;
@@ -5097,12 +5451,12 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
                 llama_init_from_model(model.get(), cp), llama_free);
             ok = require(ctx != nullptr && model->dense_homes()->held_bytes() == 0,
-                         "15e: context initialized with all layers streamed via ring") && ok;
+                         "gov-e: context initialized with all layers streamed via ring") && ok;
             if (ctx) {
                 llama_token t1[4] = { 1, 2, 3, 4 };
                 ok = require(llama_decode(ctx.get(), llama_batch_get_one(t1, 4)) == 0 &&
                              sgpu.stream_use_calls > 0 && sgpu.stream_use_empty_failures == 0,
-                             "15e: initial decode allocated stream ring and cached graph") && ok;
+                             "gov-e: initial decode allocated stream ring and cached graph") && ok;
 
                 // Trigger hold_dense_layers() via llama_ssd_prefill_phase(true, 1) -> fit_prefill_cells():
                 // first dev_memory query sees 64 MiB free (passes pre-check and releases the stream ring),
@@ -5113,22 +5467,22 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                     free_out = (query_idx == 1) ? (64 * MiB) : 0;
                 };
                 ok = require(llama_ssd_prefill_phase(ctx.get(), true, 1, 1),
-                             "15e: prefill phase invoked hold_dense_layers() with ring release + refusal") && ok;
+                             "gov-e: prefill phase invoked hold_dense_layers() with ring release + refusal") && ok;
                 sgpu.on_memory_query = nullptr;
                 ok = require(query_idx >= 2 && model->dense_homes()->held_bytes() == 0,
-                             "15e: hold_dense_layers() released ring then returned refused with 0 held") && ok;
+                             "gov-e: hold_dense_layers() released ring then returned refused with 0 held") && ok;
 
                 // Immediately run same-shape decode: must NOT reuse the ringless graph; must rebuild ring!
                 const int uses_before = sgpu.stream_use_calls;
                 llama_token t2[4] = { 5, 6, 7, 8 };
                 ok = require(llama_decode(ctx.get(), llama_batch_get_one(t2, 4)) == 0 &&
                              sgpu.stream_use_calls > uses_before && sgpu.stream_use_empty_failures == 0,
-                             "15e: same-shape decode after refused promotion rebuilt stream ring cleanly") && ok;
+                             "gov-e: same-shape decode after refused promotion rebuilt stream ring cleanly") && ok;
             }
         }
     }
 
-    // --- 15f (F11): Failed context construction rolls back dense_homes callbacks & ownership ---
+    // --- gov-f (F11): Failed context construction rolls back dense_homes callbacks & ownership ---
     if (opts) {
         gov_streaming_gpu sgpu("FakeGovStreamF11", /*is_unified=*/true, 64 * MiB, 256 * MiB);
         auto gguf = make_dense_gguf();
@@ -5142,31 +5496,23 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
             llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
         ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
-                     "15f: model loaded for failed-ctor rollback test") && ok;
+                     "gov-f: model loaded for failed-ctor rollback test") && ok;
         if (model) {
-            // Request quantized V with Flash Attention disabled: constructor attaches dense_homes
-            // consumer callbacks and runs hold_dense_layers() (holding layers on GPU) BEFORE throwing
-            // "quantized V cache was requested, but this requires Flash Attention". ctor_rollback
-            // must detach callbacks, clear reclaimers, and release all held layers.
-            llama_context_params cp_fail = llama_context_default_params();
-            cp_fail.n_ctx           = 256;
-            cp_fail.n_batch         = 64;
-            cp_fail.n_ubatch        = 64;
-            cp_fail.n_threads       = 1;
-            cp_fail.n_threads_batch = 1;
-            cp_fail.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-            cp_fail.type_v          = GGML_TYPE_Q8_0;
-            cp_fail.ssd_options     = opts.get();
-            std::unique_ptr<llama_context, decltype(&llama_free)> failed_ctx(
-                llama_init_from_model(model.get(), cp_fail), llama_free);
-            ok = require(failed_ctx == nullptr,
-                         "15f: llama_init_from_model returned null when post-hold ctor validation threw") && ok;
-            ok = require(model->dense_homes()->consumer_count() == 0 &&
-                         model->dense_homes()->held_bytes() == 0,
-                         "15f: failed ctor rolled back consumer callbacks and released held layers") && ok;
-
-            // Reuse the exact same llama_model: new context attaches, holds, evicts, and decodes
-            // with zero dangling callbacks from the aborted first context.
+            // Trigger a post-hold placement failure inside hold_dense_layers() -> sched_reserve():
+            // once dense_homes->held_bytes() > 0 (meaning attach_consumer() AND hold_dense_layers()
+            // already ran!), refuse GGML_OP_SET_ROWS so reserve_with_recovery() breaks on placement
+            // WITHOUT evicting dense_homes and sched_reserve() throws with consumer_count == 1 AND
+            // held_bytes() > 0. Without ctor_rollback this leaves dangling callbacks & leaked GPU layers.
+            bool observed_held = false;
+            sgpu.on_supports_op = [&](const ggml_tensor * op) -> bool {
+                if (model->dense_homes()->held_bytes() > 0) {
+                    observed_held = true;
+                    if (op && op->op == GGML_OP_SET_ROWS) {
+                        return false;
+                    }
+                }
+                return fake_fit_gpu::dev_supports_op(&sgpu.device, op);
+            };
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx           = 256;
             cp.n_batch         = 64;
@@ -5174,11 +5520,22 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             cp.n_threads       = 1;
             cp.n_threads_batch = 1;
             cp.ssd_options     = opts.get();
+            std::unique_ptr<llama_context, decltype(&llama_free)> failed_ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            sgpu.on_supports_op = nullptr;
+            ok = require(observed_held && failed_ctx == nullptr,
+                         "gov-f: constructor reached post-hold reserve (held_bytes > 0) before throwing") && ok;
+            ok = require(model->dense_homes()->consumer_count() == 0 &&
+                         model->dense_homes()->held_bytes() == 0,
+                         "gov-f: failed ctor rolled back consumer callbacks and released held layers") && ok;
+
+            // Reuse the exact same llama_model: new context attaches, holds, evicts, and decodes
+            // with zero dangling callbacks from the aborted first context.
             std::unique_ptr<llama_context, decltype(&llama_free)> ok_ctx(
                 llama_init_from_model(model.get(), cp), llama_free);
             ok = require(ok_ctx != nullptr && model->dense_homes()->consumer_count() == 1 &&
                          model->dense_homes()->held_bytes() > 0,
-                         "15f: subsequent context on same model initialized and held dense layers cleanly") && ok;
+                         "gov-f: subsequent context on same model initialized and held dense layers cleanly") && ok;
             if (ok_ctx) {
                 {
                     llama_dense_homes::scoped_mutate guard(model->dense_homes(), 0);
@@ -5186,12 +5543,12 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                 }
                 llama_token toks[4] = { 1, 2, 3, 4 };
                 ok = require(llama_decode(ok_ctx.get(), llama_batch_get_one(toks, 4)) == 0,
-                             "15f: subsequent context survived dense_homes mutation and decoded cleanly") && ok;
+                             "gov-f: subsequent context survived dense_homes mutation and decoded cleanly") && ok;
             }
         }
     }
 
-    // --- 15g (F9): Mixed non-SSD + SSD contexts sharing one model on unified GPU ---
+    // --- gov-g (F9): Mixed non-SSD + SSD contexts sharing one model on unified GPU ---
     if (opts) {
         gov_streaming_gpu sgpu("FakeGovStreamF9Mixed", /*is_unified=*/true, 64 * MiB, 256 * MiB);
         auto gguf = make_dense_gguf();
@@ -5205,7 +5562,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
             llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
         ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
-                     "15g: model loaded for mixed non-SSD + SSD consumer test") && ok;
+                     "gov-g: model loaded for mixed non-SSD + SSD consumer test") && ok;
         if (model) {
             // Context A: created WITHOUT ssd_options FIRST. Must not claim publisher role.
             llama_context_params cp_plain = llama_context_default_params();
@@ -5218,7 +5575,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             std::unique_ptr<llama_context, decltype(&llama_free)> ctx_plain(
                 llama_init_from_model(model.get(), cp_plain), llama_free);
             ok = require(ctx_plain != nullptr && model->dense_homes()->consumer_count() == 1,
-                         "15g: non-SSD context A attached first") && ok;
+                         "gov-g: non-SSD context A attached first") && ok;
 
             // Context B: created WITH ssd_options SECOND. Must become publisher and publish held
             // unified bytes into the process arbiter!
@@ -5228,26 +5585,31 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                 llama_init_from_model(model.get(), cp_ssd), llama_free);
             ok = require(ctx_ssd != nullptr && model->dense_homes()->consumer_count() == 2 &&
                          model->dense_homes()->held_unified_bytes() > 0,
-                         "15g: SSD context B attached second and held unified dense layers") && ok;
+                         "gov-g: SSD context B attached second and held unified dense layers") && ok;
             if (ctx_plain && ctx_ssd) {
-                // Verify peer host client sees non-zero unified accounting from B.
+                // Verify peer host client sees exact unified accounting from B via all_device_held.
+                const uint64_t held_before = uint64_t(model->dense_homes()->held_unified_bytes());
                 llama_ssd_context peer(*opts);
                 ssd::host::client_config pcfg;
                 pcfg.unified = true;
                 const auto pconf = peer.host->configure(pcfg);
-                const auto pm = pconf ? peer.host->measure(0) : decltype(peer.host->measure(0)){};
-                ok = require(bool(pconf) && bool(pm), "15g: peer unified host client measured arbiter") && ok;
+                const auto st_before = pconf ? peer.host->state() : decltype(peer.host->state()){};
+                ok = require(bool(pconf) && bool(st_before) &&
+                             st_before.value.all_device_held >= held_before,
+                             "gov-g: peer unified host client observed B's held_unified_bytes in all_device_held") && ok;
                 // Tear down sole SSD context B while non-SSD context A stays alive: unified copies
                 // must be freed while B still holds publisher debit so no unaccounted unified holds remain.
                 ctx_ssd.reset();
+                const auto st_after = pconf ? peer.host->state() : decltype(peer.host->state()){};
                 ok = require(model->dense_homes()->consumer_count() == 1 &&
-                             model->dense_homes()->held_unified_bytes() == 0,
-                             "15g: tearing down sole SSD publisher freed unified copies before clearing debit") && ok;
+                             model->dense_homes()->held_unified_bytes() == 0 &&
+                             bool(st_after) && st_after.value.all_device_held == 0,
+                             "gov-g: tearing down sole SSD publisher freed unified copies and cleared all_device_held") && ok;
 
                 // Non-SSD context A continues decoding cleanly from host buffers.
                 llama_token toks[4] = { 1, 2, 3, 4 };
                 ok = require(llama_decode(ctx_plain.get(), llama_batch_get_one(toks, 4)) == 0,
-                             "15g: surviving non-SSD context A decoded cleanly after SSD peer detached") && ok;
+                             "gov-g: surviving non-SSD context A decoded cleanly after SSD peer detached") && ok;
             }
         }
     }
