@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import pytest
-from test_machine_identity import FakeHost
+from test_machine_identity import SMI, FakeHost, ok
 
 from inferssd.app import command
 from inferssd.configuration.settings import host_platform
@@ -48,10 +48,14 @@ class FakeSystem:
     )
     counts: tuple[int, ...] = (8,)
     listed: tuple[system.Adapter, ...] = (
-        system.Adapter("Intel(R) Graphics", r"PCI\VEN_8086&DEV_B090&SUBSYS_389117AA", 0),
-        system.Adapter("NVIDIA GeForce", r"PCI\VEN_10DE&DEV_2B85", 16 << 30),
-        system.Adapter("Microsoft Basic Render Driver", r"PCI\VEN_1414&DEV_008C", 0),
-        system.Adapter("A display link", r"USB\VID_17E9", 0),
+        system.Adapter(
+            "Intel(R) Graphics", r"PCI\VEN_8086&DEV_B090&SUBSYS_389117AA", 0, "32.0.101.8250"
+        ),
+        system.Adapter("NVIDIA GeForce", r"PCI\VEN_10DE&DEV_2B85", 16 << 30, "32.0.15.8088"),
+        system.Adapter(
+            "Microsoft Basic Render Driver", r"PCI\VEN_1414&DEV_008C", 0, "10.0.26100.1"
+        ),
+        system.Adapter("A display link", r"USB\VID_17E9", 0, "11.4.0.0"),
     )
     volumes: dict[str, system.Volume] = field(default_factory=dict)
     disks: dict[int, system.Disk] = field(default_factory=dict)
@@ -263,12 +267,13 @@ def test_win32_lists_the_display_adapters_it_finds():
         (system.DISPLAY_CLASS + "0002", "DriverDesc"): "Other GPU",
         (system.DISPLAY_CLASS + "0002", "MatchingDeviceId"): r"PCI\VEN_1002&DEV_1",
         (system.DISPLAY_CLASS + "0002", "HardwareInformation.qwMemorySize"): 8 << 30,
+        (system.DISPLAY_CLASS + "0002", "DriverVersion"): "32.0.32031.5009",
         (system.DISPLAY_CLASS + "0003", "DriverDesc"): "No device ID",
     }
     layer = system.Win32(FakeKernel(), lambda key, name: values.get((key, name)), lambda: 0)
     assert layer.adapters() == (
-        system.Adapter("Intel(R) Graphics", r"PCI\VEN_8086&DEV_B090", 0),
-        system.Adapter("Other GPU", r"PCI\VEN_1002&DEV_1", 8 << 30),
+        system.Adapter("Intel(R) Graphics", r"PCI\VEN_8086&DEV_B090", 0, None),
+        system.Adapter("Other GPU", r"PCI\VEN_1002&DEV_1", 8 << 30, "32.0.32031.5009"),
     )
 
 
@@ -290,8 +295,29 @@ def test_windows_identity(tmp_path):
     # Windows 11 keeps the product name of Windows 10; its builds start at 22000.
     assert soft["os_release"] == "Windows 11 Home 25H2 (build 26200)"
     assert soft["kernel"] == "10.0.26200.7171"
+    # The driver of the listed GPU, not of the display adapters left out.
+    assert soft["gpu_driver"] == "32.0.101.8250"
     # No probe measures this GPU yet.
     assert "memory" not in soft["probe_versions"]
+
+
+def test_windows_gpu_driver_is_the_one_of_the_gpus_the_engine_runs_on(tmp_path):
+    def driver(listed, commands=None):
+        host = WindowsHost(tmp_path, FakeSystem(listed=listed), commands)
+        return live_identity(host)["soft"]["gpu_driver"]
+
+    integrated = system.Adapter("AMD iGPU", r"PCI\VEN_1002&DEV_164E", 0, "32.0.21045.35002")
+    card = system.Adapter("AMD card", r"PCI\VEN_1002&DEV_744C", 16 << 30, "32.0.32031.5009")
+    both = "32.0.21045.35002,32.0.32031.5009"
+    # The registry's order can change when a driver is installed again; the value does not.
+    assert driver((integrated, card)) == driver((card, integrated)) == both
+    assert driver((card, card)) == "32.0.32031.5009"
+    assert driver((system.Adapter("AMD card", card.device, 0, None),)) is None
+    assert driver(()) is None
+    # Beside an NVIDIA GPU the engine runs on CUDA: an update of the other GPU's driver must not
+    # discard what was measured there.
+    smi = {SMI: ok("GPU-1111, NVIDIA GeForce RTX 5090, 32607, 580.88\n")}
+    assert driver((integrated,), smi) == "580.88"
 
 
 def test_other_platforms_stay_unsupported(tmp_path):

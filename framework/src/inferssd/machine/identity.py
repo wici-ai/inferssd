@@ -615,9 +615,11 @@ def windows_release(system: WindowsSystem) -> tuple[Optional[str], str]:
     return (f"{release} (build {build})" if build else release), kernel
 
 
-def windows_adapters(system: WindowsSystem) -> list[GPUIdentity]:
-    """The PCI display adapters a Vulkan build can use (PCI_BACKENDS), by their device instance."""
+def windows_adapters(system: WindowsSystem) -> tuple[list[GPUIdentity], Optional[str]]:
+    """The PCI display adapters a Vulkan build can use (PCI_BACKENDS), by their device instance,
+    and their driver version."""
     found: list[GPUIdentity] = []
+    drivers = set()
     for adapter in system.adapters():
         vendor = re.match(r"pci\\ven_([0-9a-f]{4})", adapter.device.lower())
         if vendor is None or PCI_BACKENDS.get(vendor.group(1)) != "Vulkan":
@@ -630,7 +632,9 @@ def windows_adapters(system: WindowsSystem) -> list[GPUIdentity]:
                 "vram_bytes": adapter.memory_bytes,
             }
         )
-    return found
+        if adapter.driver:
+            drivers.add(adapter.driver)
+    return found, ",".join(sorted(drivers)) or None
 
 
 def _windows(host: Host) -> Identity:
@@ -638,7 +642,11 @@ def _windows(host: Host) -> Identity:
     guid = registry_text(system, CRYPTOGRAPHY, "MachineGuid")
     release, kernel = windows_release(system)
     gpus, driver, failure = nvidia(host)
-    gpus = gpus + windows_adapters(system)
+    adapters, adapter_driver = windows_adapters(system)
+    gpus = gpus + adapters
+    # Beside an NVIDIA GPU the engine runs on CUDA (BUILD_ORDER), and a changed driver measures the
+    # CUDA GPUs again, so the other adapters' driver counts only without one.
+    driver = driver or adapter_driver
     identity: Identity = {
         "hard": {
             "platform": "windows",

@@ -98,6 +98,7 @@ class Adapter:
     name: str  # DriverDesc
     device: str  # MatchingDeviceId, such as PCI\\VEN_8086&DEV_B090&SUBSYS_389117AA
     memory_bytes: int  # HardwareInformation.qwMemorySize: its own memory; 0 when it has none
+    driver: Optional[str]  # DriverVersion, such as 32.0.101.8250
 
 
 class System(Protocol):
@@ -217,7 +218,15 @@ class Win32:
             name, device = self.read(key, "DriverDesc"), self.read(key, "MatchingDeviceId")
             if isinstance(name, str) and name and isinstance(device, str) and device:
                 memory = self.read(key, "HardwareInformation.qwMemorySize")
-                found.append(Adapter(name, device, memory if isinstance(memory, int) else 0))
+                driver = self.read(key, "DriverVersion")
+                found.append(
+                    Adapter(
+                        name,
+                        device,
+                        memory if isinstance(memory, int) else 0,
+                        driver if isinstance(driver, str) and driver else None,
+                    )
+                )
         return tuple(found)
 
     def _cpu_sets(self, *, require_allocations: bool = False) -> tuple[CPUSet, ...]:

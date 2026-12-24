@@ -154,7 +154,10 @@ list is empty and profiling continues); and the other AMD and the Intel display
 controllers, on Vulkan, found on the PCI bus on Linux and among the display
 adapters in the registry on Windows. Other display controllers, such as a server's
 management display or a virtual machine's, are left out. Windows identifies
-AMD display adapters as Vulkan devices. The installers build the engine for the first of CUDA, ROCm,
+AMD display adapters as Vulkan devices. The GPU driver version is the one `nvidia-smi`
+reports and, for GPUs on ROCm, that of a DKMS `amdgpu` module; on Windows without an
+NVIDIA GPU, it is the `DriverVersion` of the AMD and Intel display adapters in the
+registry. The installers build the engine for the first of CUDA, ROCm,
 Metal and Vulkan among these GPUs, and for the CPU alone when there is none. The
 GPU probe measures the devices its runtime finds, regardless of `CUDA_VISIBLE_DEVICES`,
 `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; on macOS the GPU shares the
