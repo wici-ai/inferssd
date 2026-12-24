@@ -491,20 +491,30 @@ _STRUCTURED_SEMI_PATH_RE = re.compile(
 _STRUCTURED_LEAD_PATH_RE = re.compile(
     rf"^({_DIAG_LEAD})(.+?)(:\s+the model has no layer tensors.*)$"
 )
+_PROSE_SLASH_RE = re.compile(
+    r"^(?:"
+    r"I/O|"
+    r"(?:HTTP|HTTPS|TLS|SSL|SSE)/\d+(?:\.\d+)*|"
+    r"(?:text|application|image|audio|video|multipart|font)/[A-Za-z0-9.+-]+|"
+    r"\d+/\d+|"
+    r"(?:read/write|pass/fail|true/false|yes/no|on/off|in/out|and/or|"
+    r"base/candidate|input/output|cpu/gpu|host/device|content/type)"
+    r")(?=$|[\s\"'`<>|;,)\]}:])",
+    re.IGNORECASE,
+)
 _HARD_PATH_DELIMS = frozenset("\"'`<>|;,{}[]:")
 _PATH_PREFIX_BOUNDARY = frozenset(" \t\r\n\"'`=(:[{")
 _DIAG_PROSE_STOP = frozenset({
-    "after", "are", "because", "before", "denied", "during", "error", "exception", "exited",
-    "failed", "failure", "fault", "from", "got", "invalid", "is", "missing", "not", "permission",
-    "returned", "timed", "timeout", "via", "vs", "was", "when", "while", "with", "without",
-    "->", "=>",
+    "after", "are", "because", "before", "denied", "during", "error", "errored", "exception",
+    "exited", "failed", "failure", "fault", "from", "got", "invalid", "is", "missing", "not",
+    "permission", "responded", "returned", "sent", "timed", "timeout", "via", "vs", "was",
+    "when", "while", "with", "without", "->", "=>",
 })
 _EXT_LEAF_STOP = frozenset({
-    "because", "denied", "error", "exception", "exited", "failed", "failure", "fault", "invalid",
-    "missing", "permission", "returned", "timed", "timeout", "->", "=>",
+    "because", "denied", "errored", "exited", "failed", "permission", "responded", "returned",
+    "sent", "->", "=>",
 })
 _BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
-_CONT_LEAF_STOP = _BRIDGE_PREPOSITIONS | frozenset({"a", "an", "instead", "of", "the"})
 
 
 def _is_single_segment_http_route(text, start):
@@ -568,7 +578,8 @@ def _after_sep_has_path_continuation(text, idx, seps):
     if j == idx:
         return False
 
-    # Otherwise allow a spaced filename (such as `My Model.gguf`), stopping at prose words.
+    # Otherwise allow a spaced filename (such as `My Model.gguf` or `resources for testing.json`),
+    # stopping only at lowercase diagnostic clause boundaries.
     paren = 0
     word_start = idx
     i = idx
@@ -585,7 +596,7 @@ def _after_sep_has_path_continuation(text, idx, seps):
         elif ch.isspace():
             if paren == 0:
                 word = text[word_start:i]
-                if word.lower() in _CONT_LEAF_STOP:
+                if word in _EXT_LEAF_STOP:
                     return False
                 if _FILE_EXT_RE.search(word):
                     return True
@@ -597,7 +608,7 @@ def _after_sep_has_path_continuation(text, idx, seps):
         i += 1
     if paren == 0 and word_start < i:
         tail = text[word_start:i]
-        if tail.lower() not in _CONT_LEAF_STOP and _FILE_EXT_RE.search(tail):
+        if tail not in _EXT_LEAF_STOP and _FILE_EXT_RE.search(tail):
             return True
     return False
 
@@ -615,6 +626,8 @@ def _find_next_dir_sep(text, pos, seps):
             if i == pos or text[i - 1].isspace() or paren != 0:
                 return -1
             if ch == "/" and saw_space:
+                if _PROSE_SLASH_RE.match(text[word_start:]):
+                    return -1
                 prev_words = text[pos:word_start].split()
                 has_bridge = any(w.lower() in _BRIDGE_PREPOSITIONS for w in prev_words)
                 has_ext = any(_FILE_EXT_RE.search(w) for w in prev_words)
@@ -737,11 +750,10 @@ def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
         if w_end == w_start:
             break
         word = text[w_start:w_end]
-        w_low = word.lower()
-        if w_low in _EXT_LEAF_STOP:
+        if word in _EXT_LEAF_STOP:
             words_ok = False
             break
-        if w_low in _DIAG_PROSE_STOP:
+        if word.lower() in _DIAG_PROSE_STOP:
             words_ok = False
         if _FILE_EXT_RE.search(word):
             ext_end = w_end

@@ -1631,12 +1631,32 @@ class VerifyLocalTests(unittest.TestCase):
                 r"failed to open `<local-path>` \| permission denied",
             ),
             (
+                "failed to open /mnt/Project.dev for Testing/resources for testing.json | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open /tmp/Hardware Fault Detection.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "/props responded HTTP/1.1 500",
+                "/props responded HTTP/1.1 500",
+            ),
+            (
+                "/props gave text/html instead of application/json",
+                "/props gave text/html instead of application/json",
+            ),
+            (
                 "failed to open /tmp/a.json with an I/O error",
                 "failed to open `<local-path>` with an I/O error",
             ),
             (
                 "failed to open /tmp/a.json with an I/O failure in loader.cpp",
                 "failed to open `<local-path>` with an I/O failure in loader.cpp",
+            ),
+            (
+                "failed to open /tmp/a.json with an I/O problem reading weights.bin",
+                "failed to open `<local-path>` with an I/O problem reading weights.bin",
             ),
         ):
             with self.subTest(scen_err=scen_err):
