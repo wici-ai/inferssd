@@ -664,7 +664,6 @@ if (TARGET ggml-cpu)
         target_include_directories(test-ssd-kv-dynamic-q8 PRIVATE ../src ../ggml/src)
         target_link_libraries(test-ssd-kv-dynamic-q8 PRIVATE llama)
         add_test(NAME ssd_kv_dynamic_q8 COMMAND test-ssd-kv-dynamic-q8)
-        set_tests_properties(ssd_kv_dynamic_q8 PROPERTIES SKIP_RETURN_CODE 77)
         inferssd_ci_test(test-ssd-kv-dynamic-q8 ssd_kv_dynamic_q8)
 
         add_executable(test-ssd-kv-tensor-limit ssd/test-kv-tensor-limit.cpp)
@@ -945,8 +944,7 @@ if (TARGET ggml-cpu)
     target_include_directories(test-ssd-sink-bench PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
     target_link_libraries(test-ssd-sink-bench PRIVATE ggml-ssd-host ggml-cpu ggml-base Threads::Threads)
     # Trait-selected kernels (MXFP4/Q8_0, Q8_0 down, Q3_K) and the SiTU and
-    # SWIGLU_CLAMP activations against a MUL_MAT_ID graph; the RAM cache cases
-    # require a finite cgroup memory limit like the other cache tests.
+    # SWIGLU_CLAMP activations against a MUL_MAT_ID graph.
     foreach(activation_threads 2 16)
         foreach(activation_depth 1 8)
             foreach(activation_ready 0 1)
@@ -1014,11 +1012,10 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_cpu_sink_trace_profile COMMAND test-ssd-cpu-sink --trace-profile --threads 4 --ring-experts 1
                     --fixture read_fixed=0)
     set_tests_properties(ssd_cpu_sink_trace_profile PROPERTIES TIMEOUT 180)
-    # the RAM cache cases require a finite cgroup memory limit like the other cache tests
     add_test(NAME ssd_cpu_sink_prefetch COMMAND test-ssd-cpu-sink --prefetch-tests --threads 4 --ring-experts 2
                     --fixture read_fixed=0 --fixture profile=0)
     set_tests_properties(ssd_cpu_sink_prefetch PROPERTIES TIMEOUT 180)
-    # the RAM cache's storage at load (a finite cgroup memory limit, like the other cache cases)
+    # the RAM cache's storage at load (one case reads a finite cgroup memory limit on Linux)
     add_test(NAME ssd_cpu_sink_cache_load COMMAND test-ssd-cpu-sink --cache-load-tests --threads 4 --ring-experts 2
                     --fixture read_fixed=0 --fixture profile=0)
     set_tests_properties(ssd_cpu_sink_cache_load PROPERTIES TIMEOUT 180)
@@ -1094,6 +1091,12 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_q8k_quant COMMAND test-ssd-q8k-quant)
     set_tests_properties(ssd_q8k_quant PROPERTIES LABELS unit)
     inferssd_ci_test(test-ssd-q8k-quant ssd_q8k_quant)
+    add_executable(test-ssd-iq2xxs-dot ssd/test-ssd-iq2xxs-dot.cpp)
+    target_include_directories(test-ssd-iq2xxs-dot PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
+    target_link_libraries(test-ssd-iq2xxs-dot PRIVATE ggml-cpu ggml-base)
+    add_test(NAME ssd_iq2xxs_dot COMMAND test-ssd-iq2xxs-dot)
+    set_tests_properties(ssd_iq2xxs_dot PROPERTIES LABELS unit)
+    inferssd_ci_test(test-ssd-iq2xxs-dot ssd_iq2xxs_dot)
     # A manual kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
     if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64|ARM64" AND NOT WIN32)
         add_executable(test-ssd-mxfp4-gemm ssd/test-ssd-mxfp4-gemm.cpp)
@@ -1856,16 +1859,13 @@ foreach(unit_test ssd_prefill_cost ssd_dense_homes test-reasoning-budget
 endforeach()
 
 # Registered SSD executor fixtures are environment-dependent even without models: device needs a
-# direct-I/O fixture file and the OS read ring; the RAM cache cases also need a finite memory
-# envelope, labelled cgroup on Linux (a cgroup v2 memory.max) and envelope on macOS and Windows
-# (the native ledger's, always present). Keep the portable policy/graph tests separate.
+# direct-I/O fixture file and the OS read ring; the RAM cache cases also commit their caches'
+# memory. The cgroup (Linux) and envelope (macOS and Windows) labels guide CI scheduling.
+# Keep the portable policy/graph tests separate.
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(ssd_envelope_label cgroup)
 else()
     set(ssd_envelope_label envelope)
-endif()
-if (TEST ssd_kv_dynamic_q8)
-    set_property(TEST ssd_kv_dynamic_q8 APPEND PROPERTY LABELS ${ssd_envelope_label})
 endif()
 get_property(ssdash_registered_tests DIRECTORY PROPERTY TESTS)
 foreach(resource_test IN LISTS ssdash_registered_tests)
