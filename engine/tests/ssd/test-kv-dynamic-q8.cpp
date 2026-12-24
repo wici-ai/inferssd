@@ -6432,16 +6432,12 @@ bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path
     {
         auto probe_owner = std::make_shared<ssd::host::process_arbiter>();
         auto probe_made  = probe_owner->make_client();
-        bool has_finite_cgroup = false;
-        if (probe_made) {
-            ssd::host::client_config pcfg = {};
-            if (probe_made.value->configure(pcfg)) {
-                if (auto m = probe_made.value->measure(0); m && m.value.cgroup != ssd::host::room_unreadable) {
-                    has_finite_cgroup = true;
-                }
-            }
-        }
-        if (!has_finite_cgroup) {
+        if (!require(bool(probe_made), "12: created host probe client")) { return false; }
+        const auto configured = probe_made.value->configure({});
+        if (!require(bool(configured), "12: configured host probe client")) { return false; }
+        const auto measured = probe_made.value->measure(0);
+        if (!require(bool(measured), "12: measured host room")) { return false; }
+        if (measured.value.cgroup == ssd::host::room_unreadable) {
             std::printf("12: skipped, mapped RAM-cache slots require a finite cgroup v2 memory.max on Linux\n");
             if (skipped_out) {
                 *skipped_out = true;
