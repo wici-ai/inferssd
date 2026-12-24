@@ -465,30 +465,25 @@ def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engi
 _API_ENDPOINT_RE = re.compile(r"^/v\d+(?:/|$)", re.IGNORECASE)
 _URL_AT_RE = re.compile(r"https?://[^\s\"'`<>|;,)\]}]+")
 _DRIVE_AT_RE = re.compile(r"[A-Za-z]:[\\/]")
-_UNC_BS_AT_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\")
-_UNC_FS_AT_RE = re.compile(r"//[A-Za-z0-9._-]+/")
+_UNC_AT_RE = re.compile(r"(?:\\\\|//)[A-Za-z0-9._-]+[\\/]")
 _FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{1,5}$")
-_BARE_SLASH_PAIR_RE = re.compile(r"^[a-z]+/[a-z]+(?=$|[\s\"'`<>|;,)\]}:])")
+_WHOLE_LINE_PATH_ERROR_RE = re.compile(
+    r"^((?:(?:base|candidate) side failed:\s+)?resources descriptor not found:\s+)(.+)$"
+)
 _HARD_PATH_DELIMS = frozenset("\"'`<>|;,{}[]:")
 _PATH_PREFIX_BOUNDARY = frozenset(" \t\r\n\"'`=(:[{")
-_LEAF_PROSE_STOP = frozenset({
-    "after", "are", "at", "because", "before", "denied", "during", "error", "exited", "failed",
-    "for", "from", "in", "into", "invalid", "is", "missing", "not", "on", "permission",
-    "returned", "timed", "timeout", "to", "via", "vs", "was", "when", "while", "with", "without",
-    "->", "=>",
+_DIAG_PROSE_STOP = frozenset({
+    "after", "are", "because", "before", "denied", "during", "error", "exited", "failed",
+    "from", "got", "invalid", "is", "missing", "not", "permission", "returned", "timed",
+    "timeout", "via", "vs", "was", "when", "while", "with", "without", "->", "=>",
 })
-_BRIDGE_PREPOSITIONS = frozenset({
-    "after", "because", "before", "during", "exited", "failed", "for", "returned", "via", "vs",
-    "with", "without", "->", "=>",
-})
+_BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
 
 
 def _is_quoted_local_path(inner):
     if not inner or _API_ENDPOINT_RE.match(inner):
         return False
-    if inner.startswith("file://") or _DRIVE_AT_RE.match(inner):
-        return True
-    if _UNC_BS_AT_RE.match(inner) or _UNC_FS_AT_RE.match(inner):
+    if inner.startswith("file://") or _DRIVE_AT_RE.match(inner) or _UNC_AT_RE.match(inner):
         return True
     if inner.startswith(("~/", "~\\")) and len(inner) > 2:
         return True
@@ -502,34 +497,41 @@ def _starts_next_path_or_url(text, idx):
         return False
     if _URL_AT_RE.match(text, idx) or text.startswith("file://", idx):
         return True
-    if _DRIVE_AT_RE.match(text, idx) or _UNC_BS_AT_RE.match(text, idx) or _UNC_FS_AT_RE.match(text, idx):
+    if _DRIVE_AT_RE.match(text, idx) or _UNC_AT_RE.match(text, idx):
         return True
     if text[idx] == "/" or text.startswith(("~/", "~\\"), idx):
         return True
     return False
 
 
-def _find_next_dir_sep(text, pos, seps):
+def _has_further_sep_in_token(text, idx, seps):
+    """Return True if another separator in `seps` occurs after `idx` before whitespace/hard delimiter."""
+    n = len(text)
+    j = idx
+    while j < n and not text[j].isspace() and text[j] not in _HARD_PATH_DELIMS and text[j] != ")":
+        if text[j] in seps:
+            return True
+        j += 1
+    return False
+
+
+def _find_next_dir_sep(text, pos, seps, *, allow_space=True):
     """Return index of the next separator in `seps` that ends a valid directory component starting at `pos`, or -1."""
     n = len(text)
     paren = 0
     word_start = pos
     saw_space = False
-    saw_ext_before_space = False
     i = pos
     while i < n:
         ch = text[i]
         if ch in seps:
             if i == pos or text[i - 1].isspace() or paren != 0:
                 return -1
-            if ch == "/":
-                if saw_ext_before_space:
-                    return -1
-                if saw_space:
-                    prev_words = text[pos:word_start].split()
-                    if prev_words and prev_words[-1].lower() in _BRIDGE_PREPOSITIONS:
-                        if _BARE_SLASH_PAIR_RE.match(text[word_start:]):
-                            return -1
+            if ch == "/" and saw_space:
+                prev_words = text[pos:word_start].split()
+                if prev_words and prev_words[-1].lower() in _BRIDGE_PREPOSITIONS:
+                    if not _has_further_sep_in_token(text, i + 1, seps):
+                        return -1
             return i
         if ch in _HARD_PATH_DELIMS or ch in "\r\n":
             return -1
@@ -540,10 +542,9 @@ def _find_next_dir_sep(text, pos, seps):
                 return -1
             paren -= 1
         elif ch.isspace():
+            if not allow_space:
+                return -1
             if paren == 0:
-                word = text[word_start:i]
-                if _FILE_EXT_RE.search(word):
-                    saw_ext_before_space = True
                 if i + 1 < n and _starts_next_path_or_url(text, i + 1):
                     return -1
                 saw_space = True
@@ -564,7 +565,6 @@ def _scan_single_token(text, pos):
         if ch.isspace() or ch in _HARD_PATH_DELIMS:
             break
         if ch == "(":
-            # Only consume '(' if a matching ')' appears before any hard delimiter.
             depth = 1
             j = i + 1
             matched = False
@@ -588,13 +588,15 @@ def _scan_single_token(text, pos):
     return i
 
 
-def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
+def _scan_unquoted_path(text, start, seps, prefix_end, require_sep, *, first_seg_no_space=False):
     """Scan an unquoted local path starting at `start` (body begins at `prefix_end`)."""
     n = len(text)
     pos = prefix_end
     seps_seen = 0
     while pos < n:
-        nxt = _find_next_dir_sep(text, pos, seps)
+        nxt = _find_next_dir_sep(
+            text, pos, seps, allow_space=not (first_seg_no_space and seps_seen == 0)
+        )
         if nxt == -1:
             break
         seps_seen += 1
@@ -611,11 +613,10 @@ def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
     if _FILE_EXT_RE.search(first_leaf):
         return leaf_end
 
-    # Look ahead for a spaced final filename (e.g. `my resources (1).json`), or an extensionless
-    # trailing path introduced by `: ` (such as `resources descriptor not found: /Volumes/.../Dir (1)`).
+    # Look ahead for a spaced final filename (e.g. `resources for testing.json`), or an extensionless
+    # trailing path introduced by `: ` (such as `open failed: /Volumes/.../Build (Debug)`).
     colon_introduced = start >= 2 and text[start - 2 : start] == ": "
     scan = leaf_end
-    paren = 0
     ext_end = -1
     words_ok = True
     while scan < n:
@@ -628,9 +629,8 @@ def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
             ws_end += 1
         if ws_end >= n or text[ws_end] in _HARD_PATH_DELIMS or _starts_next_path_or_url(text, ws_end):
             break
-        if text[ws_end] == ")" and paren == 0:
+        if text[ws_end] == ")":
             break
-        # Scan next word (allowing a parenthesized group like `(Debug)` or `(1)` as one token).
         w_start = ws_end
         if text[w_start] == "(":
             depth = 1
@@ -643,13 +643,17 @@ def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
                 j += 1
             if depth != 0:
                 break
-            w_end = _scan_single_token(text, j) if j < n and not text[j].isspace() and text[j] not in _HARD_PATH_DELIMS else j
+            w_end = (
+                _scan_single_token(text, j)
+                if j < n and not text[j].isspace() and text[j] not in _HARD_PATH_DELIMS
+                else j
+            )
         else:
             w_end = _scan_single_token(text, w_start)
         if w_end == w_start:
             break
         word = text[w_start:w_end]
-        if word.lower() in _LEAF_PROSE_STOP:
+        if word.lower() in _DIAG_PROSE_STOP:
             words_ok = False
             break
         if _FILE_EXT_RE.search(word):
@@ -664,7 +668,26 @@ def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
     return leaf_end
 
 
+def _consume_file_uri_prefix(text, start):
+    """Given `text[start:]` starting with `file://`, return `(prefix_end, seps)`."""
+    pos = start + 7
+    n = len(text)
+    if pos < n and text[pos] == "/":
+        pos += 1
+    else:
+        slash = text.find("/", pos)
+        if slash != -1 and not any(c.isspace() or c in _HARD_PATH_DELIMS for c in text[pos:slash]):
+            pos = slash + 1
+    if _DRIVE_AT_RE.match(text, pos):
+        return pos + 3, ("\\", "/")
+    return pos, ("/",)
+
+
 def _redact_local_paths(text):
+    m_whole = _WHOLE_LINE_PATH_ERROR_RE.match(text)
+    if m_whole:
+        return f"{m_whole.group(1)}`<local-path>`"
+
     out = []
     n = len(text)
     i = 0
@@ -691,17 +714,14 @@ def _redact_local_paths(text):
             seps = None
             prefix_end = None
             require_sep = False
+            first_seg_no_space = False
             if text.startswith("file://", i):
-                seps = ("/",)
-                prefix_end = i + 8 if text.startswith("file:///", i) else i + 7
+                prefix_end, seps = _consume_file_uri_prefix(text, i)
             elif _DRIVE_AT_RE.match(text, i):
                 seps = ("\\", "/")
                 prefix_end = i + 3
-            elif (m := _UNC_BS_AT_RE.match(text, i)):
+            elif (m := _UNC_AT_RE.match(text, i)):
                 seps = ("\\", "/")
-                prefix_end = m.end()
-            elif (m := _UNC_FS_AT_RE.match(text, i)):
-                seps = ("/",)
                 prefix_end = m.end()
             elif text.startswith(("~/", "~\\"), i):
                 seps = ("\\", "/") if text[i + 1] == "\\" else ("/",)
@@ -710,9 +730,12 @@ def _redact_local_paths(text):
                 seps = ("/",)
                 prefix_end = i + 1
                 require_sep = True
+                first_seg_no_space = True
 
             if seps is not None:
-                end = _scan_unquoted_path(text, i, seps, prefix_end, require_sep)
+                end = _scan_unquoted_path(
+                    text, i, seps, prefix_end, require_sep, first_seg_no_space=first_seg_no_space
+                )
                 if end > prefix_end:
                     out.append("`<local-path>`")
                     i = end

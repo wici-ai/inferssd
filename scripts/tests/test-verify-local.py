@@ -1455,6 +1455,34 @@ class VerifyLocalTests(unittest.TestCase):
                 "resources descriptor not found: `<local-path>`",
             ),
             (
+                r"failed to open \\fileserver/share/fixture/resources.json | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open file:///D:/resources.json | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open file:///C:/Program Files (x86)/Project.dev Builds/resources.json",
+                "failed to open `<local-path>`",
+            ),
+            (
+                "failed to open /tmp/Project.dev Builds/fixture/resources.json | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open /tmp/dir/resources for testing.json | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "GET /props failed with I/O error",
+                "GET /props failed with I/O error",
+            ),
+            (
+                "GET /props returned HTTP/1.1 500",
+                "GET /props returned HTTP/1.1 500",
+            ),
+            (
                 "failed to open (/Volumes/Research and Dev/Build (Debug)/resources.json) (errno 2)",
                 "failed to open (`<local-path>`) (errno 2)",
             ),
@@ -1493,6 +1521,8 @@ class VerifyLocalTests(unittest.TestCase):
             for missing_desc in (
                 Path(td) / "Research and Dev" / "fixture" / "resources.json",
                 Path(td) / "Build (Debug)" / "fixture" / "resources.json",
+                Path(td) / "Project.dev Builds" / "fixture" / "resources.json",
+                Path(td) / "resources for testing.json",
             ):
                 with self.subTest(missing_desc=str(missing_desc)):
                     res = verify_local.run_e2e(
@@ -1510,10 +1540,25 @@ class VerifyLocalTests(unittest.TestCase):
                         drop_cache=False,
                         explicit_resources=missing_desc,
                     )
-                    self.assertIn(str(missing_desc.resolve()), res["error"])
+                    self.assertEqual(res["error"], f"resources descriptor not found: {missing_desc.resolve()}")
                     rendered = verify_local.format_markdown_summary(e2e=res)
                     rows = [line for line in rendered.splitlines() if line.startswith("| `session`")]
                     self.assertEqual(rows, ["| `session` | FAIL | - | resources descriptor not found: `<local-path>` |"])
+
+        # Rendered scenario cells preserve single-segment routes even when prose contains slashes.
+        for scen_err in (
+            "GET /props failed with I/O error",
+            "GET /props returned HTTP/1.1 500",
+        ):
+            with self.subTest(scen_err=scen_err):
+                rendered_route = verify_local.format_markdown_summary(
+                    e2e={
+                        "wall_s": 1.0,
+                        "scenarios": {"route_probe": {"status": "fail", "elapsed_s": 0.1, "error": scen_err}},
+                    }
+                )
+                rows = [line for line in rendered_route.splitlines() if line.startswith("| `route_probe`")]
+                self.assertEqual(rows, [f"| `route_probe` | FAIL | 0.1 | {scen_err} |"])
 
         # Truncation must not split an inline `<local-path>` code span in half.
         long_err = ("x" * 150) + " /Volumes/Work/fixture/resources.json tail"
