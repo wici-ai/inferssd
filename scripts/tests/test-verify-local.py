@@ -1475,6 +1475,14 @@ class VerifyLocalTests(unittest.TestCase):
                 "failed to open `<local-path>` with an I/O error",
             ),
             (
+                "failed to open /tmp/a.json with an I/O failure in loader.cpp",
+                "failed to open `<local-path>` with an I/O failure in loader.cpp",
+            ),
+            (
+                "server /props returned text/html instead of application/json",
+                "server /props returned text/html instead of application/json",
+            ),
+            (
                 "failed to open /tmp/dir/resources for testing.json | permission denied",
                 r"failed to open `<local-path>` \| permission denied",
             ),
@@ -1555,11 +1563,13 @@ class VerifyLocalTests(unittest.TestCase):
         for model_path in (
             "/Model Store/fixture/m.gguf",
             "/Models Backup/fixture/m.gguf",
+            "/Models with Spaces/Failed Runs/m.gguf",
             "/mnt/Models with Spaces/m.gguf",
             "/mnt/Models with Spaces/fixture/m.gguf",
             "/mnt/Models with Long Names/My Model.gguf",
             "/mnt/Models with Long Names/my model with spaces.gguf",
             "/mnt/Project.dev for Testing/fixture/m.gguf",
+            "/mnt/Project.dev for Testing/Failed Runs/m.gguf",
         ):
             with self.subTest(model_path=model_path):
                 raw_err = f"inferssd: the engine cannot read the model {model_path}: invalid header"
@@ -1572,11 +1582,23 @@ class VerifyLocalTests(unittest.TestCase):
                     ["| `session` | FAIL | - | inferssd: the engine cannot read the model `<local-path>`: invalid header |"],
                 )
 
-        # Rendered scenario cells preserve single-segment routes even when prose contains slashes.
-        for scen_err in (
-            "GET /props failed with I/O error",
-            "GET /props returned HTTP/1.1 500",
-            "failed to open /tmp/a.json with an I/O error",
+        # Rendered scenario cells preserve single-segment routes and completed-filename suffixes
+        # even when diagnostic prose contains slashes or filenames.
+        for scen_err, expected_cell in (
+            ("GET /props failed with I/O error", "GET /props failed with I/O error"),
+            ("GET /props returned HTTP/1.1 500", "GET /props returned HTTP/1.1 500"),
+            (
+                "server /props returned text/html instead of application/json",
+                "server /props returned text/html instead of application/json",
+            ),
+            (
+                "failed to open /tmp/a.json with an I/O error",
+                "failed to open `<local-path>` with an I/O error",
+            ),
+            (
+                "failed to open /tmp/a.json with an I/O failure in loader.cpp",
+                "failed to open `<local-path>` with an I/O failure in loader.cpp",
+            ),
         ):
             with self.subTest(scen_err=scen_err):
                 rendered_route = verify_local.format_markdown_summary(
@@ -1586,11 +1608,6 @@ class VerifyLocalTests(unittest.TestCase):
                     }
                 )
                 rows = [line for line in rendered_route.splitlines() if line.startswith("| `route_probe`")]
-                expected_cell = (
-                    "failed to open `<local-path>` with an I/O error"
-                    if "/tmp/a.json" in scen_err
-                    else scen_err
-                )
                 self.assertEqual(rows, [f"| `route_probe` | FAIL | 0.1 | {expected_cell} |"])
 
         # Truncation must not split an inline `<local-path>` code span in half.

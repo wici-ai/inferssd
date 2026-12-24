@@ -468,29 +468,46 @@ _KNOWN_SINGLE_ROUTES = frozenset({
     "/completion", "/completions", "/detokenize", "/embedding", "/embeddings",
     "/health", "/infill", "/metrics", "/models", "/props", "/rerank", "/slots", "/tokenize",
 })
+_ROUTE_FOLLOW_WORDS = frozenset({
+    "and", "errored", "failed", "gave", "is", "not", "or", "responded", "returned",
+    "status", "timed", "was", "with",
+})
 _URL_AT_RE = re.compile(r"https?://[^\s\"'`<>|;,)\]}]+")
 _DRIVE_AT_RE = re.compile(r"[A-Za-z]:[\\/]")
 _UNC_AT_RE = re.compile(r"(?:\\\\|//)[A-Za-z0-9._-]+[\\/]")
 _FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{1,5}$")
+_DIAG_LEAD = r"(?:(?:base|candidate) side failed:\s+)?(?:(?:inferssd|ValueError|RuntimeError|FileNotFoundError|OSError):\s+)*"
 _WHOLE_LINE_PATH_ERROR_RE = re.compile(
-    r"^((?:(?:base|candidate) side failed:\s+)?resources descriptor not found:\s+)(.+)$"
+    rf"^({_DIAG_LEAD}(?:resources descriptor not found|(?:model|mmproj) file does not exist|"
+    r"direct reads require a regular file):\s+)(.+)$"
+)
+_STRUCTURED_COLON_PATH_RE = re.compile(
+    rf"^({_DIAG_LEAD}(?:(?:the engine )?cannot read the model |the engine's facts of the model |"
+    r"df cannot find the mount point of ))(.+?)(:\s+)(.+)$"
+)
+_STRUCTURED_SEMI_PATH_RE = re.compile(
+    rf"^({_DIAG_LEAD}no machine profile at )(.+?)(;\s+.+)$"
+)
+_STRUCTURED_LEAD_PATH_RE = re.compile(
+    rf"^({_DIAG_LEAD})(.+?)(:\s+the model has no layer tensors.*)$"
 )
 _HARD_PATH_DELIMS = frozenset("\"'`<>|;,{}[]:")
 _PATH_PREFIX_BOUNDARY = frozenset(" \t\r\n\"'`=(:[{")
 _DIAG_PROSE_STOP = frozenset({
     "after", "are", "because", "before", "denied", "during", "error", "exited", "failed",
-    "from", "got", "invalid", "is", "missing", "not", "permission", "returned", "timed",
-    "timeout", "via", "vs", "was", "when", "while", "with", "without", "->", "=>",
+    "failure", "from", "got", "invalid", "is", "missing", "not", "permission", "returned",
+    "timed", "timeout", "via", "vs", "was", "when", "while", "with", "without", "->", "=>",
 })
 _EXT_LEAF_STOP = frozenset({
-    "because", "denied", "error", "exited", "failed", "invalid", "missing", "permission",
-    "returned", "timed", "timeout", "->", "=>",
+    "because", "denied", "error", "exited", "failed", "failure", "invalid", "missing",
+    "permission", "returned", "timed", "timeout", "->", "=>",
 })
 _BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
+_CONT_LEAF_STOP = _BRIDGE_PREPOSITIONS | frozenset({"a", "an", "instead", "of", "the"})
 
 
 def _is_single_segment_http_route(text, start):
-    """Return True if `text[start:]` is a single-segment HTTP route such as `GET /props ...`."""
+    """Return True if `text[start:]` is a single-segment HTTP route such as `GET /props ...` or `server /props returned ...`."""
     if start >= len(text) or text[start] != "/":
         return False
     n = len(text)
@@ -504,8 +521,18 @@ def _is_single_segment_http_route(text, start):
     if _HTTP_METHOD_PREFIX_RE.search(text[:start]):
         return True
     token = text[start:j]
-    if token in _KNOWN_SINGLE_ROUTES and (j == n or text[j] in ")]},;:"):
-        return True
+    if token in _KNOWN_SINGLE_ROUTES:
+        if j == n or text[j] in ")]},;:":
+            return True
+        if text[j].isspace():
+            k = j
+            while k < n and text[k].isspace():
+                k += 1
+            w_end = k
+            while w_end < n and not text[w_end].isspace() and text[w_end] not in _HARD_PATH_DELIMS and text[w_end] != ")":
+                w_end += 1
+            if text[k:w_end].lower() in _ROUTE_FOLLOW_WORDS:
+                return True
     return False
 
 
@@ -533,17 +560,27 @@ def _starts_next_path_or_url(text, idx):
     return False
 
 
-def _after_sep_has_path_continuation(text, idx, seps):
-    """Return True if `text[idx:]` continues into another path separator or a (possibly spaced) file name."""
+def _after_sep_has_path_continuation(text, idx, seps, *, immediate_only=False):
+    """Return True if `text[idx:]` continues into another path separator or a file name."""
     n = len(text)
+    # First inspect the immediate non-whitespace token right after the separator.
+    j = idx
+    while j < n and not text[j].isspace() and text[j] not in _HARD_PATH_DELIMS and text[j] != ")":
+        if text[j] in seps:
+            return j > idx
+        j += 1
+    if j > idx and _FILE_EXT_RE.search(text[idx:j]):
+        return True
+    if immediate_only or j == idx:
+        return False
+
+    # Otherwise allow a spaced filename (such as `My Model.gguf`), stopping at prose words.
     paren = 0
     word_start = idx
     i = idx
     while i < n:
         ch = text[i]
-        if ch in seps:
-            return i > idx and not text[i - 1].isspace() and paren == 0
-        if ch in _HARD_PATH_DELIMS or ch in "\r\n":
+        if ch in seps or ch in _HARD_PATH_DELIMS or ch in "\r\n":
             break
         if ch == "(":
             paren += 1
@@ -554,7 +591,7 @@ def _after_sep_has_path_continuation(text, idx, seps):
         elif ch.isspace():
             if paren == 0:
                 word = text[word_start:i]
-                if word.lower() in _EXT_LEAF_STOP:
+                if word.lower() in _CONT_LEAF_STOP:
                     return False
                 if _FILE_EXT_RE.search(word):
                     return True
@@ -566,7 +603,7 @@ def _after_sep_has_path_continuation(text, idx, seps):
         i += 1
     if paren == 0 and word_start < i:
         tail = text[word_start:i]
-        if tail.lower() not in _EXT_LEAF_STOP and _FILE_EXT_RE.search(tail):
+        if tail.lower() not in _CONT_LEAF_STOP and _FILE_EXT_RE.search(tail):
             return True
     return False
 
@@ -587,9 +624,12 @@ def _find_next_dir_sep(text, pos, seps):
                 prev_words = text[pos:word_start].split()
                 has_bridge = any(w.lower() in _BRIDGE_PREPOSITIONS for w in prev_words)
                 has_ext = any(_FILE_EXT_RE.search(w) for w in prev_words)
-                has_cont = _after_sep_has_path_continuation(text, i + 1, seps)
-                if not has_cont and (has_bridge or has_ext):
-                    return -1
+                if has_bridge or has_ext:
+                    has_cont = _after_sep_has_path_continuation(
+                        text, i + 1, seps, immediate_only=(has_bridge and has_ext)
+                    )
+                    if not has_cont:
+                        return -1
             return i
         if ch in _HARD_PATH_DELIMS or ch in "\r\n":
             return -1
@@ -744,6 +784,15 @@ def _redact_local_paths(text):
     m_whole = _WHOLE_LINE_PATH_ERROR_RE.match(text)
     if m_whole:
         return f"{m_whole.group(1)}`<local-path>`"
+    m_colon = _STRUCTURED_COLON_PATH_RE.match(text)
+    if m_colon:
+        return f"{m_colon.group(1)}`<local-path>`{m_colon.group(3)}{_redact_local_paths(m_colon.group(4))}"
+    m_semi = _STRUCTURED_SEMI_PATH_RE.match(text)
+    if m_semi:
+        return f"{m_semi.group(1)}`<local-path>`{m_semi.group(3)}"
+    m_lead = _STRUCTURED_LEAD_PATH_RE.match(text)
+    if m_lead:
+        return f"{m_lead.group(1)}`<local-path>`{m_lead.group(3)}"
 
     out = []
     n = len(text)
