@@ -325,4 +325,90 @@ template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn>
     return false;
 }
 
+// Bounded synchronous staging buffer cap (16 MiB, matching the engine's bounded staging chunk size
+// so unpinned host<->device transfers saturate DMA without monolithic host-visible allocations)
+// and OS page floor (4 KiB) for OOM step-down under tight shared/device memory pressure.
+constexpr size_t kVkSyncStagingMaxBytes = size_t(16) << 20;
+constexpr size_t kVkSyncStagingMinBytes = size_t(4) << 10;
+
+// Ensures a synchronous staging buffer has capacity up to min(requested_size, kVkSyncStagingMaxBytes,
+// max_alloc_size) without destroying any already-allocated staging buffer before a larger replacement
+// succeeds. When growth OOMs (try_alloc returns false), halves the candidate size down to
+// kVkSyncStagingMinBytes; if nothing larger than current_size fits, reuses current_size (> 0).
+template <typename TryAllocFn>
+[[nodiscard]] inline bool vk_ensure_sync_staging_capacity(
+        size_t       current_size,
+        size_t       requested_size,
+        size_t       max_alloc_size,
+        TryAllocFn && try_alloc) {
+    if (requested_size == 0) {
+        return true;
+    }
+    size_t cap = kVkSyncStagingMaxBytes;
+    if (max_alloc_size > 0) {
+        cap = std::min(cap, max_alloc_size);
+    }
+    const size_t target = std::min(requested_size, std::max<size_t>(cap, size_t(1)));
+    if (current_size >= target) {
+        return true;
+    }
+    const size_t floor = std::min(target, kVkSyncStagingMinBytes);
+    size_t attempt = target;
+    while (attempt > current_size) {
+        if (try_alloc(attempt)) {
+            return true;
+        }
+        if (attempt <= floor) {
+            break;
+        }
+        const size_t next = std::max(floor, attempt / 2);
+        if (next >= attempt) {
+            break;
+        }
+        attempt = next;
+    }
+    return current_size > 0;
+}
+
+// Splits a 1D or 2D host<->device transfer into chunks bounded by `staging_size`.
+// Invokes `fn(dst_off, src_off, chunk_width, chunk_rows)` where `dst_off` is dense packed byte
+// offset (pitch == width), `src_off` is strided source byte offset (pitch == spitch), and
+// `chunk_width * chunk_rows <= staging_size`.
+template <typename ChunkFn>
+inline void vk_for_each_2d_staging_chunk(
+        size_t    width,
+        size_t    height,
+        size_t    spitch,
+        size_t    staging_size,
+        ChunkFn && fn) {
+    if (width == 0 || height == 0 || staging_size == 0) {
+        return;
+    }
+    if (height == 1 || width == spitch) {
+        const size_t total = width * height;
+        for (size_t off = 0; off < total; ) {
+            const size_t chunk = std::min(total - off, staging_size);
+            fn(off, off, chunk, size_t(1));
+            off += chunk;
+        }
+        return;
+    }
+    if (staging_size >= width) {
+        const size_t rows_per_chunk = std::max<size_t>(1, staging_size / width);
+        for (size_t row = 0; row < height; ) {
+            const size_t rows = std::min(height - row, rows_per_chunk);
+            fn(row * width, row * spitch, width, rows);
+            row += rows;
+        }
+        return;
+    }
+    for (size_t row = 0; row < height; ++row) {
+        for (size_t col = 0; col < width; ) {
+            const size_t chunk = std::min(width - col, staging_size);
+            fn(row * width + col, row * spitch + col, chunk, size_t(1));
+            col += chunk;
+        }
+    }
+}
+
 }} // namespace ssd::gpu

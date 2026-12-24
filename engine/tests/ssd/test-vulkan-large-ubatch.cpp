@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-vulkan/vulkan-admission.h"
 
 #include <cmath>
 #include <cstdint>
@@ -122,9 +123,186 @@ bool run_case(ggml_backend_t vk, ggml_backend_t cpu, const char * name,
     return true;
 }
 
+bool test_sync_staging_chunking_unit() {
+    constexpr size_t KiB = size_t(1) << 10;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // 1. Oversized 150 MiB request is capped at kVkSyncStagingMaxBytes (16 MiB); never asks for 150 MiB.
+    {
+        std::vector<size_t> attempts;
+        size_t alloc_size = 0;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            0, 150 * MiB, 1024 * MiB, [&](size_t sz) {
+                attempts.push_back(sz);
+                alloc_size = sz;
+                return true;
+            });
+        if (!ok || attempts.size() != 1 || alloc_size != ssd::gpu::kVkSyncStagingMaxBytes) {
+            std::fprintf(stderr, "sync_staging cap check failed (ok=%d size=%zu)\n", int(ok), alloc_size);
+            return false;
+        }
+    }
+
+    // 2. Under tight Vulkan heap pressure (e.g. 8 MiB request with only 1.5 MiB free),
+    //    step down by halving without failing at 8 MiB.
+    {
+        std::vector<size_t> attempts;
+        size_t alloc_size = 0;
+        const size_t free_limit = 1536 * KiB;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            0, 8 * MiB, 1024 * MiB, [&](size_t sz) {
+                attempts.push_back(sz);
+                if (sz <= free_limit) {
+                    alloc_size = sz;
+                    return true;
+                }
+                return false;
+            });
+        if (!ok || alloc_size != 1 * MiB || attempts.size() != 4 ||
+                attempts[0] != 8 * MiB || attempts[1] != 4 * MiB ||
+                attempts[2] != 2 * MiB || attempts[3] != 1 * MiB) {
+            std::fprintf(stderr, "sync_staging step-down check failed (ok=%d size=%zu n=%zu)\n",
+                         int(ok), alloc_size, attempts.size());
+            return false;
+        }
+    }
+
+    // 3. Existing working staging buffer is preserved and reused at 0 free bytes when growth OOMs.
+    {
+        size_t current = 256 * KiB;
+        std::vector<size_t> attempts;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            current, 150 * MiB, 1024 * MiB, [&](size_t sz) {
+                attempts.push_back(sz);
+                return false; // 0 free bytes for any larger replacement
+            });
+        if (!ok || attempts.empty() || attempts.back() <= current) {
+            std::fprintf(stderr, "sync_staging existing-buffer reuse check failed (ok=%d n=%zu)\n",
+                         int(ok), attempts.size());
+            return false;
+        }
+    }
+
+    // 4. Already-large-enough buffer makes zero allocation calls.
+    {
+        size_t calls = 0;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            ssd::gpu::kVkSyncStagingMaxBytes, 150 * MiB, 1024 * MiB, [&](size_t) {
+                ++calls;
+                return true;
+            });
+        if (!ok || calls != 0) {
+            std::fprintf(stderr, "sync_staging zero-alloc reuse check failed\n");
+            return false;
+        }
+    }
+
+    // 5. With no existing buffer and 0 bytes free even at the 4 KiB floor, returns false cleanly.
+    {
+        std::vector<size_t> attempts;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            0, 8 * MiB, 1024 * MiB, [&](size_t sz) {
+                attempts.push_back(sz);
+                return false;
+            });
+        if (ok || attempts.empty() || attempts.back() != ssd::gpu::kVkSyncStagingMinBytes) {
+            std::fprintf(stderr, "sync_staging floor-exhaustion check failed\n");
+            return false;
+        }
+    }
+
+    // 6. 1D contiguous, 2D multi-row, and 2D sub-row chunking reproduce exact packed bytes.
+    auto check_2d = [](size_t width, size_t height, size_t spitch, size_t staging_cap) -> bool {
+        const size_t src_bytes = height == 1 ? width : (height - 1) * spitch + width;
+        std::vector<uint8_t> src(src_bytes);
+        for (size_t i = 0; i < src.size(); ++i) {
+            src[i] = uint8_t((i * 131 + 17) & 0xFFu);
+        }
+        std::vector<uint8_t> dst(width * height, 0xCCu);
+        size_t chunks = 0;
+        ssd::gpu::vk_for_each_2d_staging_chunk(width, height, spitch, staging_cap,
+            [&](size_t dst_rel, size_t src_rel, size_t chunk_w, size_t chunk_rows) {
+                ++chunks;
+                if (chunk_w * chunk_rows > staging_cap) {
+                    std::fprintf(stderr, "chunk exceeded staging_cap (%zu > %zu)\n",
+                                 chunk_w * chunk_rows, staging_cap);
+                    std::abort();
+                }
+                for (size_t r = 0; r < chunk_rows; ++r) {
+                    std::memcpy(dst.data() + dst_rel + r * chunk_w,
+                                src.data() + src_rel + r * (chunk_rows == 1 ? 0 : spitch),
+                                chunk_w);
+                }
+            });
+        if (chunks == 0) {
+            return false;
+        }
+        for (size_t r = 0; r < height; ++r) {
+            const size_t s_off = height == 1 ? 0 : r * spitch;
+            if (std::memcmp(dst.data() + r * width, src.data() + s_off, width) != 0) {
+                std::fprintf(stderr, "2D chunk mismatch at row %zu\n", r);
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!check_2d(100000, 1, 0, 4096) ||
+        !check_2d(300, 17, 512, 1024) ||
+        !check_2d(300, 17, 512, 128) ||
+        !check_2d(512, 16, 512, 1500)) {
+        return false;
+    }
+    std::printf("  PASS %-32s\n", "sync_staging_chunking_unit");
+    return true;
+}
+
+bool test_vulkan_unpinned_large_transfer(ggml_backend_t vk) {
+    // Exercise > kVkSyncStagingMaxBytes (20 MiB > 16 MiB) unpinned host<->device roundtrip
+    // on both buffer set/get and async set_tensor/get_tensor paths.
+    constexpr size_t n_floats = (size_t(20) << 20) / sizeof(float);
+    ggml_init_params params { ggml_tensor_overhead() * 4, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_floats);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, vk);
+    if (!buf) {
+        ggml_free(ctx);
+        std::fprintf(stderr, "unpinned_large_transfer: failed to allocate 20 MiB tensor\n");
+        return false;
+    }
+    std::vector<float> src(n_floats), dst(n_floats, 0.0f);
+    for (size_t i = 0; i < n_floats; ++i) {
+        src[i] = float(int32_t((i * 2654435761u) & 0xFFFFu) - 32768) / 1024.0f;
+    }
+    ggml_backend_tensor_set(t, src.data(), 0, src.size() * sizeof(float));
+    ggml_backend_tensor_get(t, dst.data(), 0, dst.size() * sizeof(float));
+    bool ok = (src == dst);
+    if (ok) {
+        std::fill(dst.begin(), dst.end(), 0.0f);
+        for (size_t i = 0; i < n_floats; ++i) {
+            src[i] = -src[i];
+        }
+        ggml_backend_tensor_set_async(vk, t, src.data(), 0, src.size() * sizeof(float));
+        ggml_backend_tensor_get_async(vk, t, dst.data(), 0, dst.size() * sizeof(float));
+        ggml_backend_synchronize(vk);
+        ok = (src == dst);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    if (!ok) {
+        std::fprintf(stderr, "unpinned_large_transfer: roundtrip mismatch\n");
+        return false;
+    }
+    std::printf("  PASS %-32s (20 MiB)\n", "unpinned_large_transfer");
+    return true;
+}
+
 } // namespace
 
 int main() {
+    if (!test_sync_staging_chunking_unit()) {
+        std::printf("FAIL\n");
+        return 1;
+    }
     ggml_backend_load_all();
     ggml_backend_dev_t vk_dev = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -153,6 +331,9 @@ int main() {
                 ggml_backend_dev_description(vk_dev), (long long) N_LARGE);
 
     bool ok = true;
+
+    // 0. > 16 MiB unpinned host<->device staging roundtrip (sync & async paths)
+    ok = ok && test_vulkan_unpinned_large_transfer(vk);
 
     // 1. RMS_NORM X-dim > 65535 (hidden-dim norm)
     ok = ok && run_case(vk, cpu, "rms_norm_x_66k", [](ggml_context * ctx) {
