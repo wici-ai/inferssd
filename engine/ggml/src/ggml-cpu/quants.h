@@ -70,10 +70,10 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 // n_cols Q8_K input vectors in place, writing out[c][row] bit-identically to per-route vec_dot.
 void ggml_vec_dot_q4_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols);
-#endif
-#if defined(__x86_64__) || defined(_M_X64)
 void ggml_vec_dot_q5_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols);
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
 void ggml_vec_dot_q6_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols);
 void ggml_vec_dot_iq4_xs_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
