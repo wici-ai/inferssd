@@ -251,7 +251,6 @@ void run_for_device(const std::filesystem::path & tgt_path, const std::filesyste
         common_params_speculative sp;
         sp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
         sp.draft.model = dft_model;
-        sp.draft.cparams = cp;
         sp.draft.n_max = 3;
         sp.draft.n_min = 0;
         sp.draft.p_min = 0.0f;
@@ -393,6 +392,7 @@ void run_for_device(const std::filesystem::path & tgt_path, const std::filesyste
         sp.draft.n_max = 3;
         sp.draft.n_min = 0;
         sp.draft.p_min = 0.0f;
+        sp.draft.cparams = cp;
         common_speculative * owner = common_speculative_init(sp, ctx);
         GGML_ASSERT(owner != nullptr);
 
@@ -431,28 +431,28 @@ void run_for_device(const std::filesystem::path & tgt_path, const std::filesyste
         req2[1] = { 1, last_toks[1], (llama_pos) prompts[1].size(),       2, 0, 0.0f, true, true };
 
         auto d1_first = common_speculative_draft_batch(owner, sp, req1);
-        GGML_ASSERT(d1_first.size() == 1);
+        GGML_ASSERT(d1_first.size() == 1 && d1_first[0].size() == 3);
         GGML_ASSERT(common_speculative_last_paired_draft_graph_rebuilt(owner));
         GGML_ASSERT(!common_speculative_last_process_graph_rebuilt(owner));
 
         bool saved_false = true;
         for (int r = 0; r < 3; ++r) {
             auto d1_reuse = common_speculative_draft_batch(owner, sp, req1);
-            GGML_ASSERT(d1_reuse.size() == 1);
+            GGML_ASSERT(d1_reuse == d1_first);
             saved_false = common_speculative_last_paired_draft_graph_rebuilt(owner);
             if (!saved_false) { break; }
         }
         GGML_ASSERT(!saved_false);
 
         auto d2_first = common_speculative_draft_batch(owner, sp, req2);
-        GGML_ASSERT(d2_first.size() == 2);
+        GGML_ASSERT(d2_first.size() == 2 && d2_first[0].size() == 2 && d2_first[1].size() == 2);
         const bool saved_true = common_speculative_last_paired_draft_graph_rebuilt(owner);
         GGML_ASSERT(saved_true);
 
         bool d2_settled = true;
         for (int r = 0; r < 3; ++r) {
             auto d2_reuse = common_speculative_draft_batch(owner, sp, req2);
-            GGML_ASSERT(d2_reuse.size() == 2);
+            GGML_ASSERT(d2_reuse == d2_first);
             d2_settled = common_speculative_last_paired_draft_graph_rebuilt(owner);
             if (!d2_settled) { break; }
         }

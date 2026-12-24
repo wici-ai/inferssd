@@ -1854,7 +1854,7 @@ bool test_server_shared_paired_scheduling(
         common_params sp = make_server_params(mg_tgt_path, ngl);
         sp.n_parallel = 2;
         sp.n_ctx      = 512; // 256 per slot with kv_unified=false (matches minimum per-seq padding)
-        sp.n_batch    = 512; // fit both prompts (250 + 8) in tick 1 so both slots stay in lockstep
+        sp.n_batch    = 512; // fit both prompts (255 + 8) in the first batch
         sp.n_ubatch   = 512;
         sp.n_keep     = 4;
         sp.kv_unified = false;
@@ -1881,9 +1881,6 @@ bool test_server_shared_paired_scheduling(
         const llama_tokens prompt_peer = { 2, 7, 13, 19, 25, 31, 37, 43 };
         const int n_pred_f9 = 24;
 
-        auto spec_plain = sp.speculative;
-        spec_plain.draft.n_max = 0;
-
         auto spec_fixed1 = sp.speculative;
         spec_fixed1.draft.n_max          = 1;
         spec_fixed1.draft.n_min          = 1;
@@ -1906,10 +1903,8 @@ bool test_server_shared_paired_scheduling(
             return false;
         }
 
-        // Slot 0 starts at 253 tokens in a 256-token per-slot context with fixed n_min=n_max=1 alongside
-        // slot 1 (also n_min=n_max=1): tick 1 prefills both, tick 2 runs defer_first plain for both
-        // (slot 0 -> 254), tick 3 drafts 1 token for both (ctx_avail=1, slot 0 -> 255), and tick 4 triggers
-        // slot 0 context shift right when slot 1 has no cached predraft and needs a fresh draft.
+        // With 255 prompt tokens, slot 0 reaches the 256-token shift threshold on its first
+        // generation update after prefill, before slot 1 has cached a predraft.
         const auto res = run_concurrent_streamed_tasks(srv.server, {
             { spec_fixed1, prompt_shift, n_pred_f9, /*id_slot=*/0 },
             { spec_fixed1, prompt_peer,  n_pred_f9, /*id_slot=*/1 },
