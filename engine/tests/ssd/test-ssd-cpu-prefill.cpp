@@ -50,6 +50,7 @@ struct fixture {
     std::string path;
     bool remove_on_destroy = false;
     bool ungated = false;
+    ggml_type role_type[3] = { GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, GGML_TYPE_Q3_K };
     std::map<key, entry> entries;
     enum fault_kind { none, missing, wrong_size, past_eof, short_tail } fault = none;
     int32_t fault_expert = -1;
@@ -110,13 +111,14 @@ static void make_synthetic(fixture & f, size_t data_offset_shift = 0) {
             if (f.ungated && role == SSD_EXPERT_GATE) { continue; }
             const int cols = role == 2 ? f.hidden : f.latent;
             const int rows = role == 2 ? f.latent : f.hidden;
-            const size_t bytes = ggml_row_size(GGML_TYPE_Q3_K, cols) * rows;
+            const ggml_type rtype = f.role_type[role];
+            const size_t bytes = ggml_row_size(rtype, cols) * rows;
             for (int e = 0; e < f.experts; ++e) {
                 std::vector<float> values(size_t(cols) * rows);
                 for (auto & v : values) { v = sample(rng); }
                 entry item; item.raw_bytes = bytes; item.read_bytes = aligned(bytes); item.data.resize(bytes);
-                require(ggml_quantize_chunk(GGML_TYPE_Q3_K, values.data(), item.data.data(), 0, rows, cols, nullptr) == bytes,
-                        "Q3_K quantization bytes mismatch");
+                require(ggml_quantize_chunk(rtype, values.data(), item.data.data(), 0, rows, cols, nullptr) == bytes,
+                        "quantization bytes mismatch");
                 f.entries[{ tensor_name(layer, role), e }] = std::move(item);
             }
         }
@@ -155,7 +157,7 @@ struct tensors {
         ctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }); require(ctx, "metadata context failed");
         for (int r = 0; r < 3; ++r) {
             if (f.ungated && r == SSD_EXPERT_GATE) { continue; }
-            role[r] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q3_K, r == 2 ? f.hidden : f.latent,
+            role[r] = ggml_new_tensor_3d(ctx, f.role_type[r], r == 2 ? f.hidden : f.latent,
                                        r == 2 ? f.latent : f.hidden, f.experts);
             ggml_set_name(role[r], tensor_name(layer, r).c_str());
             require(role[r]->data == nullptr, "sink metadata unexpectedly has payload");
@@ -185,7 +187,7 @@ static std::vector<float> reference(const fixture & f, int layer, const std::vec
         ggml_tensor * matrices[3] = {};
         for (int role = 0; role < 3; ++role) {
             if (f.ungated && role == SSD_EXPERT_GATE) { continue; }
-            matrices[role] = ggml_new_tensor_2d(ctx, GGML_TYPE_Q3_K, role == 2 ? f.hidden : f.latent, role == 2 ? f.latent : f.hidden);
+            matrices[role] = ggml_new_tensor_2d(ctx, f.role_type[role], role == 2 ? f.hidden : f.latent, role == 2 ? f.latent : f.hidden);
             parameters.push_back({ matrices[role], &f.entries.at({ tensor_name(layer, role), ids[slot] }) });
         }
         ggml_tensor * u = ggml_mul_mat(ctx, matrices[0], x);
@@ -421,6 +423,86 @@ static void ungated_expert_test(int threads, int ring) {
             ntokens, &bad_act, actual.data(), &decode, error, sizeof(error)),
             "CPU decode must reject invalid ReLU² clamp");
     }
+}
+
+// Grouped prefill through vec_dot_rows (homogeneous, mixed-role, gated/ungated, direct and biased/norm paths)
+// must match per-token 1x execution bit-for-bit across column-block boundaries and tail counts (1..4).
+static void vec_dot_rows_prefill_test(int threads, int ring) {
+    auto run_config = [&](ggml_type t_up, ggml_type t_gate, ggml_type t_down, bool ungated) {
+        fixture f;
+        f.ungated = ungated;
+        f.experts = 4;
+        f.role_type[0] = t_up;
+        f.role_type[1] = t_gate;
+        f.role_type[2] = t_down;
+        make_synthetic(f);
+        fixture_inputs inputs;
+        executor exec(inputs, f, threads, ring);
+        const int ntokens = 19, nslots = 2; // > column_block (16) with non-4 tail
+        auto b = synthetic_batch(f, ntokens, nslots);
+        for (int t = 0; t < ntokens; ++t) {
+            b.ids[size_t(t) * nslots + 0] = 0; // hits column_block + 3 tail on expert 0
+            b.ids[size_t(t) * nslots + 1] = (t % 3 == 0) ? 1 : (t == 1 ? 2 : (t == 2 || t == 4) ? 3 : -1); // 7, 1, 2, and skipped routes
+        }
+        std::vector<float> norm(size_t(f.latent) * f.experts);
+        std::vector<float> up_bias(size_t(f.hidden) * f.experts), down_bias(size_t(f.latent) * f.experts);
+        for (size_t i = 0; i < norm.size(); ++i) { norm[i] = 0.7f + 0.1f * std::sin(float(i) * 0.13f); }
+        for (size_t i = 0; i < up_bias.size(); ++i) { up_bias[i] = 0.02f * std::cos(float(i) * 0.17f); }
+        for (size_t i = 0; i < down_bias.size(); ++i) { down_bias[i] = -0.02f * std::sin(float(i) * 0.19f); }
+
+        auto verify_act = [&](const ssd_cpu_sink_activation & act, const char * label) {
+            std::vector<float> got(size_t(ntokens) * f.latent), ref_1x(size_t(ntokens) * f.latent);
+            char error[512] = {};
+            ssd_cpu_prefill_stats pstats{};
+            require(ssd_cpu_prefill_run_activation(exec.prefill.get(), 1, b.x.data(), b.ids.data(), b.weights.data(),
+                nslots, ntokens, &act, got.data(), &pstats, error, sizeof(error)),
+                std::string(label) + " prefill: " + error);
+            // Reference via single-token prefill calls (each expert has 1 column -> 1x dot path).
+            for (int t = 0; t < ntokens; ++t) {
+                require(ssd_cpu_prefill_run_activation(exec.prefill.get(), 1,
+                    b.x.data() + size_t(t) * f.latent,
+                    b.ids.data() + size_t(t) * nslots,
+                    b.weights.data() + size_t(t) * nslots,
+                    nslots, 1, &act, ref_1x.data() + size_t(t) * f.latent, &pstats, error, sizeof(error)),
+                    std::string(label) + " 1-token ref: " + error);
+            }
+            require(std::memcmp(got.data(), ref_1x.data(), got.size() * sizeof(float)) == 0,
+                std::string(label) + ": vec_dot_rows prefill output differs bitwise from 1-token prefill");
+        };
+
+        if (ungated) {
+            ssd_cpu_sink_activation act{};
+            act.kind = SSD_CPU_SINK_ACTIVATION_RELU_SQR;
+            verify_act(act, "vec_dot_rows ungated");
+            act.post_exp_norm = norm.data();
+            act.post_exp_norm_eps = 1e-6f;
+            verify_act(act, "vec_dot_rows ungated+norm");
+        } else {
+            ssd_cpu_sink_activation swiglu{};
+            swiglu.kind = SSD_CPU_SINK_ACTIVATION_SWIGLU;
+            verify_act(swiglu, "vec_dot_rows swiglu direct");
+
+            ssd_cpu_sink_activation swiglu_biased = swiglu;
+            swiglu_biased.up_bias = up_bias.data();
+            swiglu_biased.down_bias = down_bias.data();
+            verify_act(swiglu_biased, "vec_dot_rows swiglu biased");
+
+            ssd_cpu_sink_activation situ{};
+            situ.kind = SSD_CPU_SINK_ACTIVATION_SITU;
+            situ.situ_beta = 2.0f;
+            situ.situ_linear_beta = 1.5f;
+            situ.post_exp_norm = norm.data();
+            situ.post_exp_norm_eps = 1e-6f;
+            verify_act(situ, "vec_dot_rows situ+norm");
+        }
+    };
+
+    run_config(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, false);
+    run_config(GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, GGML_TYPE_Q5_K, false);
+    run_config(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, true);
+    run_config(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, false);
+    run_config(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_Q6_K, false);
+    run_config(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, true);
 }
 
 static std::vector<float> reference_batch(fixture & f, int layer, const batch & b, float linear_beta = 25) {
@@ -2766,6 +2848,7 @@ int main(int argc, char ** argv) {
             require(o.prefix.empty() && o.jsonl.empty(), "real fixture/JSONL requires --real-pack");
             synthetic_tests(inputs, o.threads, ring_set ? o.ring : 2);
             ungated_expert_test(o.threads, ring_set ? o.ring : 2);
+            vec_dot_rows_prefill_test(o.threads, ring_set ? o.ring : 2);
         } else { require(!o.prefix.empty(), "real pack requires fixture prefix"); real_test(inputs, o); }
         if (cache_lifecycle && address_sanitizer_build()) {
             throw test_resources::unavailable("physical-release RSS oracle unavailable under ASan; other cache assertions executed");

@@ -177,6 +177,7 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
             return k;
         }
         k.dot[r] = traits[r]->vec_dot;
+        k.dot_rows[r] = traits[r]->vec_dot_rows;
         k.row_bytes[r] = size_t(f.role[r].row_bytes);
     }
     if (traits[SSD_EXPERT_GATE] && traits[SSD_EXPERT_GATE]->vec_dot_type != traits[SSD_EXPERT_UP]->vec_dot_type) {
@@ -191,9 +192,8 @@ static ssd_cpu_expert_kernels sink_expert_kernels(const ssd_expert_format & f, s
     k.quantize_hidden = ggml_get_type_traits_cpu(k.hidden_type)->from_float;
     k.input_row_bytes = ggml_row_size(k.input_type, f.role[SSD_EXPERT_UP].columns);
     k.hidden_row_bytes = ggml_row_size(k.hidden_type, f.role[SSD_EXPERT_DOWN].columns);
-    k.mxfp4 = traits[SSD_EXPERT_GATE] && f.role[0].type == GGML_TYPE_MXFP4 &&
-        f.role[1].type == GGML_TYPE_MXFP4 && f.role[2].type == GGML_TYPE_MXFP4;
     for (int r = 0; r < SSD_EXPERT_ROLES; ++r) {
+        k.mxfp4[r] = traits[r] && f.role[r].type == GGML_TYPE_MXFP4 && traits[r]->vec_dot_type == GGML_TYPE_Q8_0;
         k.bf16[r] = traits[r] && f.role[r].type == GGML_TYPE_BF16 && traits[r]->vec_dot_type == GGML_TYPE_BF16;
     }
     return k;
