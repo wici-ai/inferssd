@@ -13,7 +13,7 @@ import json
 import mmap
 import os
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +30,13 @@ from .native_io import (
 
 _DIRECT_UNSUPPORTED = {errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS}
 _MAX_HEADER_BYTES = 100_000_000
+
+
+def _preadv(fd: int, buffers: Sequence[memoryview], offset: int) -> int:
+    preadv: Optional[Callable[[int, Sequence[memoryview], int], int]] = getattr(os, "preadv", None)
+    if preadv is None:
+        raise OSError(errno.ENOSYS, "preadv is unavailable")
+    return preadv(fd, buffers, offset)
 
 
 def align_up(value: int, alignment: int = ALIGNMENT) -> int:
@@ -458,7 +465,7 @@ class DirectReader:
             while received < len(buffer):
                 try:
                     with buffer[received:] as target:
-                        count = os.preadv(fd, [target], offset + received)
+                        count = _preadv(fd, [target], offset + received)
                 except OSError as error:
                     if self.config.strict_direct or error.errno not in _DIRECT_UNSUPPORTED:
                         raise
@@ -775,7 +782,7 @@ class DirectReader:
             end = begin + result.fallback_bytes
             while begin < end:
                 with buffer[span.slot_offset + begin : span.slot_offset + end] as target:
-                    count = os.preadv(fallback_fd, [target], span.file_offset + begin)
+                    count = _preadv(fallback_fd, [target], span.file_offset + begin)
                 if not count:
                     raise OSError(
                         errno.EIO, "short buffered read did not cover the extent", span.path

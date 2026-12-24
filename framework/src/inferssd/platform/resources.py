@@ -20,6 +20,8 @@ from inferssd.platform.policy import Policy
 
 if sys.platform != "win32":
     import resource
+else:
+    resource: Any = None
 
 
 def command(argv: Sequence[str]) -> str:
@@ -176,6 +178,8 @@ class Resources:
     def prepare(self) -> dict[str, Any]:
         if sys.platform != self.policy.platform:
             raise ValueError("execution platform differs from runtime policy")
+        if sys.platform == "win32" or resource is None:
+            raise OSError("POSIX resource envelopes exist only on POSIX platforms")
         soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
         if soft != resource.RLIM_INFINITY and soft < self.policy.minimum_memlock_bytes:
             raise ValueError("RLIMIT_MEMLOCK is below minimum_memlock_bytes; set it before launch")
@@ -202,6 +206,8 @@ class Resources:
         return value
 
     def linux(self, pid: Optional[int]) -> dict[str, Any]:
+        if sys.platform == "win32" or resource is None:
+            raise OSError("Linux cgroup resource envelopes exist only on Linux")
         inspected = inspect_linux_cgroup_scope(
             self.policy.memory_budget_bytes,
             expected_scope=self.scope,

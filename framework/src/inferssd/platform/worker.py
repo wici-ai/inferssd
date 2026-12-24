@@ -253,7 +253,7 @@ def run_guardian(args: argparse.Namespace, specification: dict[str, Any], policy
             return confirmed
         save(out / "scope-cleanup.json", record)
         if record["state"]["gone"]:
-            value = (
+            value: dict[str, Any] = (
                 json.loads(path.read_text(encoding="utf-8"))
                 if path.exists()
                 else {"status": "failed", "server": {}, "evidence": []}

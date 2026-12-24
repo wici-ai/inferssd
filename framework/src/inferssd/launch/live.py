@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import shutil
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -116,6 +117,8 @@ class NativeHost:
         return Path(path).read_text(encoding="utf-8", errors="replace")
 
     def uid(self) -> int:
+        if sys.platform == "win32":
+            raise OSError("effective user IDs exist only on POSIX platforms")
         return os.geteuid()
 
     def suffix(self) -> str:

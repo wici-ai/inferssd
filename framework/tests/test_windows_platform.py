@@ -797,3 +797,55 @@ def test_win32_is_only_called_on_windows():
                 inherit=(),
                 flags=0,
             )
+
+
+def test_posix_only_helpers_raise_oserror_when_posix_primitives_are_absent(monkeypatch, tmp_path):
+    from inferssd.diffusion import direct_reader
+    from inferssd.launch.live import NativeHost as LiveNativeHost
+    from inferssd.platform import lease as posix_lease
+    from inferssd.platform import posix as posix_platform
+    from inferssd.platform import process as posix_process
+    from inferssd.platform import resources as posix_resources
+
+    monkeypatch.delattr(posix_process.os, "killpg", raising=False)
+    with pytest.raises(OSError, match="POSIX process groups"):
+        posix_process.group_exists(Finished())
+    with pytest.raises(OSError, match="POSIX process groups"):
+        posix_process.stop_owned(Finished(), 0.1)
+
+    monkeypatch.delattr(posix_lease.socket, "AF_UNIX", raising=False)
+    with pytest.raises(OSError, match="POSIX Unix-socket leases"):
+        posix_lease.LeaseServer(0)
+    with pytest.raises(OSError, match="POSIX Unix-socket leases"):
+        posix_lease.Lease("/unused")
+
+    monkeypatch.setattr(posix_platform.sys, "platform", "win32")
+    with pytest.raises(OSError, match="POSIX flock"):
+        posix_platform._lock(0, str(tmp_path / "lock"))
+
+    p = Policy(
+        platform="win32",
+        memory_budget_bytes=1 << 20,
+        host_reserve_bytes=None,
+        minimum_memlock_bytes=0,
+        max_compressor_growth_bytes=None,
+        max_swap_growth_bytes=None,
+        runtime_seconds=10.0,
+        cleanup_seconds=5.0,
+        lock_path=str(tmp_path / "lock"),
+        stop_path=str(tmp_path / "STOP"),
+    )
+    monkeypatch.setattr(posix_resources.sys, "platform", "win32")
+    res = posix_resources.Resources(p)
+    with pytest.raises(OSError, match="POSIX resource envelopes"):
+        res.prepare()
+    with pytest.raises(OSError, match="Linux cgroup"):
+        res.linux(None)
+
+    monkeypatch.setattr("inferssd.launch.live.sys.platform", "win32")
+    with pytest.raises(OSError, match="effective user IDs"):
+        LiveNativeHost().uid()
+
+    monkeypatch.delattr(direct_reader.os, "preadv", raising=False)
+    with pytest.raises(OSError, match="preadv is unavailable"):
+        direct_reader._preadv(0, [memoryview(bytearray(4))], 0)

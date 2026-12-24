@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import uuid
@@ -15,6 +14,7 @@ from typing import Any, Optional
 
 from inferssd.launch.types import Resolution
 from inferssd.platform.host import (
+    LinkEnd,
     Resources,
     acquire_lock,
     borrow_lock,
@@ -137,7 +137,7 @@ class OwnedProcess:
             raise ValueError("execution directory differs from reservation")
         self.directory, self.policy = reservation.directory, policy
         self.host = listening_host(resolution.argv)
-        self.connection: Optional[socket.socket] = None
+        self.connection: Optional[LinkEnd] = None
         self.guardian: Optional[subprocess.Popen[bytes]] = None
         self._lock: Optional[int] = None
         if Path(policy.stop_path).exists() or (self.directory / "STOP").exists():
@@ -152,7 +152,7 @@ class OwnedProcess:
             "command_mode": command_mode,
         }
         path = self.directory / "runtime.json"
-        child_end: Optional[socket.socket] = None
+        child_end: Optional[LinkEnd] = None
         try:
             if inherited_lock_fd is None:
                 self._lock = acquire_lock(policy.lock_path)

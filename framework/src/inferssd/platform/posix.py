@@ -20,6 +20,8 @@ from inferssd.platform.policy import lock_held
 
 if sys.platform != "win32":
     import fcntl
+else:
+    fcntl: Any = None
 
 # Termination requests that an owner turns into an orderly stop.
 STOP_SIGNALS: tuple[int, ...] = tuple(
@@ -28,6 +30,8 @@ STOP_SIGNALS: tuple[int, ...] = tuple(
 
 
 def _lock(fd: int, path: str) -> None:
+    if sys.platform == "win32" or fcntl is None:
+        raise OSError("POSIX flock locks exist only on POSIX platforms")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as error:

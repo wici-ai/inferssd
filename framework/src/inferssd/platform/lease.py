@@ -12,11 +12,14 @@ import socket
 import struct
 import sys
 import tempfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Optional, TypedDict
+from typing import Any, Optional, TypedDict
 
 if sys.platform != "win32":
     import fcntl
+else:
+    fcntl: Any = None
 
 CORE_API_VERSION = 1
 
@@ -54,11 +57,14 @@ def peer_identity(connection: socket.socket) -> tuple[int, int, int]:
 
 class LeaseServer:
     def __init__(self, lock_fd: int, unit: Optional[str] = None) -> None:
+        af_unix: Optional[int] = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            raise OSError("POSIX Unix-socket leases exist only on POSIX platforms")
         self.lock_fd = lock_fd
         self.unit = unit
         self.directory = tempfile.TemporaryDirectory(prefix="inferssd-native-lease-", dir="/tmp")
         self.path = str(Path(self.directory.name) / "lease.sock")
-        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener = socket.socket(af_unix, socket.SOCK_STREAM)
         self.listener.bind(self.path)
         self.listener.listen(1)
         self.listener.setblocking(False)
@@ -69,13 +75,17 @@ class LeaseServer:
     def poll(self) -> None:
         if self.connection is not None:
             return
+        getuid: Optional[Callable[[], int]] = getattr(os, "getuid", None)
+        scm_rights: Optional[int] = getattr(socket, "SCM_RIGHTS", None)
+        if getuid is None or scm_rights is None:
+            raise OSError("POSIX Unix-socket leases exist only on POSIX platforms")
         try:
             connection, _ = self.listener.accept()
         except BlockingIOError:
             return
         try:
             pid, uid, gid = peer_identity(connection)
-            if uid != os.getuid():
+            if uid != getuid():
                 raise RuntimeError("lock lease requested by foreign uid")
             group = None
             if self.unit is not None:
@@ -86,8 +96,13 @@ class LeaseServer:
                 raise RuntimeError("lock lease peer is not the exact owned worker")
             # Parent was already holding flock before creating the scope.
             # SCM_RIGHTS duplicates that open-file-description in the worker.
-            sent = connection.sendmsg(
-                [b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [self.lock_fd]))]
+            sendmsg: Optional[Callable[[Sequence[bytes], Sequence[tuple[int, int, Any]]], int]] = (
+                getattr(connection, "sendmsg", None)
+            )
+            if sendmsg is None:
+                raise OSError("POSIX Unix-socket leases exist only on POSIX platforms")
+            sent = sendmsg(
+                [b"L"], [(socket.SOL_SOCKET, scm_rights, array.array("i", [self.lock_fd]))]
             )
             if sent != 1:
                 raise RuntimeError("lock lease transfer incomplete")
@@ -111,17 +126,25 @@ class Lease:
         lock_path: Optional[str] = None,
         expected_identity: Optional[tuple[int, int]] = None,
     ) -> None:
-        self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        af_unix: Optional[int] = getattr(socket, "AF_UNIX", None)
+        cmsg_space: Optional[Callable[[int], int]] = getattr(socket, "CMSG_SPACE", None)
+        scm_rights: Optional[int] = getattr(socket, "SCM_RIGHTS", None)
+        if af_unix is None or cmsg_space is None or scm_rights is None or fcntl is None:
+            raise OSError("POSIX Unix-socket leases exist only on POSIX platforms")
+        self.connection = socket.socket(af_unix, socket.SOCK_STREAM)
         self.fd: Optional[int] = None
         try:
             self.connection.settimeout(10)
             self.connection.connect(path)
-            message, control, flags, _ = self.connection.recvmsg(
-                1, socket.CMSG_SPACE(array.array("i").itemsize)
-            )
+            recvmsg: Optional[
+                Callable[[int, int], tuple[bytes, list[tuple[int, int, bytes]], int, Any]]
+            ] = getattr(self.connection, "recvmsg", None)
+            if recvmsg is None:
+                raise OSError("POSIX Unix-socket leases exist only on POSIX platforms")
+            message, control, flags, _ = recvmsg(1, cmsg_space(array.array("i").itemsize))
             descriptors = array.array("i")
             for level, kind, data in control:
-                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                if level == socket.SOL_SOCKET and kind == scm_rights:
                     descriptors.frombytes(data[: len(data) - len(data) % descriptors.itemsize])
             if message != b"L" or flags & socket.MSG_CTRUNC or len(descriptors) != 1:
                 for fd in descriptors:

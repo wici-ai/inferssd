@@ -104,13 +104,12 @@ def guard_worker(
     worker: Optional[Process] = None
     failure: Optional[str] = None
     asked_stop = False
+    default_signals: tuple[int, ...] = tuple(
+        getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)
+    )
     handlers = {
         s: signal.signal(s, lambda n, _f: signals.append(n))
-        for s in (
-            (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-            if native is None
-            else native.stop_signals
-        )
+        for s in (default_signals if native is None else native.stop_signals)
     }
     deadline = None if deadline_s is None else time.monotonic() + deadline_s
     try:

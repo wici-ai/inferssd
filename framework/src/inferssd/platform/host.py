@@ -7,6 +7,15 @@ each platform provides them with the same contracts.
 from __future__ import annotations
 
 import sys
+from typing import Protocol
+
+
+class LinkEnd(Protocol):
+    """One end of a controller/guardian liveness channel (socket on POSIX, pipe on Windows)."""
+
+    def fileno(self) -> int: ...
+    def close(self) -> None: ...
+
 
 if sys.platform == "win32":
     from inferssd.platform.windows.lease import (
@@ -47,6 +56,7 @@ else:
 __all__ = [
     "STOP_SIGNALS",
     "Lease",
+    "LinkEnd",
     "Resources",
     "acquire_lock",
     "adopt",

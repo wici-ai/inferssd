@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import time
+from collections.abc import Callable
 from typing import Optional, Protocol, TypedDict
 
 CORE_API_VERSION = 1
@@ -28,9 +29,12 @@ class Cleanup(TypedDict):
 
 
 def group_exists(process: Process) -> bool:
+    killpg: Optional[Callable[[int, int], None]] = getattr(os, "killpg", None)
+    if killpg is None:
+        raise OSError("POSIX process groups exist only on POSIX platforms")
     process.poll()
     try:
-        os.killpg(process.pid, 0)
+        killpg(process.pid, 0)
         return True
     except ProcessLookupError:
         return False
@@ -41,11 +45,15 @@ def group_exists(process: Process) -> bool:
 
 
 def stop_owned(process: Process, timeout: float) -> Cleanup:
+    killpg: Optional[Callable[[int, int], None]] = getattr(os, "killpg", None)
+    sigkill: Optional[int] = getattr(signal, "SIGKILL", None)
+    if killpg is None or sigkill is None:
+        raise OSError("POSIX process groups exist only on POSIX platforms")
     was_running = process.poll() is None
     orphan = not was_running and group_exists(process)
     if group_exists(process):
         try:
-            os.killpg(process.pid, signal.SIGTERM)
+            killpg(process.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             pass
     until = time.monotonic() + timeout
@@ -54,7 +62,7 @@ def stop_owned(process: Process, timeout: float) -> Cleanup:
     forced = group_exists(process)
     if forced:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            killpg(process.pid, sigkill)
         except (ProcessLookupError, PermissionError):
             pass
     process.wait(timeout=5)

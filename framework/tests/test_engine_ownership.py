@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -60,7 +61,7 @@ def launch_mock(tmp_path, monkeypatch):
     claim = reserve(str(tmp_path / "run"))
     p, guardian, calls = policy(tmp_path), Guardian(), []
     ends = Connection(101), Connection(102)
-    monkeypatch.setattr(owned.socket, "socketpair", lambda: ends)
+    monkeypatch.setattr(socket, "socketpair", lambda: ends)
 
     def spawn(argv, **kwargs):
         calls.append((argv, kwargs))
@@ -426,7 +427,7 @@ def test_command_owner_borrows_the_same_batch_lock(tmp_path, monkeypatch):
     p = policy(tmp_path)
     fd = os.open(p.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    monkeypatch.setattr(owned.socket, "socketpair", lambda: (Connection(101), Connection(102)))
+    monkeypatch.setattr(socket, "socketpair", lambda: (Connection(101), Connection(102)))
     monkeypatch.setattr(owned.subprocess, "Popen", lambda *a, **kw: Guardian())
     value = owned.OwnedProcess(
         resolution(),
