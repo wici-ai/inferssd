@@ -283,19 +283,154 @@ void run() {
         (void) run_graph(sched, filed, r, 1, x, &status);
         require(status != GGML_STATUS_SUCCESS, "a short drive read was accepted or read from the mapping");
     }
+    std::vector<float> x_budget(size_t(K) * 16);
+    for (float & v : x_budget) {
+        v = normal(rng);
+    }
+    const std::vector<float> ref_budget = run_graph(sched, ref_w, r, 16, x_budget);
+
     scheduler.reset();
     ggml_backend_buffer_free(mapped);
     ggml_free(file_ctx);
     munmap(map, map_bytes);
+    cpu_owned.reset();
+    gpu_owned.reset(); // the backend quiesces the transport before its CUDA streams go
+    runtime.reset();
+
+    // Count calls instead of re-entering release_ring() like the dense cache reclaimer,
+    // so a regression fails the assertion without deadlocking the test.
+    {
+        temp_file budget_data;
+        std::vector<uint64_t> boff(n_host);
+        uint64_t bcur = 4096 + 96;
+        for (int i = 0; i < n_host; ++i) {
+            boff[i] = bcur;
+            budget_data.write(q[i].data(), nbytes, bcur);
+            bcur += (nbytes + 32 + 31) / 32 * 32;
+        }
+        require(fsync(budget_data.fd) == 0, "budget fsync failed");
+        const size_t bmap_bytes = size_t(bcur);
+        void * bmap = mmap(nullptr, bmap_bytes, PROT_READ, MAP_SHARED, budget_data.fd, 0);
+        require(bmap != MAP_FAILED, "budget mmap failed");
+        ggml_backend_buffer_t bmapped = ggml_backend_cpu_buffer_from_ptr(bmap, bmap_bytes);
+        ggml_backend_buffer_set_usage(bmapped, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_context * bctx = ggml_init(wparams);
+        std::vector<ggml_tensor *> bfiled(n_host);
+        for (int i = 0; i < n_host; ++i) {
+            bfiled[i] = ggml_new_tensor_2d(bctx, GGML_TYPE_Q8_0, K, M);
+            ggml_format_name(bfiled[i], "blk.%d.attn_v.weight", i);
+            require(ggml_backend_tensor_alloc(bmapped, bfiled[i], (char *) bmap + boff[i]) == GGML_STATUS_SUCCESS,
+                    "budget alloc");
+        }
+
+        auto run_with_budget = [&](uint64_t room_bytes, bool expect_drive_stage) {
+            auto rt = std::make_unique<llama_ssd_context>(options);
+            ssd::host::client_config cfg;
+            const uint64_t envelope_bytes = cfg.reserve_bytes + room_bytes;
+            auto test_owner = std::make_shared<ssd::host::process_arbiter>(
+                [envelope_bytes](const std::string & path, std::string & out) -> bool {
+                    if (path == "/proc/self/cgroup") { out = "0::/test\n"; return true; }
+                    if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(envelope_bytes) + "\n"; return true; }
+                    if (path == "/sys/fs/cgroup/test/memory.current") { out = "0\n"; return true; }
+                    if (path == "/sys/fs/cgroup/test/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
+                    if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
+                    if (path == "/proc/meminfo") { out = "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"; return true; }
+                    if (path == "/proc/sys/vm/watermark_boost_factor") { out = "0\n"; return true; }
+                    if (path == "/proc/zoneinfo") { out = "Node 0, zone Normal\n  pages high 100\n"; return true; }
+                    return false;
+                });
+            rt->host.reset();
+            rt->host_owner = std::move(test_owner);
+            auto made_host = rt->host_owner->make_client();
+            require(bool(made_host), "cuda budget make_client failed");
+            rt->host = std::move(made_host.value);
+            rt->services.host = rt->host.get();
+
+            backend_owner g_own(ggml_backend_cuda_init(0), ggml_backend_free);
+            backend_owner c_own(ggml_backend_cpu_init(), ggml_backend_free);
+            require(g_own && c_own, "cuda budget backend init failed");
+            rt->attach_backend(g_own.get(), LLAMA_SPLIT_MODE_NONE);
+            cfg.unified = rt->services.gpu->device_is_unified(rt->services.gpu_device);
+            require(bool(rt->host->configure(cfg)), "cuda budget host configure failed");
+
+            int reclaim_calls = 0;
+            ssd::host::actions reclaimer{};
+            reclaimer.reclaim_tier = [&](uint64_t) -> bool {
+                ++reclaim_calls;
+                return false;
+            };
+            reclaimer.reclaim_cache = [&](uint64_t) -> bool {
+                ++reclaim_calls;
+                return false;
+            };
+            require(bool(rt->host->set_reclaimer(reclaimer)), "cuda budget set_reclaimer failed");
+            require(bool(rt->host->set_homes_reclaimer([&](uint64_t) -> bool {
+                ++reclaim_calls;
+                return false;
+            })), "cuda budget set_homes_reclaimer failed");
+
+            ggml_backend_t bs[2] = { g_own.get(), c_own.get() };
+            sched_owner sc(ggml_backend_sched_new(bs, nullptr, 2, 2048, false, true), ggml_backend_sched_free);
+            require(sc != nullptr, "cuda budget scheduler creation failed");
+            rt->stream.attach(sc.get());
+
+            std::string derr;
+            const int dfd = ssd::platform::open_direct(budget_data.path.c_str(), &derr);
+            require(dfd >= 0, "cuda budget open_direct failed: " + derr);
+            const ssd::gpu::stream_file bfile = { bmap, bmap_bytes, dfd };
+            require(rt->stream.stream_files(&bfile, 1), "cuda budget stream_files failed");
+
+            ggml_backend_sched_ssd_copy_stats before = {};
+            ggml_backend_sched_ssd_copy_stats_get(sc.get(), &before);
+            const std::vector<float> got = run_graph(sc.get(), bfiled, r, 16, x_budget);
+            const copy_delta d = copies_since(sc.get(), before);
+            require(reclaim_calls == 0,
+                    "CUDA drive staging invoked cache reclaimer synchronously under transport lock");
+            require(std::memcmp(got.data(), ref_budget.data(), sizeof(float) * got.size()) == 0,
+                    "cuda budget product differs from resident reference");
+            require(d.tensors == n_host && d.bytes == n_host * nbytes,
+                    "expected streamed cuda copies, got " + std::to_string(d.tensors));
+
+            const auto snap = rt->host->state();
+            require(bool(snap), "cuda budget host state failed");
+            if (expect_drive_stage) {
+                require(snap.value.granted >= (128ULL << 20),
+                        "expected >=128 MiB CUDA drive staging grant, observed=" +
+                        std::to_string(snap.value.granted >> 20) + " MiB");
+                require(ftruncate(budget_data.fd, off_t(boff[n_host - 1] + nbytes / 2)) == 0,
+                        "cuda budget truncate failed");
+                std::vector<float> x1(size_t(K), 1.0f);
+                ggml_status status = GGML_STATUS_SUCCESS;
+                (void) run_graph(sc.get(), bfiled, r, 1, x1, &status);
+                require(status != GGML_STATUS_SUCCESS,
+                        "short drive read was not caught under admitted CUDA drive staging");
+            } else {
+                require(snap.value.granted == 0,
+                        "CUDA drive staging admitted under tight 64 MiB host budget (granted=" +
+                        std::to_string(snap.value.granted >> 20) + " MiB)");
+            }
+            rt->host->clear_homes_reclaimer();
+            rt->host->clear_reclaimer();
+            sc.reset();
+            c_own.reset();
+            g_own.reset();
+            rt.reset();
+        };
+
+        run_with_budget(64ULL << 20, /*expect_drive_stage=*/false);
+        run_with_budget(256ULL << 20, /*expect_drive_stage=*/true);
+        std::printf("cuda_stage_admission_budget_ok\n");
+        ggml_backend_buffer_free(bmapped);
+        ggml_free(bctx);
+        munmap(bmap, bmap_bytes);
+    }
+
     ggml_backend_buffer_free(plain_buf);
     ggml_backend_buffer_free(pinned_buf);
     ggml_backend_buffer_free(dev_buf);
     ggml_free(plain_ctx);
     ggml_free(pinned_ctx);
     ggml_free(dev_ctx);
-    cpu_owned.reset();
-    gpu_owned.reset(); // the backend quiesces the transport before its CUDA streams go
-    runtime.reset();
     std::printf("SSD_DENSE_STREAM_OK\n");
 }
 

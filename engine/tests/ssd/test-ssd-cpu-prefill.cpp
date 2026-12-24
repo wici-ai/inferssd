@@ -2755,7 +2755,6 @@ int main(int argc, char ** argv) {
         require(o.mode == "both" || o.mode == "grouped" || o.mode == "per-token", "invalid benchmark mode");
         test_resources::cpu_participants(o.threads - 1, 1);
         test_resources::io_ring();
-        if (cache_lifecycle || cache_retention || cache_prefill_read) { test_resources::finite_envelope(); }
         if (cache_prefill_read) {
             cache_prefill_read_tests(inputs, o.threads, ring_set ? o.ring : 2);
         } else if (cache_retention) {

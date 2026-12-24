@@ -62,7 +62,8 @@ static std::string tensor_name(int layer, int role) {
 // pread, ahead of libc's in this process (the sink's library calls it through the dynamic linker): a read of an armed
 // (fd, offset) waits in it until the test lets it go, so that a prefetch read runs past windows for as long as a test
 // needs, without timing assumptions. before_meminfo runs once, at the next read of /proc/meminfo: the host ledger
-// reads it once a measure of the room, after the cgroup's files. Every other read passes through at once.
+// reads it once a measure of the room, after the cgroup's files. memory_max stands in for what every cgroup's
+// memory.max says, with nothing used under it. Every other read passes through at once.
 struct pread_hold {
     std::mutex mutex;
     std::condition_variable cv;
@@ -71,20 +72,33 @@ struct pread_hold {
     bool armed = false;
     int waiting = 0;
     std::function<void()> before_meminfo;
+    std::string memory_max;
+    int memory_max_reads = 0;
     static pread_hold & get() { static pread_hold & h = *new pread_hold; return h; } // outlives every thread
 };
-static bool reads_meminfo(int fd) {
-    char target[32] = {};
+static std::string read_path(int fd) {
+    char target[4096] = {};
     const std::string link = "/proc/self/fd/" + std::to_string(fd);
     const ssize_t n = readlink(link.c_str(), target, sizeof(target) - 1);
-    return n > 0 && !std::strcmp(target, "/proc/meminfo");
+    return n > 0 ? std::string(target, size_t(n)) : std::string();
 }
+static bool reads_meminfo(int fd) { return read_path(fd) == "/proc/meminfo"; }
 static ssize_t held_pread(int fd, void * buffer, size_t bytes, int64_t offset) {
     auto & h = pread_hold::get();
     std::function<void()> hook;
     {
         std::unique_lock<std::mutex> lock(h.mutex);
         if (h.before_meminfo && reads_meminfo(fd)) { hook.swap(h.before_meminfo); }
+        if (!h.memory_max.empty()) {
+            const std::string path = read_path(fd), name = path.substr(path.find_last_of('/') + 1);
+            if (path.rfind("/sys/fs/cgroup/", 0) == 0 && (name == "memory.max" || name == "memory.current")) {
+                const std::string text = name == "memory.max" ? h.memory_max + "\n" : "0\n";
+                h.memory_max_reads += name == "memory.max" && !offset;
+                const size_t n = uint64_t(offset) < text.size() ? std::min(bytes, text.size() - size_t(offset)) : 0;
+                std::memcpy(buffer, text.data() + (n ? size_t(offset) : 0), n);
+                return ssize_t(n);
+            }
+        }
         if (h.armed && fd == h.fd && std::find(h.offsets.begin(), h.offsets.end(), uint64_t(offset)) != h.offsets.end()) {
             ++h.waiting;
             h.cv.notify_all();
@@ -855,25 +869,8 @@ static ssd_cpu_sink_cache_stats cache_snapshot(ssd_cpu_sink * sink) {
     return stats;
 }
 
-// A case that caches up to `bytes` on macOS or Windows, where the envelope is the machine itself, needs room for them
-// in the host ledger's terms: a busy machine lacks it, as one without a finite cgroup lacks the envelope on Linux,
-// whose runner gives the cases a cgroup sized for them (and whose pressure cases configure what it cannot hold). An
-// automatic budget sizes itself from the room, and a budget past the machine's memory is a pressure case.
-static void need_cache_room(uint64_t bytes) {
-#if defined(__linux__)
-    (void) bytes;
-#else
-    uint64_t machine = 0;
-    if (bytes == UINT64_MAX || !ssd::host::native::physical(machine) || bytes >= machine) { return; }
-    ssd::host::native_ledger ledger;
-    test_resources::need(ledger.measure(bytes).fits(),
-            "cache case needs room for its budget beyond the floor (the machine's memory is taken)");
-#endif
-}
-
 static void configure_cache(ssd_cpu_sink * sink, uint64_t bytes,
         const std::vector<int32_t> & layers, int quota) {
-    need_cache_room(bytes);
     char error[512] = {};
     require(ssd_cpu_sink_cache_configure(sink, bytes, layers.data(), int(layers.size()), quota, error, sizeof(error)),
             std::string("cache configure: ") + error);
@@ -1684,6 +1681,7 @@ static std::vector<int32_t> all_cache_layers() {
 #if defined(__linux__)
 // Linux only: plans the automatic capacity against a dedicated cgroup scope's memory.max/current.
 static void cache_auto_ring_test(fixture_inputs & inputs, int threads, int depth) {
+    inputs.set("host_machine_room", "0"); // the scope's own memory.max is what this reads
     // A dedicated small scope tests planned capacity without filling it or
     // manufacturing an OOM. The fixture and its file pages stay charged.
     std::ifstream groups("/proc/self/cgroup"); std::string line, path;
@@ -1854,6 +1852,7 @@ static void cache_pressure_transition_test(fixture_inputs & inputs, int threads,
     // selected reserve minus a small, known deficit, so this exercises the
     // cache guard without OOM or pressure ballast. The same test supports an
     // unlimited child below this finite ancestor to verify ancestor accounting.
+    scoped_fixture_input live_machine(inputs, "host_machine_room", "0");
     const char * owned = std::getenv("GGML_SSD_CPU_SINK_TEST_CGROUP");
     test_resources::need(owned && std::string(owned).find("/sys/fs/cgroup/") == 0 &&
             std::string(owned).find("/q3ks-cache-policy-large-") != std::string::npos,
@@ -1939,6 +1938,7 @@ static void cache_pressure_transition_test(fixture_inputs & inputs, int threads,
 static void cache_pressure_test(fixture_inputs & inputs, int threads, int depth, bool unbounded = false) {
     // Run explicitly in a small dedicated scope, e.g. MemoryMax=1G. Never try
     // to manufacture pressure by filling the production 16 GiB envelope.
+    scoped_fixture_input live_machine(inputs, "host_machine_room", "0");
     std::ifstream groups("/proc/self/cgroup"); std::string line, path;
     while (std::getline(groups, line)) {
         if (line.compare(0, 3, "0::") == 0) { path = "/sys/fs/cgroup" + line.substr(3); break; }
@@ -2671,32 +2671,15 @@ using probe_ledger = ssd_host_ledger;
 #else
 using probe_ledger = ssd::host::native_ledger;
 #endif
-// The fixture input host_machine_room for a case that plans against the room it measures. On macOS and Windows that
-// room is the machine's, which every other process on it moves between the case's measure and the sink's own, so a
-// shortage sized to a fraction of a slot gave a slot more or less back with nothing wrong in the sink. The input
-// freezes the rest of the machine at what it is now (host::ledger_terms::machine_room): only this process's use
-// moves the room from then on. The cgroup the runner gives these cases does that on Linux, whose ledger does not
-// read the input.
-static std::string frozen_machine_room() {
-#if defined(__linux__)
-    return "0";
-#else
-    uint64_t available = 0, used = 0;
-    require(ssd::host::native::available(available) && ssd::host::native::process_use(used),
-            "the machine's memory cannot be read");
-    return std::to_string(ssd::host::add(available, used));
-#endif
-}
-#if !defined(__linux__)
-// host_machine_room reaches the ledger: a host client configured with it measures the memory available as that figure
-// less this process's use, whatever the machine has. Were it lost on the way, the cases that plan against the room
-// would depend on the rest of the machine again and still pass on a quiet one; this fails instead.
-static void frozen_machine_room_case() {
+// The fixture's machine reaches the ledger: a host client configured with it measures both terms as that figure less
+// this process's use, whatever the machine and the cgroup have, or less what the case counts as used. Were it lost on
+// the way, every case here would depend on the rest of the machine again and still pass on a quiet one; this fails
+// instead.
+static void fixture_machine_case() {
     auto owner = std::make_shared<ssd::host::process_arbiter>();
     auto made = owner->make_client();
     require(bool(made), made.error);
-    uint64_t used = 0;
-    require(ssd::host::native::process_use(used), "frozen room: the process's use cannot be read");
+    const uint64_t used = test_resources::anonymous_bytes();
     const uint64_t beyond = uint64_t(1) << 50; // more memory than any machine has
     ssd::host::client_config config;
     config.machine_room_bytes = used + beyond;
@@ -2707,15 +2690,68 @@ static void frozen_machine_room_case() {
     const uint64_t available = measured.value.available;
     // the process's use moves by much less than 1 GiB between this function's read of it and the ledger's
     require(measured.value.system && available <= beyond + (1ull << 30) && available + (1ull << 30) >= beyond,
-            "frozen room: the ledger did not read the fixture's figure: available=" + std::to_string(available));
-    std::printf("case=frozen_machine_room status=PASS available_less_figure=%lld\n",
+            "fixture machine: the ledger did not read the fixture's figure: available=" + std::to_string(available));
+    require(measured.value.cgroup == ssd::host::room_ok && measured.value.cgroup_surplus >= beyond - (2ull << 30),
+            "fixture machine: the envelope is not the fixture's: surplus=" + std::to_string(measured.value.cgroup_surplus));
+
+    auto counted_owner = std::make_shared<ssd::host::process_arbiter>();
+    auto counted = counted_owner->make_client();
+    require(bool(counted), counted.error);
+    uint64_t taken = 3ull << 30;
+    config.machine_room_bytes = 8ull << 30;
+    config.machine_used = [&taken] { return taken; };
+    require(bool(counted.value->configure(config)), "fixture machine: configure with a counted use");
+    require(counted.value->measure(0).value.available == (5ull << 30), "fixture machine: the counted use was not read");
+    taken += 1;
+    require(counted.value->measure(0).value.available == (5ull << 30) - 1, "fixture machine: the counted use is not live");
+    std::printf("case=fixture_machine status=PASS available_less_figure=%lld\n",
             (long long) (int64_t(available) - int64_t(beyond)));
 }
+// The CPU-only factory (ssd_cpu_sink_create) has no fixture: its caller's memory limit decides what fits, on either side
+// of the fixtures' figure. Only the question is asked, nothing is allocated.
+static void cpu_only_factory_limit_case() {
+    fixture f;
+    make_synthetic(f);
+    char error[512] = {};
+    const auto layout = f.layout(error, sizeof(error));
+    require(bool(layout), error);
+#if defined(__linux__)
+    ssd_host_ledger live;
+    live.locate();
+    std::string text;
+    if (live.cgroup.empty() || !live.get(live.cgroup + "/memory.max", text)) {
+        std::printf("case=cpu_only_factory_limit status=SKIP reason=no cgroup v2 memory.max\n");
+        return;
+    }
+    auto fits = [&](uint64_t limit, uint64_t bytes) {
+        auto & h = pread_hold::get();
+        { std::lock_guard<std::mutex> lock(h.mutex); h.memory_max = std::to_string(limit); h.memory_max_reads = 0; }
+        sink_ptr sink(ssd_cpu_sink_create(2, layout->abi(), error, sizeof(error)), layout);
+        const bool result = sink && ssd_cpu_sink_cache_make_room(sink.get(), bytes, 0);
+        int reads = 0;
+        { std::lock_guard<std::mutex> lock(h.mutex); h.memory_max.clear(); reads = h.memory_max_reads; }
+        require(bool(sink), std::string("CPU-only factory: ") + error);
+        require(reads > 0, "CPU-only factory: the ledger did not read the cgroup's memory.max");
+        return result;
+    };
+    require(!fits(1ull << 30, 2ull << 30), "CPU-only factory: 2 GiB fit under a 1 GiB memory.max");
+    require(fits(2 * fixture_machine_bytes, fixture_machine_bytes + (1ull << 30)),
+            "CPU-only factory: a memory.max above the fixtures' machine did not decide");
+#else
+    // The machine itself is the limit: as many bytes as it has never fit beside the process, and more than the
+    // fixtures' figure fit a machine with room for them.
+    uint64_t machine = 0;
+    require(ssd::host::native::physical(machine), "CPU-only factory: the machine's memory cannot be read");
+    sink_ptr sink(ssd_cpu_sink_create(2, layout->abi(), error, sizeof(error)), layout);
+    require(bool(sink), std::string("CPU-only factory: ") + error);
+    const uint64_t bytes = machine > fixture_machine_bytes + (2ull << 30) ? fixture_machine_bytes : machine;
+    ssd::host::native_ledger live;
+    require(ssd_cpu_sink_cache_make_room(sink.get(), bytes, 0) == live.measure(bytes).within_limits(bytes),
+            "CPU-only factory: the machine's own limit did not decide");
 #endif
+    std::printf("case=cpu_only_factory_limit status=PASS\n");
+}
 static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
-#if !defined(__linux__)
-    frozen_machine_room_case();
-#endif
     scoped_fixture_input policy_env(inputs, "cache_policy", "lru");
     scoped_fixture_input allocation_env(inputs, "cache_allocation", "uniform");
     scoped_fixture_input keep_env(inputs, "cache_keep", "1");
@@ -2897,6 +2933,7 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
         // their room at admission. The first prefill gives resident slots back; at the first decode token the room
         // holds the owed slots and 1.5 more, so one given-back slot comes back, not all. Experts of 51 MiB (Q8_0
         // 4096 x 4096, an index alone: nothing is read) keep the process's own movements far below a slot.
+        scoped_fixture_input live_machine(inputs, "host_machine_room", "0");
         auto number = [](const std::string & line, const std::string & key) {
             const size_t at = line.find(" " + key + "=");
             require(at != std::string::npos, "the receipt lacks " + key + ": " + line);
@@ -2991,7 +3028,6 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
         // decode token takes the slots back. File pages count as room (CACHE_RECLAIMABLE_FILE), so the hold alone
         // keeps the pages' room. Experts of 51 MiB keep the process's own movements far below a slot.
         scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
-        scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
         auto number = [](const std::string & line, const std::string & key) {
             const size_t at = line.find(" " + key + "=");
             require(at != std::string::npos, "the receipt lacks " + key + ": " + line);
@@ -3052,7 +3088,6 @@ static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
         // allow, the slots the first decode token would size are enabled, the slots committed leave the pages' room,
         // and those are owed at the first decode token.
         scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
-        scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
         auto number = [](const std::string & line, const std::string & key) {
             const size_t at = line.find(" " + key + "=");
             require(at != std::string::npos, "the receipt lacks " + key + ": " + line);
@@ -3221,7 +3256,6 @@ static void work_buffer_reclaim_tests(fixture_inputs & inputs, int threads, int 
     const auto attach = reinterpret_cast<attach_fn>(
         ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(), "ggml_backend_cpu_set_ssd_runtime_services"));
     require(attach && attach(backend, &services), "work buffer: the backend did not take the context's services");
-    scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
     probe_ledger probe;
     inputs.configure(probe, false);
     const uint64_t room = probe.measure(0).surplus() + probe.reserve;
@@ -4199,6 +4233,13 @@ static void production_cache_admission_test() {
     auto owner = std::make_shared<ssd::host::process_arbiter>();
     auto client = owner->make_client();
     require(bool(client), "production cache admission: host client registration");
+    // Only a peer supplies the fixture's machine. The configured executor must keep the real host configuration
+    // on its own client, even though it shares the execution_policy type with the test factory.
+    auto peer = owner->make_client();
+    ssd::host::client_config machine;
+    machine.machine_room_bytes = fixture_machine_bytes;
+    require(peer && peer.value->configure(machine), "production cache admission: fixture host configuration");
+    require(bool(client.value->configure({})), "production cache admission: default host configuration");
     const ssd::runtime_services services{ nullptr, nullptr, client.value.get() };
     const auto settings = ssd::settings::parse("", "", { { "vram.budget", "auto" } });
     require(bool(settings), settings.error);
@@ -5272,8 +5313,6 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
         // across the 1-slot threshold.
         for (const bool allow_staging : { false, true }) {
             scoped_fixture_input dip_file(inputs, "cache_reclaimable_file", allow_staging ? nullptr : "1");
-            scoped_fixture_input dip_machine(inputs, "host_machine_room",
-                allow_staging ? nullptr : frozen_machine_room().c_str());
             scoped_fixture_input dip_elastic(inputs, "cache_elastic", allow_staging ? nullptr : "1");
             scoped_fixture_input dip_pslots(inputs, "cache_prefill_slots", allow_staging ? nullptr : "6");
             auto sink = make_sink(inputs, dip, threads, /*ring_experts=*/2);
@@ -5422,7 +5461,6 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             const std::vector<int32_t> p2_two = { 4, 5, 4, 5 };
             const std::vector<int32_t> p2_three = { 4, 5, 6, 4 };
             scoped_fixture_input fresh_file(inputs, "cache_reclaimable_file", "1");
-            scoped_fixture_input fresh_machine(inputs, "host_machine_room", frozen_machine_room().c_str());
             struct fresh_case { const char * name; uint64_t room_tenths; uint64_t want_planned; uint64_t want_fresh; uint64_t want_staged; };
             const fresh_case cases[] = {
                 { "room_1p5", 15, 1, 1, 0 },
@@ -6107,7 +6145,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
     // Use ~1.6 MiB experts so process scratch allocations stay far below the partial headroom window.
     {
         scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
-        scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
         fixture big;
         big.type = big.down_type = GGML_TYPE_Q8_0; big.latent = 1024; big.hidden = 512; big.experts = 16;
         big.layer_ids = { 1 };
@@ -6235,7 +6272,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
         {
             // The sink takes its ledger inputs at creation. Share the pressure probe's frozen room from the start.
             scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
-            scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
             auto sink = make_sink(inputs, mix, threads, depth);
             configure_cache(sink.get(), mix_budget, mix.layer_ids, mix_quota);
             begin_cache(sink.get(), 81, 1);
@@ -6398,7 +6434,6 @@ static void prefill_admit_tests(fixture_inputs & inputs, int threads, int depth)
         uint64_t constrained_borrowed = 0, constrained_max_ram = 0;
         {
             scoped_fixture_input file_env(inputs, "cache_reclaimable_file", "1");
-            scoped_fixture_input machine_env(inputs, "host_machine_room", frozen_machine_room().c_str());
             fixture full;
             full.latent = 512; full.hidden = 256; full.experts = 32;
             full.layer_ids = { 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -7379,13 +7414,6 @@ int main(int argc, char ** argv) {
             test_resources::cpu_participants(required - 1, 1);
             test_resources::io_ring();
         }
-        if (cache_mode || hitrate_mode || elastic_cache_mode || cache_load_mode || work_reclaim_mode || max_cache_mode ||
-                early_up_gate_mode || rows_mode ||
-                role_major_mode || nonblocking_down_mode || poll_mode || poll_early_mode || schedules_mode ||
-                prefetch_mode || cache_policy_mode || cache_large_mode || activation_mode || muse_q8_mode || muse_bf16_mode ||
-                lookahead_mode || prefill_admit_mode) {
-            test_resources::finite_envelope();
-        }
 #if defined(__linux__)
         if (configured_runtime_mode) { configured_runtime_tests(inputs); return 0; }
         if (auto_ring_mode) { cache_auto_ring_test(inputs, options.threads, ring_set ? options.ring_experts : 8); return 0; }
@@ -7441,6 +7469,8 @@ int main(int argc, char ** argv) {
         if (cache_mode) {
             require(!registered_lifecycle && pack.empty() && prefix.empty() && options.jsonl.empty() && options.resident_dir.empty(),
                     "cache tests cannot be combined with other test modes or real-pack measurement");
+            fixture_machine_case();
+            cpu_only_factory_limit_case();
             production_cache_admission_test();
             cache_tests(inputs, options.threads, ring_set ? options.ring_experts : 2);
         } else if (registered_lifecycle) {

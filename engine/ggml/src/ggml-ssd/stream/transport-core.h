@@ -1,11 +1,10 @@
 #pragma once
 
 #include "gpu/transport.h"
+#include "host/arbiter.h"
 
 #include <cstddef>
 #include <cstdint>
-
-namespace ssd { namespace host { class context_client; } }
 
 namespace ssd { namespace gpu {
 
@@ -43,9 +42,11 @@ struct stream_transport_ops {
     bool (*is_pinned_host)(void * ctx, const void * host, size_t bytes) noexcept = nullptr;
 
     // Allocates `n_slots` aligned staging slots of `slot_bytes` bytes each (aligned to `align`),
-    // writing each slot's host pointer to out_slot_ptrs[0..n_slots-1]. Implementations must admit
-    // their actual aligned host footprint (including any bounce buffer) via `host->take()` before
-    // allocating, keep each ticket alive through first touch, and commit only on success.
+    // writing each slot's host pointer to out_slot_ptrs[0..n_slots-1]. Runs under
+    // transport_owner::mutex: implementations must admit their actual aligned host footprint
+    // (including any bounce buffer) via `stream_transport_admit_stage(host, bytes)` so a
+    // synchronous cache reclaimer cannot re-enter stream_plan() or invalidate the ring under
+    // construction, keep each ticket alive through first touch, and commit only on success.
     bool (*stage_alloc)(void * ctx, ssd::host::context_client * host,
                         size_t n_slots, size_t slot_bytes, size_t align, void ** out_slot_ptrs) noexcept = nullptr;
 
@@ -77,6 +78,12 @@ struct stream_transport_ops {
     // Records on `compute_stream` that all reads of `item_index` have been queued.
     bool (*record_release)(void * ctx, size_t item_index, void * compute_stream, uint64_t * out_release_token) noexcept = nullptr;
 };
+
+// Non-reclaiming host admission for staging buffers allocated inside stage_alloc() while
+// transport_owner::mutex is held. Refuses cleanly when free room is insufficient instead of
+// invoking synchronous cache reclaimers that can re-enter stream_plan().
+ssd::host::allocation_ticket stream_transport_admit_stage(
+    ssd::host::context_client * host, size_t bytes) noexcept;
 
 // Shared transport_v2 implementation backed by `stream_transport_ops`. On failure, `destroy_backend`
 // is invoked before returning nullptr so callers never leak `backend_ctx`.

@@ -121,7 +121,7 @@ bool cuda_stage_alloc(void * p, ssd::host::context_client * host,
         return false;
     }
     const size_t bytes = slot_bytes * n_slots + align;
-    auto ticket = host->take(bytes);
+    auto ticket = ssd::gpu::stream_transport_admit_stage(host, bytes);
     if (!ticket) {
         return false;
     }
@@ -148,7 +148,7 @@ bool cuda_stage_alloc(void * p, ssd::host::context_client * host,
         }
     }
     std::memset(first, 0, slot_bytes * n_slots);
-    ticket.value.commit();
+    ticket.commit();
     return true;
 }
 

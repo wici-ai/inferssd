@@ -75,6 +75,10 @@ private:
     std::shared_ptr<const ssd::store::expert_layout> layout_;
 };
 
+// The memory of the machine a fixture runs on: what the caches admit then follows from the case, whatever else runs
+// beside it. host_machine_room sets another figure, or 0 for the real machine and its cgroup.
+constexpr uint64_t fixture_machine_bytes = 8ull << 30;
+
 // Locally owned fixture construction inputs, passed explicitly to a real sink
 // or CUDA factory. This helper never reads or mutates the process environment.
 // Its field names are private test data, not supported product settings.
@@ -205,7 +209,7 @@ struct fixture_inputs {
         FIXTURE_INT(poll_us); FIXTURE_INT(dynamic_chunk_rows); FIXTURE_INT(decode_participants);
         FIXTURE_INT(prefetch_depth); FIXTURE_INT(prefetch_fail_every); FIXTURE_INT(prefetch_throw_drain);
         FIXTURE_INT(prefetch_throw_schedule); FIXTURE_INT(cache_reserve_bytes); FIXTURE_INT(cache_prefill_slots);
-        FIXTURE_INT(host_machine_room);
+        out.host_machine_room = integer("host_machine_room", fixture_machine_bytes);
         FIXTURE_INT(vram_budget); FIXTURE_INT(lookahead_fail_every);
         FIXTURE_INT(decode_import_window_bytes); FIXTURE_INT(decode_import_cap_bytes);
         FIXTURE_INT(decode_import_probe_min_bytes);
@@ -312,13 +316,17 @@ struct fixture_inputs {
         ledger.explicit_reserve = unified ? uint64_t(integer("device_reserve_mib", 0)) << 20 : 0;
     }
     template<class Ledger> void configure_terms(Ledger & ledger, bool unified, long) const { ledger.unified = unified; }
+    // A Linux ledger that reads files a case injected has its machine from them, as the arbiter's own has.
+    template<class Ledger> static auto injected(const Ledger & ledger, int) -> decltype(bool(ledger.read)) { return bool(ledger.read); }
+    template<class Ledger> static bool injected(const Ledger &, long) { return false; }
     template<class Ledger> void configure(Ledger & ledger, bool unified) const {
         configure_terms(ledger, unified, 0);
         ledger.reserve = integer("cache_reserve_bytes", 512ull << 20); // the reserve a configured server runs with
         if (ledger.reserve < (512ull << 20)) { throw std::runtime_error("fixture reserve below safe floor"); }
         ledger.margin = std::max(ledger.margin, ledger.reserve);
         ledger.reclaimable_file = boolean("cache_reclaimable_file", false);
-        ledger.machine_room = integer("host_machine_room", 0);
+        ledger.machine_room = injected(ledger, 0) ? 0 :
+            integer("host_machine_room", fixture_machine_bytes);
         ledger.explicit_reserve = ssd::host::add(ledger.explicit_reserve, integer("host_reserve_mib", 0) << 20);
     }
 };
