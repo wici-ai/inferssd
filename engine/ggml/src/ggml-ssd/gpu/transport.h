@@ -14,6 +14,8 @@ struct stream_item {
     size_t bytes;
     void * device;
     uint64_t start;
+    void * device_buffer = nullptr;
+    uint64_t device_offset = 0;
 };
 
 // A model file the context maps at `base` (its first `bytes`), and a descriptor of it that reads around the page
