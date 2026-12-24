@@ -94,8 +94,8 @@ int main() {
         require(iq_traits && iq_traits->vec_dot && iq_traits->vec_dot_type == GGML_TYPE_Q8_K,
                 "IQ2_XXS CPU traits incomplete");
         require(q8k_traits && q8k_traits->from_float, "Q8_K CPU traits incomplete");
-#if defined(__x86_64__) || defined(_M_X64)
-        require(iq_traits->vec_dot_rows != nullptr, "x86-64 IQ2_XXS vec_dot_rows must be registered");
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+        require(iq_traits->vec_dot_rows != nullptr, "IQ2_XXS vec_dot_rows must be registered");
 #endif
 
         std::mt19937 rng(20261224u);
