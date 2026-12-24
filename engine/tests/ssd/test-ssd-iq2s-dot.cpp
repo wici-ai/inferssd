@@ -111,12 +111,15 @@ int main() {
             }
         }
         if (iq2_traits->vec_dot_rows) {
-            uint8_t dummy_w[82] = {};
-            uint8_t dummy_y[292] = {};
-            float dummy_o[1] = { 0.0f };
-            const void * vy[1] = { dummy_y };
-            float * out[1] = { dummy_o };
-            iq2_traits->vec_dot_rows(256, 0, dummy_w, sizeof(dummy_w), vy, out, 1);
+            const void * vy[4] = {};
+            float sentinels[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+            float * out[4] = { &sentinels[0], &sentinels[1], &sentinels[2], &sentinels[3] };
+            for (int n_cols = 1; n_cols <= 4; ++n_cols) {
+                iq2_traits->vec_dot_rows(256, 0, nullptr, 0, vy, out, n_cols);
+                for (int c = 0; c < 4; ++c) {
+                    require(same_bits(sentinels[c], float(c + 1)), "n_rows=0 modified output");
+                }
+            }
         }
         std::printf("IQ2S_DOT_UNIT_TEST_OK cases=%d vec_dot_rows=%d\n",
                 cases, iq2_traits->vec_dot_rows ? 1 : 0);

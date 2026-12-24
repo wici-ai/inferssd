@@ -6788,8 +6788,16 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 
 #if defined(__ARM_NEON)
+static const uint8_t iq2_s_sign_indices[32] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
+};
+static const uint8_t iq2_s_sign_bits[16] = {
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+};
+
 static inline void ggml_arm_iq2_s_unpack_32(
-        const uint8_t * GGML_RESTRICT qs, uint8_t qh_byte, const uint16_t * GGML_RESTRICT signs,
+        const uint8_t * GGML_RESTRICT qs, uint8_t qh_byte,
         ggml_uint8x16x2_t mask1, uint8x16_t mask2, uint8x16_t m1,
         int8x16_t * w0, int8x16_t * w1) {
     int8x16_t q0 = vcombine_s8(
@@ -6798,6 +6806,9 @@ static inline void ggml_arm_iq2_s_unpack_32(
     int8x16_t q1 = vcombine_s8(
             vld1_s8((const int8_t *)(iq2s_grid + (qs[2] | ((qh_byte << 4) & 0x300)))),
             vld1_s8((const int8_t *)(iq2s_grid + (qs[3] | ((qh_byte << 2) & 0x300)))));
+    // The second half of qs holds four sign bytes per group of 32 weights.
+    uint16_t signs[2];
+    memcpy(signs, qs + QK_K / 8, sizeof(signs));
     uint8x16_t vs_raw = vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)signs[0] | ((uint32_t)signs[1] << 16)));
     uint8x16_t vs0 = vceqq_u8(vandq_u8(ggml_vqtbl1q_u8(vs_raw, mask1.val[0]), mask2), mask2);
     uint8x16_t vs1 = vceqq_u8(vandq_u8(ggml_vqtbl1q_u8(vs_raw, mask1.val[1]), mask2), mask2);
@@ -6816,15 +6827,8 @@ static inline void ggml_arm_iq2_s_zip_16(int8x16_t v0, int8x16_t v1, int8x16_t *
 static GGML_ARM_IQ2S_NOINLINE void ggml_arm_iq2_s_rows_2x4_i8mm(
         int nb, int n_rows, const uint8_t * GGML_RESTRICT base, size_t bx,
         const void * const * vy, float * const * out, int store_c3) {
-    static const uint8_t k_mask1[32] = {
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
-    };
-    static const uint8_t k_mask2[16] = {
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
-    };
-    const ggml_uint8x16x2_t mask1 = ggml_vld1q_u8_x2(k_mask1);
-    const uint8x16_t mask2 = vld1q_u8(k_mask2);
+    const ggml_uint8x16x2_t mask1 = ggml_vld1q_u8_x2(iq2_s_sign_indices);
+    const uint8x16_t mask2 = vld1q_u8(iq2_s_sign_bits);
     const uint8x16_t m1 = vdupq_n_u8(1);
 
     const block_q8_K * y0 = (const block_q8_K *)vy[0];
@@ -6847,13 +6851,11 @@ static GGML_ARM_IQ2S_NOINLINE void ggml_arm_iq2_s_rows_2x4_i8mm(
             int32x4_t acc01 = vdupq_n_s32(0);
             const uint8_t  * qs0 = x0[i].qs;
             const uint8_t  * qs1 = x1[i].qs;
-            const uint16_t * sg0 = (const uint16_t *)(x0[i].qs + QK_K / 8);
-            const uint16_t * sg1 = (const uint16_t *)(x1[i].qs + QK_K / 8);
 
             for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
                 int8x16_t w00, w01, w10, w11;
-                ggml_arm_iq2_s_unpack_32(qs0 + 4 * ib32, x0[i].qh[ib32], sg0 + 2 * ib32, mask1, mask2, m1, &w00, &w01);
-                ggml_arm_iq2_s_unpack_32(qs1 + 4 * ib32, x1[i].qh[ib32], sg1 + 2 * ib32, mask1, mask2, m1, &w10, &w11);
+                ggml_arm_iq2_s_unpack_32(qs0 + 4 * ib32, x0[i].qh[ib32], mask1, mask2, m1, &w00, &w01);
+                ggml_arm_iq2_s_unpack_32(qs1 + 4 * ib32, x1[i].qh[ib32], mask1, mask2, m1, &w10, &w11);
 
                 const int off = 32 * ib32;
                 int8x16_t a0, a1, b0, b1;
@@ -6909,15 +6911,8 @@ static GGML_ARM_IQ2S_NOINLINE void ggml_arm_iq2_s_rows_2x2_i8mm(
         int nb, int n_rows, const uint8_t * GGML_RESTRICT base, size_t bx,
         const block_q8_K * y0, const block_q8_K * y1,
         float * o0, float * o1) {
-    static const uint8_t k_mask1[32] = {
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
-    };
-    static const uint8_t k_mask2[16] = {
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
-    };
-    const ggml_uint8x16x2_t mask1 = ggml_vld1q_u8_x2(k_mask1);
-    const uint8x16_t mask2 = vld1q_u8(k_mask2);
+    const ggml_uint8x16x2_t mask1 = ggml_vld1q_u8_x2(iq2_s_sign_indices);
+    const uint8x16_t mask2 = vld1q_u8(iq2_s_sign_bits);
     const uint8x16_t m1 = vdupq_n_u8(1);
 
     for (int r = 0; r + 1 < n_rows; r += 2) {
@@ -6929,13 +6924,11 @@ static GGML_ARM_IQ2S_NOINLINE void ggml_arm_iq2_s_rows_2x2_i8mm(
             int32x4_t acc00 = vdupq_n_s32(0);
             const uint8_t  * qs0 = x0[i].qs;
             const uint8_t  * qs1 = x1[i].qs;
-            const uint16_t * sg0 = (const uint16_t *)(x0[i].qs + QK_K / 8);
-            const uint16_t * sg1 = (const uint16_t *)(x1[i].qs + QK_K / 8);
 
             for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
                 int8x16_t w00, w01, w10, w11;
-                ggml_arm_iq2_s_unpack_32(qs0 + 4 * ib32, x0[i].qh[ib32], sg0 + 2 * ib32, mask1, mask2, m1, &w00, &w01);
-                ggml_arm_iq2_s_unpack_32(qs1 + 4 * ib32, x1[i].qh[ib32], sg1 + 2 * ib32, mask1, mask2, m1, &w10, &w11);
+                ggml_arm_iq2_s_unpack_32(qs0 + 4 * ib32, x0[i].qh[ib32], mask1, mask2, m1, &w00, &w01);
+                ggml_arm_iq2_s_unpack_32(qs1 + 4 * ib32, x1[i].qh[ib32], mask1, mask2, m1, &w10, &w11);
 
                 const int off = 32 * ib32;
                 int8x16_t a0, a1, b0, b1;
@@ -6976,15 +6969,8 @@ static GGML_ARM_IQ2S_NOINLINE void ggml_arm_iq2_s_rows_2x2_i8mm(
 GGML_ARM_IQ2S_ALWAYS_INLINE void ggml_arm_iq2_s_rows_1x_neon_impl(
         int nb, int r_start, int n_rows, const uint8_t * GGML_RESTRICT base, size_t bx,
         const void * const * vy, float * const * out, int C) {
-    static const uint8_t k_mask1[32] = {
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
-    };
-    static const uint8_t k_mask2[16] = {
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
-    };
-    const ggml_uint8x16x2_t mask1 = ggml_vld1q_u8_x2(k_mask1);
-    const uint8x16_t mask2 = vld1q_u8(k_mask2);
+    const ggml_uint8x16x2_t mask1 = ggml_vld1q_u8_x2(iq2_s_sign_indices);
+    const uint8x16_t mask2 = vld1q_u8(iq2_s_sign_bits);
     const uint8x16_t m1 = vdupq_n_u8(1);
     const int32x4_t vzero = vdupq_n_s32(0);
 
@@ -7003,11 +6989,10 @@ GGML_ARM_IQ2S_ALWAYS_INLINE void ggml_arm_iq2_s_rows_1x_neon_impl(
                 acc[c] = vdupq_n_s32(0);
             }
             const uint8_t  * qs = x[i].qs;
-            const uint16_t * sg = (const uint16_t *)(x[i].qs + QK_K / 8);
 
             for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
                 int8x16_t w0, w1;
-                ggml_arm_iq2_s_unpack_32(qs + 4 * ib32, x[i].qh[ib32], sg + 2 * ib32, mask1, mask2, m1, &w0, &w1);
+                ggml_arm_iq2_s_unpack_32(qs + 4 * ib32, x[i].qh[ib32], mask1, mask2, m1, &w0, &w1);
                 const int32_t s0 = 1 + 2 * (x[i].scales[ib32] & 0xf);
                 const int32_t s1 = 1 + 2 * (x[i].scales[ib32] >> 4);
                 const int off = 32 * ib32;
@@ -7047,8 +7032,9 @@ static GGML_ARM_IQ2S_NOINLINE void ggml_arm_iq2_s_rows_1x4_neon(
         const void * const * vy, float * const * out) {
     ggml_arm_iq2_s_rows_1x_neon_impl(nb, r_start, n_rows, base, bx, vy, out, 4);
 }
-#undef GGML_ARM_IQ2S_ALWAYS_INLINE
 #endif // __ARM_NEON
+#undef GGML_ARM_IQ2S_ALWAYS_INLINE
+#undef GGML_ARM_IQ2S_NOINLINE
 
 void ggml_vec_dot_iq2_s_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols) {
