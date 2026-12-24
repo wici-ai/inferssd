@@ -491,15 +491,31 @@ _STRUCTURED_SEMI_PATH_RE = re.compile(
 _STRUCTURED_LEAD_PATH_RE = re.compile(
     rf"^({_DIAG_LEAD})(.+?)(:\s+the model has no layer tensors.*)$"
 )
+_MIME_TYPE_RE = re.compile(
+    r"^(?:"
+    r"text/(?:plain|html|xml|css|csv|javascript|event-stream|markdown)|"
+    r"application/(?:json|octet-stream|xml|pdf|javascript|x-[a-z0-9.+-]+|vnd\.[a-z0-9.+-]+)|"
+    r"image/(?:png|jpeg|jpg|gif|webp|bmp|tiff|svg\+xml|x-icon)|"
+    r"audio/(?:mpeg|wav|ogg|flac|aac|webm|mp4)|"
+    r"video/(?:mp4|webm|ogg|quicktime)|"
+    r"multipart/(?:form-data|mixed|alternative|related)|"
+    r"font/(?:woff|woff2|ttf|otf)"
+    r")(?=$|[\s\"'`<>|;,)\]}:])"
+)
 _PROSE_SLASH_RE = re.compile(
     r"^(?:"
     r"I/O|"
     r"(?:HTTP|HTTPS|TLS|SSL|SSE)/\d+(?:\.\d+)*|"
-    r"(?:text|application|image|audio|video|multipart|font)/[A-Za-z0-9.+-]+|"
     r"\d+/\d+|"
     r"(?:read/write|pass/fail|true/false|yes/no|on/off|in/out|and/or|"
     r"base/candidate|input/output|cpu/gpu|host/device|content/type)"
     r")(?=$|[\s\"'`<>|;,)\]}:])",
+    re.IGNORECASE,
+)
+_COMMON_FILE_EXT_RE = re.compile(
+    r"\.(?:bat|bin|c|cfg|conf|cpp|csv|dat|dll|dylib|exe|gguf|go|gz|h|hpp|ini|jpg|jpeg|"
+    r"js|json|jsonl|log|md|mp4|onnx|pdf|png|ps1|pt|pth|py|rs|safetensors|sh|so|tar|"
+    r"toml|ts|txt|wav|xml|yaml|yml|zip)$",
     re.IGNORECASE,
 )
 _HARD_PATH_DELIMS = frozenset("\"'`<>|;,{}[]:")
@@ -510,11 +526,13 @@ _DIAG_PROSE_STOP = frozenset({
     "permission", "responded", "returned", "sent", "timed", "timeout", "via", "vs", "was",
     "when", "while", "with", "without", "->", "=>",
 })
-_EXT_LEAF_STOP = frozenset({
-    "because", "denied", "errored", "exited", "failed", "permission", "responded", "returned",
-    "sent", "->", "=>",
-})
+_CLAUSE_AFTER_FILE = _DIAG_PROSE_STOP | frozenset({"and", "caused", "due", "for", "gave", "hit", "or", "triggered"})
+_EXT_LEAF_STOP = frozenset({"because", "denied", "exited", "permission", "->", "=>"})
 _BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
+
+
+def _is_prose_slash_token(tail):
+    return bool(_MIME_TYPE_RE.match(tail) or _PROSE_SLASH_RE.match(tail))
 
 
 def _is_single_segment_http_route(text, start):
@@ -626,9 +644,15 @@ def _find_next_dir_sep(text, pos, seps):
             if i == pos or text[i - 1].isspace() or paren != 0:
                 return -1
             if ch == "/" and saw_space:
-                if _PROSE_SLASH_RE.match(text[word_start:]):
+                if _is_prose_slash_token(text[word_start:]):
                     return -1
                 prev_words = text[pos:word_start].split()
+                if (
+                    len(prev_words) >= 2
+                    and _COMMON_FILE_EXT_RE.search(prev_words[0])
+                    and prev_words[1].lower() in _CLAUSE_AFTER_FILE
+                ):
+                    return -1
                 has_bridge = any(w.lower() in _BRIDGE_PREPOSITIONS for w in prev_words)
                 has_ext = any(_FILE_EXT_RE.search(w) for w in prev_words)
                 if (has_bridge or has_ext) and not _after_sep_has_path_continuation(text, i + 1, seps):

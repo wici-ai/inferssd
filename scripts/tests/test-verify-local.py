@@ -1635,7 +1635,15 @@ class VerifyLocalTests(unittest.TestCase):
                 r"failed to open `<local-path>` \| permission denied",
             ),
             (
+                "failed to open /Disk Image/resources.json | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
                 "failed to open /tmp/Hardware Fault Detection.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open /tmp/messages sent today.json | permission denied",
                 r"failed to open `<local-path>` \| permission denied",
             ),
             (
@@ -1657,6 +1665,10 @@ class VerifyLocalTests(unittest.TestCase):
             (
                 "failed to open /tmp/a.json with an I/O problem reading weights.bin",
                 "failed to open `<local-path>` with an I/O problem reading weights.bin",
+            ),
+            (
+                "failed to open /tmp/a.json with a header/data mismatch in weights.bin",
+                "failed to open `<local-path>` with a header/data mismatch in weights.bin",
             ),
         ):
             with self.subTest(scen_err=scen_err):
