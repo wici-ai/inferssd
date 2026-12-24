@@ -10,8 +10,7 @@ namespace ssd {
 namespace cpu {
 namespace testing {
 // Explicit construction policies for numerical and resource lifecycle fixtures. The
-// production configured factory always builds its canonical policy and never
-// consumes this structure or any ambient policy input.
+// configured factory builds its own policy and never takes policy inputs from a fixture.
 struct execution_policy {
     bool ready_first = false, early_up_gate = false, role_major = false;
     bool nonblocking_down_sched = false, dynamic_rows = false, read_fixed = false;
@@ -24,13 +23,14 @@ struct execution_policy {
     // read-ahead completion fails.
     bool prefill_lookahead = false;
     uint64_t lookahead_fail_every = 0;
-    std::vector<double> lookahead_windows_us; // explicit test windows fed to the lookahead planner (empty: measured clock)
+    std::vector<double> lookahead_windows_us; // When empty, only live_costs collects measured windows.
     std::string cache_policy = "window", cache_allocation = "priority";
     bool cache_keep = false, cache_prefill_read = false, cache_prefill_admit = false, cache_elastic = false, cache_partial_reclaim = false;
     bool cache_reclaimable_file = false;
     uint64_t cache_reserve_bytes = 512ull << 20; // the reserve a configured server runs with
-    // macOS and Windows: the rest of the machine frozen at this figure (host::ledger_terms::machine_room), for a case
-    // that sizes a shortage to a fraction of a slot; 0 leaves the OS's own figure.
+    // A fixture's machine (host::ledger_terms::machine_room): this much memory, of which only the test's own process uses
+    // any. 0 is the real machine and its cgroup, so a sink made without a fixture asks those; the fixtures' inputs set
+    // theirs (explicit-fixture-inputs.h).
     uint64_t host_machine_room = 0;
     size_t cache_prefill_slots = 0;
     std::map<int32_t, size_t> cache_layer_quotas;
@@ -39,6 +39,9 @@ struct execution_policy {
     uint64_t decode_import_window_bytes = 0, decode_import_cap_bytes = 0, decode_import_probe_min_bytes = 0;
     ssd::gpu::testing::tier_options tier;
     std::map<std::string, double> place_costs;
+    // Use measured placement costs as a configured server does. By default the sink derives CPU and drive samples
+    // from place_costs, assumes zero layer overhead and uses only explicit lookahead windows.
+    bool live_costs = false;
 };
 
 // Test callers own explicit policy inputs until this call returns; the executor

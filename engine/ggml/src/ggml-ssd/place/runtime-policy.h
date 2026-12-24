@@ -174,6 +174,19 @@ struct cost_lines {
     double drive_gbps = 0.0, drive_fixed_us = 0.0;
     double gpu_overhead_fixed_us = 0.0, gpu_token_us = -1.0;
 };
+// The samples a sink with fixed costs learns from (cpu::testing::execution_policy::live_costs off): the times the start
+// values give the work, so the learned lines stay on them. The gate and up projections are two of an expert's three.
+// A drive without a start rate reads 1 GB/s.
+inline double start_expert_us(const cost_lines & start, int routes) {
+    return start.cpu_fixed_us + double(routes) * start.cpu_route_us;
+}
+inline expert_feedback start_expert(const cost_lines & start, bool no_reads, bool moved) {
+    const double us = start_expert_us(start, 1);
+    return { us, us * 2.0 / 3.0, no_reads, moved };
+}
+inline double start_read_us(const cost_lines & start, uint64_t bytes) {
+    return bytes ? start.drive_fixed_us + double(bytes) / 1e3 / (start.drive_gbps > 0.0 ? start.drive_gbps : 1.0) : 0.0;
+}
 struct lane_measurement {
     double resident_call_us, resident_expert_us, host_call_us, host_expert_us;
     int vector_tokens;

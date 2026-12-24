@@ -1,5 +1,6 @@
 #include "ggml-metal.h"
 #include "gpu/graph-lane.h"
+#include "metal-dense-transport.h"
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -551,6 +552,11 @@ static const char * ggml_backend_metal_name(ggml_backend_t backend) {
 
 static void ggml_backend_metal_free(ggml_backend_t backend) {
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
+
+    const auto * services = static_cast<const ssd::runtime_services *>(ggml_metal_get_ssd_services(ctx));
+    if (services && services->gpu && services->gpu->transport && services->gpu_transport) {
+        services->gpu->transport->quiesce(services->gpu_transport);
+    }
 
     // wait for any ongoing async operations to finish
     ggml_metal_synchronize(ctx);
@@ -1292,6 +1298,65 @@ static const struct ggml_backend_kv_stream_i * ggml_backend_metal_kv_stream_v1(v
     return &api;
 }
 
+namespace ssd { namespace gpu {
+
+bool metal_dense_stream_attach_services(ggml_backend_t backend, const runtime_services * services,
+        char * error, size_t error_size) noexcept {
+    if (!backend || !ggml_backend_is_metal(backend)) {
+        if (error && error_size) {
+            std::snprintf(error, error_size, "backend is not a Metal backend");
+        }
+        return false;
+    }
+    auto * ctx = static_cast<ggml_metal_t>(backend->context);
+    if (!ctx) {
+        if (error && error_size) {
+            std::snprintf(error, error_size, "Metal backend has no context");
+        }
+        return false;
+    }
+    ggml_metal_set_ssd_services(ctx, services);
+    return true;
+}
+
+bool metal_dense_stream_buffer_is_shared(ggml_backend_buffer_t buf) noexcept {
+    return buf != nullptr &&
+        ggml_backend_buffer_is_metal(buf) &&
+        ggml_metal_buffer_is_shared(static_cast<ggml_metal_buffer_t>(buf->context));
+}
+
+namespace {
+
+void * metal_backend_stream(ggml_backend_t backend) {
+    return backend;
+}
+
+const provider_v1 * metal_ssd_dev_provider(ggml_backend_dev_t dev) {
+    const provider_v1 * base = graph_lane_provider();
+    if (!dev || !dev->context) {
+        return base;
+    }
+    const auto * props = ggml_metal_device_get_props(static_cast<ggml_metal_device_t>(dev->context));
+    if (!props || !props->has_unified_memory || !props->use_shared_buffers) {
+        return base;
+    }
+    static const provider_v1 provider = [&]() {
+        provider_v1 p = *base;
+        p.transport       = metal_dense_transport_v2();
+        p.attach_services = metal_dense_stream_attach_services;
+        p.stream          = metal_backend_stream;
+        return p;
+    }();
+    return &provider;
+}
+
+} // namespace
+}} // namespace ssd::gpu
+
+static const ssd::gpu::provider_v1 * ggml_backend_metal_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
+    return ssd::gpu::metal_ssd_dev_provider(dev);
+}
+
 static size_t ggml_backend_metal_dev_shader_tensor_limit(ggml_backend_dev_t dev) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
     const size_t max_size = ggml_metal_device_get_props(ctx_dev)->max_buffer_size;
@@ -1307,6 +1372,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_ssd_dev_provider_v1") == 0) {
+        return (void *)ggml_backend_metal_ssd_dev_provider_v1;
     }
     if (strcmp(name, "ggml_backend_ssd_provider_v1") == 0) {
         return (void *)ssd::gpu::graph_lane_provider;

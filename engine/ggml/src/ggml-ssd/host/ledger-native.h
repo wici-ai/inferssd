@@ -100,6 +100,10 @@ struct native_ledger : ledger_terms {
         if (native::physical(bytes)) { machine = bytes; }
     }
 
+    bool process_use(uint64_t & used) const {
+        if (machine_room && machine_used) { used = machine_used(); return true; }
+        return native::process_use(used, gpus);
+    }
     // There is always a limit (a job's, host.budget_mib or the machine's memory), so an unreadable envelope is a
     // failed query, never the absence of one.
     bool unbounded() const { return false; }
@@ -107,22 +111,20 @@ struct native_ledger : ledger_terms {
     // The finite envelopes in force; false when one that applies cannot be read.
     bool limits(envelopes & out) const {
         out.count = 0;
-        if (!native::job_limits(out, gpus)) { return false; }
+        if (!machine_room && !native::job_limits(out, gpus)) { return false; }
         if (!budget && out.count) { return true; }
         uint64_t used = 0;
-        if (!native::process_use(used, gpus)) { return false; }
+        if (!process_use(used)) { return false; }
         if (budget) { out.push({"budget", budget, used}); }
-        else if (machine) { out.push({"machine", machine, used}); }
+        else if (machine_room || machine) { out.push({"machine", machine_room ? machine_room : machine, used}); }
         else { return false; }
         return true;
     }
     bool memory_available(uint64_t & bytes, uint64_t * reclaimable = nullptr) const {
-        if (!native::available(bytes, gpus, reclaimable)) { return false; }
-        if (!machine_room) { return true; }
-        // A fixture froze the rest of the machine (ledger_terms::machine_room): only this process's use moves
-        // the room, and a give-back shows in it as soon as the pages are gone, as it does in the OS's figure.
+        if (!machine_room) { return native::available(bytes, gpus, reclaimable); }
+        // A give-back shows in a fixture's machine as soon as the pages are gone, as it does in the OS's figure.
         uint64_t used = 0;
-        if (!native::process_use(used, gpus)) { return false; }
+        if (!process_use(used)) { return false; }
         bytes = machine_room > used ? machine_room - used : 0;
         return true;
     }

@@ -509,9 +509,150 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    block_q8_K * GGML_RESTRICT y = vy;
+
+#if defined(__AVX512F__)
+    const __m512i v127 = _mm512_set1_epi32(127);
+    for (int64_t i = 0; i < nb; ++i) {
+        __m512 vmin0 = _mm512_loadu_ps(x +  0);
+        __m512 vmin1 = _mm512_loadu_ps(x + 16);
+        __m512 vmax0 = vmin0;
+        __m512 vmax1 = vmin1;
+        for (int j = 32; j < QK_K; j += 32) {
+            const __m512 v0 = _mm512_loadu_ps(x + j +  0);
+            const __m512 v1 = _mm512_loadu_ps(x + j + 16);
+            vmin0 = _mm512_min_ps(vmin0, v0);
+            vmin1 = _mm512_min_ps(vmin1, v1);
+            vmax0 = _mm512_max_ps(vmax0, v0);
+            vmax1 = _mm512_max_ps(vmax1, v1);
+        }
+        const float min_v = _mm512_reduce_min_ps(_mm512_min_ps(vmin0, vmin1));
+        const float max_v = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
+        const float neg_min = -min_v;
+        float max = 0.0f;
+        float amax = 0.0f;
+        if (max_v > neg_min) {
+            max = max_v;
+            amax = max_v;
+        } else if (neg_min > max_v) {
+            max = min_v;
+            amax = neg_min;
+        } else if (max_v > 0.0f) {
+            amax = max_v;
+            for (int j = 0; j < QK_K; ++j) {
+                if (fabsf(x[j]) == amax) {
+                    max = x[j];
+                    break;
+                }
+            }
+        }
+        if (!amax) {
+            y[i].d = 0.0f;
+            memset(y[i].qs, 0, QK_K);
+            memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            x += QK_K;
+            continue;
+        }
+        const float iscale = -127.0f / max;
+        const __m512 viscale = _mm512_set1_ps(iscale);
+        for (int j = 0; j < QK_K; j += 16) {
+            const __m512i vi = _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(x + j), viscale)), v127);
+            _mm_storeu_si128((__m128i *)(y[i].qs + j), _mm512_cvtsepi32_epi8(vi));
+            y[i].bsums[j / 16] = (int16_t)_mm512_reduce_add_epi32(vi);
+        }
+        y[i].d = 1.0f / iscale;
+        x += QK_K;
+    }
+#elif defined(__AVX2__)
+    const __m256i v127 = _mm256_set1_epi32(127);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (int64_t i = 0; i < nb; ++i) {
+        __m256 vmin0 = _mm256_loadu_ps(x +  0);
+        __m256 vmin1 = _mm256_loadu_ps(x +  8);
+        __m256 vmin2 = _mm256_loadu_ps(x + 16);
+        __m256 vmin3 = _mm256_loadu_ps(x + 24);
+        __m256 vmax0 = vmin0;
+        __m256 vmax1 = vmin1;
+        __m256 vmax2 = vmin2;
+        __m256 vmax3 = vmin3;
+        for (int j = 32; j < QK_K; j += 32) {
+            const __m256 v0 = _mm256_loadu_ps(x + j +  0);
+            const __m256 v1 = _mm256_loadu_ps(x + j +  8);
+            const __m256 v2 = _mm256_loadu_ps(x + j + 16);
+            const __m256 v3 = _mm256_loadu_ps(x + j + 24);
+            vmin0 = _mm256_min_ps(vmin0, v0);
+            vmin1 = _mm256_min_ps(vmin1, v1);
+            vmin2 = _mm256_min_ps(vmin2, v2);
+            vmin3 = _mm256_min_ps(vmin3, v3);
+            vmax0 = _mm256_max_ps(vmax0, v0);
+            vmax1 = _mm256_max_ps(vmax1, v1);
+            vmax2 = _mm256_max_ps(vmax2, v2);
+            vmax3 = _mm256_max_ps(vmax3, v3);
+        }
+        const __m256 vmin = _mm256_min_ps(_mm256_min_ps(vmin0, vmin1), _mm256_min_ps(vmin2, vmin3));
+        const __m256 vmax = _mm256_max_ps(_mm256_max_ps(vmax0, vmax1), _mm256_max_ps(vmax2, vmax3));
+        __m128 min4 = _mm_min_ps(_mm256_extractf128_ps(vmin, 1), _mm256_castps256_ps128(vmin));
+        min4 = _mm_min_ps(min4, _mm_movehl_ps(min4, min4));
+        min4 = _mm_min_ss(min4, _mm_movehdup_ps(min4));
+        const float min_v = _mm_cvtss_f32(min4);
+
+        __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(vmax, 1), _mm256_castps256_ps128(vmax));
+        max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+        max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
+        const float max_v = _mm_cvtss_f32(max4);
+
+        const float neg_min = -min_v;
+        float max = 0.0f;
+        float amax = 0.0f;
+        if (max_v > neg_min) {
+            max = max_v;
+            amax = max_v;
+        } else if (neg_min > max_v) {
+            max = min_v;
+            amax = neg_min;
+        } else if (max_v > 0.0f) {
+            amax = max_v;
+            for (int j = 0; j < QK_K; ++j) {
+                if (fabsf(x[j]) == amax) {
+                    max = x[j];
+                    break;
+                }
+            }
+        }
+        if (!amax) {
+            y[i].d = 0.0f;
+            memset(y[i].qs, 0, QK_K);
+            memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            x += QK_K;
+            continue;
+        }
+        const float iscale = -127.0f / max;
+        const __m256 viscale = _mm256_set1_ps(iscale);
+        for (int j = 0; j < QK_K; j += 32) {
+            const __m256i i0 = _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j +  0), viscale)), v127);
+            const __m256i i1 = _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j +  8), viscale)), v127);
+            const __m256i i2 = _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j + 16), viscale)), v127);
+            const __m256i i3 = _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j + 24), viscale)), v127);
+
+            const __m256i p01 = _mm256_packs_epi32(i0, i1);
+            const __m256i p23 = _mm256_packs_epi32(i2, i3);
+            const __m256i q8  = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+            _mm256_storeu_si256((__m256i *)(y[i].qs + j), q8);
+
+            y[i].bsums[j / 16 + 0] = (int16_t)hsum_i32_8(_mm256_add_epi32(i0, i1));
+            y[i].bsums[j / 16 + 1] = (int16_t)hsum_i32_8(_mm256_add_epi32(i2, i3));
+        }
+        y[i].d = 1.0f / iscale;
+        x += QK_K;
+    }
+#else
+    GGML_UNUSED(nb);
     quantize_row_q8_K_ref(x, y, k);
+#endif
 }
 
 //===================================== Dot products =================================

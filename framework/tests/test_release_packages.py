@@ -723,6 +723,8 @@ def test_windows_sccache_reset_handles_slot_collision_and_stale_daemon(tmp_path)
                             conn.close()
                             sock.close()
                             os._exit(0)
+                    except ConnectionError:
+                        pass  # a client that timed out ends its own connection, not the daemon
                     finally:
                         try:
                             conn.close()
@@ -748,14 +750,16 @@ def test_windows_sccache_reset_handles_slot_collision_and_stale_daemon(tmp_path)
                 flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
                     subprocess, "CREATE_NEW_PROCESS_GROUP", 0
                 )
-                subprocess.Popen(
-                    [sys.executable, __file__, "--daemon"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    close_fds=True,
-                    creationflags=flags,
-                )
+                daemon_log = Path(__file__).with_name(f"daemon-{port}-{os.getpid()}.log")
+                with open(daemon_log, "wb") as log:
+                    daemon = subprocess.Popen(
+                        [sys.executable, __file__, "--daemon"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=log,
+                        close_fds=True,
+                        creationflags=flags,
+                    )
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     try:
@@ -764,6 +768,8 @@ def test_windows_sccache_reset_handles_slot_collision_and_stale_daemon(tmp_path)
                             raise SystemExit(0)
                     except OSError:
                         time.sleep(0.05)
+                sys.stderr.write(f"mock sccache daemon on port {port}: exit={daemon.poll()}\\n")
+                sys.stderr.write(daemon_log.read_text(encoding="utf-8", errors="replace"))
                 raise SystemExit(2)
             elif mode == "--show-stats":
                 try:

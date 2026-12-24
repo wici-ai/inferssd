@@ -18,62 +18,31 @@ static void lay_out(sink_cache & c, size_t stride, size_t role) {
     for (auto & l : c.layers) { l.stride = stride; std::fill(l.role_bytes, l.role_bytes + 3, role); }
     c.layout_slots();
 }
-#if defined(__linux__)
-// Deterministic cgroup/proc reader for Linux surplus/cap tests so concurrent memory changes or
-// kernel per-CPU charge batching cannot shift room readings between setup and reclaim.
+// A cache whose slots a case counts to the byte: the fixture's machine has 8 GiB, of which 1 GiB and the cache's own
+// committed slots are used.
 struct controlled_host {
-    uint64_t limit = 8ull << 30;
-    uint64_t base_used = 1ull << 30;
-    uint64_t available = 8ull << 30;
     const uint64_t * committed = nullptr;
-    std::shared_ptr<ssd::host::process_arbiter> owner;
-    std::unique_ptr<ssd::host::context_client> client;
-    controlled_host() {
-        owner = std::make_shared<ssd::host::process_arbiter>([this](const std::string & path, std::string & out) -> bool {
-            if (path == "/proc/self/cgroup") { out = "0::/fixture\n"; return true; }
-            if (path == "/sys/fs/cgroup/fixture/memory.max") { out = std::to_string(limit) + "\n"; return true; }
-            if (path == "/sys/fs/cgroup/fixture/memory.current") {
-                const uint64_t used = base_used + (committed ? *committed : 0);
-                out = std::to_string(used) + "\n";
-                return true;
-            }
-            if (path == "/sys/fs/cgroup/fixture/memory.stat") {
-                out = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n";
-                return true;
-            }
-            if (path == "/proc/meminfo") {
-                out = "MemAvailable: " + std::to_string(available / 1024) + " kB\n";
-                return true;
-            }
-            return false;
-        });
-        auto made = owner->make_client();
-        if (!made) { throw std::runtime_error(made.error); }
-        client = std::move(made.value);
+    void attach(ssd::host::expert_cache_options & opt) {
+        opt.budget.machine_used = [this] { return (1ull << 30) + (committed ? *committed : 0); };
     }
-    void attach(ssd::host::expert_cache_options & opt) { opt.host = client.get(); }
     void track(const sink_cache & c) { committed = &c.stats.committed_bytes; }
     void untrack() { committed = nullptr; }
 };
-#else
-struct controlled_host {
-    void attach(ssd::host::expert_cache_options &) {}
-    void track(const sink_cache &) {}
-    void untrack() {}
-};
-#endif
 int main() {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
     ggml_time_init();
     try {
     int checks = 0;
-    auto require = [&](bool ok) {
+    auto require = [&](bool ok, int line = __builtin_LINE()) {
         ++checks;
-        if (!ok) { throw std::runtime_error("cache lease assertion #" + std::to_string(checks)); }
+        if (!ok) {
+            throw std::runtime_error("cache lease assertion #" + std::to_string(checks) + " at line " + std::to_string(line));
+        }
     };
     const std::string path = test_resources::temp_file("ssd-cache-lease");
     const int fd = ssd::platform::open_buffered(path.c_str()); require(fd >= 0);
     ssd::host::expert_cache_options configuration;
+    configuration.budget.machine_room_bytes = 8ull << 30; // the fixture's machine, whatever this one has free
     configuration.require_shared = false; configuration.cache_policy = "lru";
     sink_cache cache(configuration); sink_cache::layer layer; layer.id = 1; layer.count = 1;
     cache.layers.push_back(layer); cache.entries.resize(1); lay_out(cache, 12288, 4096);
