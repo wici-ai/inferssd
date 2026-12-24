@@ -4738,21 +4738,23 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (type == GGML_TYPE_Q4_K && ggml_cuda_q4_k_fast::q4_k_fast_bn_supported(mmq_x)) {
         if (plan.mode == MMQ_LAUNCH_Q4_K_FAST_SPLIT_K) {
+            const int nsm = ggml_cuda_info().devices[id].nsm;
             ggml_cuda_q4_k_fast::launch_q4_k_fast_split_k<mmq_x>(
                 args.x, args.y, args.dst, tmp_fixup.ptr,
                 (int) args.nrows_x, (int) args.ncols_dst, (int) args.ncols_x,
                 args.stride_row_x * (int64_t) sizeof(block_q4_K),
-                args.nrows_dst, plan.grid_x, plan.split_k, plan.smem_bytes, stream);
+                args.nrows_dst, plan.grid_x, plan.split_k, nsm, plan.smem_bytes, stream);
             return;
         }
     }
     if constexpr (type == GGML_TYPE_Q8_0 && ggml_cuda_q8_fast::q8_0_fast_bn_supported(mmq_x)) {
         if (plan.mode == MMQ_LAUNCH_Q8_FAST_SPLIT_K) {
+            const int nsm = ggml_cuda_info().devices[id].nsm;
             ggml_cuda_q8_fast::launch_q8_0_fast_split_k<mmq_x>(
                 args.x, args.y, args.dst, tmp_fixup.ptr,
                 (int) args.nrows_x, (int) args.ncols_dst, (int) args.ncols_x,
                 plan_in.stride_row_x_bytes, args.nrows_dst,
-                plan.grid_x, plan.split_k, plan.smem_bytes, stream);
+                plan.grid_x, plan.split_k, nsm, plan.smem_bytes, stream);
             return;
         }
     }

@@ -255,7 +255,7 @@ template <int BN>
 static inline void launch_q4_k_fast_split_k(
         const void * x, const void * y, float * dst, float * tmp_splitk,
         int M, int N, int K, int64_t x_row_stride_bytes, int64_t d_col_stride,
-        int grid_x, int split_k, size_t smem, cudaStream_t stream) {
+        int grid_x, int split_k, int nsm, size_t smem, cudaStream_t stream) {
     CUDA_SET_SHARED_MEMORY_LIMIT((q4_k_gemm_fast_splitk<64, BN, 2>), smem);
     q4_k_gemm_fast_splitk<64, BN, 2><<<dim3(grid_x, split_k, 1), 128, smem, stream>>>(
         reinterpret_cast<const uint8_t *>(x),
@@ -263,7 +263,7 @@ static inline void launch_q4_k_fast_split_k(
         dst, split_k > 1 ? tmp_splitk : nullptr, M, N, K, x_row_stride_bytes, d_col_stride, split_k);
     if (split_k > 1) {
         CUDA_CHECK(cudaGetLastError());
-        ggml_cuda_q8_fast::launch_splitk_reduce(tmp_splitk, dst, M, N, d_col_stride, split_k, stream);
+        ggml_cuda_q8_fast::launch_splitk_reduce(tmp_splitk, dst, M, N, d_col_stride, split_k, nsm, stream);
     }
 }
 

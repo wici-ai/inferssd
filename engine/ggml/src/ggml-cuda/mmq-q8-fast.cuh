@@ -300,23 +300,32 @@ static __global__ void q8_0_splitk_reduce_2d_kernel(
     D[(int64_t) c * d_col_stride + r] = sum;
 }
 
+static inline int choose_splitk_reduce_bdim(int rows, int N, int nsm) {
+    // Start from 256 threads (matching standard MMQ / 1D reduce) and halve down to 1 warp
+    // (32 threads: 512 B coalesced for float4, 128 B for scalar) while the 2D grid has
+    // fewer blocks than device SMs, avoiding idle SMs on narrow or small-M shapes.
+    int bdim = 256;
+    while (bdim > 32 && ((int64_t) ((rows + bdim - 1) / bdim)) * (int64_t) N < (int64_t) nsm) {
+        bdim >>= 1;
+    }
+    return bdim;
+}
+
 static inline void launch_splitk_reduce(
         const float * tmp_splitk, float * dst,
-        int M, int N, int64_t d_col_stride, int split_k, cudaStream_t stream) {
+        int M, int N, int64_t d_col_stride, int split_k, int nsm, cudaStream_t stream) {
     const bool vec4_ok =
         ((M & 3) == 0) &&
         ((d_col_stride & 3) == 0) &&
         ((((uintptr_t) dst) & 15u) == 0u) &&
         ((((uintptr_t) tmp_splitk) & 15u) == 0u);
     if (vec4_ok) {
-        const int M4 = M >> 2;
-        const int64_t total4 = (int64_t) M4 * (int64_t) N;
-        const int bdim = (total4 <= 4096) ? 32 : ((total4 <= 16384) ? 64 : 128);
+        const int M4   = M >> 2;
+        const int bdim = choose_splitk_reduce_bdim(M4, N, nsm);
         const dim3 rgrid((M4 + bdim - 1) / bdim, N, 1);
         q8_0_splitk_reduce_vec4_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, M, N, d_col_stride, split_k);
     } else {
-        const int64_t total = (int64_t) M * (int64_t) N;
-        const int bdim = (total <= 16384) ? 64 : ((total <= 65536) ? 128 : 256);
+        const int bdim = choose_splitk_reduce_bdim(M, N, nsm);
         const dim3 rgrid((M + bdim - 1) / bdim, N, 1);
         q8_0_splitk_reduce_2d_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, M, N, d_col_stride, split_k);
     }
@@ -348,7 +357,7 @@ template <int BN>
 static inline void launch_q8_0_fast_split_k(
         const void * x, const void * y, float * dst, float * tmp_splitk,
         int M, int N, int K, int64_t x_row_stride_bytes, int64_t d_col_stride,
-        int grid_x, int split_k, size_t smem, cudaStream_t stream) {
+        int grid_x, int split_k, int nsm, size_t smem, cudaStream_t stream) {
     CUDA_SET_SHARED_MEMORY_LIMIT((q8_0_gemm_fast_splitk<64, BN, 2>), smem);
     q8_0_gemm_fast_splitk<64, BN, 2><<<dim3(grid_x, split_k, 1), 128, smem, stream>>>(
         reinterpret_cast<const uint8_t *>(x),
@@ -356,7 +365,7 @@ static inline void launch_q8_0_fast_split_k(
         dst, split_k > 1 ? tmp_splitk : nullptr, M, N, K, x_row_stride_bytes, d_col_stride, split_k);
     if (split_k > 1) {
         CUDA_CHECK(cudaGetLastError());
-        launch_splitk_reduce(tmp_splitk, dst, M, N, d_col_stride, split_k, stream);
+        launch_splitk_reduce(tmp_splitk, dst, M, N, d_col_stride, split_k, nsm, stream);
     }
 }
 
