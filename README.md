@@ -23,19 +23,24 @@
 
 Tested GGUF files, by provider:
 
-| Model | Parameters (total / active) | GGUF providers |
-| --- | --- | --- |
-| Gemma 4 E4B | 7.5B | [Google](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) |
-| Inkling-2-Mini | 26B / 3.4B | [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) |
-| Qwen3.6-35B-A3B | 35B / 3B | [Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) |
-| Qwen4-35B-A3B | 35B / 3B | [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-| NemoChonk-Nano-Preview | 95B / 6.7B | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) |
-| Qwen3.8-Flash-Next | 125B / 6B | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) · [Bartowski](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF) |
-| GLM-5.3-Flash | 320B / 18B | [Unsloth](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) |
-| NemoChonk-Flash-Preview | 422B / 24B | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF) |
-| DeepSeek-V4.1-Flash-1017 | 763B / 8–16B | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) · [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF) |
-| Muse-Spark-Open | 816B / 42B | [Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF) |
-| Ergo | 1.1T / 55B | [ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF) |
+<table>
+<thead>
+<tr><th width="270" align="left">Model</th><th width="130" align="right">Total params</th><th width="130" align="right">Active params</th><th width="308" align="left">GGUF providers</th></tr>
+</thead>
+<tbody>
+<tr><td><b>Gemma 4 E4B</b></td><td align="right">7.5B</td><td align="right">–</td><td><a href="https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf">Google</a></td></tr>
+<tr><td><b>Inkling-2-Mini</b></td><td align="right">26B</td><td align="right">3.4B</td><td><a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF">ISTA-DASLab</a></td></tr>
+<tr><td><b>Qwen3.6-35B-A3B</b></td><td align="right">35B</td><td align="right">3B</td><td><a href="https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF">Unsloth</a></td></tr>
+<tr><td><b>Qwen4-35B-A3B</b></td><td align="right">35B</td><td align="right">3B</td><td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF">ISTA-DASLab</a></td></tr>
+<tr><td><b>NemoChonk-Nano-Preview</b></td><td align="right">95B</td><td align="right">6.7B</td><td><a href="https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF">ggml-org</a></td></tr>
+<tr><td><b>Qwen3.8-Flash-Next</b></td><td align="right">125B</td><td align="right">6B</td><td><a href="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF">Bartowski</a></td></tr>
+<tr><td><b>GLM-5.3-Flash</b></td><td align="right">320B</td><td align="right">18B</td><td><a href="https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF">Unsloth</a></td></tr>
+<tr><td><b>NemoChonk-Flash-Preview</b></td><td align="right">422B</td><td align="right">24B</td><td><a href="https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF">ggml-org</a></td></tr>
+<tr><td><b>DeepSeek-V4.1-Flash-1017</b></td><td align="right">763B</td><td align="right">8–16B</td><td><a href="https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF">mrfakename</a></td></tr>
+<tr><td><b>Muse-Spark-Open</b></td><td align="right">816B</td><td align="right">42B</td><td><a href="https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF">Unsloth</a></td></tr>
+<tr><td><b>Ergo</b></td><td align="right">1.1T</td><td align="right">55B</td><td><a href="https://huggingface.co/ggml-org/Ergo-GGUF">ggml-org</a></td></tr>
+</tbody>
+</table>
 
 [Supported models](docs/models/compatibility.md) lists every supported architecture.
 
