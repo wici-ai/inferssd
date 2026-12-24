@@ -5194,6 +5194,17 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
     n = std::min<uint32_t>(size_max, GGML_PAD(n, n_grow));
 
     const uint32_t n_old = get_size();
+    const uint32_t prev_active_cells = spill_budget ? spill_budget->active_cells : 0;
+    struct active_cells_rollback {
+        llama_kv_spill_budget * budget = nullptr;
+        uint32_t prev = 0;
+        bool committed = false;
+        ~active_cells_rollback() {
+            if (budget && !committed) {
+                budget->active_cells = prev;
+            }
+        }
+    } active_cells_guard { spill_budget.get(), prev_active_cells, false };
     if (spill_budget) {
         reclaim_working_sets();
         const uint32_t logical_n = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(n) * uint64_t(cell_ratio)));
@@ -5207,10 +5218,6 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             return false;
         }
     }
-
-    const std::map<ggml_backend_dev_t, size_t> initial_limits = spill_budget
-        ? spill_budget->device_limit
-        : std::map<ggml_backend_dev_t, size_t>{};
 
     size_t final_host   = 0;
     size_t final_device = 0;
@@ -5257,11 +5264,11 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         final_host   = steady_host;
         final_device = steady_device;
 
-        // If any device's hard limit was lowered during this grow_cells() call (e.g. dense
-        // stream ring activation after home eviction), keep that reduced limit binding across
-        // all retries—including after partial host/SSD spills—and verify resident + pending +
-        // staging+mask stays within budget before committing or exiting.
-        const auto exceeds_reduced_device_limit = [&]() -> bool {
+        // Whenever a device carries an active dense stream ring deduction (whether activated
+        // during this call, a prior refused admission, or peer reconciliation), keep the
+        // ring-adjusted device_limit binding across retries and subsequent calls so partial or
+        // failed spills cannot commit resident + pending + staging+mask over budget.
+        const auto exceeds_binding_device_limit = [&]() -> bool {
             if (!spill_budget) {
                 return false;
             }
@@ -5269,9 +5276,8 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
                 if (lim == SIZE_MAX) {
                     continue;
                 }
-                const auto init_it = initial_limits.find(dev);
-                const size_t init_lim = init_it != initial_limits.end() ? init_it->second : SIZE_MAX;
-                if (lim >= init_lim) {
+                const auto ring_it = spill_budget->device_dense_ring_reserve.find(dev);
+                if (ring_it == spill_budget->device_dense_ring_reserve.end() || ring_it->second == 0) {
                     continue;
                 }
                 const auto used_it = spill_budget->device_used.find(dev);
@@ -5289,7 +5295,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             return false;
         };
 
-        if (exceeds_reduced_device_limit()) {
+        if (exceeds_binding_device_limit()) {
             std::vector<std::pair<kv_tier, bool>> before_tiers;
             before_tiers.reserve(layers.size());
             for (const auto & l : layers) {
@@ -5309,7 +5315,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             if (any_rebound) {
                 ++generation;
             }
-            LLAMA_LOG_ERROR("%s: no feasible placement within reduced device limit for %u cells of %u\n",
+            LLAMA_LOG_ERROR("%s: no feasible placement within ring-adjusted device limit for %u cells of %u\n",
                     __func__, n, size_max);
             return false;
         }
@@ -5341,7 +5347,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         const auto allocate = [&] {
             grown.clear();
             failed_idx = SIZE_MAX;
-            if (exceeds_reduced_device_limit()) {
+            if (exceeds_binding_device_limit()) {
                 spill_budget->device_limit_exceeded = true;
                 return false;
             }
@@ -5550,6 +5556,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
                 n_old, n, size_max, final_host/1024.0/1024.0, final_device/1024.0/1024.0);
     }
 
+    active_cells_guard.committed = true;
     for (auto & cells : v_cells) {
         cells.grow(n);
     }

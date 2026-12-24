@@ -2170,6 +2170,7 @@ void llama_context::sync_kv_dense_ring_reserve() {
     auto it = kv_spill_budget->device_limit.find(homes->device());
     if (it == kv_spill_budget->device_limit.end() || it->second == SIZE_MAX) {
         kv_dense_ring_deducted = 0;
+        kv_spill_budget->device_dense_ring_reserve.erase(homes->device());
         return;
     }
     const size_t want = required_dense_ring_bytes();
@@ -2182,6 +2183,11 @@ void llama_context::sync_kv_dense_ring_reserve() {
         const size_t give_back = kv_dense_ring_deducted - want;
         it->second = it->second > SIZE_MAX - give_back ? SIZE_MAX : it->second + give_back;
         kv_dense_ring_deducted = want;
+    }
+    if (want > 0) {
+        kv_spill_budget->device_dense_ring_reserve[homes->device()] = want;
+    } else {
+        kv_spill_budget->device_dense_ring_reserve.erase(homes->device());
     }
 }
 

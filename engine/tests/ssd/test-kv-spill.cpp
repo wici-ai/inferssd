@@ -7361,8 +7361,8 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             if (model) {
                 // n_grow_default is 8192 cells; with 4 layers * Q8_0 (128 dim), 8192 cells = 8.50 MiB
                 // and 16384 cells = 17.00 MiB. largest matrix is 128*2048*4 = 1 MiB -> ring_sz = 4 MiB.
-                // Choose free_vram so resident device_limit (~18.1 MiB) >= 17.00 MiB (initial plan keeps
-                // all 4 layers resident at 16384 cells) while device_limit - ring_sz (~14.1 MiB) < 17.00 MiB.
+                // Choose free_vram so the measured resident limit_res brackets 17.00 MiB across the
+                // ring deduction boundary: limit_res - ring_sz < 17.00 MiB <= limit_res.
                 const size_t ring_sz = size_t(ssd::stream::runtime::ring_bytes_for(model->dense_homes()->largest()));
                 const size_t f16_sz  = model->dense_homes()->largest_f16();
                 const size_t rem_all = model->dense_homes()->plan_hold(SIZE_MAX);
@@ -7431,10 +7431,13 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                 }
             }
 
-            // gov-i-6b (F4 partial spill): Same dimensions with host spill only (no SSD spill) and host
-            // room for only 1 of the 2 required layer moves. After 1 layer moves to host, 3 resident layers
-            // (12.75 MiB) + staging+mask (4.3125 MiB) = 17.0625 MiB still exceeds the reduced ~14.4 MiB
-            // limit; grow_cells() must keep the reduced limit binding across retries and refuse safely.
+            // gov-i-6b (F4 partial spill + cross-call retry + recovery): Same dimensions with host
+            // spill only (no SSD spill) and host room for only 1 of the 2 required layer moves.
+            // After 1 layer moves to host, 3 resident layers (12.75 MiB) + staging+mask (4.3125 MiB)
+            // = 17.0625 MiB still exceeds limit_res - ring_sz. Both the initial admission and an
+            // immediate retry while the host cap persists must refuse safely and preserve 8192 cells;
+            // once host capacity returns, retrying the same target_cells must spill the 2nd layer and
+            // commit within budget.
             {
                 char err_no_ssd[256] = {};
                 std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts_no_ssd(
@@ -7471,15 +7474,25 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
 
                     std::unique_ptr<llama_context, decltype(&llama_free)> ctx_p(
                         llama_init_from_model(model_p.get(), cp_p), llama_free);
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_peer(
+                        llama_init_from_model(model_p.get(), cp_p), llama_free);
                     const size_t limit_res = ctx_p ? ctx_p->kv_device_limit_for_test(&sgpu_p.device) : SIZE_MAX;
+                    const size_t peer_limit_res = ctx_peer ? ctx_peer->kv_device_limit_for_test(&sgpu_p.device) : SIZE_MAX;
                     const uint32_t target_cells = 2 * llama_kv_cache::n_grow_default; // 16384
+                    const size_t bytes_per_cell = 4 * 2 * ggml_row_size(GGML_TYPE_Q8_0, 128);
+                    const size_t full_kv_bytes  = size_t(target_cells) * bytes_per_cell; // 17.00 MiB
                     const size_t initial_tensor_bytes = size_t(llama_kv_cache::n_grow_default) * ggml_row_size(GGML_TYPE_Q8_0, 128);
-                    ok = require(ctx_p != nullptr && limit_res != SIZE_MAX && limit_res > ring_sz,
-                                 "gov-i-6b: host-only context initialized") && ok;
-                    if (ctx_p && limit_res != SIZE_MAX) {
+                    ok = require(ctx_p != nullptr && ctx_peer != nullptr &&
+                                 limit_res != SIZE_MAX && limit_res > ring_sz &&
+                                 peer_limit_res == limit_res &&
+                                 full_kv_bytes <= limit_res &&
+                                 full_kv_bytes > limit_res - ring_sz,
+                                 "gov-i-6b: host-only context limit brackets target growth across ring deduction boundary") && ok;
+                    if (ctx_p && ctx_peer && limit_res != SIZE_MAX && full_kv_bytes <= limit_res && full_kv_bytes > limit_res - ring_sz) {
                         // Wrap spill_budget->host_buft so plan_and_apply_spills() requests 2 host layer
                         // moves, but apply_layer_moves() only succeeds on 1 (2 buffers: K + V) and fails
-                        // the 2nd (leaving 3 resident layers 12.75 MiB + staging+mask 4.3125 MiB = 17.0625 MiB > ~14.4 MiB).
+                        // the 2nd (leaving 3 resident layers 12.75 MiB + staging+mask 4.3125 MiB = 17.0625 MiB
+                        // above the measured limit_res - ring_sz).
                         struct capped_host_buft_state {
                             ggml_backend_buffer_type_t inner = nullptr;
                             int remaining_allocs = 2; // 1 layer (K + V)
@@ -7515,26 +7528,90 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                             return true;
                         };
                         const bool prefill_ok = llama_ssd_prefill_phase(ctx_p.get(), true, target_cells, target_cells);
-                        sgpu_p.on_set_committed = nullptr;
-                        sgpu_p.on_memory_query  = nullptr;
+                        auto * kv_p = dynamic_cast<llama_kv_cache *>(ctx_p->get_memory());
+                        // Immediate retry while the host cap still blocks the 2nd host move must
+                        // still keep the ring-adjusted limit binding and refuse safely.
+                        const bool retry_capped_ok = kv_p ? kv_p->reserve_cells(target_cells) : true;
+                        const uint32_t spilled_after_retry = ctx_p->kv_device_spilled_layers_for_test(&sgpu_p.device);
+                        const bool retry_prefill_capped_ok = llama_ssd_prefill_phase(ctx_p.get(), true, target_cells, target_cells);
+                        const uint32_t size_while_capped = kv_p ? kv_p->get_size() : 0;
+                        const size_t limit_after = ctx_p->kv_device_limit_for_test(&sgpu_p.device);
+                        const size_t used_capped = ctx_p->kv_device_used_for_test(&sgpu_p.device);
+                        const size_t stage_at_old = ctx_p->kv_device_stage_reserve_for_test(&sgpu_p.device, llama_kv_cache::n_grow_default);
+
+                        ok = require(!prefill_ok && !retry_capped_ok && !retry_prefill_capped_ok &&
+                                     kv_p != nullptr && size_while_capped == llama_kv_cache::n_grow_default &&
+                                     model_p->dense_homes()->streamed_bytes() > 0 &&
+                                     limit_after == limit_res - ring_sz &&
+                                     spilled_after_retry == 1 &&
+                                     used_capped + stage_at_old <= limit_after,
+                                     "gov-i-6b (F4): partial host spill kept ring-adjusted limit binding across retries and preserved 8192 cells") && ok;
+
+                        // Peer context whose ring deduction arrives via peer reconciliation BEFORE its
+                        // own grow_cells() call must also keep the ring-adjusted limit binding when
+                        // host capacity can only move 1 layer, and succeed once capacity returns.
+                        capped_host_buft_state peer_cap_state;
+                        ggml_backend_buffer_type peer_orig_buft = {};
+                        ggml_backend_buffer_type_t peer_prev_host_buft = ctx_peer->kv_swap_host_buft_for_test(nullptr);
+                        if (peer_prev_host_buft) {
+                            peer_cap_state.inner = peer_prev_host_buft;
+                            peer_orig_buft = *peer_prev_host_buft;
+                            peer_orig_buft.context = &peer_cap_state;
+                            peer_orig_buft.iface.alloc_buffer = [](ggml_backend_buffer_type_t bt, size_t sz) -> ggml_backend_buffer_t {
+                                auto * st = static_cast<capped_host_buft_state *>(bt->context);
+                                if (st->remaining_allocs <= 0) {
+                                    return nullptr;
+                                }
+                                --st->remaining_allocs;
+                                return st->inner->iface.alloc_buffer(st->inner, sz);
+                            };
+                            ctx_peer->kv_swap_host_buft_for_test(&peer_orig_buft);
+                        }
+                        auto * kv_peer = dynamic_cast<llama_kv_cache *>(ctx_peer->get_memory());
+                        const bool peer_first_capped_ok = llama_ssd_prefill_phase(ctx_peer.get(), true, target_cells, target_cells);
+                        const bool peer_retry_capped_ok = kv_peer ? kv_peer->reserve_cells(target_cells) : true;
+                        const size_t peer_limit_after   = ctx_peer->kv_device_limit_for_test(&sgpu_p.device);
+                        const size_t peer_used_capped   = ctx_peer->kv_device_used_for_test(&sgpu_p.device);
+                        const size_t peer_stage_old     = ctx_peer->kv_device_stage_reserve_for_test(&sgpu_p.device, llama_kv_cache::n_grow_default);
+                        const uint32_t peer_spilled_cap = ctx_peer->kv_device_spilled_layers_for_test(&sgpu_p.device);
+                        ok = require(!peer_first_capped_ok && !peer_retry_capped_ok &&
+                                     kv_peer != nullptr && kv_peer->get_size() == llama_kv_cache::n_grow_default &&
+                                     peer_limit_after == peer_limit_res - ring_sz &&
+                                     peer_spilled_cap == 1 &&
+                                     peer_used_capped + peer_stage_old <= peer_limit_after,
+                                     "gov-i-6b (F4 peer): peer-triggered ring deduction remained binding on initial growth and retry") && ok;
+                        if (peer_prev_host_buft) {
+                            ctx_peer->kv_swap_host_buft_for_test(peer_prev_host_buft);
+                        }
+                        const bool peer_recovered_ok   = llama_ssd_prefill_phase(ctx_peer.get(), true, target_cells, target_cells);
+                        const size_t peer_used_rec     = ctx_peer->kv_device_used_for_test(&sgpu_p.device);
+                        const size_t peer_stage_rec    = ctx_peer->kv_device_stage_reserve_for_test(&sgpu_p.device, target_cells);
+                        const uint32_t peer_spilled_rec = ctx_peer->kv_device_spilled_layers_for_test(&sgpu_p.device);
+                        ok = require(peer_recovered_ok &&
+                                     kv_peer != nullptr && kv_peer->get_size() == target_cells &&
+                                     peer_spilled_rec >= 2 &&
+                                     peer_used_rec + peer_stage_rec <= peer_limit_after,
+                                     "gov-i-6b (F4 peer): peer growth succeeded within budget once host capacity returned") && ok;
+
+                        // Restore host capacity on ctx_p: retrying the same target_cells request must now
+                        // spill the 2nd layer and grow cleanly within the ring-adjusted limit.
                         if (prev_host_buft) {
                             ctx_p->kv_swap_host_buft_for_test(prev_host_buft);
                         }
+                        const bool recovered_ok = llama_ssd_prefill_phase(ctx_p.get(), true, target_cells, target_cells);
+                        sgpu_p.on_set_committed = nullptr;
+                        sgpu_p.on_memory_query  = nullptr;
 
-                        const size_t limit_after   = ctx_p->kv_device_limit_for_test(&sgpu_p.device);
-                        const size_t used_after    = ctx_p->kv_device_used_for_test(&sgpu_p.device);
-                        const size_t stage_at_old  = ctx_p->kv_device_stage_reserve_for_test(&sgpu_p.device, llama_kv_cache::n_grow_default);
-                        const uint32_t spilled_cnt = ctx_p->kv_device_spilled_layers_for_test(&sgpu_p.device);
-                        auto * kv_p = dynamic_cast<llama_kv_cache *>(ctx_p->get_memory());
+                        const size_t used_recovered  = ctx_p->kv_device_used_for_test(&sgpu_p.device);
+                        const size_t stage_recovered = ctx_p->kv_device_stage_reserve_for_test(&sgpu_p.device, target_cells);
+                        const uint32_t spilled_rec   = ctx_p->kv_device_spilled_layers_for_test(&sgpu_p.device);
                         llama_token toks[4] = { 1, 2, 3, 4 };
                         const int rc = llama_decode(ctx_p.get(), llama_batch_get_one(toks, 4));
-                        ok = require(!prefill_ok && rc == 0 &&
-                                     kv_p != nullptr && kv_p->get_size() == llama_kv_cache::n_grow_default &&
-                                     model_p->dense_homes()->streamed_bytes() > 0 &&
-                                     limit_after == limit_res - ring_sz &&
-                                     spilled_cnt == 1 &&
-                                     used_after + stage_at_old <= limit_after,
-                                     "gov-i-6b (F4): partial host spill refused over-budget growth safely across retries instead of committing 17.0625 MiB over lowered limit") && ok;
+                        ok = require(recovered_ok && rc == 0 &&
+                                     kv_p != nullptr && kv_p->get_size() == target_cells &&
+                                     spilled_rec >= 2 &&
+                                     used_recovered + stage_recovered <= limit_after,
+                                     "gov-i-6b (F4): once host capacity returns, the same request spills and commits within the ring-adjusted limit") && ok;
                     }
                 }
             }

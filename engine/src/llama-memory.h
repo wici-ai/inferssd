@@ -52,6 +52,10 @@ struct llama_kv_spill_budget {
     // Available bytes for growable KV caches, net of fixed non-spillable state.
     size_t host_limit = 0;
     std::map<ggml_backend_dev_t, size_t> device_limit;
+    // Active dense weight-streaming ring reserve deducted from each device's hard limit.
+    // While non-zero for a device, device_limit[dev] remains binding across KV admission
+    // calls and retries so partial/failed spills cannot commit over the ring-adjusted budget.
+    std::map<ggml_backend_dev_t, size_t> device_dense_ring_reserve;
     // Optional proactive soft ceilings for uncompressed F16 KV residency when dynamic_q8 is enabled
     // and elastic weight/expert caches (VRAM expert tier, elastic expert/dense homes, or RAM expert cache)
     // compete for the same memory pool. Crossing the soft ceiling triggers in-place RESIDENT F16 -> Q8_0
