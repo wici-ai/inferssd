@@ -333,6 +333,8 @@ struct llama_context {
     // Active dense prompt pass size: equals cparams.n_ubatch unless a splittable dense prompt
     // shrank dense_text_ubatch under memory pressure (cparams.n_ubatch stays the configured capacity).
     uint32_t dense_active_ubatch() const;
+    size_t kv_device_limit_for_test(ggml_backend_dev_t dev) const;
+    size_t kv_dense_ring_deducted_for_test() const { return kv_dense_ring_deducted; }
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
     size_t state_set_data(const uint8_t * src, size_t size);
@@ -473,8 +475,15 @@ private:
                          bool fit_requested, bool * backend_limit_checked = nullptr) const;
     std::shared_ptr<llama_kv_spill_budget> kv_spill_budget;
     std::map<ggml_backend_dev_t, size_t> kv_base_compute_bytes;
+    size_t kv_dense_ring_deducted = 0;
+    bool   kv_budget_calibrated   = false;
     uint32_t kv_spilled_layers = 0;
     bool kv_default_pipeline = false;
+    // Keep kv_spill_budget->device_limit synchronized with whether dense_homes currently needs
+    // a GPU stream ring (streamed_bytes() > 0) so fully resident dense models reclaim ring bytes.
+    void sync_kv_dense_ring_reserve();
+    // Estimate baseline GPU compute scratch before initial sched_reserve() has populated kv_base_compute_bytes.
+    size_t estimate_dense_compute_bytes(ggml_backend_dev_t dev) const;
     // Update proactive F16 -> Q8_0 soft ceilings on kv_spill_budget so growing KV compresses
     // in-place before cannibalizing hot expert caches or GPU-homed layer weights.
     void update_kv_q8_limits(bool log_quota = false);
@@ -493,9 +502,9 @@ private:
     void finish_ssd_kv_pass(bool allow_defer);
 
     // The layers' matrices the model homes in host memory (llama_dense_homes) with an SSD context on a GPU that
-    // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
+    // streams: the GPU holds those its memory has room for ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
-    void hold_dense_layers();
+    void hold_dense_layers(bool reserve_after = true);
     bool give_dense_layers(size_t bytes, bool unified_only = false, bool allow_pin = true);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
