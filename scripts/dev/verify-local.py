@@ -491,10 +491,20 @@ _STRUCTURED_SEMI_PATH_RE = re.compile(
 _STRUCTURED_LEAD_PATH_RE = re.compile(
     rf"^({_DIAG_LEAD})(.+?)(:\s+the model has no layer tensors.*)$"
 )
+_ROUTE_VERB_RE = re.compile(
+    r"^\s+(?:responded|returned|gave|sent|failed|timed|errored|yielded|produced|status|is|was)\b"
+)
 _MIME_TYPE_RE = re.compile(
-    r"^(?:text|application|image|audio|video|multipart|font)/"
-    r"(?:(?:vnd|prs|x)\.[a-z0-9.+-]+|[a-z0-9][a-z0-9!#$&^_+-]*)"
-    r"(?=$|[\s\"'`<>|;,)\]}:])"
+    r"^(?:"
+    r"text/(?:plain|html|xml|css|csv|javascript|event-stream|markdown|calendar)|"
+    r"application/(?:json|octet-stream|xml|pdf|javascript|graphql|ndjson|"
+    r"(?:vnd|prs|x)\.[a-z0-9.+-]+|x-[a-z0-9.+-]+|[a-z0-9][a-z0-9-]*\+[a-z0-9-]+)|"
+    r"image/(?:png|jpeg|jpg|gif|webp|bmp|tiff|svg\+xml|x-icon)|"
+    r"audio/(?:mpeg|wav|ogg|flac|aac|webm|mp4)|"
+    r"video/(?:mp4|webm|ogg|quicktime)|"
+    r"multipart/(?:form-data|mixed|alternative|related)|"
+    r"font/(?:woff|woff2|ttf|otf)"
+    r")(?=$|[\s\"'`<>|;,)\]}:])"
 )
 _PROSE_SLASH_RE = re.compile(
     r"^(?:"
@@ -506,11 +516,21 @@ _PROSE_SLASH_RE = re.compile(
     r")(?=$|[\s\"'`<>|;,)\]}:])",
     re.IGNORECASE,
 )
-_COMMON_FILE_EXT_RE = re.compile(
-    r"\.(?:bat|bin|c|cfg|conf|cpp|csv|dat|dll|dylib|exe|gguf|go|gz|h|hpp|ini|jpg|jpeg|"
-    r"js|json|jsonl|log|md|mp4|onnx|pdf|png|ps1|pt|pth|py|rs|safetensors|sh|so|tar|"
-    r"toml|ts|txt|wav|xml|yaml|yml|zip)$",
-    re.IGNORECASE,
+_DIAG_CLAUSE_AT_RE = re.compile(
+    r"^(?:"
+    r"(?:with|for)\s+(?:a|an|the)\b|"
+    r"failed\s+(?:to|with|at|on|in|while|during|reading|writing|opening|loading|parsing)\b|"
+    r"denied\s+access\b|"
+    r"permission\s+denied\b|"
+    r"(?:unable|refused)\s+to\b|"
+    r"could\s+not\b|"
+    r"cannot\s+[a-z]+\b|"
+    r"timed\s+out\b|"
+    r"exited\s+(?:with\b|\d+)|"
+    r"returned\s+(?:error\b|status\b|HTTP/|\d+)|"
+    r"because\b|"
+    r"->|=>"
+    r")"
 )
 _HARD_PATH_DELIMS = frozenset("\"'`<>|;,{}[]:")
 _PATH_PREFIX_BOUNDARY = frozenset(" \t\r\n\"'`=(:[{")
@@ -520,8 +540,6 @@ _DIAG_PROSE_STOP = frozenset({
     "missing", "not", "permission", "responded", "returned", "sent", "timed", "timeout",
     "unable", "via", "vs", "was", "when", "while", "with", "without", "->", "=>",
 })
-_CLAUSE_AFTER_FILE = _DIAG_PROSE_STOP | frozenset({"and", "caused", "due", "gave", "hit", "or", "triggered"})
-_EXT_LEAF_STOP = frozenset({"because", "cannot", "exited", "failed", "timed", "unable", "->", "=>"})
 _BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
 
 
@@ -530,7 +548,7 @@ def _is_prose_slash_token(tail):
 
 
 def _is_single_segment_http_route(text, start):
-    """Return True if `text[start:]` is a single-segment HTTP route such as `GET /props ...` or `server /props ...`."""
+    """Return True if `text[start:]` is a single-segment HTTP route such as `GET /props ...`, `server /props ...`, or `/props gave ...`."""
     if start >= len(text) or text[start] != "/":
         return False
     n = len(text)
@@ -548,6 +566,9 @@ def _is_single_segment_http_route(text, start):
         if j == n or text[j] in ")]},;:":
             return True
         if _SERVER_ROUTE_PREFIX_RE.search(text[:start]):
+            return True
+        at_clause_start = start == 0 or text[:start].rstrip().endswith(("|", ";", ":"))
+        if at_clause_start and _ROUTE_VERB_RE.match(text[j:]):
             return True
     return False
 
@@ -596,7 +617,7 @@ def _after_sep_has_path_continuation(text, idx, seps):
         return False
 
     # Otherwise allow a spaced filename (such as `My Model.gguf` or `resources for testing.json`),
-    # stopping only at lowercase diagnostic clause boundaries.
+    # stopping only at multi-word diagnostic clause boundaries.
     paren = 0
     word_start = idx
     i = idx
@@ -613,11 +634,14 @@ def _after_sep_has_path_continuation(text, idx, seps):
         elif ch.isspace():
             if paren == 0:
                 word = text[word_start:i]
-                if word in _EXT_LEAF_STOP:
-                    return False
                 if _FILE_EXT_RE.search(word):
                     return True
-                if i + 1 < n and _starts_next_path_or_url(text, i + 1):
+                ws_next = i
+                while ws_next < n and text[ws_next].isspace():
+                    ws_next += 1
+                if ws_next < n and (
+                    _starts_next_path_or_url(text, ws_next) or _DIAG_CLAUSE_AT_RE.match(text[ws_next:])
+                ):
                     return False
             while i + 1 < n and text[i + 1].isspace():
                 i += 1
@@ -625,7 +649,7 @@ def _after_sep_has_path_continuation(text, idx, seps):
         i += 1
     if paren == 0 and word_start < i:
         tail = text[word_start:i]
-        if tail not in _EXT_LEAF_STOP and _FILE_EXT_RE.search(tail):
+        if _FILE_EXT_RE.search(tail):
             return True
     return False
 
@@ -646,13 +670,6 @@ def _find_next_dir_sep(text, pos, seps):
                 if _is_prose_slash_token(text[word_start:]):
                     return -1
                 prev_words = text[pos:word_start].split()
-                has_completed_file_then_clause = any(
-                    _COMMON_FILE_EXT_RE.search(prev_words[k])
-                    and prev_words[k + 1].lower() in _CLAUSE_AFTER_FILE
-                    for k in range(len(prev_words) - 1)
-                )
-                if has_completed_file_then_clause and not _immediate_token_has_sep_or_ext(text, i + 1, seps):
-                    return -1
                 has_bridge = any(w.lower() in _BRIDGE_PREPOSITIONS for w in prev_words)
                 has_ext = any(_FILE_EXT_RE.search(w) for w in prev_words)
                 if (has_bridge or has_ext) and not _after_sep_has_path_continuation(text, i + 1, seps):
@@ -668,8 +685,14 @@ def _find_next_dir_sep(text, pos, seps):
             paren -= 1
         elif ch.isspace():
             if paren == 0:
-                if i + 1 < n and _starts_next_path_or_url(text, i + 1):
-                    return -1
+                ws_next = i
+                while ws_next < n and text[ws_next].isspace():
+                    ws_next += 1
+                if ws_next < n:
+                    if _starts_next_path_or_url(text, ws_next):
+                        return -1
+                    if "/" in seps and _DIAG_CLAUSE_AT_RE.match(text[ws_next:]):
+                        return -1
                 saw_space = True
             while i + 1 < n and text[i + 1].isspace():
                 i += 1
@@ -752,6 +775,9 @@ def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
             break
         if text[ws_end] == ")":
             break
+        if _DIAG_CLAUSE_AT_RE.match(text[ws_end:]):
+            words_ok = False
+            break
         w_start = ws_end
         if text[w_start] == "(":
             depth = 1
@@ -774,9 +800,6 @@ def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
         if w_end == w_start:
             break
         word = text[w_start:w_end]
-        if word in _EXT_LEAF_STOP:
-            words_ok = False
-            break
         if word.lower() in _DIAG_PROSE_STOP:
             words_ok = False
         if _FILE_EXT_RE.search(word):

@@ -1639,11 +1639,23 @@ class VerifyLocalTests(unittest.TestCase):
                 r"failed to open `<local-path>` \| permission denied",
             ),
             (
+                "failed to open /Disk image/my model.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open /mnt/My llama.cpp with CUDA/My Model.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
                 "failed to open /tmp/Hardware Fault Detection.gguf | permission denied",
                 r"failed to open `<local-path>` \| permission denied",
             ),
             (
                 "failed to open /tmp/messages sent today.json | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open /tmp/last failed run.log | permission denied",
                 r"failed to open `<local-path>` \| permission denied",
             ),
             (
@@ -1657,6 +1669,10 @@ class VerifyLocalTests(unittest.TestCase):
             (
                 "loading /tmp/models failed to find weights.bin",
                 "loading `<local-path>` failed to find weights.bin",
+            ),
+            (
+                "loading /tmp/models denied access to weights.bin",
+                "loading `<local-path>` denied access to weights.bin",
             ),
             (
                 "/props responded HTTP/1.1 500",
@@ -1689,6 +1705,10 @@ class VerifyLocalTests(unittest.TestCase):
             (
                 "failed to open /tmp/my data.json with a header/data mismatch in weights.bin",
                 "failed to open `<local-path>` with a header/data mismatch in weights.bin",
+            ),
+            (
+                "checking /tmp/a.json for a header/data mismatch in weights.bin",
+                "checking `<local-path>` for a header/data mismatch in weights.bin",
             ),
         ):
             with self.subTest(scen_err=scen_err):
