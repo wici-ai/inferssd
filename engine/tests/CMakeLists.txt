@@ -1078,7 +1078,7 @@ if (TARGET ggml-cpu)
     target_link_libraries(test-ssd-iq2xxs-dot PRIVATE ggml-cpu ggml-base)
     add_test(NAME ssd_iq2xxs_dot COMMAND test-ssd-iq2xxs-dot)
     set_tests_properties(ssd_iq2xxs_dot PROPERTIES LABELS unit)
-    inferssd_ci_test(test-ssd-iq2xxs-dot)
+    inferssd_ci_test(test-ssd-iq2xxs-dot ssd_iq2xxs_dot)
     # A manual x86 kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
     if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
         add_executable(test-ssd-mxfp4-gemm ssd/test-ssd-mxfp4-gemm.cpp)
