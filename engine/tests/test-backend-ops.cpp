@@ -1385,8 +1385,8 @@ struct test_case {
                 if (memcmp(t1_data.data(), t2_data.data(), ggml_nbytes(t1)) != 0) {
                     printf("sentinel mismatch: %s ", t1->name);
                     ud->ok = false;
-                    return true;
                 }
+                return true;
             }
 
             std::vector<float> f1 = tensor_to_float(t1);
@@ -8864,6 +8864,10 @@ struct test_generic_op : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * sentinel : sentinels) {
+            init_tensor_uniform(sentinel);
+        }
+
         ggml_tensor * out = ggml_get_tensor(ctx, "out");
 
         std::random_device rd;
