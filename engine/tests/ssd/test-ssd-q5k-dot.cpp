@@ -113,9 +113,12 @@ int main() {
             }
         }
         if (q5_traits->vec_dot_rows) {
-            const void * vy[1] = { nullptr };
-            float * out[1] = { nullptr };
+            std::vector<uint8_t> dummy_y(ggml_row_size(GGML_TYPE_Q8_K, 256), 0);
+            float dummy_out = 123.0f;
+            const void * vy[1] = { dummy_y.data() };
+            float * out[1] = { &dummy_out };
             q5_traits->vec_dot_rows(256, 0, nullptr, 0, vy, out, 1);
+            require(dummy_out == 123.0f, "zero-row vec_dot_rows modified output");
         }
         std::printf("Q5K_DOT_UNIT_TEST_OK cases=%d vec_dot_rows=%d\n",
                 cases, q5_traits->vec_dot_rows ? 1 : 0);
