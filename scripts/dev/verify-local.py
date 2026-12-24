@@ -462,6 +462,30 @@ def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engi
     }
 
 
+_LOCAL_PATH_RE = re.compile(
+    r"(?:(?<=\s)|^|(?<=[\"'`=(:\[{]))"
+    r"(?:[A-Za-z]:[\\/][^\s\"'`<>|;,)\]}]+|"
+    r"/(?:Users|home|tmp|var|opt|private|root|mnt|dev|etc|usr|srv|run)/[^\s\"'`<>|;,)\]}]+)"
+)
+
+
+def _escape_markdown_cell(text):
+    return " ".join(str(text).split()).replace("|", "\\|")
+
+
+def _format_markdown_error(text, *, max_len=160):
+    lines = [line.strip() for line in str(text).splitlines() if line.strip()]
+    summary = lines[0] if lines else "error"
+    summary = _LOCAL_PATH_RE.sub("<local-path>", summary)
+    summary = _escape_markdown_cell(summary)
+    truncated = len(summary) > max_len
+    if truncated:
+        summary = summary[: max_len - 3].rstrip() + "..."
+    if len(lines) > 1 or truncated:
+        summary += " (details in verification.json)"
+    return summary
+
+
 def format_markdown_summary(comparisons=None, e2e=None, metadata=None):
     sections = []
     if metadata:
@@ -487,7 +511,7 @@ def format_markdown_summary(comparisons=None, e2e=None, metadata=None):
         ]
         for name, cmp in comparisons.items():
             if "error" in cmp:
-                lines.append(f"| `{name}` | error | - | - | - | - | - | {cmp['error']} |")
+                lines.append(f"| `{name}` | error | - | - | - | - | - | {_format_markdown_error(cmp['error'])} |")
                 continue
             bw = "equal" if cmp["bitwise_equal"] else f"diff@{cmp['first_difference']}"
             rt = "missing" if cmp.get("counters_missing") else ("equal" if cmp["routes_equal"] else "diff")
@@ -523,12 +547,17 @@ def format_markdown_summary(comparisons=None, e2e=None, metadata=None):
             "| --- | --- | --- | --- |",
         ]
         if e2e.get("error"):
-            lines.append(f"| `session` | FAIL | {e2e.get('wall_s', '-')} | {e2e['error']} |")
+            lines.append(f"| `session` | FAIL | {e2e.get('wall_s', '-')} | {_format_markdown_error(e2e['error'])} |")
         else:
             for name, info in (e2e.get("scenarios") or {}).items():
                 status = (info.get("status") or "unknown").upper()
                 elapsed = info.get("elapsed_s", "-")
-                detail = info.get("detail") or info.get("error") or ""
+                if info.get("detail"):
+                    detail = _escape_markdown_cell(info["detail"])
+                elif info.get("error"):
+                    detail = _format_markdown_error(info["error"])
+                else:
+                    detail = ""
                 lines.append(f"| `{name}` | {status} | {elapsed} | {detail} |")
         sections.append("\n".join(lines))
 

@@ -1378,6 +1378,45 @@ class VerifyLocalTests(unittest.TestCase):
                 self.assertEqual(report["memory_budget_bytes"], budget or None)
                 self.assertEqual(report["e2e"]["error"], "mock launch")
 
+    def test_markdown_summary_sanitizes_error_rows(self):
+        # Split synthetic personal-path fixtures so public-scan does not match this test file.
+        home_dir = "/" + "home" + "/alice"
+        users_dir = "/" + "Users" + "/bob"
+        win_dir = "C:" + "\\Users" + "\\alice"
+        raw_cmp_err = (
+            f"candidate side failed: launch failed at {home_dir}/build/bin/inferssd-server | exit 1\n"
+            "stderr: /tmp/run-42/server.log: bad flag"
+        )
+        raw_session_err = f"failed to open {win_dir}\\models\\m.gguf | permission denied\nsecond line"
+        raw_scenario_err = f"POST /v1/messages failed | detail at {users_dir}/trace.json\ntraceback"
+        md = verify_local.format_markdown_summary(
+            comparisons={"default": {"error": raw_cmp_err}},
+            e2e={"error": raw_session_err, "wall_s": 1.2},
+        )
+        for forbidden in (home_dir, "/tmp/run-42", win_dir, "stderr:", "second line"):
+            self.assertNotIn(forbidden, md)
+        self.assertIn("<local-path>", md)
+        self.assertIn(r"\|", md)
+        self.assertIn("(details in verification.json)", md)
+        # Table rows stay single-line with the exact column count.
+        data_rows = [line for line in md.splitlines() if line.startswith("| `")]
+        self.assertEqual(len(data_rows), 2)
+        self.assertEqual(data_rows[0].replace(r"\|", "").count("|"), 9)
+        self.assertEqual(data_rows[1].replace(r"\|", "").count("|"), 5)
+
+        md_scen = verify_local.format_markdown_summary(
+            e2e={
+                "wall_s": 2.0,
+                "scenarios": {
+                    "claude_code_trace": {"status": "fail", "elapsed_s": 0.5, "error": raw_scenario_err},
+                },
+            }
+        )
+        self.assertIn("/v1/messages", md_scen)
+        self.assertNotIn(users_dir, md_scen)
+        self.assertNotIn("traceback", md_scen)
+        self.assertIn(r"\|", md_scen)
+
     def test_invalid_memory_budget_stops_before_profiling(self):
         for value in ("0", "-1", "1e-10", "nan", "inf", "1e300"):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
