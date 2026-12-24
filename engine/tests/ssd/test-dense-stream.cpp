@@ -297,8 +297,8 @@ void run() {
     gpu_owned.reset(); // the backend quiesces the transport before its CUDA streams go
     runtime.reset();
 
-    // Constrained host budget with a registered cache reclaimer that re-enters release_ring() -> stream_plan():
-    // non-reclaiming staging admission must refuse cleanly without invoking the reclaimer or deadlocking.
+    // Count calls instead of re-entering release_ring() like the dense cache reclaimer,
+    // so a regression fails the assertion without deadlocking the test.
     {
         temp_file budget_data;
         std::vector<uint64_t> boff(n_host);

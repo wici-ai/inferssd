@@ -1,6 +1,9 @@
 #undef NDEBUG
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/host/arbiter.h"
+#if !defined(__linux__)
+#include "ggml-ssd/host/ledger-native.h"
+#endif
 #include "ggml-ssd/stream/transport-core.h"
 #include <cassert>
 #include <cstdlib>
@@ -34,6 +37,7 @@ static void test_transport_owner_allocation_failure() {
 static void test_transport_stage_nonreclaiming_admission() {
     constexpr uint64_t MiB = 1ull << 20;
     ssd::host::client_config cfg{};
+    cfg.unified = true; // A reclaiming admission would reach the tier and homes callbacks as well.
 #if defined(__linux__)
     const uint64_t limit = cfg.reserve_bytes + 64 * MiB;
     auto owner = std::make_shared<ssd::host::process_arbiter>(
@@ -50,19 +54,12 @@ static void test_transport_stage_nonreclaiming_admission() {
         });
 #else
     auto owner = std::make_shared<ssd::host::process_arbiter>();
-    {
-        auto probe_owner = std::make_shared<ssd::host::process_arbiter>();
-        auto probe_client = probe_owner->make_client();
-        assert(bool(probe_client));
-        ssd::host::client_config pcfg{};
-        pcfg.budget_bytes = 64ull << 30;
-        assert(bool(probe_client.value->configure(pcfg)));
-        auto m = probe_client.value->measure(0);
-        assert(bool(m) && m.value.cgroup != ssd::host::room_unreadable);
-        const uint64_t avail_plus_res = m.value.cgroup_surplus + pcfg.reserve_bytes;
-        const uint64_t used = pcfg.budget_bytes > avail_plus_res ? pcfg.budget_bytes - avail_plus_res : 0;
-        cfg.budget_bytes = used + cfg.reserve_bytes + 64 * MiB;
-    }
+    // A Windows job limit can bind before the configured budget, so its surplus
+    // cannot tell us how much memory this process uses. Match the client's empty GPU set.
+    uint64_t used = 0;
+    assert(ssd::host::native::process_use(used, {}));
+    cfg.budget_bytes = used + cfg.reserve_bytes + 64 * MiB;
+    cfg.machine_room_bytes = cfg.budget_bytes;
 #endif
     auto made = owner->make_client();
     assert(bool(made));
