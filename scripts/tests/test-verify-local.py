@@ -1471,6 +1471,10 @@ class VerifyLocalTests(unittest.TestCase):
                 r"failed to open `<local-path>` \| permission denied",
             ),
             (
+                "failed to open /tmp/a.json with an I/O error",
+                "failed to open `<local-path>` with an I/O error",
+            ),
+            (
                 "failed to open /tmp/dir/resources for testing.json | permission denied",
                 r"failed to open `<local-path>` \| permission denied",
             ),
@@ -1545,10 +1549,29 @@ class VerifyLocalTests(unittest.TestCase):
                     rows = [line for line in rendered.splitlines() if line.startswith("| `session`")]
                     self.assertEqual(rows, ["| `session` | FAIL | - | resources descriptor not found: `<local-path>` |"])
 
+        # Launcher model-query error rows: spaced top-level mounts and directories containing
+        # prose words like `with` must be redacted at any depth while keeping raw errors intact.
+        for model_path in (
+            "/Model Store/fixture/m.gguf",
+            "/mnt/Models with Spaces/m.gguf",
+            "/mnt/Models with Spaces/fixture/m.gguf",
+        ):
+            with self.subTest(model_path=model_path):
+                raw_err = f"inferssd: the engine cannot read the model {model_path}: invalid header"
+                e2e_err = {"error": raw_err}
+                rendered_model = verify_local.format_markdown_summary(e2e=e2e_err)
+                self.assertEqual(e2e_err["error"], raw_err)
+                rows = [line for line in rendered_model.splitlines() if line.startswith("| `session`")]
+                self.assertEqual(
+                    rows,
+                    ["| `session` | FAIL | - | inferssd: the engine cannot read the model `<local-path>`: invalid header |"],
+                )
+
         # Rendered scenario cells preserve single-segment routes even when prose contains slashes.
         for scen_err in (
             "GET /props failed with I/O error",
             "GET /props returned HTTP/1.1 500",
+            "failed to open /tmp/a.json with an I/O error",
         ):
             with self.subTest(scen_err=scen_err):
                 rendered_route = verify_local.format_markdown_summary(
@@ -1558,7 +1581,12 @@ class VerifyLocalTests(unittest.TestCase):
                     }
                 )
                 rows = [line for line in rendered_route.splitlines() if line.startswith("| `route_probe`")]
-                self.assertEqual(rows, [f"| `route_probe` | FAIL | 0.1 | {scen_err} |"])
+                expected_cell = (
+                    "failed to open `<local-path>` with an I/O error"
+                    if "/tmp/a.json" in scen_err
+                    else scen_err
+                )
+                self.assertEqual(rows, [f"| `route_probe` | FAIL | 0.1 | {expected_cell} |"])
 
         # Truncation must not split an inline `<local-path>` code span in half.
         long_err = ("x" * 150) + " /Volumes/Work/fixture/resources.json tail"

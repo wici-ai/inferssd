@@ -463,6 +463,11 @@ def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engi
 
 
 _API_ENDPOINT_RE = re.compile(r"^/v\d+(?:/|$)", re.IGNORECASE)
+_HTTP_METHOD_PREFIX_RE = re.compile(r"(?:^|[\s(\[{|:,;])(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+$")
+_KNOWN_SINGLE_ROUTES = frozenset({
+    "/completion", "/completions", "/detokenize", "/embedding", "/embeddings",
+    "/health", "/infill", "/metrics", "/models", "/props", "/rerank", "/slots", "/tokenize",
+})
 _URL_AT_RE = re.compile(r"https?://[^\s\"'`<>|;,)\]}]+")
 _DRIVE_AT_RE = re.compile(r"[A-Za-z]:[\\/]")
 _UNC_AT_RE = re.compile(r"(?:\\\\|//)[A-Za-z0-9._-]+[\\/]")
@@ -478,6 +483,26 @@ _DIAG_PROSE_STOP = frozenset({
     "timeout", "via", "vs", "was", "when", "while", "with", "without", "->", "=>",
 })
 _BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
+
+
+def _is_single_segment_http_route(text, start):
+    """Return True if `text[start:]` is a single-segment HTTP route such as `GET /props ...`."""
+    if start >= len(text) or text[start] != "/":
+        return False
+    n = len(text)
+    j = start + 1
+    while j < n and not text[j].isspace() and text[j] not in _HARD_PATH_DELIMS and text[j] != ")":
+        if text[j] == "/":
+            return False
+        j += 1
+    if j == start + 1:
+        return False
+    token = text[start:j]
+    if token.lower() in _KNOWN_SINGLE_ROUTES:
+        return True
+    if _HTTP_METHOD_PREFIX_RE.search(text[:start]):
+        return True
+    return False
 
 
 def _is_quoted_local_path(inner):
@@ -504,18 +529,18 @@ def _starts_next_path_or_url(text, idx):
     return False
 
 
-def _has_further_sep_in_token(text, idx, seps):
-    """Return True if another separator in `seps` occurs after `idx` before whitespace/hard delimiter."""
+def _after_sep_has_path_continuation(text, idx, seps):
+    """Return True if `text[idx:]` has another path separator or a file extension in the immediate token."""
     n = len(text)
     j = idx
     while j < n and not text[j].isspace() and text[j] not in _HARD_PATH_DELIMS and text[j] != ")":
         if text[j] in seps:
             return True
         j += 1
-    return False
+    return bool(_FILE_EXT_RE.search(text[idx:j]))
 
 
-def _find_next_dir_sep(text, pos, seps, *, allow_space=True):
+def _find_next_dir_sep(text, pos, seps):
     """Return index of the next separator in `seps` that ends a valid directory component starting at `pos`, or -1."""
     n = len(text)
     paren = 0
@@ -529,9 +554,11 @@ def _find_next_dir_sep(text, pos, seps, *, allow_space=True):
                 return -1
             if ch == "/" and saw_space:
                 prev_words = text[pos:word_start].split()
-                if prev_words and prev_words[-1].lower() in _BRIDGE_PREPOSITIONS:
-                    if not _has_further_sep_in_token(text, i + 1, seps):
-                        return -1
+                has_bridge = any(w.lower() in _BRIDGE_PREPOSITIONS for w in prev_words)
+                has_ext = any(_FILE_EXT_RE.search(w) for w in prev_words)
+                has_cont = _after_sep_has_path_continuation(text, i + 1, seps)
+                if (has_bridge and has_ext) or (not has_cont and (has_bridge or has_ext)):
+                    return -1
             return i
         if ch in _HARD_PATH_DELIMS or ch in "\r\n":
             return -1
@@ -542,8 +569,6 @@ def _find_next_dir_sep(text, pos, seps, *, allow_space=True):
                 return -1
             paren -= 1
         elif ch.isspace():
-            if not allow_space:
-                return -1
             if paren == 0:
                 if i + 1 < n and _starts_next_path_or_url(text, i + 1):
                     return -1
@@ -588,15 +613,13 @@ def _scan_single_token(text, pos):
     return i
 
 
-def _scan_unquoted_path(text, start, seps, prefix_end, require_sep, *, first_seg_no_space=False):
+def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
     """Scan an unquoted local path starting at `start` (body begins at `prefix_end`)."""
     n = len(text)
     pos = prefix_end
     seps_seen = 0
     while pos < n:
-        nxt = _find_next_dir_sep(
-            text, pos, seps, allow_space=not (first_seg_no_space and seps_seen == 0)
-        )
+        nxt = _find_next_dir_sep(text, pos, seps)
         if nxt == -1:
             break
         seps_seen += 1
@@ -714,7 +737,6 @@ def _redact_local_paths(text):
             seps = None
             prefix_end = None
             require_sep = False
-            first_seg_no_space = False
             if text.startswith("file://", i):
                 prefix_end, seps = _consume_file_uri_prefix(text, i)
             elif _DRIVE_AT_RE.match(text, i):
@@ -726,16 +748,18 @@ def _redact_local_paths(text):
             elif text.startswith(("~/", "~\\"), i):
                 seps = ("\\", "/") if text[i + 1] == "\\" else ("/",)
                 prefix_end = i + 2
-            elif ch == "/" and not text.startswith("//", i) and not _API_ENDPOINT_RE.match(text[i:]):
+            elif (
+                ch == "/"
+                and not text.startswith("//", i)
+                and not _API_ENDPOINT_RE.match(text[i:])
+                and not _is_single_segment_http_route(text, i)
+            ):
                 seps = ("/",)
                 prefix_end = i + 1
                 require_sep = True
-                first_seg_no_space = True
 
             if seps is not None:
-                end = _scan_unquoted_path(
-                    text, i, seps, prefix_end, require_sep, first_seg_no_space=first_seg_no_space
-                )
+                end = _scan_unquoted_path(text, i, seps, prefix_end, require_sep)
                 if end > prefix_end:
                     out.append("`<local-path>`")
                     i = end
