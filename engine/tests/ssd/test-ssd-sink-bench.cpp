@@ -126,6 +126,7 @@ void run_variant(pack & p, const std::string & variant, int threads, int calls, 
     policy.cache_allocation = "uniform";
     policy.cache_keep = policy.cache_prefill_read = policy.cache_partial_reclaim = policy.cache_reclaimable_file = true;
     policy.cache_reserve_bytes = 512ull << 20;
+    policy.live_costs = true;
     char error[512] = {};
     // the layout of the bench's one routed layer, built from its experts' metadata as the engine builds it
     ggml_context * meta = ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true });

@@ -39,6 +39,10 @@ struct execution_policy {
     uint64_t decode_import_window_bytes = 0, decode_import_cap_bytes = 0, decode_import_probe_min_bytes = 0;
     ssd::gpu::testing::tier_options tier;
     std::map<std::string, double> place_costs;
+    // Whether the placement learns its costs from the clock, as a configured server's does. Off, each sample is the time
+    // the start values (place_costs) give the same work and no idle window is measured (lookahead_windows_us gives them):
+    // what a case places then follows from its inputs alone, and a stall of the machine it runs on cannot change it.
+    bool live_costs = false;
 };
 
 // Test callers own explicit policy inputs until this call returns; the executor
