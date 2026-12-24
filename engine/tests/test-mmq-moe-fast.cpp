@@ -150,9 +150,12 @@ int main() {
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 256, 32, 4, 24, true,  "Q5_K-K512-N256-E32-hottile");
     // Q5_K K=1024 sparse
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K, 1024, 128, 32, 4, 16, false, "Q5_K-K1024-N128-E32-sparse");
-    // Fallback cases: N not multiple of BM=64 and n_exp < 16 must fall back cleanly to standard MMQ.
+    // Boundary + fallback cases:
+    //   - E=8, avg_cols=4 <= BN=8: exercises small-E fast path
+    //   - N=96 (not multiple of BM=64) and E=4, avg_cols=12 > BN=8: must fall back cleanly to standard MMQ
+    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 128,  8, 2, 16, false, "Q5_K-K512-N128-E8-avg4");
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512,  96, 32, 4, 16, false, "Q4_K-fallback-N96");
-    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 128,  8, 2, 16, false, "Q5_K-fallback-E8");
+    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 128,  4, 2, 24, false, "Q5_K-fallback-dense-avg12");
 
     ggml_backend_free(gpu);
     ggml_backend_free(cpu);

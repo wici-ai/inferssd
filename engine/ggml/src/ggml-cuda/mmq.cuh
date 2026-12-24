@@ -4403,24 +4403,6 @@ struct mmq_launch_plan {
     size_t scratch_pool_bytes = 0;
 };
 
-static inline int64_t mmq_select_target_ncols(
-        const int64_t ncols_max, const int64_t ncols_dst, const int64_t n_experts, const bool has_ids, const bool has_x_channel_ids) {
-    int64_t target = ncols_max;
-    if (has_ids && !has_x_channel_ids && n_experts >= 16 && ncols_max > 8) {
-        // For sparse MoE MUL_MAT_ID with many experts, size mmq_x to expected tokens per expert
-        // rather than total batch size so SM occupancy stays high and MMA lanes are not mostly padded.
-        const int64_t avg_cols = (ncols_dst + n_experts - 1) / n_experts;
-        if (avg_cols <= 3) {
-            target = std::min<int64_t>(ncols_max, (int64_t) 8);
-        } else if (avg_cols <= 6) {
-            target = std::min<int64_t>(ncols_max, (int64_t) 16);
-        } else if (avg_cols <= 14) {
-            target = std::min<int64_t>(ncols_max, (int64_t) 32);
-        }
-    }
-    return target;
-}
-
 template <ggml_type type>
 static inline int mmq_select_x(const int64_t ncols_max, const int cc, const size_t smpbo, const int warp_size, const int nwarps) {
     const int mmq_x_max = get_mmq_x_max_host(cc);
@@ -4898,8 +4880,19 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const int nwarps    = mmq_get_nwarps_host(cc, warp_size);
 
-    const int64_t target_ncols = mmq_select_target_ncols(args.ncols_max, args.ncols_dst, args.nchannels_x, args.ids_dst != nullptr, args.x_channel_ids != nullptr);
-    const int mmq_x_best = mmq_select_x<type>(target_ncols, cc, smpbo, warp_size, nwarps);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        if (ggml_cuda_moe_fast_eligible<type>(
+                cc, 8, args.ids_dst != nullptr, args.x_channel_ids != nullptr,
+                args.ncols_x, args.nrows_x, args.ncols_dst,
+                args.nchannels_x, args.nchannels_y, args.nsamples_y,
+                args.stride_row_x * (int64_t) ggml_type_size(type), args.x, args.y)) {
+            launch_mul_mat_q<type, 8>(ctx, args, stream);
+            return;
+        }
+    }
+#endif
+    const int mmq_x_best = mmq_select_x<type>(args.ncols_max, cc, smpbo, warp_size, nwarps);
 
     switch (mmq_x_best) {
         case   8: launch_mul_mat_q<type,   8>(ctx, args, stream); break;
@@ -4932,8 +4925,18 @@ mmq_launch_plan mul_mat_q_plan(const int id, const mmq_plan_input & in) {
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const int nwarps    = mmq_get_nwarps_host(cc, warp_size);
 
-    const int64_t target_ncols = mmq_select_target_ncols(in.ncols_max, in.ncols_dst, in.nchannels_x, in.has_ids, in.has_x_channel_ids);
-    const int mmq_x_best = mmq_select_x<type>(target_ncols, cc, smpbo, warp_size, nwarps);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+        if (ggml_cuda_moe_fast_eligible<type>(
+                cc, 8, in.has_ids, in.has_x_channel_ids,
+                in.ncols_x, in.nrows_x, in.ncols_dst,
+                in.nchannels_x, in.nchannels_y, in.nsamples_y,
+                in.stride_row_x_bytes, in.x, in.y)) {
+            return mmq_make_launch_plan<type, 8>(id, in);
+        }
+    }
+#endif
+    const int mmq_x_best = mmq_select_x<type>(in.ncols_max, cc, smpbo, warp_size, nwarps);
 
     switch (mmq_x_best) {
         case   8: return mmq_make_launch_plan<type,   8>(id, in);

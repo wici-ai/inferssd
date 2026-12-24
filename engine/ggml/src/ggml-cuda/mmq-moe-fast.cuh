@@ -228,7 +228,7 @@ static __device__ __forceinline__ void moe_q45k_chunk_compute(
 }
 
 template <ggml_type TYPE>
-static __global__ __launch_bounds__(128, (TYPE == GGML_TYPE_Q4_K ? 4 : 3))
+static __global__ __launch_bounds__(128)
 void moe_q45k_cpasync_kernel(
         const char * __restrict__ x,
         const int * __restrict__ y,
@@ -353,6 +353,20 @@ void moe_q45k_cpasync_kernel(
 }
 
 template <ggml_type TYPE>
+static inline int moe_q45k_cpasync_max_blocks_per_sm(int dev_id, size_t smem) {
+    static std::atomic<int> cache[GGML_CUDA_MAX_DEVICES];
+    int mb = cache[dev_id].load(std::memory_order_relaxed);
+    if (mb > 0) {
+        return mb;
+    }
+    CUDA_SET_SHARED_MEMORY_LIMIT((moe_q45k_cpasync_kernel<TYPE>), smem);
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, moe_q45k_cpasync_kernel<TYPE>, 128, smem));
+    mb = mb > 0 ? mb : 1;
+    cache[dev_id].store(mb, std::memory_order_relaxed);
+    return mb;
+}
+
+template <ggml_type TYPE>
 static inline bool ggml_cuda_moe_fast_eligible(
         const int cc,
         const int mmq_x,
@@ -376,9 +390,13 @@ static inline bool ggml_cuda_moe_fast_eligible(
             ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
             return false;
         }
-        if (mmq_x != 8 || !has_ids || has_x_channel_ids || nsamples_y != 1 ||
-            nchannels_y != nchannels_x || nchannels_y < 16 || nchannels_y > 65535 ||
-            ncols_dst < 32 || ncols_dst > 65535) {
+        constexpr int BN = 8;
+        // Packing invariant: active_tiles packs (zt << 16) | jt with zt < nchannels_y and jt < ncols_dst.
+        // Tile-width crossover: BN=8 fits single-tile active experts cleanly up to avg_cols <= BN (ncols_dst <= BN * nchannels_x).
+        if (mmq_x != BN || !has_ids || has_x_channel_ids || nsamples_y != 1 ||
+            nchannels_y != nchannels_x || nchannels_y < 2 || nchannels_y > 65535 ||
+            ncols_dst <= 0 || ncols_dst > 65535 ||
+            ncols_dst > (int64_t) BN * nchannels_x) {
             return false;
         }
         if (ncols_x <= 0 || (ncols_x % QK_K) != 0) {
@@ -416,7 +434,8 @@ static void ggml_cuda_launch_moe_fast_cpasync(
         const int nty = (int) (args.nrows_x / BM);
         const uint3 nty_fd = init_fastdiv_values(nty);
         const int64_t max_tiles = (int64_t) nty * args.ncols_dst;
-        const int ctas_per_sm = (TYPE == GGML_TYPE_Q4_K) ? 4 : 3;
+        const int dev_id = ggml_cuda_get_device();
+        const int ctas_per_sm = moe_q45k_cpasync_max_blocks_per_sm<TYPE>(dev_id, smem);
         const int n_ctas = (int) std::min<int64_t>((int64_t) nsm * ctas_per_sm, max_tiles);
         if (n_ctas <= 0) {
             return;
