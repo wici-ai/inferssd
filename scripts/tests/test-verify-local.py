@@ -1483,6 +1483,18 @@ class VerifyLocalTests(unittest.TestCase):
                 "server /props returned text/html instead of application/json",
             ),
             (
+                "server /props sent text/html instead of application/json",
+                "server /props sent text/html instead of application/json",
+            ),
+            (
+                "failed to open /models and data/fixture/m.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open /mnt/Project.dev for Testing/My Model.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
                 "failed to open /tmp/dir/resources for testing.json | permission denied",
                 r"failed to open `<local-path>` \| permission denied",
             ),
@@ -1582,6 +1594,21 @@ class VerifyLocalTests(unittest.TestCase):
                     ["| `session` | FAIL | - | inferssd: the engine cannot read the model `<local-path>`: invalid header |"],
                 )
 
+        # Repeated model path echoed inside engine stderr reason must also be redacted.
+        repeated_model = "/Models with Spaces/Failed Runs/m.gguf"
+        raw_repeated = f"inferssd: the engine cannot read the model {repeated_model}: {repeated_model}: key not found"
+        e2e_rep = {"error": raw_repeated}
+        rendered_rep = verify_local.format_markdown_summary(e2e=e2e_rep)
+        self.assertEqual(e2e_rep["error"], raw_repeated)
+        rows = [line for line in rendered_rep.splitlines() if line.startswith("| `session`")]
+        self.assertEqual(
+            rows,
+            [
+                "| `session` | FAIL | - | "
+                "inferssd: the engine cannot read the model `<local-path>`: `<local-path>`: key not found |"
+            ],
+        )
+
         # Rendered scenario cells preserve single-segment routes and completed-filename suffixes
         # even when diagnostic prose contains slashes or filenames.
         for scen_err, expected_cell in (
@@ -1590,6 +1617,18 @@ class VerifyLocalTests(unittest.TestCase):
             (
                 "server /props returned text/html instead of application/json",
                 "server /props returned text/html instead of application/json",
+            ),
+            (
+                "server /props sent text/html instead of application/json",
+                "server /props sent text/html instead of application/json",
+            ),
+            (
+                "failed to open /models and data/fixture/m.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open /mnt/Project.dev for Testing/My Model.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
             ),
             (
                 "failed to open /tmp/a.json with an I/O error",

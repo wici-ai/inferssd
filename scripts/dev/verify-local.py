@@ -464,13 +464,13 @@ def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engi
 
 _API_ENDPOINT_RE = re.compile(r"^/v\d+(?:/|$)", re.IGNORECASE)
 _HTTP_METHOD_PREFIX_RE = re.compile(r"(?:^|[\s(\[{|:,;])(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+$")
+_SERVER_ROUTE_PREFIX_RE = re.compile(
+    r"(?:^|[\s(\[{|:,;])(?:server|endpoint|route|request|http|api|calling|querying|probing)\s+$",
+    re.IGNORECASE,
+)
 _KNOWN_SINGLE_ROUTES = frozenset({
     "/completion", "/completions", "/detokenize", "/embedding", "/embeddings",
     "/health", "/infill", "/metrics", "/models", "/props", "/rerank", "/slots", "/tokenize",
-})
-_ROUTE_FOLLOW_WORDS = frozenset({
-    "and", "errored", "failed", "gave", "is", "not", "or", "responded", "returned",
-    "status", "timed", "was", "with",
 })
 _URL_AT_RE = re.compile(r"https?://[^\s\"'`<>|;,)\]}]+")
 _DRIVE_AT_RE = re.compile(r"[A-Za-z]:[\\/]")
@@ -494,20 +494,21 @@ _STRUCTURED_LEAD_PATH_RE = re.compile(
 _HARD_PATH_DELIMS = frozenset("\"'`<>|;,{}[]:")
 _PATH_PREFIX_BOUNDARY = frozenset(" \t\r\n\"'`=(:[{")
 _DIAG_PROSE_STOP = frozenset({
-    "after", "are", "because", "before", "denied", "during", "error", "exited", "failed",
-    "failure", "from", "got", "invalid", "is", "missing", "not", "permission", "returned",
-    "timed", "timeout", "via", "vs", "was", "when", "while", "with", "without", "->", "=>",
+    "after", "are", "because", "before", "denied", "during", "error", "exception", "exited",
+    "failed", "failure", "fault", "from", "got", "invalid", "is", "missing", "not", "permission",
+    "returned", "timed", "timeout", "via", "vs", "was", "when", "while", "with", "without",
+    "->", "=>",
 })
 _EXT_LEAF_STOP = frozenset({
-    "because", "denied", "error", "exited", "failed", "failure", "invalid", "missing",
-    "permission", "returned", "timed", "timeout", "->", "=>",
+    "because", "denied", "error", "exception", "exited", "failed", "failure", "fault", "invalid",
+    "missing", "permission", "returned", "timed", "timeout", "->", "=>",
 })
 _BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
 _CONT_LEAF_STOP = _BRIDGE_PREPOSITIONS | frozenset({"a", "an", "instead", "of", "the"})
 
 
 def _is_single_segment_http_route(text, start):
-    """Return True if `text[start:]` is a single-segment HTTP route such as `GET /props ...` or `server /props returned ...`."""
+    """Return True if `text[start:]` is a single-segment HTTP route such as `GET /props ...` or `server /props ...`."""
     if start >= len(text) or text[start] != "/":
         return False
     n = len(text)
@@ -524,15 +525,8 @@ def _is_single_segment_http_route(text, start):
     if token in _KNOWN_SINGLE_ROUTES:
         if j == n or text[j] in ")]},;:":
             return True
-        if text[j].isspace():
-            k = j
-            while k < n and text[k].isspace():
-                k += 1
-            w_end = k
-            while w_end < n and not text[w_end].isspace() and text[w_end] not in _HARD_PATH_DELIMS and text[w_end] != ")":
-                w_end += 1
-            if text[k:w_end].lower() in _ROUTE_FOLLOW_WORDS:
-                return True
+        if _SERVER_ROUTE_PREFIX_RE.search(text[:start]):
+            return True
     return False
 
 
@@ -560,7 +554,7 @@ def _starts_next_path_or_url(text, idx):
     return False
 
 
-def _after_sep_has_path_continuation(text, idx, seps, *, immediate_only=False):
+def _after_sep_has_path_continuation(text, idx, seps):
     """Return True if `text[idx:]` continues into another path separator or a file name."""
     n = len(text)
     # First inspect the immediate non-whitespace token right after the separator.
@@ -571,7 +565,7 @@ def _after_sep_has_path_continuation(text, idx, seps, *, immediate_only=False):
         j += 1
     if j > idx and _FILE_EXT_RE.search(text[idx:j]):
         return True
-    if immediate_only or j == idx:
+    if j == idx:
         return False
 
     # Otherwise allow a spaced filename (such as `My Model.gguf`), stopping at prose words.
@@ -624,12 +618,8 @@ def _find_next_dir_sep(text, pos, seps):
                 prev_words = text[pos:word_start].split()
                 has_bridge = any(w.lower() in _BRIDGE_PREPOSITIONS for w in prev_words)
                 has_ext = any(_FILE_EXT_RE.search(w) for w in prev_words)
-                if has_bridge or has_ext:
-                    has_cont = _after_sep_has_path_continuation(
-                        text, i + 1, seps, immediate_only=(has_bridge and has_ext)
-                    )
-                    if not has_cont:
-                        return -1
+                if (has_bridge or has_ext) and not _after_sep_has_path_continuation(text, i + 1, seps):
+                    return -1
             return i
         if ch in _HARD_PATH_DELIMS or ch in "\r\n":
             return -1
@@ -780,19 +770,35 @@ def _consume_file_uri_prefix(text, start):
     return pos, ("/",)
 
 
+def _redact_tail_preserving_known_path(tail, known_path):
+    if known_path and known_path in tail:
+        return "`<local-path>`".join(_redact_local_paths(piece) for piece in tail.split(known_path))
+    return _redact_local_paths(tail)
+
+
 def _redact_local_paths(text):
     m_whole = _WHOLE_LINE_PATH_ERROR_RE.match(text)
     if m_whole:
         return f"{m_whole.group(1)}`<local-path>`"
     m_colon = _STRUCTURED_COLON_PATH_RE.match(text)
     if m_colon:
-        return f"{m_colon.group(1)}`<local-path>`{m_colon.group(3)}{_redact_local_paths(m_colon.group(4))}"
+        known_path = m_colon.group(2)
+        return (
+            f"{m_colon.group(1)}`<local-path>`{m_colon.group(3)}"
+            f"{_redact_tail_preserving_known_path(m_colon.group(4), known_path)}"
+        )
     m_semi = _STRUCTURED_SEMI_PATH_RE.match(text)
     if m_semi:
-        return f"{m_semi.group(1)}`<local-path>`{m_semi.group(3)}"
+        return (
+            f"{m_semi.group(1)}`<local-path>`"
+            f"{_redact_tail_preserving_known_path(m_semi.group(3), m_semi.group(2))}"
+        )
     m_lead = _STRUCTURED_LEAD_PATH_RE.match(text)
     if m_lead:
-        return f"{m_lead.group(1)}`<local-path>`{m_lead.group(3)}"
+        return (
+            f"{m_lead.group(1)}`<local-path>`"
+            f"{_redact_tail_preserving_known_path(m_lead.group(3), m_lead.group(2))}"
+        )
 
     out = []
     n = len(text)
