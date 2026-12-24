@@ -319,8 +319,10 @@ int run() {
     runtime.reset();
 
     // 3. Constrained-budget drive staging admission:
-    //    Drive staging allocates 8 x 16 MiB (~128 MiB) via host->take() before touching pages.
-    //    With only ~64 MiB host room, drive staging must be refused cleanly; with ~256 MiB it succeeds bit-for-bit.
+    //    Drive staging allocates 8 x 16 MiB (~128 MiB) via stream_transport_admit_stage()
+    //    (non-reclaiming try_take_free) before touching pages. With only ~64 MiB host room,
+    //    drive staging must be refused cleanly without invoking reclaimers; with ~256 MiB
+    //    it succeeds bit-for-bit.
     {
         temp_file budget_data;
         std::vector<uint64_t> boff(n_host);
@@ -382,8 +384,29 @@ int run() {
                 ssd::host::client_config cfg;
                 cfg.unified = rt->services.gpu->device_is_unified(rt->services.gpu_device);
                 const uint64_t used_before = measure_process_used(cfg.unified);
-                cfg.budget_bytes = used_before + room_bytes;
+                cfg.budget_bytes = used_before + cfg.reserve_bytes + room_bytes;
                 require(bool(rt->host->configure(cfg)), "metal budget host configure failed");
+
+                // Register reclaimers mirroring llama_context (whose reclaim_cache calls
+                // unpin_dense_layers -> release_ring -> stream_plan and would deadlock on
+                // transport_owner::mutex if invoked synchronously). Returning false lets a
+                // regression fail immediately on reclaim_calls == 0 instead of hanging.
+                int reclaim_calls = 0;
+                ssd::host::actions reclaimer{};
+                reclaimer.reclaim_tier = [&](uint64_t) -> bool {
+                    ++reclaim_calls;
+                    return false;
+                };
+                reclaimer.reclaim_cache = [&](uint64_t) -> bool {
+                    ++reclaim_calls;
+                    return false;
+                };
+                require(bool(rt->host->set_reclaimer(reclaimer)), "metal budget set_reclaimer failed");
+                require(bool(rt->host->set_homes_reclaimer([&](uint64_t) -> bool {
+                    ++reclaim_calls;
+                    return false;
+                })), "metal budget set_homes_reclaimer failed");
+
                 ggml_backend_t bs[2] = { g_own.get(), c_own.get() };
                 sched_owner sc(ggml_backend_sched_new(bs, nullptr, 2, 2048, false, true), ggml_backend_sched_free);
                 require(sc != nullptr, "metal budget scheduler creation failed");
@@ -399,12 +422,14 @@ int run() {
                 ggml_backend_sched_ssd_copy_stats_get(sc.get(), &before);
                 const std::vector<float> got = run_graph(sc.get(), bfiled, r, 16, x_budget);
                 const copy_delta d = copies_since(sc.get(), before);
+                require(reclaim_calls == 0,
+                        "Metal drive staging invoked cache reclaimer synchronously under transport lock");
                 require(std::memcmp(got.data(), ref_budget.data(), sizeof(float) * got.size()) == 0,
                         "metal budget product differs from resident reference");
                 require(d.tensors == n_host && d.bytes == n_host * nbytes,
                         "expected streamed metal copies, got " + std::to_string(d.tensors));
 
-                // Check exact arbiter grants committed by host->take() during drive staging.
+                // Check exact arbiter grants committed by host->try_take_free() during drive staging.
                 const auto snap = rt->host->state();
                 require(bool(snap), "metal budget host state failed");
                 if (expect_drive_stage) {
@@ -424,6 +449,8 @@ int run() {
                             "Metal drive staging admitted under tight 64 MiB host budget (granted=" +
                             std::to_string(snap.value.granted >> 20) + " MiB)");
                 }
+                rt->host->clear_homes_reclaimer();
+                rt->host->clear_reclaimer();
                 sc.reset();
                 c_own.reset();
                 g_own.reset();

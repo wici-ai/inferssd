@@ -115,7 +115,7 @@ bool metal_stage_alloc(void * p, ssd::host::context_client * host,
         return false;
     }
     const size_t total = stride * n_slots;
-    auto ticket = host->take(total);
+    auto ticket = ssd::gpu::stream_transport_admit_stage(host, total);
     if (!ticket) {
         return false;
     }
@@ -128,11 +128,11 @@ bool metal_stage_alloc(void * p, ssd::host::context_client * host,
         ctx.stage_ptrs.resize(n_slots);
     } catch (...) {
         std::free(raw);
-        ticket.value.cancel();
+        ticket.cancel();
         (void) host->note_known_memory_change();
         return false;
     }
-    ticket.value.commit();
+    ticket.commit();
     ctx.stage_raw = raw;
     ctx.stage_stride = stride;
     for (size_t i = 0; i < n_slots; ++i) {

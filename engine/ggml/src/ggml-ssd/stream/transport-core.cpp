@@ -802,6 +802,19 @@ void * stream_transport_create(const runtime_services * services,
     }
 }
 
+ssd::host::allocation_ticket stream_transport_admit_stage(
+        ssd::host::context_client * host, size_t bytes) noexcept {
+    if (!host) {
+        return {};
+    }
+    auto admitted = host->try_take_free(
+        bytes, 0, ssd::host::requester::outside, false, ssd::host::allocation_class::external);
+    if (!admitted) {
+        return {};
+    }
+    return std::move(admitted.value);
+}
+
 void stream_transport_quiesce(void * handle) noexcept {
     if (!handle) {
         return;
