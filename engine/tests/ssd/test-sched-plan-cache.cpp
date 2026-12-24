@@ -270,10 +270,11 @@ bool test_ssd_hooks_prepared_plan_and_alloc_reserved_epoch(ggml_backend_t cpu) {
 
     // Unified SSD scheduler test: attach ssd_hooks with zero streamed weights (n_stream == 0).
     static const ggml_backend_sched_ssd_hooks hooks = {
-        /* .version        = */ 2,
+        /* .version        = */ 3,
         /* .size           = */ sizeof(ggml_backend_sched_ssd_hooks),
         /* .stream_home    = */ [](void *, const ggml_tensor *) -> bool { return false; },
-        /* .stream_place   = */ [](void *, ggml_backend_t, const ggml_tensor * const *, ggml_tensor * const *, int) -> bool { return false; },
+        /* .stream_place   = */ [](void *, ggml_backend_t, const ggml_tensor * const *, ggml_tensor * const *,
+                                   const int *, const int *, int, bool *) -> bool { return false; },
         /* .stream_copy    = */ [](void *, ggml_backend_t, int) -> bool { return false; },
         /* .stream_release = */ [](void *, ggml_backend_t, int) {},
         /* .phase          = */ [](void *, int) {},

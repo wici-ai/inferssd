@@ -1,0 +1,677 @@
+// Streamed dense weights through the context's real SSD owner, the native Vulkan GPU transport
+// (timeline-semaphore async DMA + Direct I/O drive streaming) and the scheduler:
+//  1. All-pinned Vulkan_Host matrices: bit-exact vs device-resident reference at 1 and 64 tokens,
+//     with deterministic ahead-of-use zero-copy pipelining across graphs.
+//  2. Mixed plain CPU + Vulkan_Host pinned matrices (including reshaped 3D view) and plan changes:
+//     bit-exact vs device-resident reference.
+//  3. Mapped file read around the page cache (Direct I/O, 32-byte aligned offsets): bit-exact
+//     vs device-resident reference, and hard graph failure once the file is truncated.
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ssd/options.h"
+#include "ggml-ssd/gpu/provider.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if defined(__linux__)
+#include "ggml-ssd/platform/file.h"
+
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+void require(bool ok, const std::string & message) {
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
+}
+
+constexpr int64_t K = 512;   // columns: 16 Q8_0 blocks of 34 bytes, 544 bytes a row
+constexpr int64_t M = 256;   // rows
+constexpr int n_host = 6;    // w0..w5 in host memory, w5 through a reshape; the ring holds four of them
+
+struct copy_delta {
+    uint64_t tensors, bytes, ahead;
+};
+
+copy_delta copies_since(ggml_backend_sched_t sched, const ggml_backend_sched_ssd_copy_stats & a) {
+    ggml_backend_sched_ssd_copy_stats b = {};
+    ggml_backend_sched_ssd_copy_stats_get(sched, &b);
+    return { b.dense_tensors - a.dense_tensors, b.dense_bytes - a.dense_bytes, b.dense_readahead - a.dense_readahead };
+}
+
+#if defined(__linux__)
+struct temp_file {
+    std::string path;
+    int fd = -1;
+    temp_file() {
+        const char * tmp = std::getenv("TMPDIR");
+        std::string pattern = std::string(tmp && *tmp ? tmp : "/tmp") + "/inferssd-vk-dense-stream-XXXXXX";
+        std::vector<char> buf(pattern.begin(), pattern.end());
+        buf.push_back('\0');
+        fd = mkstemp(buf.data());
+        require(fd >= 0, "mkstemp failed");
+        path = buf.data();
+    }
+    ~temp_file() {
+        if (fd >= 0) {
+            close(fd);
+        }
+        unlink(path.c_str());
+    }
+    void write(const void * data, size_t bytes, uint64_t offset) const {
+        const uint8_t * p = static_cast<const uint8_t *>(data);
+        for (size_t done = 0; done < bytes;) {
+            const ssize_t n = pwrite(fd, p + done, bytes - done, off_t(offset + done));
+            require(n > 0 || errno == EINTR, "pwrite failed");
+            done += n > 0 ? size_t(n) : 0;
+        }
+    }
+};
+#endif
+
+std::vector<float> run_graph_dims(ggml_backend_sched_t sched, const std::vector<ggml_tensor *> & w, ggml_tensor * r,
+                                  int64_t k_dim, int64_t m_dim, int n_tokens, const std::vector<float> & x_data,
+                                  ggml_status * status = nullptr, bool reuse_first_late = false) {
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_dim, n_tokens);
+    ggml_set_input(x);
+    ggml_tensor * out = ggml_mul_mat(ctx, r, x);
+    for (size_t i = 0; i + 1 < w.size(); ++i) {
+        out = ggml_add(ctx, out, ggml_mul_mat(ctx, w[i], x));
+    }
+    if (reuse_first_late && w.size() > 1) {
+        // Reuse w[0] after w[1..n-2] (spanning past the 4-slot ring) and before the reshaped w.back().
+        out = ggml_add(ctx, out, ggml_mul_mat(ctx, w[0], x));
+    }
+    ggml_tensor * x3 = ggml_cont(ctx, ggml_repeat(ctx, ggml_reshape_3d(ctx, x, k_dim, n_tokens, 1),
+                                                  ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_dim, n_tokens, 2)));
+    ggml_tensor * y3 = ggml_mul_mat(ctx, ggml_reshape_3d(ctx, w.back(), k_dim, m_dim / 2, 2), x3);
+    out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, y3, 0, 2, 1, 3)), m_dim, n_tokens));
+    ggml_set_output(out);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_sched_reset(sched);
+    require(ggml_backend_sched_alloc_graph(sched, gf), "graph allocation failed");
+    ggml_backend_tensor_set(x, x_data.data(), 0, sizeof(float) * size_t(k_dim) * n_tokens);
+    const ggml_status computed = ggml_backend_sched_graph_compute(sched, gf);
+    if (status) {
+        *status = computed;
+        ggml_backend_sched_synchronize(sched);
+        ggml_backend_sched_reset(sched);
+        ggml_free(ctx);
+        return {};
+    }
+    require(computed == GGML_STATUS_SUCCESS, "graph compute failed");
+    std::vector<float> result(size_t(m_dim) * n_tokens);
+    ggml_backend_tensor_get(out, result.data(), 0, sizeof(float) * result.size());
+    ggml_free(ctx);
+    return result;
+}
+
+std::vector<float> run_graph(ggml_backend_sched_t sched, const std::vector<ggml_tensor *> & w, ggml_tensor * r,
+                             int n_tokens, const std::vector<float> & x_data, ggml_status * status = nullptr,
+                             bool reuse_first_late = false) {
+    return run_graph_dims(sched, w, r, K, M, n_tokens, x_data, status, reuse_first_late);
+}
+
+// Short reuse without wraparound: out = r*x + w0*x + w1*x + w0*x (A, B, A).
+// Fits inside the 4-weight ring without wrapping, so both w0 and w1 must stay streamed.
+std::vector<float> run_short_reuse(ggml_backend_sched_t sched, ggml_tensor * w0, ggml_tensor * w1,
+                                   ggml_tensor * r, int n_tokens, const std::vector<float> & x_data) {
+    ggml_init_params params = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+    ggml_set_input(x);
+    ggml_tensor * out = ggml_mul_mat(ctx, r, x);
+    out = ggml_add(ctx, out, ggml_mul_mat(ctx, w0, x));
+    out = ggml_add(ctx, out, ggml_mul_mat(ctx, w1, x));
+    out = ggml_add(ctx, out, ggml_mul_mat(ctx, w0, x));
+    ggml_set_output(out);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_sched_reset(sched);
+    require(ggml_backend_sched_alloc_graph(sched, gf), "short-reuse graph allocation failed");
+    ggml_backend_tensor_set(x, x_data.data(), 0, sizeof(float) * K * n_tokens);
+    require(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "short-reuse graph compute failed");
+    std::vector<float> result(size_t(M) * n_tokens);
+    ggml_backend_tensor_get(out, result.data(), 0, sizeof(float) * result.size());
+    ggml_free(ctx);
+    return result;
+}
+
+ggml_backend_dev_t find_discrete_vk_device() {
+    ggml_backend_load_all();
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+    if (!reg) {
+        return nullptr;
+    }
+    const auto get_dev = reinterpret_cast<ssd::gpu::get_dev_provider_v1>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_provider_v1"));
+    const size_t count = ggml_backend_reg_dev_count(reg);
+    for (size_t i = 0; i < count; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, i);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            const auto * provider = get_dev ? get_dev(dev) : nullptr;
+            if (provider && provider->transport) {
+                return dev;
+            }
+        }
+    }
+    return nullptr;
+}
+
+int run() {
+    ggml_backend_dev_t vk_dev = find_discrete_vk_device();
+    if (!vk_dev) {
+        std::printf("SSD_VULKAN_DENSE_STREAM_SKIPPED (no discrete Vulkan GPU)\n");
+        return 77;
+    }
+
+    const size_t nbytes = ggml_row_size(GGML_TYPE_Q8_0, K) * M;
+    std::mt19937 rng(20261120);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<std::vector<uint8_t>> q(n_host + 1, std::vector<uint8_t>(nbytes));
+    for (auto & m : q) {
+        std::vector<float> f(size_t(K) * M);
+        for (float & v : f) {
+            v = normal(rng);
+        }
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), m.data(), 0, M, K, nullptr);
+    }
+
+    const auto settings = ssd::settings::parse("", "", {});
+    require(bool(settings), settings.error);
+    const llama_ssd_options options{settings.value, {}, {}};
+    auto runtime = std::make_unique<llama_ssd_context>(options);
+    using backend_owner = std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)>;
+    backend_owner gpu_owned(ggml_backend_dev_init(vk_dev, nullptr), ggml_backend_free);
+    backend_owner cpu_owned(ggml_backend_cpu_init(), ggml_backend_free);
+    ggml_backend_t gpu = gpu_owned.get(), cpu = cpu_owned.get();
+    require(gpu && cpu, "backend init failed");
+    runtime->attach_backend(gpu, LLAMA_SPLIT_MODE_NONE);
+    require(runtime->services.gpu && runtime->services.gpu_transport, "Vulkan context has no GPU transport");
+    ssd::host::client_config budget;
+    budget.unified = runtime->services.gpu->device_is_unified(runtime->services.gpu_device);
+    require(bool(runtime->host->configure(budget)), "host budget configuration failed");
+
+    ggml_init_params wparams = { ggml_tensor_overhead() * 16, nullptr, true };
+    ggml_context * all_pinned_ctx = ggml_init(wparams);
+    ggml_context * plain_ctx = ggml_init(wparams);
+    ggml_context * pinned_ctx = ggml_init(wparams);
+    ggml_context * dev_ctx = ggml_init(wparams);
+    std::vector<ggml_tensor *> all_pinned(n_host), mixed(n_host), dev(n_host + 1);
+    for (int i = 0; i < n_host; ++i) {
+        all_pinned[i] = ggml_new_tensor_2d(all_pinned_ctx, GGML_TYPE_Q8_0, K, M);
+        ggml_format_name(all_pinned[i], "blk.%d.attn_v.weight", i);
+        mixed[i] = ggml_new_tensor_2d(i % 2 ? pinned_ctx : plain_ctx, GGML_TYPE_Q8_0, K, M);
+        ggml_format_name(mixed[i], "blk.%d.attn_q.weight", i);
+    }
+    for (int i = 0; i <= n_host; ++i) {
+        dev[i] = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_Q8_0, K, M);
+        ggml_format_name(dev[i], "dev.%d.weight", i);
+    }
+    ggml_backend_buffer_type_t pinned_type = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(gpu));
+    require(pinned_type != nullptr, "Vulkan GPU has no pinned host buffer type");
+    ggml_backend_buffer_t all_pinned_buf = ggml_backend_alloc_ctx_tensors_from_buft(all_pinned_ctx, pinned_type);
+    ggml_backend_buffer_t plain_buf = ggml_backend_alloc_ctx_tensors(plain_ctx, cpu);
+    ggml_backend_buffer_t pinned_buf = ggml_backend_alloc_ctx_tensors_from_buft(pinned_ctx, pinned_type);
+    ggml_backend_buffer_t dev_buf = ggml_backend_alloc_ctx_tensors(dev_ctx, gpu);
+    require(all_pinned_buf && plain_buf && pinned_buf && dev_buf, "weight buffers");
+    for (ggml_backend_buffer_t b : { all_pinned_buf, plain_buf, pinned_buf, dev_buf }) {
+        ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    for (int i = 0; i < n_host; ++i) {
+        ggml_backend_tensor_set(all_pinned[i], q[i].data(), 0, nbytes);
+        ggml_backend_tensor_set(mixed[i], q[i].data(), 0, nbytes);
+        ggml_backend_tensor_set(dev[i], q[i].data(), 0, nbytes);
+    }
+    ggml_backend_tensor_set(dev[n_host], q[n_host].data(), 0, nbytes);
+    ggml_tensor * r = dev[n_host];
+
+    ggml_backend_t backends[2] = { gpu, cpu };
+    using sched_owner = std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)>;
+    sched_owner scheduler(ggml_backend_sched_new(backends, nullptr, 2, 2048, false, true), ggml_backend_sched_free);
+    ggml_backend_sched_t sched = scheduler.get();
+    require(sched, "scheduler creation failed");
+    runtime->stream.attach(sched);
+
+    const std::vector<ggml_tensor *> ref_w(dev.begin(), dev.begin() + n_host);
+
+    // 1. All-pinned Vulkan_Host matrices: deterministic zero-copy readahead across graphs.
+    bool first = true;
+    for (int n_tokens : { 1, 64 }) {
+        std::vector<float> x(size_t(K) * n_tokens);
+        for (float & v : x) {
+            v = normal(rng);
+        }
+        const std::vector<float> ref = run_graph(sched, ref_w, r, n_tokens, x);
+        for (int pass = 0; pass < 3; ++pass) {
+            ggml_backend_sched_ssd_copy_stats before = {};
+            ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+            const std::vector<float> got = run_graph(sched, all_pinned, r, n_tokens, x);
+            const copy_delta d = copies_since(sched, before);
+            require(std::memcmp(got.data(), ref.data(), sizeof(float) * got.size()) == 0,
+                    "pinned Vulkan streamed product differs at " + std::to_string(n_tokens) +
+                    " tokens, graph " + std::to_string(pass));
+            require(d.tensors == n_host && d.bytes == n_host * nbytes,
+                    "pinned copies " + std::to_string(d.tensors) + " of " + std::to_string(d.bytes));
+            require(d.ahead == (first ? n_host - 1 : n_host), "pinned ahead " + std::to_string(d.ahead));
+            std::printf("pinned tokens=%d graph=%d copies=%llu ahead=%llu splits=%d\n", n_tokens, pass,
+                        (unsigned long long) d.tensors, (unsigned long long) d.ahead,
+                        ggml_backend_sched_get_n_splits(sched));
+            first = false;
+        }
+    }
+
+    // 2. Mixed plain CPU + Vulkan_Host pinned matrices and plan changes.
+    for (int n_tokens : { 1, 64 }) {
+        std::vector<float> x(size_t(K) * n_tokens);
+        for (float & v : x) {
+            v = normal(rng);
+        }
+        const std::vector<float> ref = run_graph(sched, ref_w, r, n_tokens, x);
+        for (int pass = 0; pass < 2; ++pass) {
+            ggml_backend_sched_ssd_copy_stats before = {};
+            ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+            const std::vector<float> got = run_graph(sched, mixed, r, n_tokens, x);
+            const copy_delta d = copies_since(sched, before);
+            require(std::memcmp(got.data(), ref.data(), sizeof(float) * got.size()) == 0,
+                    "mixed Vulkan streamed product differs at " + std::to_string(n_tokens) +
+                    " tokens, graph " + std::to_string(pass));
+            require(d.tensors == n_host && d.bytes == n_host * nbytes,
+                    "mixed copies " + std::to_string(d.tensors));
+            std::printf("mixed tokens=%d graph=%d copies=%llu ahead=%llu\n", n_tokens, pass,
+                        (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+        }
+    }
+    {
+        std::vector<float> x(size_t(K) * 64);
+        for (float & v : x) {
+            v = normal(rng);
+        }
+        const std::vector<ggml_tensor *> few_host(mixed.begin() + 2, mixed.end());
+        const std::vector<ggml_tensor *> few_dev(dev.begin() + 2, dev.begin() + n_host);
+        const std::vector<float> ref = run_graph(sched, few_dev, r, 64, x);
+        const std::vector<float> got = run_graph(sched, few_host, r, 64, x);
+        require(std::memcmp(got.data(), ref.data(), sizeof(float) * got.size()) == 0,
+                "Vulkan streamed product differs after plan change");
+        const std::vector<float> all_ref = run_graph(sched, ref_w, r, 64, x);
+        const std::vector<float> all_got = run_graph(sched, mixed, r, 64, x);
+        require(std::memcmp(all_got.data(), all_ref.data(), sizeof(float) * all_got.size()) == 0,
+                "Vulkan streamed product differs after plan changed back");
+
+        // Short reuse without wraparound (A, B, A): fits inside the 4-weight ring without wrapping,
+        // so the stream runtime must keep BOTH weights streamed rather than excluding A.
+        for (int n_tokens : { 1, 64 }) {
+            std::vector<float> xs(size_t(K) * n_tokens);
+            for (float & v : xs) {
+                v = normal(rng);
+            }
+            const std::vector<float> ref_short = run_short_reuse(sched, dev[0], dev[1], r, n_tokens, xs);
+            for (int pass = 0; pass < 2; ++pass) {
+                ggml_backend_sched_ssd_copy_stats before = {};
+                ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+                const std::vector<float> got_short = run_short_reuse(sched, mixed[0], mixed[1], r, n_tokens, xs);
+                const copy_delta d = copies_since(sched, before);
+                require(std::memcmp(got_short.data(), ref_short.data(), sizeof(float) * got_short.size()) == 0,
+                        "short-reuse Vulkan streamed product differs at " + std::to_string(n_tokens) +
+                        " tokens, graph " + std::to_string(pass));
+                require(d.tensors == 2 && d.bytes == 2 * nbytes,
+                        "short-reuse dropped a weight: copies=" + std::to_string(d.tensors));
+                std::printf("short_reuse tokens=%d graph=%d copies=%llu ahead=%llu\n", n_tokens, pass,
+                            (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+            }
+        }
+
+        // Reused-weight wraparound lifetime test: w[0] is read at split 0 and again after w[4] before reshaped w[5].
+        // Authoritative ring placement in runtime.cpp must exclude w[0] from the ring while w[1..5] still stream,
+        // for both mixed CPU+pinned weights and all-pinned Vulkan_Host weights.
+        for (bool use_all_pinned : { false, true }) {
+            const auto & src_w = use_all_pinned ? all_pinned : mixed;
+            const char * label = use_all_pinned ? "reuse_pinned" : "reuse_mixed";
+            for (int n_tokens : { 1, 64 }) {
+                std::vector<float> xr(size_t(K) * n_tokens);
+                for (float & v : xr) {
+                    v = normal(rng);
+                }
+                const std::vector<float> ref_reuse = run_graph(sched, ref_w, r, n_tokens, xr, nullptr, /*reuse_first_late=*/true);
+                for (int pass = 0; pass < 2; ++pass) {
+                    ggml_backend_sched_ssd_copy_stats before = {};
+                    ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+                    const std::vector<float> got_reuse = run_graph(sched, src_w, r, n_tokens, xr, nullptr, /*reuse_first_late=*/true);
+                    const copy_delta d = copies_since(sched, before);
+                    require(std::memcmp(got_reuse.data(), ref_reuse.data(), sizeof(float) * got_reuse.size()) == 0,
+                            std::string(label) + " Vulkan streamed product differs at " + std::to_string(n_tokens) +
+                            " tokens, graph " + std::to_string(pass));
+                    require(d.tensors == n_host - 1 && d.bytes == (n_host - 1) * nbytes,
+                            std::string(label) + " copies " + std::to_string(d.tensors));
+                    std::printf("%s tokens=%d graph=%d copies=%llu ahead=%llu\n", label, n_tokens, pass,
+                                (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+                }
+            }
+        }
+
+        // Large (>8 MiB) all-pinned wraparound reuse at 1 token: excluded weight w[0] (4096x4096 Q8_0 = 17 MiB)
+        // bypasses the <=8 MiB patch path and reaches ggml_backend_vk_cpy_tensor_async() into an exclusive normal
+        // graph buffer; when compute and transfer queue families differ, the copy must stay on the compute family.
+        {
+            constexpr int64_t K_big = 4096;
+            constexpr int64_t M_big = 4096;
+            const size_t big_nbytes = ggml_row_size(GGML_TYPE_Q8_0, K_big) * M_big;
+            ggml_context * big_pin_ctx = ggml_init(wparams);
+            ggml_context * big_dev_ctx = ggml_init(wparams);
+            std::vector<ggml_tensor *> big_pin(n_host), big_dev(n_host + 1);
+            for (int i = 0; i < n_host; ++i) {
+                big_pin[i] = ggml_new_tensor_2d(big_pin_ctx, GGML_TYPE_Q8_0, K_big, M_big);
+                ggml_format_name(big_pin[i], "blk.%d.ffn_gate.weight", i);
+            }
+            for (int i = 0; i <= n_host; ++i) {
+                big_dev[i] = ggml_new_tensor_2d(big_dev_ctx, GGML_TYPE_Q8_0, K_big, M_big);
+                ggml_format_name(big_dev[i], "big_dev.%d.weight", i);
+            }
+            ggml_backend_buffer_t big_pin_buf = ggml_backend_alloc_ctx_tensors_from_buft(big_pin_ctx, pinned_type);
+            ggml_backend_buffer_t big_dev_buf = ggml_backend_alloc_ctx_tensors(big_dev_ctx, gpu);
+            require(big_pin_buf && big_dev_buf, "large pinned reuse weight buffers");
+            ggml_backend_buffer_set_usage(big_pin_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_buffer_set_usage(big_dev_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+            // Deterministic non-trivial Q8_0 blocks (2-byte fp16 scale + 32 int8 quants = 34 bytes/block).
+            std::vector<uint8_t> big_q(big_nbytes);
+            const size_t n_blocks = big_nbytes / 34;
+            for (int i = 0; i <= n_host; ++i) {
+                for (size_t b = 0; b < n_blocks; ++b) {
+                    uint8_t * blk = big_q.data() + b * 34;
+                    // fp16 0x2400 = 2^-7 = 0.0078125 (small enough to avoid overflow across 4096 columns)
+                    blk[0] = 0x00;
+                    blk[1] = 0x24;
+                    const int8_t base_q = int8_t(((b * 7 + size_t(i) * 13) % 15) - 7);
+                    for (int j = 0; j < 32; ++j) {
+                        blk[2 + j] = uint8_t(int8_t(base_q + ((j & 3) - 1)));
+                    }
+                }
+                ggml_backend_tensor_set(big_dev[i], big_q.data(), 0, big_nbytes);
+                if (i < n_host) {
+                    ggml_backend_tensor_set(big_pin[i], big_q.data(), 0, big_nbytes);
+                }
+            }
+
+            std::vector<float> xb(static_cast<size_t>(K_big));
+            for (size_t i = 0; i < xb.size(); ++i) {
+                xb[i] = float(int(i % 11) - 5) * 0.125f;
+            }
+            const std::vector<ggml_tensor *> big_ref_w(big_dev.begin(), big_dev.begin() + n_host);
+            const std::vector<float> ref_big = run_graph_dims(
+                sched, big_ref_w, big_dev[n_host], K_big, M_big, 1, xb, nullptr, /*reuse_first_late=*/true);
+            for (int pass = 0; pass < 2; ++pass) {
+                ggml_backend_sched_ssd_copy_stats before = {};
+                ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+                const std::vector<float> got_big = run_graph_dims(
+                    sched, big_pin, big_dev[n_host], K_big, M_big, 1, xb, nullptr, /*reuse_first_late=*/true);
+                const copy_delta d = copies_since(sched, before);
+                require(std::memcmp(got_big.data(), ref_big.data(), sizeof(float) * got_big.size()) == 0,
+                        "large pinned reuse Vulkan product differs at graph " + std::to_string(pass));
+                require(d.tensors == n_host - 1 && d.bytes == (n_host - 1) * big_nbytes,
+                        "large pinned reuse copies " + std::to_string(d.tensors));
+                std::printf("reuse_pinned_17m tokens=1 graph=%d copies=%llu ahead=%llu\n", pass,
+                            (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+            }
+            // Drop ring/plan before freeing large buffers so no async copy still references big_pin_buf.
+            ggml_backend_sched_reset(sched);
+            runtime->stream.release_ring();
+            ggml_backend_buffer_free(big_pin_buf);
+            ggml_backend_buffer_free(big_dev_buf);
+            ggml_free(big_pin_ctx);
+            ggml_free(big_dev_ctx);
+        }
+    }
+
+    // 3. Direct I/O mapped file (32-byte aligned non-page-boundary offsets) and truncated failure.
+#if defined(__linux__)
+    temp_file data;
+    std::vector<uint64_t> offset(n_host);
+    uint64_t cursor = 4096 + 96;
+    for (int i = 0; i < n_host; ++i) {
+        offset[i] = cursor;
+        data.write(q[i].data(), nbytes, cursor);
+        cursor += (nbytes + 32 + 31) / 32 * 32;
+    }
+    require(fsync(data.fd) == 0, "fsync failed");
+    const size_t map_bytes = size_t(cursor);
+    void * map = mmap(nullptr, map_bytes, PROT_READ, MAP_SHARED, data.fd, 0);
+    require(map != MAP_FAILED, "mmap failed");
+    ggml_backend_buffer_t mapped = ggml_backend_cpu_buffer_from_ptr(map, map_bytes);
+    ggml_backend_buffer_set_usage(mapped, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_context * file_ctx = ggml_init(wparams);
+    std::vector<ggml_tensor *> filed(n_host);
+    for (int i = 0; i < n_host; ++i) {
+        filed[i] = ggml_new_tensor_2d(file_ctx, GGML_TYPE_Q8_0, K, M);
+        ggml_format_name(filed[i], "blk.%d.attn_k.weight", i);
+        require(ggml_backend_tensor_alloc(mapped, filed[i], (char *) map + offset[i]) == GGML_STATUS_SUCCESS, "alloc");
+    }
+    std::string error;
+    const int direct = ssd::platform::open_direct(data.path.c_str(), &error);
+    if (direct >= 0) {
+        const ssd::gpu::stream_file file = { map, map_bytes, direct };
+        require(runtime->stream.stream_files(&file, 1), "Vulkan transport refused the file");
+        for (int n_tokens : { 1, 64 }) {
+            std::vector<float> x(size_t(K) * n_tokens);
+            for (float & v : x) {
+                v = normal(rng);
+            }
+            const std::vector<float> ref = run_graph(sched, ref_w, r, n_tokens, x);
+            for (int pass = 0; pass < 2; ++pass) {
+                ggml_backend_sched_ssd_copy_stats before = {};
+                ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+                const std::vector<float> got = run_graph(sched, filed, r, n_tokens, x);
+                const copy_delta d = copies_since(sched, before);
+                require(std::memcmp(got.data(), ref.data(), sizeof(float) * got.size()) == 0,
+                        "Vulkan drive streamed product differs at " + std::to_string(n_tokens) +
+                        " tokens, graph " + std::to_string(pass));
+                require(d.tensors == n_host && d.bytes == n_host * nbytes, "drive copies " + std::to_string(d.tensors));
+                std::printf("drive tokens=%d graph=%d copies=%llu ahead=%llu\n", n_tokens, pass,
+                            (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+            }
+        }
+        // Short reuse (A, B, A) on a Direct I/O mapped file must stay streamed through the direct reader.
+        {
+            std::vector<float> xd(size_t(K) * 16);
+            for (float & v : xd) {
+                v = normal(rng);
+            }
+            const std::vector<float> ref_dshort = run_short_reuse(sched, dev[0], dev[1], r, 16, xd);
+            ggml_backend_sched_ssd_copy_stats before = {};
+            ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+            const std::vector<float> got_dshort = run_short_reuse(sched, filed[0], filed[1], r, 16, xd);
+            const copy_delta d = copies_since(sched, before);
+            require(std::memcmp(got_dshort.data(), ref_dshort.data(), sizeof(float) * got_dshort.size()) == 0,
+                    "drive short-reuse product differs");
+            require(d.tensors == 2 && d.bytes == 2 * nbytes,
+                    "drive short-reuse dropped a mapped weight: copies=" + std::to_string(d.tensors));
+            std::printf("drive_short_reuse tokens=16 copies=%llu ahead=%llu\n",
+                        (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+        }
+        require(ftruncate(data.fd, off_t(offset[n_host - 1] + nbytes / 2)) == 0, "truncate failed");
+        {
+            std::vector<float> x(size_t(K) * 1, 1.0f);
+            ggml_status status = GGML_STATUS_SUCCESS;
+            (void) run_graph(sched, filed, r, 1, x, &status);
+            require(status != GGML_STATUS_SUCCESS, "a short drive read was accepted or read from the mapping");
+        }
+    } else {
+        std::printf("drive phase skipped (open_direct unavailable on tmpdir: %s)\n", error.c_str());
+    }
+#endif
+
+    std::vector<float> x_bounce(size_t(K) * 16);
+    for (float & v : x_bounce) {
+        v = normal(rng);
+    }
+    const std::vector<float> ref_bounce = run_graph(sched, ref_w, r, 16, x_bounce);
+
+    scheduler.reset();
+#if defined(__linux__)
+    ggml_backend_buffer_free(mapped);
+    ggml_free(file_ctx);
+    munmap(map, map_bytes);
+#endif
+    cpu_owned.reset();
+    gpu_owned.reset(); // backend quiesces the transport before Vulkan queues/semaphores tear down
+    runtime.reset();
+
+    // 4. Constrained-budget staging admission with host import disabled:
+    //    Bounce staging requires two ~128 MiB host blocks (raw + coherent Vulkan bounce buffer).
+    //    With only ~180 MiB host room (enough for 1 block, not 2), staging must be refused cleanly;
+    //    with ~384 MiB host room (enough for both blocks), bounce staging succeeds bit-for-bit.
+    {
+        using set_allow_import_fn = void (*)(bool);
+        ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
+        const auto set_allow_import = vk_reg
+            ? reinterpret_cast<set_allow_import_fn>(
+                ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_ssd_dense_set_allow_host_import"))
+            : nullptr;
+        require(set_allow_import != nullptr, "Vulkan dense host-import test hook missing");
+        struct import_guard {
+            set_allow_import_fn fn;
+            ~import_guard() { if (fn) { fn(true); } }
+        } restore_import{ set_allow_import };
+        set_allow_import(false);
+
+        auto run_with_budget = [&](uint64_t room_bytes, bool expect_stream) {
+            auto rt = std::make_unique<llama_ssd_context>(options);
+            ssd::host::client_config cfg;
+            const uint64_t envelope_bytes = cfg.reserve_bytes + room_bytes;
+#if defined(__linux__)
+            auto test_owner = std::make_shared<ssd::host::process_arbiter>(
+                [envelope_bytes](const std::string & path, std::string & out) -> bool {
+                    if (path == "/proc/self/cgroup") { out = "0::/test\n"; return true; }
+                    if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(envelope_bytes) + "\n"; return true; }
+                    if (path == "/sys/fs/cgroup/test/memory.current") { out = "0\n"; return true; }
+                    if (path == "/sys/fs/cgroup/test/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
+                    if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
+                    if (path == "/proc/meminfo") { out = "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"; return true; }
+                    if (path == "/proc/sys/vm/watermark_boost_factor") { out = "0\n"; return true; }
+                    if (path == "/proc/zoneinfo") { out = "Node 0, zone Normal\n  pages high 100\n"; return true; }
+                    return false;
+                });
+#else
+            auto test_owner = std::make_shared<ssd::host::process_arbiter>();
+#endif
+            rt->host.reset();
+            rt->host_owner = std::move(test_owner);
+            auto made_host = rt->host_owner->make_client();
+            require(bool(made_host), "bounce budget make_client failed");
+            rt->host = std::move(made_host.value);
+            rt->services.host = rt->host.get();
+
+            backend_owner g_own(ggml_backend_dev_init(vk_dev, nullptr), ggml_backend_free);
+            backend_owner c_own(ggml_backend_cpu_init(), ggml_backend_free);
+            require(g_own && c_own, "bounce budget backend init failed");
+            rt->attach_backend(g_own.get(), LLAMA_SPLIT_MODE_NONE);
+#if !defined(__linux__)
+            {
+                auto probe_owner = std::make_shared<ssd::host::process_arbiter>();
+                auto probe_client = probe_owner->make_client();
+                require(bool(probe_client), "bounce budget probe make_client failed");
+                if (ggml_backend_dev_type(vk_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    ggml_backend_dev_props props{};
+                    ggml_backend_dev_get_props(vk_dev, &props);
+                    require(bool(probe_client.value->use_gpu(props.device_id)), "bounce budget probe use_gpu failed");
+                }
+                ssd::host::client_config pcfg;
+                pcfg.unified = rt->services.gpu->device_is_unified(rt->services.gpu_device);
+                pcfg.budget_bytes = 64ull << 30;
+                require(bool(probe_client.value->configure(pcfg)), "bounce budget probe configure failed");
+                auto m = probe_client.value->measure(0);
+                require(bool(m) && m.value.cgroup != ssd::host::room_unreadable, "bounce budget probe measure failed");
+                const uint64_t avail_plus_res = m.value.cgroup_surplus + pcfg.reserve_bytes;
+                const uint64_t measured_used = pcfg.budget_bytes > avail_plus_res ? pcfg.budget_bytes - avail_plus_res : 0;
+                cfg.budget_bytes = measured_used + envelope_bytes;
+            }
+#endif
+            cfg.unified = rt->services.gpu->device_is_unified(rt->services.gpu_device);
+            require(bool(rt->host->configure(cfg)), "bounce budget host configure failed");
+
+            // Register a pinned-dense-cache reclaimer that calls release_ring() (mirroring llama_context's
+            // unpin_dense_layers -> release_ring -> stream_plan path) to verify non-reclaiming staging admission
+            // never deadlocks or invalidates the plan under construction.
+            int reclaim_calls = 0;
+            ssd::host::actions reclaimer{};
+            reclaimer.reclaim_cache = [&](uint64_t) -> bool {
+                ++reclaim_calls;
+                rt->stream.release_ring();
+                return true;
+            };
+            require(bool(rt->host->set_reclaimer(reclaimer)), "bounce budget set_reclaimer failed");
+
+            ggml_backend_t bs[2] = { g_own.get(), c_own.get() };
+            sched_owner sc(ggml_backend_sched_new(bs, nullptr, 2, 2048, false, true), ggml_backend_sched_free);
+            require(sc != nullptr, "bounce budget scheduler creation failed");
+            rt->stream.attach(sc.get());
+
+            ggml_backend_sched_ssd_copy_stats before = {};
+            ggml_backend_sched_ssd_copy_stats_get(sc.get(), &before);
+            const std::vector<float> got = run_graph(sc.get(), mixed, r, 16, x_bounce);
+            const copy_delta d = copies_since(sc.get(), before);
+            require(reclaim_calls == 0,
+                    "staging admission invoked cache reclaimer synchronously under transport lock");
+            require(std::memcmp(got.data(), ref_bounce.data(), sizeof(float) * got.size()) == 0,
+                    "bounce-staged Vulkan product differs from resident reference");
+            if (expect_stream) {
+                require(d.tensors == n_host && d.bytes == n_host * nbytes,
+                        "expected bounce-staged streaming copies, got " + std::to_string(d.tensors));
+            } else {
+                require(d.tensors == 0,
+                        "2-block bounce staging was not refused under 1-block host budget (copies=" +
+                        std::to_string(d.tensors) + ")");
+            }
+            rt->host->clear_reclaimer();
+            sc.reset();
+            c_own.reset();
+            g_own.reset();
+            rt.reset();
+        };
+
+        // 180 MiB fits one 128 MiB block, not two (~256 MiB): bounce staging must be refused.
+        run_with_budget(180ULL << 20, /*expect_stream=*/false);
+        // 384 MiB fits both 128 MiB blocks: bounce staging must succeed bit-for-bit.
+        run_with_budget(384ULL << 20, /*expect_stream=*/true);
+        std::printf("bounce_admission_budget_ok\n");
+    }
+
+    ggml_backend_buffer_free(all_pinned_buf);
+    ggml_backend_buffer_free(plain_buf);
+    ggml_backend_buffer_free(pinned_buf);
+    ggml_backend_buffer_free(dev_buf);
+    ggml_free(all_pinned_ctx);
+    ggml_free(plain_ctx);
+    ggml_free(pinned_ctx);
+    ggml_free(dev_ctx);
+    std::printf("SSD_VULKAN_DENSE_STREAM_OK\n");
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    try {
+        return run();
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "SSD_VULKAN_DENSE_STREAM_FAILED: %s\n", e.what());
+        return 1;
+    }
+}

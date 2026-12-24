@@ -16,6 +16,9 @@ struct stream_item {
     uint64_t start;
     void * device_buffer = nullptr;
     uint64_t device_offset = 0;
+    // Full device allocation reserved in the ring (including backend padding cleared on the compute
+    // stream). Host reads/copies remain bounded by `bytes`; 0 defaults to `bytes`.
+    size_t device_bytes = 0;
 };
 
 // A model file the context maps at `base` (its first `bytes`), and a descriptor of it that reads around the page
@@ -47,5 +50,10 @@ struct transport_v2 {
     bool (*stream_use)(void *, size_t, void * stream, bool * ahead) noexcept;
     bool (*stream_release)(void *, size_t, void * stream) noexcept;
     bool (*stream_files)(void *, const stream_file *, size_t) noexcept;
+    // Optional backend-owned allocation for the dense stream ring buffer (returns ggml_backend_buffer_t).
+    // Backends whose async copy queue lives in a distinct queue family from compute (e.g. Vulkan) use
+    // this so only the ring buffer opts into cross-queue-family concurrent sharing while regular VRAM
+    // buffers keep exclusive sharing. Null falls back to ggml_backend_buft_alloc_buffer(default_buft, bytes).
+    void * (*stream_alloc_ring)(void * stream, size_t bytes) noexcept = nullptr;
 };
 }} // namespace ssd::gpu

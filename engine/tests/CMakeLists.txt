@@ -455,6 +455,15 @@ target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src
 target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
 add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
 
+# Native Vulkan dense weight streaming transport fixture (owned discrete GPU; not in ctest).
+# Build with `cmake --build <build> --target test-ssd-dense-stream-vulkan` and run `<build>/bin/test-ssd-dense-stream-vulkan`.
+if (GGML_VULKAN AND LLAMA_SSD_STORE AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    add_executable(test-ssd-dense-stream-vulkan ssd/test-vulkan-dense-stream.cpp)
+    target_compile_features(test-ssd-dense-stream-vulkan PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-dense-stream-vulkan PRIVATE ../src ../include ../ggml/src)
+    target_link_libraries(test-ssd-dense-stream-vulkan PRIVATE llama ggml ggml-cpu ggml-ssd)
+endif()
+
 if (GGML_METAL AND LLAMA_SSD_STORE)
     # The hosted Metal GPU lacks the SIMD-group reduction needed for Q8_0 MUL_MAT.
     # On a unified Metal GPU with that support, run bin/test-ssd-dense-stream-metal from the build directory.
@@ -727,6 +736,13 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_bf16_dot COMMAND test-ssd-bf16-dot)
     set_property(TEST ssd_bf16_dot PROPERTY LABELS unit)
     inferssd_ci_test(test-ssd-bf16-dot ssd_bf16_dot)
+
+    add_executable(test-ssd-mxfp4-dot ssd/test-ssd-mxfp4-dot.cpp)
+    target_compile_features(test-ssd-mxfp4-dot PRIVATE cxx_std_17)
+    target_link_libraries(test-ssd-mxfp4-dot PRIVATE ggml-cpu ggml-base)
+    add_test(NAME ssd_mxfp4_dot COMMAND test-ssd-mxfp4-dot)
+    set_property(TEST ssd_mxfp4_dot PROPERTY LABELS unit)
+    inferssd_ci_test(test-ssd-mxfp4-dot ssd_mxfp4_dot)
 endif()
 
 # The RAM cache's lease metadata against real file identities, on every OS.
@@ -1084,6 +1100,12 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_q4k_dot COMMAND test-ssd-q4k-dot)
     set_tests_properties(ssd_q4k_dot PROPERTIES LABELS unit)
     inferssd_ci_test(test-ssd-q4k-dot ssd_q4k_dot)
+    add_executable(test-ssd-q5k-dot ssd/test-ssd-q5k-dot.cpp)
+    target_include_directories(test-ssd-q5k-dot PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
+    target_link_libraries(test-ssd-q5k-dot PRIVATE ggml-cpu ggml-base)
+    add_test(NAME ssd_q5k_dot COMMAND test-ssd-q5k-dot)
+    set_tests_properties(ssd_q5k_dot PROPERTIES LABELS unit)
+    inferssd_ci_test(test-ssd-q5k-dot ssd_q5k_dot)
     add_executable(test-ssd-q8k-quant ssd/test-ssd-q8k-quant.cpp)
     target_include_directories(test-ssd-q8k-quant PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
     target_link_libraries(test-ssd-q8k-quant PRIVATE ggml-cpu ggml-base)
@@ -1102,8 +1124,8 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_q6k_dot COMMAND test-ssd-q6k-dot)
     set_tests_properties(ssd_q6k_dot PROPERTIES LABELS unit)
     inferssd_ci_test(test-ssd-q6k-dot ssd_q6k_dot)
-    # A manual x86 kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
-    if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
+    # A manual kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64|ARM64" AND NOT WIN32)
         add_executable(test-ssd-mxfp4-gemm ssd/test-ssd-mxfp4-gemm.cpp)
         target_include_directories(test-ssd-mxfp4-gemm PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
         target_link_libraries(test-ssd-mxfp4-gemm PRIVATE ggml-cpu ggml-base)

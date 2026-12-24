@@ -5321,6 +5321,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
     if (sched->n_stream > 0) {
         int found = 0;
         int stream_backend_id = -1;
+        std::vector<int> stream_first_split(static_cast<size_t>(sched->n_stream), -1);
         for (int i = 0; i < sched->n_splits; i++) {
             const struct ggml_backend_sched_split * split = &sched->splits[i];
             for (int j = 0; j < split->n_inputs; j++) {
@@ -5328,6 +5329,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                 for (int k = 0; k < sched->n_stream; k++) {
                     if (sched->stream_copies[k] == copy) {
                         sched->stream_weights[k] = ggml_backend_sched_stream_home(sched, split->inputs[j]);
+                        stream_first_split[static_cast<size_t>(k)] = i;
                         stream_backend_id = stream_backend_id == -1 || stream_backend_id == split->backend_id ?
                             split->backend_id : -2;
                         found++;
@@ -5336,10 +5338,25 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                 }
             }
         }
-        // the items in copy order (a copy is read first by the split that copies it, so the reads list them so)
+        // the items in copy order (a copy is read first by the split that copies it, so the reads list them so).
+        // The stream runtime owns the ring layout and lifetime-conflict selection, returning which items were placed.
         if (found == sched->n_stream && stream_backend_id >= 0 && sched->n_copies == 1) {
-            sched->stream_placed = sched->ssd_hooks->stream_place(sched->ssd_userdata,
-                sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies, sched->n_stream);
+            std::unique_ptr<bool[]> selected(new bool[static_cast<size_t>(sched->n_stream)]());
+            if (sched->ssd_hooks->stream_place(sched->ssd_userdata, sched->backends[stream_backend_id],
+                    sched->stream_weights, sched->stream_copies, stream_first_split.data(),
+                    sched->stream_last_split, sched->n_stream, selected.get())) {
+                int kept = 0;
+                for (int k = 0; k < sched->n_stream; k++) {
+                    if (selected[static_cast<size_t>(k)]) {
+                        sched->stream_weights[kept]    = sched->stream_weights[k];
+                        sched->stream_copies[kept]     = sched->stream_copies[k];
+                        sched->stream_last_split[kept] = sched->stream_last_split[k];
+                        kept++;
+                    }
+                }
+                sched->n_stream = kept;
+                sched->stream_placed = kept > 0;
+            }
         }
     }
 
@@ -5437,7 +5454,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata) {
     GGML_ASSERT(sched && !sched->is_alloc);
-    GGML_ASSERT(!hooks || (hooks->version == 2 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
+    GGML_ASSERT(!hooks || (hooks->version == 3 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
         hooks->stream_place && hooks->stream_copy && hooks->stream_release && hooks->phase && hooks->stats &&
         hooks->reset));
     sched->ssd_hooks = hooks;

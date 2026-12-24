@@ -8,8 +8,10 @@
 #include <cassert>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
+#include <vector>
 
 static thread_local bool fail_next_allocation = false;
 void * operator new(std::size_t size) {
@@ -127,9 +129,323 @@ static void test_transport_stage_nonreclaiming_admission() {
     ssd::gpu::stream_transport_destroy(handle);
 }
 
+static void test_transport_mixed_size_wrap_wait_dependency() {
+    // Reproduces mixed-size ring wraparound with out-of-order release:
+    //   A (8.5 units) @ 0, B (8.5) @ 8.5, C (17) @ 17, D (17) @ 34, E (17) @ 51, F (17) @ 68
+    // in a 68-unit ring (pass_bytes = 136). Reading A B C D A E F records releases B=2, C=3, D=4, A=5.
+    // F wraps over both A and B and MUST wait on A (item 0, token 5), not B (item 1, token 2).
+    // Also checks Pass 1 A -> waits on F (item 5, token 7), Pass 1 C -> waits on Pass 0 C (item 2, token 3),
+    // and short reuse A, B, A without wraparound on both inline and worker-staged paths.
+    auto owner = std::make_shared<ssd::host::process_arbiter>();
+    auto made = owner->make_client();
+    assert(bool(made));
+
+    for (bool staged_worker : { false, true }) {
+        struct mock_copy {
+            size_t item = 0;
+            int64_t wait_item = -1;
+            uint64_t wait_token = 0;
+        };
+        struct mock_backend {
+            std::mutex mtx;
+            uint64_t rel_token = 0;
+            uint64_t ready_token = 0;
+            std::vector<mock_copy> copies;
+            std::vector<std::vector<char>> stage_slots;
+        } b2;
+
+        ssd::gpu::stream_transport_ops ops{};
+        ops.stage_unpinned_host = staged_worker;
+        ops.plan_begin = [](void * p, const ssd::gpu::stream_item *, size_t, void *, uint64_t * out_barrier) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::lock_guard<std::mutex> lock(b.mtx);
+            b.rel_token = 1;
+            b.ready_token = 0;
+            b.copies.clear();
+            if (out_barrier) { *out_barrier = 1; }
+            return true;
+        };
+        ops.plan_drop = [](void *) noexcept { return true; };
+        ops.is_pinned_host = [](void *, const void *, size_t) noexcept { return false; };
+        ops.stage_alloc = [](void * p, ssd::host::context_client *,
+                             size_t n_slots, size_t, size_t, void ** out_ptrs) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            b.stage_slots.assign(n_slots, std::vector<char>(32768, 0));
+            for (size_t i = 0; i < n_slots; ++i) {
+                out_ptrs[i] = b.stage_slots[i].data();
+            }
+            return true;
+        };
+        ops.stage_free = [](void * p) noexcept {
+            static_cast<mock_backend *>(p)->stage_slots.clear();
+            return true;
+        };
+        ops.wait_stage_slot = [](void *, size_t, uint64_t) noexcept { return true; };
+        ops.copy_host_async = [](void * p, size_t item_index, const ssd::gpu::stream_item &,
+                                 int64_t wait_item, uint64_t wait_token, uint64_t * out_ready) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::lock_guard<std::mutex> lock(b.mtx);
+            b.copies.push_back({ item_index, wait_item, wait_token });
+            if (out_ready) { *out_ready = ++b.ready_token; }
+            return true;
+        };
+        ops.copy_stage_chunk = [](void * p, size_t item_index, const ssd::gpu::stream_item &,
+                                  size_t, size_t, size_t, size_t, bool first_chunk,
+                                  int64_t wait_item, uint64_t wait_token,
+                                  uint64_t * in_out_ready, uint64_t * out_slot) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::lock_guard<std::mutex> lock(b.mtx);
+            if (first_chunk) {
+                b.copies.push_back({ item_index, wait_item, wait_token });
+            }
+            const uint64_t tok = ++b.ready_token;
+            if (in_out_ready) { *in_out_ready = tok; }
+            if (out_slot) { *out_slot = tok; }
+            return true;
+        };
+        ops.wait_ready = [](void *, size_t, uint64_t, void *) noexcept { return true; };
+        ops.record_release = [](void * p, size_t, void *, uint64_t * out_rel) noexcept {
+            auto & b = *static_cast<mock_backend *>(p);
+            std::lock_guard<std::mutex> lock(b.mtx);
+            if (out_rel) { *out_rel = ++b.rel_token; }
+            return true;
+        };
+
+        ssd::runtime_services services{};
+        services.host = made.value.get();
+        void * handle = ssd::gpu::stream_transport_create(&services, &ops, &b2, nullptr, 0);
+        assert(handle != nullptr);
+
+        std::vector<char> host_mem(17000, 1);
+        std::vector<char> dev_mem(68000, 0);
+        const ssd::gpu::stream_item items[6] = {
+            { "A", host_mem.data(),  8500, dev_mem.data() +     0,     0, dev_mem.data(),     0 },
+            { "B", host_mem.data(),  8500, dev_mem.data() +  8500,  8500, dev_mem.data(),  8500 },
+            { "C", host_mem.data(), 17000, dev_mem.data() + 17000, 17000, dev_mem.data(), 17000 },
+            { "D", host_mem.data(), 17000, dev_mem.data() + 34000, 34000, dev_mem.data(), 34000 },
+            { "E", host_mem.data(), 17000, dev_mem.data() + 51000, 51000, dev_mem.data(), 51000 },
+            { "F", host_mem.data(), 17000, dev_mem.data() +     0, 68000, dev_mem.data(),     0 },
+        };
+        assert(ssd::gpu::stream_transport_plan(handle, items, 6, 68000, 136000, &b2));
+
+        bool ahead = false;
+        // Pass 0: A B C D A E F -> releases B=2, C=3, D=4, A=5, E=6, F=7.
+        assert(ssd::gpu::stream_transport_use(handle, 0, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_use(handle, 1, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 1, &b2)); // B=2
+        assert(ssd::gpu::stream_transport_use(handle, 2, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 2, &b2)); // C=3
+        assert(ssd::gpu::stream_transport_use(handle, 3, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 3, &b2)); // D=4
+        assert(ssd::gpu::stream_transport_release(handle, 0, &b2)); // A=5 (late reuse!)
+        assert(ssd::gpu::stream_transport_use(handle, 4, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 4, &b2)); // E=6
+        assert(ssd::gpu::stream_transport_use(handle, 5, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 5, &b2)); // F=7
+
+        // Pass 1: verify A waits on Pass 0 F (item 5, token 7) and C waits on Pass 0 C (item 2, token 3)
+        // despite the virtual gap between F@68000..85000 and Pass 1 A@136000.
+        assert(ssd::gpu::stream_transport_use(handle, 0, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_use(handle, 1, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 1, &b2));
+        assert(ssd::gpu::stream_transport_use(handle, 2, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 2, &b2));
+        assert(ssd::gpu::stream_transport_release(handle, 0, &b2));
+
+        {
+            std::lock_guard<std::mutex> lock(b2.mtx);
+            assert(b2.copies.size() >= 9);
+            // Pass 0 F (copies[5]) wraps over A (token 5) and B (token 2): must wait on A (item 0, token 5).
+            assert(b2.copies[5].item == 5);
+            assert(b2.copies[5].wait_item == 0);
+            assert(b2.copies[5].wait_token == 5);
+            // Pass 1 A (copies[6]) overlaps Pass 0 F (item 5, token 7).
+            assert(b2.copies[6].item == 0);
+            assert(b2.copies[6].wait_item == 5);
+            assert(b2.copies[6].wait_token == 7);
+            // Pass 1 C (copies[8]) overlaps Pass 0 C (item 2, token 3) across the pass-end virtual gap.
+            assert(b2.copies[8].item == 2);
+            assert(b2.copies[8].wait_item == 2);
+            assert(b2.copies[8].wait_token == 3);
+        }
+
+        // Short reuse without wraparound (A, B, A in 17000-unit ring): Pass 0 needs no wait, Pass 1 A waits on A=3.
+        const ssd::gpu::stream_item short_items[2] = {
+            { "A", host_mem.data(), 8500, dev_mem.data() +    0,    0, dev_mem.data(),    0 },
+            { "B", host_mem.data(), 8500, dev_mem.data() + 8500, 8500, dev_mem.data(), 8500 },
+        };
+        assert(ssd::gpu::stream_transport_plan(handle, short_items, 2, 17000, 17000, &b2));
+        assert(ssd::gpu::stream_transport_use(handle, 0, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_use(handle, 1, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 1, &b2)); // B=2
+        assert(ssd::gpu::stream_transport_release(handle, 0, &b2)); // A=3
+        assert(ssd::gpu::stream_transport_use(handle, 0, &b2, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, 0, &b2));
+        {
+            std::lock_guard<std::mutex> lock(b2.mtx);
+            assert(b2.copies.size() >= 3);
+            assert(b2.copies[0].wait_item == -1 && b2.copies[0].wait_token == 1);
+            assert(b2.copies[1].wait_item == -1 && b2.copies[1].wait_token == 1);
+            assert(b2.copies[2].item == 0 && b2.copies[2].wait_item == 0 && b2.copies[2].wait_token == 3);
+        }
+
+        ssd::gpu::stream_transport_destroy(handle);
+    }
+}
+
+static void test_transport_padded_device_range_mixed_worker_inline() {
+    // Reproduces mixed worker/inline next-pass padding hazard:
+    //   A (worker-managed, offset 0, payload 9792, device 9792)
+    //   B (inline pinned, offset 9792, payload 17408, device 17408)
+    //   C (inline pinned, offset 27200, payload 17408, device 17408)
+    //   D (inline pinned, offset 44608, payload 17408, device 17408)
+    //   E (inline pinned, offset 0 after wrap in 69632-byte ring, payload 9792, device 10064 = +272 pad)
+    // E's compute-side padding clear touches [9792, 10064), overlapping B's start.
+    // On E's release, stream_ahead skips worker-managed Pass 1 A and submits Pass 1 B inline:
+    // Pass 1 B MUST wait on E (item 4, token 6), NOT old B (item 1, token 3), while host copies
+    // remain strictly limited to payload bytes (9792 for E, 17408 for B).
+    auto owner = std::make_shared<ssd::host::process_arbiter>();
+    auto made = owner->make_client();
+    assert(bool(made));
+
+    struct copy_rec {
+        size_t item = 0;
+        size_t bytes = 0;
+        int64_t wait_item = -1;
+        uint64_t wait_token = 0;
+        bool staged = false;
+    };
+    struct mock_backend {
+        std::mutex mtx;
+        uint64_t rel_token = 0;
+        uint64_t ready_token = 0;
+        const void * worker_host = nullptr;
+        std::vector<copy_rec> copies;
+        std::vector<std::vector<char>> stage_slots;
+    } b;
+
+    std::vector<char> host_a(9792, 1);
+    std::vector<char> host_pin(17408, 2);
+    std::vector<char> dev_mem(69632, 0);
+    b.worker_host = host_a.data();
+
+    ssd::gpu::stream_transport_ops ops{};
+    ops.stage_unpinned_host = true;
+    ops.plan_begin = [](void * p, const ssd::gpu::stream_item *, size_t, void *, uint64_t * out_barrier) noexcept {
+        auto & st = *static_cast<mock_backend *>(p);
+        std::lock_guard<std::mutex> lock(st.mtx);
+        st.rel_token = 1;
+        st.ready_token = 0;
+        st.copies.clear();
+        if (out_barrier) { *out_barrier = 1; }
+        return true;
+    };
+    ops.plan_drop = [](void *) noexcept { return true; };
+    ops.is_pinned_host = [](void * p, const void * host, size_t) noexcept {
+        return host != static_cast<mock_backend *>(p)->worker_host;
+    };
+    ops.stage_alloc = [](void * p, ssd::host::context_client *,
+                         size_t n_slots, size_t, size_t, void ** out_ptrs) noexcept {
+        auto & st = *static_cast<mock_backend *>(p);
+        st.stage_slots.assign(n_slots, std::vector<char>(32768, 0));
+        for (size_t i = 0; i < n_slots; ++i) {
+            out_ptrs[i] = st.stage_slots[i].data();
+        }
+        return true;
+    };
+    ops.stage_free = [](void * p) noexcept {
+        static_cast<mock_backend *>(p)->stage_slots.clear();
+        return true;
+    };
+    ops.wait_stage_slot = [](void *, size_t, uint64_t) noexcept { return true; };
+    ops.copy_host_async = [](void * p, size_t item_index, const ssd::gpu::stream_item & item,
+                             int64_t wait_item, uint64_t wait_token, uint64_t * out_ready) noexcept {
+        auto & st = *static_cast<mock_backend *>(p);
+        std::lock_guard<std::mutex> lock(st.mtx);
+        st.copies.push_back({ item_index, item.bytes, wait_item, wait_token, false });
+        if (out_ready) { *out_ready = ++st.ready_token; }
+        return true;
+    };
+    ops.copy_stage_chunk = [](void * p, size_t item_index, const ssd::gpu::stream_item &,
+                              size_t, size_t, size_t, size_t bytes, bool first_chunk,
+                              int64_t wait_item, uint64_t wait_token,
+                              uint64_t * in_out_ready, uint64_t * out_slot) noexcept {
+        auto & st = *static_cast<mock_backend *>(p);
+        std::lock_guard<std::mutex> lock(st.mtx);
+        if (first_chunk) {
+            st.copies.push_back({ item_index, bytes, wait_item, wait_token, true });
+        }
+        const uint64_t tok = ++st.ready_token;
+        if (in_out_ready) { *in_out_ready = tok; }
+        if (out_slot) { *out_slot = tok; }
+        return true;
+    };
+    ops.wait_ready = [](void *, size_t, uint64_t, void *) noexcept { return true; };
+    ops.record_release = [](void * p, size_t, void *, uint64_t * out_rel) noexcept {
+        auto & st = *static_cast<mock_backend *>(p);
+        std::lock_guard<std::mutex> lock(st.mtx);
+        if (out_rel) { *out_rel = ++st.rel_token; }
+        return true;
+    };
+
+    ssd::runtime_services services{};
+    services.host = made.value.get();
+    void * handle = ssd::gpu::stream_transport_create(&services, &ops, &b, nullptr, 0);
+    assert(handle != nullptr);
+
+    const ssd::gpu::stream_item items[5] = {
+        { "A", host_a.data(),    9792, dev_mem.data() +     0,     0, dev_mem.data(),     0,  9792 },
+        { "B", host_pin.data(), 17408, dev_mem.data() +  9792,  9792, dev_mem.data(),  9792, 17408 },
+        { "C", host_pin.data(), 17408, dev_mem.data() + 27200, 27200, dev_mem.data(), 27200, 17408 },
+        { "D", host_pin.data(), 17408, dev_mem.data() + 44608, 44608, dev_mem.data(), 44608, 17408 },
+        { "E", host_pin.data(),  9792, dev_mem.data() +     0, 69632, dev_mem.data(),     0, 10064 },
+    };
+    assert(ssd::gpu::stream_transport_plan(handle, items, 5, 69632, 139264, &b));
+
+    bool ahead = false;
+    // Pass 0: A(=2), B(=3), C(=4), D(=5), E(=6).
+    for (size_t i = 0; i < 5; ++i) {
+        assert(ssd::gpu::stream_transport_use(handle, i, &b, &ahead));
+        assert(ssd::gpu::stream_transport_release(handle, i, &b));
+    }
+    // Pass 1: A and B.
+    assert(ssd::gpu::stream_transport_use(handle, 0, &b, &ahead));
+    assert(ssd::gpu::stream_transport_release(handle, 0, &b));
+    assert(ssd::gpu::stream_transport_use(handle, 1, &b, &ahead));
+    assert(ssd::gpu::stream_transport_release(handle, 1, &b));
+
+    {
+        std::lock_guard<std::mutex> lock(b.mtx);
+        int seen_b = 0;
+        int seen_e = 0;
+        for (const auto & rec : b.copies) {
+            if (rec.item == 4) {
+                ++seen_e;
+                if (seen_e == 1) {
+                    // Pass 0 E overlaps A (token 2) and B's first 272 bytes (token 3), transferring only payload 9792.
+                    assert(!rec.staged && rec.bytes == 9792);
+                    assert(rec.wait_item == 1 && rec.wait_token == 3);
+                }
+            } else if (rec.item == 1) {
+                ++seen_b;
+                if (seen_b == 2) {
+                    // Pass 1 B submitted inline right after E's release must wait on E (item 4, token 6), not old B (item 1, token 3).
+                    assert(!rec.staged && rec.bytes == 17408);
+                    assert(rec.wait_item == 4 && rec.wait_token == 6);
+                }
+            }
+        }
+        assert(seen_e >= 1 && seen_b >= 2);
+    }
+
+    ssd::gpu::stream_transport_destroy(handle);
+}
+
 int main() {
     test_transport_owner_allocation_failure();
     test_transport_stage_nonreclaiming_admission();
+    test_transport_mixed_size_wrap_wait_dependency();
+    test_transport_padded_device_range_mixed_worker_inline();
     ssd::platform::file_identity file;
     file.device = 7; file.id_lo = 11; file.id_hi = 29; file.size = 4096;
     file.mtime_ns = 13000000017; file.ctime_ns = -1000000000 + 23; // before the epoch: -1 s + 23 ns

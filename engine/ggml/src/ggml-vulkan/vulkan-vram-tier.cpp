@@ -7,6 +7,7 @@
 // through a dedicated Vulkan ggml_backend_t so every quant format supported by
 // ggml-vulkan runs natively without per-quant custom shaders.
 #include "vulkan-vram-tier.h"
+#include "vulkan-dense-transport.h"
 #include "vulkan-admission.h"
 
 #include "ggml-alloc.h"
@@ -4921,8 +4922,7 @@ bool vk_device_is_unified(int index) {
     ggml_backend_dev_t dev = vk_device_from_index(index);
     return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
 }
-bool vk_attach_services(ggml_backend_t, const runtime_services *, char *, size_t) noexcept { return true; }
-void * vk_no_stream(ggml_backend_t) { return nullptr; }
+void * vk_backend_stream(ggml_backend_t backend) { return backend; }
 
 const ssd_vram_tier_api tier_table = {
     3, sizeof(ssd_vram_tier_api),
@@ -4971,15 +4971,22 @@ const testing::api testing_table = {
 
 } // namespace
 
-const provider_v1 * vulkan_vram_tier_provider() {
-    static const provider_v1 provider = {
+const provider_v1 * vulkan_vram_tier_provider(bool with_dense_transport) {
+    static const provider_v1 provider_with_transport = {
+        2, sizeof(provider_v1),
+        &tier_table, &residency_table, &format_table, &prefill_table,
+        &elastic_table, &deferred_table, &host_table, &policy_table,
+        &settings_table, &testing_table, vulkan_dense_transport_v2(),
+        vk_device_is_unified, vk_backend_device_index, vk_dense_stream_attach_services, vk_backend_stream,
+    };
+    static const provider_v1 provider_without_transport = {
         2, sizeof(provider_v1),
         &tier_table, &residency_table, &format_table, &prefill_table,
         &elastic_table, &deferred_table, &host_table, &policy_table,
         &settings_table, &testing_table, nullptr,
-        vk_device_is_unified, vk_backend_device_index, vk_attach_services, vk_no_stream,
+        vk_device_is_unified, vk_backend_device_index, vk_dense_stream_attach_services, vk_backend_stream,
     };
-    return &provider;
+    return with_dense_transport ? &provider_with_transport : &provider_without_transport;
 }
 
 }} // namespace ssd::gpu

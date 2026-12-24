@@ -41,7 +41,8 @@ private:
     ggml_backend_buffer_t ring_ = nullptr;
     std::vector<gpu::stream_item> items_;
     bool stream_home(const ggml_tensor *) const noexcept;
-    bool stream_place(ggml_backend_t, const ggml_tensor * const *, ggml_tensor * const *, int) noexcept;
+    bool stream_place(ggml_backend_t, const ggml_tensor * const *, ggml_tensor * const *,
+                      const int *, const int *, int, bool *) noexcept;
     bool stream_copy(ggml_backend_t, int) noexcept;
     void stream_release(ggml_backend_t, int) noexcept;
 };
