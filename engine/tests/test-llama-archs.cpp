@@ -5320,9 +5320,22 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         }
 
         // Unsupported target architecture (Llama) must still be rejected.
+        // Match layer count, embedding size, and GPT-2 vocabulary so geometry,
+        // vocabulary, and tap-range checks pass and only the architecture guard rejects it.
         {
+            gguf_context_ptr llama_4l_kv = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+            gguf_set_val_u32(llama_4l_kv.get(), "llama.block_count", (uint32_t) n_layer);
+            set_shared_gpt2_vocab(llama_4l_kv.get(), n_vocab, false);
+            auto llama_4l = get_model_and_ctx(llama_4l_kv.get(), nullptr, seed, {});
+            GGML_ASSERT(llama_model_n_layer(llama_4l.first.get()) == n_layer);
+            GGML_ASSERT(llama_model_n_embd(llama_4l.first.get()) == llama_model_n_embd(dft_ok.get()));
+            const llama_vocab * tgt_vocab = llama_model_get_vocab(llama_4l.first.get());
+            const llama_vocab * dft_vocab = llama_model_get_vocab(dft_ok.get());
+            GGML_ASSERT(llama_vocab_type(tgt_vocab) == llama_vocab_type(dft_vocab));
+            GGML_ASSERT(llama_vocab_n_tokens(tgt_vocab) == llama_vocab_n_tokens(dft_vocab));
+
             auto cp_llama = cp_tgt;
-            llama_context_ptr ctx_llama(llama_init_from_model(llama_base.first.get(), cp_llama));
+            llama_context_ptr ctx_llama(llama_init_from_model(llama_4l.first.get(), cp_llama));
             GGML_ASSERT(ctx_llama != nullptr);
             GGML_ASSERT(common_speculative_init(sp, ctx_llama.get()) == nullptr);
         }
