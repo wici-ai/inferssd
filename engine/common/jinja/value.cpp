@@ -8,6 +8,7 @@
 #include <sstream>
 #include <string>
 #include <cctype>
+#include <limits>
 #include <vector>
 #include <optional>
 #include <algorithm>
@@ -651,7 +652,10 @@ const func_builtins & value_int_t::get_builtins() const {
         {"default", default_value},
         {"abs", [](const func_args & args) -> value {
             args.ensure_vals<value_int>();
-            int64_t val = args.get_pos(0)->as_int();
+            const int64_t val = args.get_pos(0)->as_int();
+            if (val == std::numeric_limits<int64_t>::min()) {
+                throw raised_exception("abs() integer overflow");
+            }
             return mk_val<value_int>(val < 0 ? -val : val);
         }},
         {"int", [](const func_args & args) -> value {

@@ -756,6 +756,40 @@ static void test_filters(testing & t) {
         "5"
     );
 
+    test_template(t, "abs near int64 boundary",
+        "{{ -9223372036854775807|abs }},{{ 0|abs }},{{ 9223372036854775807|abs }}",
+        json::object(),
+        "9223372036854775807,0,9223372036854775807"
+    );
+
+    if (!g_python_mode) {
+        t.test("abs overflow on minimum int64", [](testing & t) {
+            const json vars = {{"x", std::numeric_limits<int64_t>::min()}};
+            for (const std::string & tmpl : {
+                std::string("{{ -9223372036854775808|abs }}"),
+                std::string("{{ x|abs }}"),
+                std::string("{{ x.abs() }}"),
+            }) {
+                bool threw = false;
+                std::string msg;
+                try {
+                    jinja::lexer lexer;
+                    auto lexer_res = lexer.tokenize(tmpl);
+                    jinja::program ast = jinja::parse_from_tokens(lexer_res);
+                    jinja::context ctx(tmpl);
+                    jinja::global_from_json(ctx, vars, true);
+                    jinja::runtime runtime(ctx);
+                    (void) runtime.execute(ast);
+                } catch (const jinja::rethrown_exception & e) {
+                    threw = true;
+                    msg = e.what();
+                }
+                t.assert_true("abs overflow rejected: " + tmpl,
+                              threw && msg.find("overflow") != std::string::npos);
+            }
+        });
+    }
+
     test_template(t, "int from string",
         "{{ '42'|int }}",
         json::object(),
