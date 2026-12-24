@@ -739,8 +739,8 @@ static inline int moe_q45k_cpasync_max_blocks_per_sm(int dev_id, size_t smem) {
         return mb;
     }
     CUDA_SET_SHARED_MEMORY_LIMIT((moe_q45k_cpasync_kernel<TYPE, MAX_G>), smem);
-    // Request maximum SMEM carveout so Q4_K BN=32 (30.9 KiB total SMEM) sustains 3 resident CTAs/SM
-    // across drivers/OSes whose default carveout is 64 KiB.
+    // Three Q4_K BN=32 CTAs need 3 * 27 KiB of dynamic SMEM alone, more than a 64 KiB carveout.
+    // Prefer the maximum carveout and use the occupancy query below to size the grid.
     CUDA_CHECK(cudaFuncSetAttribute(
         moe_q45k_cpasync_kernel<TYPE, MAX_G>,
         cudaFuncAttributePreferredSharedMemoryCarveout,
