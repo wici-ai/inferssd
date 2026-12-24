@@ -1387,15 +1387,15 @@ class VerifyLocalTests(unittest.TestCase):
             f"candidate side failed: launch failed at {home_dir}/build/bin/inferssd-server | exit 1\n"
             "stderr: /tmp/run-42/server.log: bad flag"
         )
-        raw_session_err = f"failed to open {win_dir}\\models\\m.gguf | permission denied\nsecond line"
+        raw_session_err = f"failed to open {win_dir}\\My Models\\m.gguf | permission denied\nsecond line"
         raw_scenario_err = f"POST /v1/messages failed | detail at {users_dir}/trace.json\ntraceback"
         md = verify_local.format_markdown_summary(
             comparisons={"default": {"error": raw_cmp_err}},
             e2e={"error": raw_session_err, "wall_s": 1.2},
         )
-        for forbidden in (home_dir, "/tmp/run-42", win_dir, "stderr:", "second line"):
+        for forbidden in (home_dir, "/tmp/run-42", win_dir, "My Models", "m.gguf", "stderr:", "second line"):
             self.assertNotIn(forbidden, md)
-        self.assertIn("<local-path>", md)
+        self.assertIn("`<local-path>`", md)
         self.assertIn(r"\|", md)
         self.assertIn("(details in verification.json)", md)
         # Table rows stay single-line with the exact column count.
@@ -1415,7 +1415,51 @@ class VerifyLocalTests(unittest.TestCase):
         self.assertIn("/v1/messages", md_scen)
         self.assertNotIn(users_dir, md_scen)
         self.assertNotIn("traceback", md_scen)
+        self.assertIn("`<local-path>`", md_scen)
         self.assertIn(r"\|", md_scen)
+
+        # Custom mount points, spaces in path components, quoted paths, and UNC shares
+        # must be redacted completely while preserving API endpoints, URLs, and trailing prose.
+        path_cases = [
+            (
+                "resources descriptor not found: /Volumes/Work/fixture/resources.json",
+                "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                "resources descriptor not found: /tmp/Project Files/fixture/resources.json",
+                "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                r"resources descriptor not found: C:\Program Files\My Workspace\fixture\resources.json",
+                "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                r"resources descriptor not found: \\fileserver\My Share\Project Files\resources.json",
+                "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                "failed to open '/Volumes/Research and Dev/my resources.json' for read/write",
+                "failed to open '`<local-path>`' for read/write",
+            ),
+            (
+                "POST http://127.0.0.1:8080/v1/chat/completions failed at /tmp/Project Files/my log.txt for read/write",
+                "POST http://127.0.0.1:8080/v1/chat/completions failed at `<local-path>` for read/write",
+            ),
+            (
+                "GET /props and POST /v1/messages/count_tokens failed on /data/My Drive/fixture.json",
+                "GET /props and POST /v1/messages/count_tokens failed on `<local-path>`",
+            ),
+        ]
+        for raw, expected in path_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(verify_local._format_markdown_error(raw), expected)
+
+        # Truncation must not split an inline `<local-path>` code span in half.
+        long_err = ("x" * 150) + " /Volumes/Work/fixture/resources.json tail"
+        formatted_long = verify_local._format_markdown_error(long_err)
+        self.assertEqual(formatted_long.count("`") % 2, 0)
+        self.assertNotIn("/Volumes/Work", formatted_long)
+        self.assertIn("(details in verification.json)", formatted_long)
 
     def test_invalid_memory_budget_stops_before_profiling(self):
         for value in ("0", "-1", "1e-10", "nan", "inf", "1e300"):

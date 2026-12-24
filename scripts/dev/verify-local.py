@@ -462,11 +462,57 @@ def collect_run_metadata(*, candidate_build, candidate_framework, candidate_engi
     }
 
 
-_LOCAL_PATH_RE = re.compile(
-    r"(?:(?<=\s)|^|(?<=[\"'`=(:\[{]))"
-    r"(?:[A-Za-z]:[\\/][^\s\"'`<>|;,)\]}]+|"
-    r"/(?:Users|home|tmp|var|opt|private|root|mnt|dev|etc|usr|srv|run)/[^\s\"'`<>|;,)\]}]+)"
+_PATH_CHAR = r"[^\s\"'`<>|;,)\]}:\\/]"
+_PROSE_STOP = (
+    r"(?:and|or|for|in|on|at|to|of|by|from|with|as|is|was|are|not|no|the|a|an|"
+    r"failed|error|returned|because|while|when|via|vs|after|before|into|onto|over|under|->|=>)"
 )
+_CONT_WORD = rf"(?!{_PROSE_STOP}(?=$|[\s\"'`<>|;,)\]}}:])){_PATH_CHAR}+"
+_DIR_SEG = rf"{_PATH_CHAR}+(?: {_CONT_WORD})*"
+_FINAL_SEG = (
+    rf"(?:[^\s\"'`<>|;,)\]}}:\\/.]+(?: {_CONT_WORD})* {_CONT_WORD}\.[A-Za-z0-9]{{1,10}}"
+    rf"(?=$|[\s\"'`<>|;,)\]}}:])|{_PATH_CHAR}+)"
+)
+_API_ENDPOINT_RE = re.compile(r"^/v\d+(?:/|$)", re.IGNORECASE)
+_LOCAL_PATH_TOKEN_RE = re.compile(
+    r"(?P<url>https?://[^\s\"'`<>|;,)\]}]+)|"
+    r"(?P<quoted>(?P<quote>[\"'`])"
+    r"(?P<qpath>"
+    r"file://[^\"'`<>|]+|"
+    r"[A-Za-z]:[\\/][^\"'`<>|]+|"
+    r"(?:\\\\|//)[A-Za-z0-9._-]+(?:[\\/][^\"'`<>|]+)+|"
+    r"~[\\/][^\"'`<>|]+|"
+    r"/[^/\"'`<>|]+(?:/[^\"'`<>|]+)+"
+    r")(?P=quote))|"
+    r"(?:(?<=\s)|^|(?<=[\"'`=(:\[{]))"
+    r"(?P<path>"
+    rf"file:///?(?:{_DIR_SEG}/)*{_FINAL_SEG}|"
+    rf"[A-Za-z]:[\\/](?:{_DIR_SEG}[\\/])*{_FINAL_SEG}|"
+    rf"(?:\\\\|//)[A-Za-z0-9._-]+[\\/](?:{_DIR_SEG}[\\/])*{_FINAL_SEG}|"
+    rf"~[\\/](?:{_DIR_SEG}[\\/])*{_FINAL_SEG}|"
+    rf"/(?:{_DIR_SEG}/)+{_FINAL_SEG}"
+    r")"
+)
+
+
+def _redact_local_paths(text):
+    def _replace(match):
+        if match.group("url") is not None:
+            return match.group(0)
+        qpath = match.group("qpath")
+        if qpath is not None:
+            if _API_ENDPOINT_RE.match(qpath):
+                return match.group(0)
+            quote = match.group("quote")
+            return "`<local-path>`" if quote == "`" else f"{quote}`<local-path>`{quote}"
+        path = match.group("path")
+        if path is not None:
+            if _API_ENDPOINT_RE.match(path):
+                return path
+            return "`<local-path>`"
+        return match.group(0)
+
+    return _LOCAL_PATH_TOKEN_RE.sub(_replace, text)
 
 
 def _escape_markdown_cell(text):
@@ -476,11 +522,14 @@ def _escape_markdown_cell(text):
 def _format_markdown_error(text, *, max_len=160):
     lines = [line.strip() for line in str(text).splitlines() if line.strip()]
     summary = lines[0] if lines else "error"
-    summary = _LOCAL_PATH_RE.sub("<local-path>", summary)
+    summary = _redact_local_paths(summary)
     summary = _escape_markdown_cell(summary)
     truncated = len(summary) > max_len
     if truncated:
-        summary = summary[: max_len - 3].rstrip() + "..."
+        cut = summary[: max_len - 3].rstrip()
+        if cut.count("`") % 2 == 1:
+            cut = cut[: cut.rfind("`")].rstrip()
+        summary = cut + "..."
     if len(lines) > 1 or truncated:
         summary += " (details in verification.json)"
     return summary
