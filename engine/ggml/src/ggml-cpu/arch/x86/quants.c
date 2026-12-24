@@ -4713,11 +4713,17 @@ GGML_ALWAYS_INLINE void ggml_vec_dot_iq4_xs_q8_K_rows_avx2_n(
     }
 }
 
+GGML_ALWAYS_INLINE int64_t ggml_iq3_xxs_signs8(uint32_t bits) {
+    // Load eight byte signs without assuming alignment or aliasing the table as int64_t.
+    int64_t signs;
+    memcpy(&signs, keven_signs_q2xs + (bits & 127) * sizeof(signs), sizeof(signs));
+    return signs;
+}
+
 GGML_ALWAYS_INLINE void ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
         const void * const * vy, float * const * out, const int C) {
     const int nb = n / QK_K;
-    const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
     const block_q8_K * y[4];
     float * o[4];
     for (int c = 0; c < C; ++c) {
@@ -4751,8 +4757,8 @@ GGML_ALWAYS_INLINE void ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_n(
                             iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
                     q3 += 8;
                     const __m256i s2_1 = _mm256_set_epi64x(
-                            signs64[(aux32[0] >> 21) & 127], signs64[(aux32[0] >> 14) & 127],
-                            signs64[(aux32[0] >>  7) & 127], signs64[(aux32[0] >>  0) & 127]);
+                            ggml_iq3_xxs_signs8(aux32[0] >> 21), ggml_iq3_xxs_signs8(aux32[0] >> 14),
+                            ggml_iq3_xxs_signs8(aux32[0] >>  7), ggml_iq3_xxs_signs8(aux32[0]));
                     const __m256i vls1 = _mm256_set1_epi16((int16_t)(2 * (aux32[0] >> 28) + 1));
                     for (int c = 0; c < C; ++c) {
                         const __m256i q8_1  = _mm256_loadu_si256((const __m256i *)(y[c][i].qs + q8_off));
@@ -4767,8 +4773,8 @@ GGML_ALWAYS_INLINE void ggml_vec_dot_iq3_xxs_q8_K_rows_avx2_n(
                             iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
                     q3 += 8;
                     const __m256i s2_2 = _mm256_set_epi64x(
-                            signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
-                            signs64[(aux32[1] >>  7) & 127], signs64[(aux32[1] >>  0) & 127]);
+                            ggml_iq3_xxs_signs8(aux32[1] >> 21), ggml_iq3_xxs_signs8(aux32[1] >> 14),
+                            ggml_iq3_xxs_signs8(aux32[1] >>  7), ggml_iq3_xxs_signs8(aux32[1]));
                     const __m256i vls2 = _mm256_set1_epi16((int16_t)(2 * (aux32[1] >> 28) + 1));
                     for (int c = 0; c < C; ++c) {
                         const __m256i q8_2  = _mm256_loadu_si256((const __m256i *)(y[c][i].qs + q8_off + 32));
