@@ -7951,6 +7951,146 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         }
     }
 
+    // gov-i-3: Elastic GPU tok_embd placement for single-GPU Dense models (ssd_homes=true):
+    // tied embeddings share output on GPU0 at zero extra VRAM even on modest VRAM;
+    // untied embeddings stay on CPU on tight VRAM and promote to GPU0 with >= 4 GiB spare.
+    if (opts) {
+        auto write_embd_gguf = [&](const std::filesystem::path & path, bool include_output) {
+            gguf_context_ptr g(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_LLAMA, g.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(512));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(2));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> w(
+                ggml_init({ size_t(16) << 20, nullptr, false }), ggml_free);
+            auto add1 = [&](const std::string & nm, int64_t ne0) {
+                auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+                ggml_set_name(t, nm.c_str());
+                std::fill_n(static_cast<float *>(t->data), ne0, 1.0f);
+                gguf_add_tensor(g.get(), t);
+            };
+            auto add2 = [&](const std::string & nm, int64_t ne0, int64_t ne1) {
+                auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+                ggml_set_name(t, nm.c_str());
+                std::memset(t->data, 0, ggml_nbytes(t));
+                gguf_add_tensor(g.get(), t);
+            };
+            add2("token_embd.weight", 128, 64);
+            add1("output_norm.weight", 128);
+            if (include_output) {
+                add2("output.weight", 128, 64);
+            }
+            for (int il = 0; il < 2; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add1(p + "attn_norm.weight", 128);
+                add1(p + "ffn_norm.weight", 128);
+                add2(p + "attn_q.weight", 128, 128);
+                add2(p + "attn_k.weight", 128, 128);
+                add2(p + "attn_v.weight", 128, 128);
+                add2(p + "attn_output.weight", 128, 128);
+                add2(p + "ffn_gate.weight", 128, 192);
+                add2(p + "ffn_up.weight", 128, 192);
+                add2(p + "ffn_down.weight", 192, 128);
+            }
+            return gguf_write_to_file(g.get(), path.string().c_str(), false);
+        };
+
+        const auto tied_path   = directory / "dense-gov-i-tied.gguf";
+        const auto untied_path = directory / "dense-gov-i-untied.gguf";
+        ok = require(write_embd_gguf(tied_path, /*include_output=*/false) &&
+                     write_embd_gguf(untied_path, /*include_output=*/true),
+                     "gov-i-3: wrote tied and untied Dense GGUFs") && ok;
+
+        // 3a: Tied embeddings on modest VRAM (64 MiB) share GPU0 output buffer at zero extra VRAM.
+        {
+            gov_streaming_gpu sgpu("FakeGovStreamI3Tied", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(tied_path.string().c_str(), mp), llama_model_free);
+            ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty() &&
+                         model->tok_embd != nullptr && model->output != nullptr &&
+                         model->tok_embd == model->output &&
+                         model->tok_embd->buffer != nullptr &&
+                         !ggml_backend_buffer_is_host(model->tok_embd->buffer),
+                         "gov-i-3a: tied Dense tok_embd shared GPU0 output buffer under ssd_homes=true") && ok;
+            if (model) {
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 256; cp.n_batch = 64; cp.n_ubatch = 64;
+                cp.n_threads = 1; cp.n_threads_batch = 1; cp.ssd_options = opts.get();
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                llama_token toks[4] = { 1, 2, 3, 4 };
+                ok = require(ctx != nullptr && llama_decode(ctx.get(), llama_batch_get_one(toks, 4)) == 0,
+                             "gov-i-3a: tied GPU0 tok_embd Dense context decoded cleanly") && ok;
+            }
+        }
+
+        // 3b: Untied embeddings on tight VRAM (64 MiB < 4 GiB) stay on CPU.
+        {
+            gov_streaming_gpu sgpu("FakeGovStreamI3Tight", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(untied_path.string().c_str(), mp), llama_model_free);
+            ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty() &&
+                         model->tok_embd != nullptr && model->output != nullptr &&
+                         model->tok_embd != model->output &&
+                         model->tok_embd->buffer != nullptr &&
+                         ggml_backend_buffer_is_host(model->tok_embd->buffer),
+                         "gov-i-3b: untied Dense tok_embd stayed on CPU on tight VRAM") && ok;
+        }
+
+        // 3c: Untied embeddings on spacious VRAM (16 GiB) promote to GPU0.
+        {
+            gov_streaming_gpu sgpu("FakeGovStreamI3Wide", /*is_unified=*/false, size_t(16) << 30, size_t(16) << 30);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(untied_path.string().c_str(), mp), llama_model_free);
+            ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty() &&
+                         model->tok_embd != nullptr && model->output != nullptr &&
+                         model->tok_embd != model->output &&
+                         model->tok_embd->buffer != nullptr &&
+                         !ggml_backend_buffer_is_host(model->tok_embd->buffer),
+                         "gov-i-3c: untied Dense tok_embd promoted to GPU0 with >= 4 GiB headroom") && ok;
+            if (model) {
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 256; cp.n_batch = 64; cp.n_ubatch = 64;
+                cp.n_threads = 1; cp.n_threads_batch = 1; cp.ssd_options = opts.get();
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                llama_token toks[4] = { 1, 2, 3, 4 };
+                ok = require(ctx != nullptr && llama_decode(ctx.get(), llama_batch_get_one(toks, 4)) == 0,
+                             "gov-i-3c: untied GPU0 tok_embd Dense context decoded cleanly") && ok;
+            }
+        }
+    }
+
     return ok;
 }
 

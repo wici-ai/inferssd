@@ -5564,8 +5564,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // Elastic GPU placement for input embeddings (tok_embd) when layer 0 is on a GPU, the device supports
     // GGML_OP_GET_ROWS for tok_embd's quant type, no explicit user override targets token_embd, and the GPU
     // has comfortable memory headroom (or output is already tied to token_embd on the same device).
+    // Applies equally to single-GPU homed dense models: tied embeddings share the GPU output buffer at
+    // zero extra VRAM, while untied embeddings still require full-model resident_bytes + spare_req headroom.
     // Keeps PLE/Engram tables on CPU and never starves layers or KV cache on tight-VRAM GPUs.
-    if (n_gpu_layers > 0 && !devices.empty() && n_layer > 0 && !ml.home_layer_matrices) {
+    if (n_gpu_layers > 0 && !devices.empty() && n_layer > 0) {
         ggml_backend_dev_t dev0 = pimpl->dev_layer[0].dev;
         const enum ggml_backend_dev_type dev0_type = ggml_backend_dev_type(dev0);
         if (dev0_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev0_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
