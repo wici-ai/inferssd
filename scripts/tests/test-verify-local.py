@@ -1383,170 +1383,63 @@ class VerifyLocalTests(unittest.TestCase):
         home_dir = "/" + "home" + "/alice"
         users_dir = "/" + "Users" + "/bob"
         win_dir = "C:" + "\\Users" + "\\alice"
-        raw_cmp_err = (
+        raw_base_err = f"base side failed: launch failed at {home_dir}/base/bin/inferssd-server | exit 1\nstderr: /tmp/b.log"
+        raw_cand_err = (
             f"candidate side failed: launch failed at {home_dir}/build/bin/inferssd-server | exit 1\n"
             "stderr: /tmp/run-42/server.log: bad flag"
         )
+        raw_other_err = r"unexpected error at \\fileserver\Research and Dev\Build (Debug)\m.gguf | detail" + "\nline2"
         raw_session_err = f"failed to open {win_dir}\\My Models\\m.gguf | permission denied\nsecond line"
-        raw_scenario_err = f"POST /v1/messages failed | detail at {users_dir}/trace.json\ntraceback"
-        md = verify_local.format_markdown_summary(
-            comparisons={"default": {"error": raw_cmp_err}},
-            e2e={"error": raw_session_err, "wall_s": 1.2},
-        )
-        for forbidden in (home_dir, "/tmp/run-42", win_dir, "My Models", "m.gguf", "stderr:", "second line"):
+        comparisons = {
+            "numeric": {"error": raw_base_err},
+            "default": {"error": raw_cand_err},
+            "prompt_diff": {"error": "rendered prompt token IDs differ between base and candidate"},
+            "other": {"error": raw_other_err},
+        }
+        e2e_session = {"error": raw_session_err, "wall_s": 1.2}
+        md = verify_local.format_markdown_summary(comparisons=comparisons, e2e=e2e_session)
+
+        # Raw errors stay intact in the in-memory report structures written to verification.json.
+        self.assertEqual(comparisons["numeric"]["error"], raw_base_err)
+        self.assertEqual(comparisons["default"]["error"], raw_cand_err)
+        self.assertEqual(comparisons["other"]["error"], raw_other_err)
+        self.assertEqual(e2e_session["error"], raw_session_err)
+
+        for forbidden in (
+            home_dir, "/tmp/b.log", "/tmp/run-42", "fileserver", "Research and Dev",
+            win_dir, "My Models", "m.gguf", "stderr:", "second line", "line2",
+        ):
             self.assertNotIn(forbidden, md)
-        self.assertIn("`<local-path>`", md)
-        self.assertIn(r"\|", md)
-        self.assertIn("(details in verification.json)", md)
-        # Table rows stay single-line with the exact column count.
+
         data_rows = [line for line in md.splitlines() if line.startswith("| `")]
-        self.assertEqual(len(data_rows), 2)
-        self.assertEqual(data_rows[0].replace(r"\|", "").count("|"), 9)
-        self.assertEqual(data_rows[1].replace(r"\|", "").count("|"), 5)
-
-        md_scen = verify_local.format_markdown_summary(
-            e2e={
-                "wall_s": 2.0,
-                "scenarios": {
-                    "claude_code_trace": {"status": "fail", "elapsed_s": 0.5, "error": raw_scenario_err},
-                },
-            }
+        self.assertEqual(
+            data_rows,
+            [
+                "| `numeric` | error | - | - | - | - | - | base side error (see verification.json) |",
+                "| `default` | error | - | - | - | - | - | candidate side error (see verification.json) |",
+                "| `prompt_diff` | error | - | - | - | - | - | prompt token IDs differ (see verification.json) |",
+                "| `other` | error | - | - | - | - | - | error (see verification.json) |",
+                "| `session` | FAIL | 1.2 | failed (see verification.json) |",
+            ],
         )
-        self.assertIn("/v1/messages", md_scen)
-        self.assertNotIn(users_dir, md_scen)
-        self.assertNotIn("traceback", md_scen)
-        self.assertIn("`<local-path>`", md_scen)
-        self.assertIn(r"\|", md_scen)
 
-        # Custom mount points, words like `and` inside directory names, parentheses inside components,
-        # spaces, quoted paths, and UNC shares must be redacted completely while preserving API
-        # endpoints, URLs, outer punctuation, and trailing prose.
-        path_cases = [
-            (
-                "resources descriptor not found: /Volumes/Work/fixture/resources.json",
-                "resources descriptor not found: `<local-path>`",
-            ),
-            (
-                "resources descriptor not found: /tmp/Project Files/fixture/resources.json",
-                "resources descriptor not found: `<local-path>`",
-            ),
-            (
-                "resources descriptor not found: /Volumes/Research and Dev/fixture/resources.json",
-                "resources descriptor not found: `<local-path>`",
-            ),
-            (
-                "resources descriptor not found: /Volumes/Build (Debug)/fixture/resources.json",
-                "resources descriptor not found: `<local-path>`",
-            ),
-            (
-                "resources descriptor not found: /Volumes/Research and Dev/Build (Debug)",
-                "resources descriptor not found: `<local-path>`",
-            ),
-            (
-                r"resources descriptor not found: C:\Program Files (x86)\My Workspace\fixture\resources.json",
-                "resources descriptor not found: `<local-path>`",
-            ),
-            (
-                r"resources descriptor not found: C:\Program Files (x86)/Research and Dev/fixture/resources.json",
-                "resources descriptor not found: `<local-path>`",
-            ),
-            (
-                r"resources descriptor not found: \\fileserver\Research and Dev\Build (Debug)\resources.json",
-                "resources descriptor not found: `<local-path>`",
-            ),
-            (
-                r"failed to open \\fileserver/share/fixture/resources.json | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open file:///D:/resources.json | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open file:///C:/Program Files (x86)/Project.dev Builds/resources.json",
-                "failed to open `<local-path>`",
-            ),
-            (
-                "failed to open /tmp/Project.dev Builds/fixture/resources.json | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /tmp/a.json with an I/O error",
-                "failed to open `<local-path>` with an I/O error",
-            ),
-            (
-                "failed to open /tmp/a.json with an I/O failure in loader.cpp",
-                "failed to open `<local-path>` with an I/O failure in loader.cpp",
-            ),
-            (
-                "server /props returned text/html instead of application/json",
-                "server /props returned text/html instead of application/json",
-            ),
-            (
-                "server /props sent text/html instead of application/json",
-                "server /props sent text/html instead of application/json",
-            ),
-            (
-                "failed to open /models and data/fixture/m.gguf | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /mnt/Project.dev for Testing/My Model.gguf | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /tmp/dir/resources for testing.json | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "GET /props failed with I/O error",
-                "GET /props failed with I/O error",
-            ),
-            (
-                "GET /props returned HTTP/1.1 500",
-                "GET /props returned HTTP/1.1 500",
-            ),
-            (
-                "failed to open (/Volumes/Research and Dev/Build (Debug)/resources.json) (errno 2)",
-                "failed to open (`<local-path>`) (errno 2)",
-            ),
-            (
-                "failed to open '/Volumes/Research and Dev/my resources.json' for read/write",
-                "failed to open '`<local-path>`' for read/write",
-            ),
-            (
-                "POST http://127.0.0.1:8080/v1/chat/completions failed at /tmp/Project Files/my log.txt for read/write",
-                "POST http://127.0.0.1:8080/v1/chat/completions failed at `<local-path>` for read/write",
-            ),
-            (
-                "failed to open /tmp/a/b for read/write",
-                "failed to open `<local-path>` for read/write",
-            ),
-            (
-                "failed at /Volumes/Work/a.json (status 500/503)",
-                "failed at `<local-path>` (status 500/503)",
-            ),
-            (
-                "copy /Volumes/Research and Dev/a.json to /Volumes/Build (Debug)/b.json",
-                "copy `<local-path>` to `<local-path>`",
-            ),
-            (
-                "GET /props and POST /v1/messages/count_tokens failed on /data/My Drive/fixture.json",
-                "GET /props and POST /v1/messages/count_tokens failed on `<local-path>`",
-            ),
-        ]
-        for raw, expected in path_cases:
-            with self.subTest(raw=raw):
-                self.assertEqual(verify_local._format_markdown_error(raw), expected)
+        # Session errors with wall_s=None still render '-' cleanly.
+        e2e_none_wall = {"error": "inferssd: the engine cannot read the model /Models with Spaces/m.gguf: bad header", "wall_s": None}
+        md_none_wall = verify_local.format_markdown_summary(e2e=e2e_none_wall)
+        self.assertEqual(
+            [line for line in md_none_wall.splitlines() if line.startswith("| `session`")],
+            ["| `session` | FAIL | - | failed (see verification.json) |"],
+        )
+        self.assertNotIn("Models with Spaces", md_none_wall)
 
         # End-to-end check through run_e2e missing-descriptor errors: full path stays in result
-        # dict (for verification.json), while rendered Markdown session row redacts the whole path.
+        # dict (for verification.json), while rendered Markdown session row emits only the short summary.
         with tempfile.TemporaryDirectory() as td:
             for missing_desc in (
                 Path(td) / "Research and Dev" / "fixture" / "resources.json",
                 Path(td) / "Build (Debug)" / "fixture" / "resources.json",
-                Path(td) / "Project.dev Builds" / "fixture" / "resources.json",
-                Path(td) / "resources for testing.json",
+                Path(td) / "Project.dev for the Team" / "fixture" / "resources.json",
+                Path(td) / "resources for the build.json",
             ):
                 with self.subTest(missing_desc=str(missing_desc)):
                     res = verify_local.run_e2e(
@@ -1566,167 +1459,65 @@ class VerifyLocalTests(unittest.TestCase):
                     )
                     self.assertEqual(res["error"], f"resources descriptor not found: {missing_desc.resolve()}")
                     rendered = verify_local.format_markdown_summary(e2e=res)
+                    self.assertNotIn(str(missing_desc.parent), rendered)
+                    self.assertNotIn(missing_desc.name, rendered)
                     rows = [line for line in rendered.splitlines() if line.startswith("| `session`")]
-                    self.assertEqual(rows, ["| `session` | FAIL | - | resources descriptor not found: `<local-path>` |"])
+                    self.assertEqual(rows, ["| `session` | FAIL | - | failed (see verification.json) |"])
 
-        # Launcher model-query error rows: spaced top-level mounts (including names starting with
-        # route words like `/Models`), spaced filenames, and directories containing prose words or
-        # extension-like prefixes must be redacted completely while keeping raw errors intact.
-        for model_path in (
-            "/Model Store/fixture/m.gguf",
-            "/Models Backup/fixture/m.gguf",
-            "/Models with Spaces/Failed Runs/m.gguf",
-            "/mnt/Models with Spaces/m.gguf",
-            "/mnt/Models with Spaces/fixture/m.gguf",
-            "/mnt/Models with Long Names/My Model.gguf",
-            "/mnt/Models with Long Names/my model with spaces.gguf",
-            "/mnt/Project.dev for Testing/fixture/m.gguf",
-            "/mnt/Project.dev for Testing/Failed Runs/m.gguf",
-        ):
-            with self.subTest(model_path=model_path):
-                raw_err = f"inferssd: the engine cannot read the model {model_path}: invalid header"
-                e2e_err = {"error": raw_err}
-                rendered_model = verify_local.format_markdown_summary(e2e=e2e_err)
-                self.assertEqual(e2e_err["error"], raw_err)
-                rows = [line for line in rendered_model.splitlines() if line.startswith("| `session`")]
-                self.assertEqual(
-                    rows,
-                    ["| `session` | FAIL | - | inferssd: the engine cannot read the model `<local-path>`: invalid header |"],
-                )
+        # Scenario failures never interpolate arbitrary paths, pipes, or multi-line diagnostics
+        # into the Markdown table, even when a scenario also carries a stale pass detail or an
+        # empty exception message. Non-error detail cells still escape pipes and newlines.
+        scenario_errors = (
+            f"POST /v1/messages failed | detail at {users_dir}/trace.json\ntraceback",
+            "failed to open /mnt/Project.dev for the Team/My Model.gguf | permission denied",
+            "failed to open /Disk image/png samples/test.png | permission denied",
+            "failed to open: /models failed-runs/fixture/m.gguf | permission denied",
+            "loading /tmp/models failed validation of weights.bin",
+            "failed to open /tmp/a.json with header/data mismatch in weights.bin",
+            "failed to open file:///D:/resources.json | permission denied",
+            "",
+        )
+        for scen_err in scenario_errors:
+            with self.subTest(scen_err=scen_err):
+                e2e_scen = {
+                    "wall_s": 1.0,
+                    "scenarios": {
+                        "route_probe": {"status": "fail", "elapsed_s": 0.1, "error": scen_err},
+                    },
+                }
+                rendered = verify_local.format_markdown_summary(e2e=e2e_scen)
+                self.assertEqual(e2e_scen["scenarios"]["route_probe"]["error"], scen_err)
+                rows = [line for line in rendered.splitlines() if line.startswith("| `route_probe`")]
+                self.assertEqual(rows, ["| `route_probe` | FAIL | 0.1 | failed (see verification.json) |"])
 
-        # Repeated model path echoed inside engine stderr reason must also be redacted.
-        repeated_model = "/Models with Spaces/Failed Runs/m.gguf"
-        raw_repeated = f"inferssd: the engine cannot read the model {repeated_model}: {repeated_model}: key not found"
-        e2e_rep = {"error": raw_repeated}
-        rendered_rep = verify_local.format_markdown_summary(e2e=e2e_rep)
-        self.assertEqual(e2e_rep["error"], raw_repeated)
-        rows = [line for line in rendered_rep.splitlines() if line.startswith("| `session`")]
+        md_mixed = verify_local.format_markdown_summary(
+            e2e={
+                "wall_s": 12.5,
+                "scenarios": {
+                    "long_prompt": {
+                        "status": "fail",
+                        "elapsed_s": 12.3,
+                        "detail": "stale pass detail",
+                        "error": "multi-token prefill silently fell back to ubatch<=1: {'selected_ubatch': 1}",
+                    },
+                    "chat_completions": {
+                        "status": "pass",
+                        "elapsed_s": 0.2,
+                        "detail": "ok | part 1\npart 2",
+                    },
+                },
+            }
+        )
+        mixed_rows = [line for line in md_mixed.splitlines() if line.startswith("| `")]
         self.assertEqual(
-            rows,
+            mixed_rows,
             [
-                "| `session` | FAIL | - | "
-                "inferssd: the engine cannot read the model `<local-path>`: `<local-path>`: key not found |"
+                "| `long_prompt` | FAIL | 12.3 | failed (see verification.json) |",
+                r"| `chat_completions` | PASS | 0.2 | ok \| part 1 part 2 |",
             ],
         )
-
-        # Rendered scenario cells preserve single-segment routes and completed-filename suffixes
-        # even when diagnostic prose contains slashes or filenames.
-        for scen_err, expected_cell in (
-            ("GET /props failed with I/O error", "GET /props failed with I/O error"),
-            ("GET /props returned HTTP/1.1 500", "GET /props returned HTTP/1.1 500"),
-            (
-                "server /props returned text/html instead of application/json",
-                "server /props returned text/html instead of application/json",
-            ),
-            (
-                "server /props sent text/html instead of application/json",
-                "server /props sent text/html instead of application/json",
-            ),
-            (
-                "failed to open /models and data/fixture/m.gguf | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /mnt/Project.dev for Testing/My Model.gguf | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /mnt/Project.dev for Testing/resources for testing.json | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /Disk Image/resources.json | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /Disk image/my model.gguf | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /mnt/My llama.cpp with CUDA/My Model.gguf | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /tmp/Hardware Fault Detection.gguf | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /tmp/messages sent today.json | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /tmp/last failed run.log | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /mnt/llama.cpp for Windows/fixture/m.gguf | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "failed to open /tmp/file permission errors.log | permission denied",
-                r"failed to open `<local-path>` \| permission denied",
-            ),
-            (
-                "loading /tmp/models failed to find weights.bin",
-                "loading `<local-path>` failed to find weights.bin",
-            ),
-            (
-                "loading /tmp/models denied access to weights.bin",
-                "loading `<local-path>` denied access to weights.bin",
-            ),
-            (
-                "/props responded HTTP/1.1 500",
-                "/props responded HTTP/1.1 500",
-            ),
-            (
-                "/props gave text/html instead of application/json",
-                "/props gave text/html instead of application/json",
-            ),
-            (
-                "/props gave application/problem+json instead of application/json",
-                "/props gave application/problem+json instead of application/json",
-            ),
-            (
-                "failed to open /tmp/a.json with an I/O error",
-                "failed to open `<local-path>` with an I/O error",
-            ),
-            (
-                "failed to open /tmp/a.json with an I/O failure in loader.cpp",
-                "failed to open `<local-path>` with an I/O failure in loader.cpp",
-            ),
-            (
-                "failed to open /tmp/a.json with an I/O problem reading weights.bin",
-                "failed to open `<local-path>` with an I/O problem reading weights.bin",
-            ),
-            (
-                "failed to open /tmp/a.json with a header/data mismatch in weights.bin",
-                "failed to open `<local-path>` with a header/data mismatch in weights.bin",
-            ),
-            (
-                "failed to open /tmp/my data.json with a header/data mismatch in weights.bin",
-                "failed to open `<local-path>` with a header/data mismatch in weights.bin",
-            ),
-            (
-                "checking /tmp/a.json for a header/data mismatch in weights.bin",
-                "checking `<local-path>` for a header/data mismatch in weights.bin",
-            ),
-        ):
-            with self.subTest(scen_err=scen_err):
-                rendered_route = verify_local.format_markdown_summary(
-                    e2e={
-                        "wall_s": 1.0,
-                        "scenarios": {"route_probe": {"status": "fail", "elapsed_s": 0.1, "error": scen_err}},
-                    }
-                )
-                rows = [line for line in rendered_route.splitlines() if line.startswith("| `route_probe`")]
-                self.assertEqual(rows, [f"| `route_probe` | FAIL | 0.1 | {expected_cell} |"])
-
-        # Truncation must not split an inline `<local-path>` code span in half.
-        long_err = ("x" * 150) + " /Volumes/Work/fixture/resources.json tail"
-        formatted_long = verify_local._format_markdown_error(long_err)
-        self.assertEqual(formatted_long.count("`") % 2, 0)
-        self.assertNotIn("/Volumes/Work", formatted_long)
-        self.assertIn("(details in verification.json)", formatted_long)
+        for row in mixed_rows:
+            self.assertEqual(row.replace(r"\|", "").count("|"), 5)
 
     def test_invalid_memory_budget_stops_before_profiling(self):
         for value in ("0", "-1", "1e-10", "nan", "inf", "1e300"):
