@@ -57,9 +57,7 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 void ggml_vec_dot_mxfp4_q8_0_2x(int n, float * s, const void * vx, const void * vy0, const void * vy1);
 void ggml_vec_dot_mxfp4_q8_0_4x(int n, float * s, const void * vx,
         const void * vy0, const void * vy1, const void * vy2, const void * vy3);
-#endif
-#if defined(__aarch64__) || defined(_M_ARM64)
-// Multi-row, multi-column (n_cols in 1..4) MXFP4 x Q8_0 kernel (i8mm + NEON),
+// Multi-row, multi-column (n_cols in 1..4) MXFP4 x Q8_0 kernel,
 // writing out[c][row] bit-identically to ggml_vec_dot_mxfp4_q8_0.
 void ggml_vec_dot_mxfp4_q8_0_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols);

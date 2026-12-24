@@ -207,8 +207,8 @@ int main() {
         require(mx_traits && mx_traits->vec_dot && mx_traits->vec_dot_type == GGML_TYPE_Q8_0,
                 "MXFP4 CPU traits incomplete");
         require(q8_traits && q8_traits->from_float, "Q8_0 CPU traits incomplete");
-#if defined(__aarch64__) || defined(_M_ARM64)
-        require(mx_traits->vec_dot_rows != nullptr, "ARM64 MXFP4 vec_dot_rows must be registered");
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+        require(mx_traits->vec_dot_rows != nullptr, "MXFP4 vec_dot_rows must be registered on x86-64/ARM64");
 #endif
 
         std::mt19937 rng(20261224u);
