@@ -292,10 +292,12 @@ struct server_slot {
     llama_tokens spec_predraft_tokens;
     int          spec_predraft_len      = 0;
     int32_t      spec_predraft_n_min    = 0;
-    int64_t      spec_predraft_start_us = 0;
     double       spec_predraft_ms       = 0.0;
+    bool         spec_predraft_rebuilt  = false;
+    bool         spec_draft_rebuilt     = false;
 
     void clear_spec() {
+        clear_predraft();
         if (!spec) {
             return;
         }
@@ -304,6 +306,15 @@ struct server_slot {
         } else {
             common_speculative_clear(spec.get());
         }
+    }
+
+    void clear_predraft() {
+        spec_predrafted        = false;
+        spec_predraft_tokens.clear();
+        spec_predraft_len      = 0;
+        spec_predraft_n_min    = 0;
+        spec_predraft_ms       = 0.0;
+        spec_predraft_rebuilt  = false;
     }
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
@@ -551,12 +562,8 @@ struct server_slot {
         if (can_speculate()) {
             spec_draft.clear();
             spec_i_batch.clear();
-            spec_predrafted = false;
-            spec_predraft_tokens.clear();
-            spec_predraft_len = 0;
-            spec_predraft_n_min = 0;
-            spec_predraft_start_us = 0;
-            spec_predraft_ms = 0.0;
+            spec_draft_rebuilt = false;
+            clear_predraft();
             spec_ckpt.clear();
         }
         generated_tokens.clear();
@@ -722,15 +729,12 @@ struct server_slot {
                     spec_draft           = std::move(spec_predraft_tokens);
                     spec_draft_len       = spec_predraft_len;
                     t_spec_draft_ms      = spec_predraft_ms;
+                    spec_draft_rebuilt   = spec_predraft_rebuilt;
                     t_spec_step_start_us = ggml_time_us() - (int64_t) (t_spec_draft_ms * 1e3);
-                    spec_predrafted      = false;
-                    spec_predraft_tokens.clear();
-                    spec_predraft_len      = 0;
-                    spec_predraft_n_min    = 0;
-                    spec_predraft_start_us = 0;
-                    spec_predraft_ms       = 0.0;
+                    clear_predraft();
                 } else {
                     // generate a new draft
+                    spec_draft_rebuilt = false;
                     spec_draft_len = n_draft_max;
                     t_spec_step_start_us = ggml_time_us();
                     if (spec_adaptive) {
@@ -769,13 +773,9 @@ struct server_slot {
 
             GGML_ASSERT(spec_draft.size() <= (size_t) n_draft_max);
         } else {
-            spec_draft_len         = 0;
-            spec_predrafted        = false;
-            spec_predraft_tokens.clear();
-            spec_predraft_len      = 0;
-            spec_predraft_n_min    = 0;
-            spec_predraft_start_us = 0;
-            spec_predraft_ms       = 0.0;
+            spec_draft_len = 0;
+            spec_draft_rebuilt = false;
+            clear_predraft();
         }
 
         if (spec_draft.empty()) {
@@ -4099,7 +4099,7 @@ private:
                 llama_memory_seq_rm (llama_get_memory(ctx), slot.id, n_keep            , n_keep + n_discard);
                 llama_memory_seq_add(llama_get_memory(ctx), slot.id, n_keep + n_discard, slot.prompt.n_tokens(), -n_discard);
                 if (slot.can_speculate()) {
-                    common_speculative_clear(slot.spec.get());
+                    slot.clear_spec();
                 }
 
                 // Shifted rows still depend on the discarded tokens, and earlier checkpoints
@@ -4168,11 +4168,9 @@ private:
 
         if (use_shared_sched) {
             for (auto & slot : slots) {
-                slot.spec_predrafted = false;
-                slot.spec_predraft_tokens.clear();
-                slot.spec_predraft_len      = 0;
-                slot.spec_predraft_start_us = 0;
-                slot.spec_predraft_ms       = 0.0;
+                if (slot.state != SLOT_STATE_GENERATING || !slot.spec_draft.empty()) {
+                    slot.clear_predraft();
+                }
             }
 
             const int32_t max_b = std::max<int32_t>(1, std::min<int32_t>((int32_t) llama_n_batch(ctx), (int32_t) llama_n_ubatch(ctx)));
@@ -4238,8 +4236,8 @@ private:
                     const int32_t n_draft_cap = std::min<int32_t>(n_draft_max, max_b - 1);
 
                     if (!s->can_speculate() || n_draft_cap <= 0) {
+                        s->clear_predraft();
                         s->spec_predrafted = true;
-                        s->spec_predraft_tokens.clear();
                         infos[i].width = 1;
                         infos[i].n_min = 0;
                         continue;
@@ -4270,8 +4268,8 @@ private:
                         s->spec_predraft_tokens   = std::move(np_draft);
                         s->spec_predraft_len      = chosen_len >= 0 ? chosen_len : (int) s->spec_predraft_tokens.size();
                         s->spec_predraft_n_min    = np_n_min;
-                        s->spec_predraft_start_us = t_np_start;
                         s->spec_predraft_ms       = np_ms;
+                        s->spec_predraft_rebuilt  = common_speculative_last_graph_rebuilt(s->spec.get());
                         infos[i].width = 1 + (int32_t) s->spec_predraft_tokens.size();
                         infos[i].n_min = np_n_min;
                     } else if (try_paired && paired_len > 0 && paired_len >= paired_n_min) {
@@ -4290,14 +4288,14 @@ private:
                             paired_chosen_lens.push_back(chosen_len >= 0 ? chosen_len : req.n_draft);
                             infos[i].n_min = paired_n_min;
                         } else {
+                            s->clear_predraft();
                             s->spec_predrafted = true;
-                            s->spec_predraft_tokens.clear();
                             infos[i].width = 1;
                             infos[i].n_min = 0;
                         }
                     } else {
+                        s->clear_predraft();
                         s->spec_predrafted = true;
-                        s->spec_predraft_tokens.clear();
                         infos[i].width = 1;
                         infos[i].n_min = 0;
                     }
@@ -4308,28 +4306,27 @@ private:
                     auto drafts = common_speculative_draft_batch(
                             shared_paired_owner, gen_slots[paired_idx[0]]->task->params.speculative, paired_reqs);
                     const double draft_ms = (ggml_time_us() - t_draft_start) / 1e3;
+                    const bool draft_rebuilt = common_speculative_last_graph_rebuilt(shared_paired_owner);
 
                     for (size_t k = 0; k < paired_idx.size(); ++k) {
                         const size_t gi = paired_idx[k];
                         auto * s        = gen_slots[gi];
+                        s->clear_predraft();
                         s->spec_predrafted = true;
                         if (k < drafts.size() && !drafts[k].empty() && (int32_t) drafts[k].size() >= paired_reqs[k].n_min) {
                             s->spec_predraft_tokens   = std::move(drafts[k]);
                             s->spec_predraft_len      = paired_chosen_lens[k];
                             s->spec_predraft_n_min    = paired_reqs[k].n_min;
-                            s->spec_predraft_start_us = t_draft_start;
                             s->spec_predraft_ms       = draft_ms;
+                            s->spec_predraft_rebuilt  = draft_rebuilt;
                             common_speculative_select_paired_impl(s->spec.get());
                             infos[gi].width = 1 + (int32_t) s->spec_predraft_tokens.size();
                             infos[gi].n_min = paired_reqs[k].n_min;
                         } else {
-                            s->spec_predraft_tokens.clear();
-                            s->spec_predraft_n_min = 0;
                             infos[gi].width = 1;
                             infos[gi].n_min = 0;
                             if (s->spec_adaptive && paired_chosen_lens[k] > 0) {
-                                s->spec_adapt.on_empty(paired_chosen_lens[k], draft_ms,
-                                        common_speculative_last_graph_rebuilt(s->spec.get()));
+                                s->spec_adapt.on_empty(paired_chosen_lens[k], draft_ms, draft_rebuilt);
                             }
                         }
                     }
@@ -5754,7 +5751,7 @@ private:
                 const double spec_step_ms = slot.t_spec_step_start_us > 0 ?
                     (t_current - slot.t_spec_step_start_us) / 1e3 : 0.0;
                 if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec.get())) {
-                    const bool graph_rebuilt = decode_graph_rebuilt ||
+                    const bool graph_rebuilt = decode_graph_rebuilt || slot.spec_draft_rebuilt ||
                             common_speculative_last_graph_rebuilt(slot.spec.get());
                     const double block_ms = spec_step_ms - spec_recompute_ms;
                     // An early-stopped draft verified fewer rows than its requested width.
@@ -5768,6 +5765,7 @@ private:
                         SLT_INF(slot, "speculative lengths, tokens a second/measurements:%s\n", rates.c_str());
                     }
                 }
+                slot.spec_draft_rebuilt = false;
                 if (spec_audit) {
                     SLT_INF(slot,
                             "speculative block audit: block=%" PRIu64 " proposed=%zu accepted=%zu "
