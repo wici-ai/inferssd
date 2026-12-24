@@ -3716,15 +3716,59 @@ static vk_buffer ggml_vk_create_buffer_growable(vk_device& device, size_t size) 
         throw vk::OutOfDeviceMemoryError("No memory type for a sparse buffer");
     }
 
-    size_t block = mem_req.alignment;
+    size_t block = std::max<size_t>(mem_req.alignment, 1);
     if (host_backed && device->min_imported_host_pointer_alignment > block) {
         block = device->min_imported_host_pointer_alignment;
+    }
+
+    // Vulkan requires VkSparseMemoryBind offsets and sizes on a VkBuffer to be
+    // integer multiples of VkMemoryRequirements::alignment (VUID-VkSparseMemoryBind-resourceOffset-09491)
+    // and within the buffer size (VUID-VkSparseMemoryBind-size-01100). Size the
+    // sparse VkBuffer itself to a multiple of `block` so every prefix bind and
+    // unbind stays aligned without exceeding the buffer.
+    auto round_up_block = [](size_t n, size_t align) -> size_t {
+        if (align <= 1) {
+            return n;
+        }
+        if (n > SIZE_MAX - (align - 1)) {
+            return 0;
+        }
+        return ((n + align - 1) / align) * align;
+    };
+
+    size_t reserved = round_up_block(size, block);
+    if (reserved == 0 || reserved > device->max_buffer_size) {
+        device->device.destroyBuffer(buf->buffer);
+        throw vk::OutOfDeviceMemoryError("Aligned sparse buffer size exceeds device buffer size limit");
+    }
+    while (bci.size != reserved) {
+        device->device.destroyBuffer(buf->buffer);
+        buf->buffer = VK_NULL_HANDLE;
+        bci.size = reserved;
+        buf->buffer = device->device.createBuffer(bci);
+        mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
+        size_t next_block = std::max<size_t>(mem_req.alignment, 1);
+        if (host_backed && device->min_imported_host_pointer_alignment > next_block) {
+            next_block = device->min_imported_host_pointer_alignment;
+        }
+        if (next_block > block) {
+            block = next_block;
+            reserved = round_up_block(size, block);
+            if (reserved == 0 || reserved > device->max_buffer_size) {
+                device->device.destroyBuffer(buf->buffer);
+                throw vk::OutOfDeviceMemoryError("Aligned sparse buffer size exceeds device buffer size limit");
+            }
+        }
+    }
+    if ((mem_req.memoryTypeBits & (1u << chosen_memory_type)) == 0) {
+        device->device.destroyBuffer(buf->buffer);
+        throw vk::OutOfDeviceMemoryError("No memory type for aligned sparse buffer");
     }
 
     void * host_base = nullptr;
     size_t host_reserved = 0;
     if (host_backed) {
-        host_reserved = ((size + block - 1) / block) * block;
+        host_reserved = reserved;
         host_base = ggml_vk_host_va_reserve(host_reserved);
         if (host_base == nullptr) {
             device->device.destroyBuffer(buf->buffer);
@@ -3743,14 +3787,14 @@ static vk_buffer ggml_vk_create_buffer_growable(vk_device& device, size_t size) 
         : vk::MemoryPropertyFlagBits::eDeviceLocal;
     buf->ptr = host_base;
     buf->device = device;
-    buf->size = size;
+    buf->size = reserved;
 
     if (device->buffer_device_address) {
         const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
         buf->bda_addr = device->device.getBufferAddress(addressInfo);
     }
 
-    device->memory_logger->log_allocation(buf, size);
+    device->memory_logger->log_allocation(buf, reserved);
 
     return buf;
 }
@@ -3774,7 +3818,8 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
     std::unique_lock<std::recursive_mutex> guard(device->mutex);
 
     const size_t block = buf->sparse_block;
-    const size_t target = std::min(buf->size, (bytes + block - 1) / block * block);
+    GGML_ASSERT(block > 0 && (buf->size % block) == 0);
+    const size_t target = bytes >= buf->size ? buf->size : (bytes / block + (bytes % block != 0 ? 1 : 0)) * block;
 
     const size_t prev_committed = buf->committed;
     std::vector<vk::SparseMemoryBind> unbinds;
@@ -3791,11 +3836,7 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
             device->device.freeMemory(memory);
         }
         if (buf->sparse_host_backed && prev_committed > buf->committed) {
-            const size_t prev_host_end = ((prev_committed + block - 1) / block) * block;
-            const size_t new_host_end = ((buf->committed + block - 1) / block) * block;
-            if (prev_host_end > new_host_end) {
-                ggml_vk_host_va_decommit((uint8_t *) buf->ptr + new_host_end, prev_host_end - new_host_end);
-            }
+            ggml_vk_host_va_decommit((uint8_t *) buf->ptr + buf->committed, prev_committed - buf->committed);
         }
     }
     if (target <= buf->committed) {
@@ -3803,6 +3844,7 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
     }
 
     size_t more = target - buf->committed;
+    GGML_ASSERT((more % block) == 0);
     const vk::MemoryPriorityAllocateInfoEXT mem_priority_info { 1.0f };
     vk::MemoryAllocateFlagsInfo mem_flags_info { device->buffer_device_address ? vk::MemoryAllocateFlags(vk::MemoryAllocateFlagBits::eDeviceAddress) : vk::MemoryAllocateFlags() };
     if (device->memory_priority) {
@@ -3810,7 +3852,7 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
     }
     vk::DeviceMemory memory;
     for (;;) {
-        const size_t alloc_size = (more + block - 1) / block * block;
+        const size_t alloc_size = more;
         if (!ggml_vk_admit_device_local_alloc(device, buf->sparse_memory_heap, alloc_size, !device->allow_sysmem_fallback, &guard)) {
             GGML_LOG_ERROR("ggml_vulkan: no device-local memory budget for %.2f MiB more of a growable buffer\n", alloc_size / 1048576.0);
             return false;
@@ -3819,29 +3861,29 @@ static bool ggml_vk_buffer_set_committed(vk_buffer& buf, size_t bytes) {
             return true;
         }
         more = target - buf->committed;
-        const size_t cur_alloc_size = (more + block - 1) / block * block;
-        if (cur_alloc_size > alloc_size) {
+        GGML_ASSERT((more % block) == 0);
+        if (more > alloc_size) {
             continue;
         }
         void * chunk_ptr = nullptr;
         try {
             if (buf->sparse_host_backed) {
                 chunk_ptr = (uint8_t *) buf->ptr + buf->committed;
-                if (!ggml_vk_host_va_commit(chunk_ptr, cur_alloc_size)) {
+                if (!ggml_vk_host_va_commit(chunk_ptr, more)) {
                     throw vk::OutOfHostMemoryError("Failed to commit host VA for growable UMA buffer");
                 }
                 vk::ImportMemoryHostPointerInfoEXT import_info;
                 import_info.handleType = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
                 import_info.pHostPointer = chunk_ptr;
                 import_info.setPNext(&mem_flags_info);
-                memory = device->device.allocateMemory({ cur_alloc_size, buf->sparse_memory_type, &import_info });
+                memory = device->device.allocateMemory({ more, buf->sparse_memory_type, &import_info });
             } else {
-                memory = device->device.allocateMemory({ cur_alloc_size, buf->sparse_memory_type, &mem_flags_info });
+                memory = device->device.allocateMemory({ more, buf->sparse_memory_type, &mem_flags_info });
             }
             break;
         } catch (const vk::SystemError& e) {
             if (chunk_ptr != nullptr) {
-                ggml_vk_host_va_decommit(chunk_ptr, cur_alloc_size);
+                ggml_vk_host_va_decommit(chunk_ptr, more);
                 chunk_ptr = nullptr;
             }
             size_t freed = 0;
@@ -6940,8 +6982,15 @@ static vk_device ggml_vk_get_device(size_t idx) {
                     probe_buf = device->device.createBuffer(bci);
                     vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(probe_buf);
                     vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
-                    const size_t block = std::max<size_t>(mem_req.alignment, device->min_imported_host_pointer_alignment);
+                    const size_t block = std::max<size_t>(std::max<size_t>(mem_req.alignment, 1), device->min_imported_host_pointer_alignment);
                     probe_reserved = ((1048576 + block - 1) / block) * block;
+                    if (probe_reserved != bci.size) {
+                        device->device.destroyBuffer(probe_buf);
+                        probe_buf = VK_NULL_HANDLE;
+                        bci.size = probe_reserved;
+                        probe_buf = device->device.createBuffer(bci);
+                        mem_req = device->device.getBufferMemoryRequirements(probe_buf);
+                    }
                     probe_va = ggml_vk_host_va_reserve(probe_reserved);
                     if (probe_va && ggml_vk_host_va_commit(probe_va, block)) {
                         auto host_props = device->device.getMemoryHostPointerPropertiesEXT(
