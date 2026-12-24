@@ -1026,29 +1026,36 @@ def test_windows_sccache_reset_handles_slot_collision_and_stale_daemon(tmp_path)
 
 
 def test_windows_sccache_failure_log_steps_execute_in_pwsh(tmp_path):
+    pattern = re.compile(
+        r"(?m)^      - name: Print sccache error log on failure\n"
+        r"        if: failure\(\)\n"
+        r"        shell: pwsh\n"
+        r"        run: \|\n"
+        r"(?P<body>(?:          .*\n?)+)"
+    )
+    commands: list[tuple[str, str]] = []
+    for wf_rel in (
+        ".github/workflows/accelerator-build.yml",
+        ".github/workflows/ci-native-build.yml",
+        ".github/workflows/package-windows.yml",
+    ):
+        text = (ROOT / wf_rel).read_text(encoding="utf-8")
+        matches = list(pattern.finditer(text))
+        assert len(matches) == 1, f"{wf_rel} expected exactly one failure-log step"
+        cmd = textwrap.dedent(matches[0].group("body"))
+        assert "SCCACHE_ERROR_LOG" in cmd
+        commands.append((wf_rel, cmd))
+
     if sys.platform != "win32":
         pytest.skip("Exercises Windows PowerShell failure-log diagnostics")
 
-    yaml = pytest.importorskip("yaml")
     sample_log = tmp_path / "sccache-sample.log"
     sample_log.write_text(
         "\n".join(f"line-{i:03d}" for i in range(1, 251)) + "\n", encoding="utf-8"
     )
     absent_log = tmp_path / "does-not-exist.log"
 
-    for wf_rel, job_name in (
-        (".github/workflows/accelerator-build.yml", "windows-cuda-compile"),
-        (".github/workflows/ci-native-build.yml", "windows"),
-        (".github/workflows/package-windows.yml", "build"),
-    ):
-        wf = yaml.load((ROOT / wf_rel).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        step = next(
-            s
-            for s in wf["jobs"][job_name]["steps"]
-            if s.get("name") == "Print sccache error log on failure"
-        )
-        cmd = step["run"]
-
+    for wf_rel, cmd in commands:
         # Sample log (>200 lines): prints the last 200 lines cleanly.
         env_present = os.environ.copy()
         env_present["SCCACHE_ERROR_LOG"] = str(sample_log)
@@ -1059,10 +1066,10 @@ def test_windows_sccache_failure_log_steps_execute_in_pwsh(tmp_path):
             text=True,
             check=False,
         )
-        assert res_present.returncode == 0, res_present.stderr
-        assert "line-051" in res_present.stdout
-        assert "line-250" in res_present.stdout
-        assert "line-050" not in res_present.stdout
+        assert res_present.returncode == 0, f"{wf_rel}: {res_present.stderr}"
+        assert "line-051" in res_present.stdout, wf_rel
+        assert "line-250" in res_present.stdout, wf_rel
+        assert "line-050" not in res_present.stdout, wf_rel
 
         # Absent log file: succeeds cleanly with no output.
         env_absent = os.environ.copy()
@@ -1074,8 +1081,8 @@ def test_windows_sccache_failure_log_steps_execute_in_pwsh(tmp_path):
             text=True,
             check=False,
         )
-        assert res_absent.returncode == 0, res_absent.stderr
-        assert res_absent.stdout.strip() == ""
+        assert res_absent.returncode == 0, f"{wf_rel}: {res_absent.stderr}"
+        assert res_absent.stdout.strip() == "", wf_rel
 
         # Unset SCCACHE_ERROR_LOG: succeeds cleanly with no output.
         env_unset = os.environ.copy()
@@ -1087,8 +1094,140 @@ def test_windows_sccache_failure_log_steps_execute_in_pwsh(tmp_path):
             text=True,
             check=False,
         )
-        assert res_unset.returncode == 0, res_unset.stderr
-        assert res_unset.stdout.strip() == ""
+        assert res_unset.returncode == 0, f"{wf_rel}: {res_unset.stderr}"
+        assert res_unset.stdout.strip() == "", wf_rel
+
+
+def test_package_windows_sparse_checkout_and_cache_setup(tmp_path):
+    wf_text = (ROOT / ".github/workflows/package-windows.yml").read_text(encoding="utf-8")
+    sparse_match = re.search(
+        r"(?m)^          path: (?P<path>\S+)\n"
+        r"          sparse-checkout: \|\n"
+        r"(?P<entries>(?:            \S+\n)+)",
+        wf_text,
+    )
+    assert sparse_match is not None
+    checkout_path = sparse_match.group("path")
+    sparse_paths = [
+        line.strip() for line in sparse_match.group("entries").splitlines() if line.strip()
+    ]
+    assert checkout_path == ".workflow-tools"
+    assert ".github/actions/windows-compiler-cache" in sparse_paths
+
+    uses_match = re.search(
+        r"(?m)^      - name: Set up Windows compiler cache\n"
+        r"        uses: (?P<uses>\S+)\n",
+        wf_text,
+    )
+    assert uses_match is not None
+    assert uses_match.group("uses") == "./.workflow-tools/.github/actions/windows-compiler-cache"
+
+    # Exercise the exact cone sparse-checkout from package-windows.yml against HEAD
+    # (works on branchless detached shallow checkouts as well as worktrees).
+    obj_dir = subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-path", "objects"],
+        text=True,
+    ).strip()
+    tree_sha = subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD^{tree}"],
+        text=True,
+    ).strip()
+    tools_dir = tmp_path / checkout_path
+    tools_dir.mkdir(parents=True)
+    git_env = dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=obj_dir)
+    for git_cmd in (
+        ["git", "-C", str(tools_dir), "init", "-q"],
+        ["git", "-C", str(tools_dir), "sparse-checkout", "init", "--cone"],
+        ["git", "-C", str(tools_dir), "sparse-checkout", "set", *sparse_paths],
+        ["git", "-C", str(tools_dir), "read-tree", "-mu", tree_sha],
+    ):
+        res = subprocess.run(git_cmd, env=git_env, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"{git_cmd}: {res.stderr}"
+
+    action_dir = tools_dir / ".github/actions/windows-compiler-cache"
+    action_yml = action_dir / "action.yml"
+    reset_ps1 = action_dir / "reset-sccache.ps1"
+    assert action_yml.is_file()
+    assert reset_ps1.is_file()
+    assert not (tools_dir / "engine").exists()
+
+    cfg_match = re.search(
+        r"(?m)^    - name: Configure local compiler caching\n"
+        r"      shell: pwsh\n"
+        r"(?:      .*\n)*?"
+        r"      run: \|\n"
+        r"(?P<body>(?:        .*\n?)+?)"
+        r"(?=^    - name: |\Z)",
+        action_yml.read_text(encoding="utf-8"),
+    )
+    assert cfg_match is not None
+    cfg_script = textwrap.dedent(cfg_match.group("body"))
+
+    if sys.platform != "win32":
+        return
+
+    for backend in ("package-vulkan", "package-cuda"):
+        gh_env = tmp_path / f"pkg-env-{backend}.txt"
+        gh_env.write_text("", encoding="utf-8")
+        ws = tmp_path / f"ws-{backend}"
+        temp_dir = tmp_path / f"temp-{backend}"
+        tool_cache = tmp_path / f"tc-{backend}"
+        for d in (ws, temp_dir, tool_cache):
+            d.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env.update(
+            {
+                "BACKEND": backend,
+                "GCS_BUCKET": "test-pkg-bucket",
+                "RUNNER_ENVIRONMENT": "self-hosted",
+                "RUNNER_ARCH": "X64",
+                "RUNNER_TOOL_CACHE": str(tool_cache),
+                "RUNNER_TEMP": str(temp_dir),
+                "GITHUB_WORKSPACE": str(ws),
+                "GITHUB_ENV": str(gh_env),
+            }
+        )
+        res = subprocess.run(
+            ["pwsh", "-NoProfile", "-Command", cfg_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"{backend}: {res.stderr}"
+        parsed = dict(
+            line.split("=", 1)
+            for line in gh_env.read_text(encoding="utf-8").splitlines()
+            if "=" in line
+        )
+        assert parsed["SCCACHE_GHA_ENABLED"] == "false"
+        assert parsed["SCCACHE_LOG"] == "warn"
+        assert parsed["SCCACHE_GCS_BUCKET"] == "test-pkg-bucket"
+        assert parsed["SCCACHE_GCS_RW_MODE"] == "READ_WRITE"
+        assert parsed["SCCACHE_GCS_KEY_PREFIX"] == f"inferssd/windows/x64/{backend}"
+
+        # Also verify the hosted path writes SCCACHE_ERROR_LOG and SCCACHE_DIR.
+        gh_env_hosted = tmp_path / f"pkg-env-hosted-{backend}.txt"
+        gh_env_hosted.write_text("", encoding="utf-8")
+        env_hosted = dict(env)
+        env_hosted["RUNNER_ENVIRONMENT"] = "github-hosted"
+        env_hosted["GCS_BUCKET"] = ""
+        env_hosted["GITHUB_ENV"] = str(gh_env_hosted)
+        res_hosted = subprocess.run(
+            ["pwsh", "-NoProfile", "-Command", cfg_script],
+            env=env_hosted,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_hosted.returncode == 0, f"{backend} hosted: {res_hosted.stderr}"
+        parsed_hosted = dict(
+            line.split("=", 1)
+            for line in gh_env_hosted.read_text(encoding="utf-8").splitlines()
+            if "=" in line
+        )
+        assert parsed_hosted["SCCACHE_ERROR_LOG"].endswith(f"sccache-{backend}.log")
+        assert parsed_hosted["SCCACHE_DIR"].endswith(os.path.join(".cache", "compiler"))
 
 
 def test_native_build_directory_preserves_unrelated_iv_tool_and_evicts_vulkan_slots(tmp_path):
