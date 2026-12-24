@@ -70,7 +70,7 @@ void ggml_vec_dot_q2_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT v
         const void * const * vy, float * const * out, int n_cols);
 #endif
 void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 void ggml_vec_dot_q3_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols);
 #endif

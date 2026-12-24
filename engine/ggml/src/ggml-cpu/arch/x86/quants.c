@@ -4808,6 +4808,126 @@ void ggml_vec_dot_q8_0_q8_0_rows(int n, int n_rows, const void * GGML_RESTRICT v
     }
 }
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+GGML_ALWAYS_INLINE void ggml_vec_dot_q3_K_q8_K_rows_avx2_n(
+        int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
+        const void * const * vy, float * const * out, const int C) {
+    if (n_rows <= 0 || C <= 0) {
+        return;
+    }
+
+    const int nb = n / QK_K;
+    const uint32_t kmask1 = 0x03030303;
+    const uint32_t kmask2 = 0x0f0f0f0f;
+
+    const __m256i m3   = _mm256_set1_epi8(3);
+    const __m256i v4   = _mm256_set1_epi8(4);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m128i m32  = _mm_set1_epi8(32);
+
+    const block_q8_K * y[4];
+    for (int c = 0; c < C; ++c) {
+        y[c] = (const block_q8_K *)vy[c];
+    }
+
+    for (int r = 0; r < n_rows; ++r) {
+        const block_q3_K * GGML_RESTRICT x = (const block_q3_K *)((const char *)vx + (size_t)r * bx);
+
+        __m256 acc[4];
+        for (int c = 0; c < C; ++c) {
+            acc[c] = _mm256_setzero_ps();
+        }
+
+        uint32_t aux[3];
+
+        for (int i = 0; i < nb; ++i) {
+            const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
+            const uint8_t * GGML_RESTRICT q3 = x[i].qs;
+
+            memcpy(aux, x[i].scales, 12);
+            __m128i scales128 = _mm_set_epi32(
+                    ((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4),
+                    ((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4),
+                    (aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4),
+                    (aux[0] & kmask2) | (((aux[2] >> 0) & kmask1) << 4));
+            scales128 = _mm_sub_epi8(scales128, m32);
+            const __m256i all_scales = _mm256_cvtepi8_epi16(scales128);
+            const __m128i l_scales = _mm256_extracti128_si256(all_scales, 0);
+            const __m128i h_scales = _mm256_extracti128_si256(all_scales, 1);
+            const __m256i scales[2] = {
+                MM256_SET_M128I(l_scales, l_scales),
+                MM256_SET_M128I(h_scales, h_scales),
+            };
+
+            const __m256i hbits = _mm256_loadu_si256((const __m256i *)x[i].hmask);
+
+            __m256i sumi[4];
+            for (int c = 0; c < C; ++c) {
+                sumi[c] = _mm256_setzero_si256();
+            }
+
+            for (int j = 0; j < QK_K / 128; ++j) {
+                const __m256i q3bits = _mm256_loadu_si256((const __m256i *)q3);
+                q3 += 32;
+
+                const __m256i scales_j = scales[j];
+                const int bit_base = j * 4;
+                const int y_off = j * 128;
+
+                for (int k = 0; k < 4; ++k) {
+                    const __m256i ql = (k == 0) ? _mm256_and_si256(q3bits, m3)
+                                     : (k == 1) ? _mm256_and_si256(_mm256_srli_epi16(q3bits, 2), m3)
+                                     : (k == 2) ? _mm256_and_si256(_mm256_srli_epi16(q3bits, 4), m3)
+                                                : _mm256_and_si256(_mm256_srli_epi16(q3bits, 6), m3);
+                    const __m256i vmask = _mm256_set1_epi8((char)(1u << (bit_base + k)));
+                    const __m256i qh = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hbits, vmask), zero), v4);
+                    const __m256i vs = _mm256_shuffle_epi8(scales_j, get_scale_shuffle_q3k(k));
+                    const int ko = y_off + k * 32;
+                    for (int c = 0; c < C; ++c) {
+                        const __m256i q8 = _mm256_loadu_si256((const __m256i *)(y[c][i].qs + ko));
+                        const __m256i p16 = _mm256_sub_epi16(
+                                _mm256_maddubs_epi16(ql, q8),
+                                _mm256_maddubs_epi16(qh, q8));
+                        sumi[c] = _mm256_add_epi32(sumi[c], _mm256_madd_epi16(vs, p16));
+                    }
+                }
+            }
+
+            for (int c = 0; c < C; ++c) {
+                const float d = y[c][i].d * xd;
+                acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[c]), acc[c]);
+            }
+        }
+
+        for (int c = 0; c < C; ++c) {
+            out[c][r] = hsum_float_8(acc[c]);
+        }
+    }
+}
+#endif // defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+
+void ggml_vec_dot_q3_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
+        const void * const * vy, float * const * out, int n_cols) {
+    assert(n % QK_K == 0 && n_cols >= 1 && n_cols <= 4);
+    if (n_rows <= 0 || n_cols <= 0) {
+        return;
+    }
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    switch (n_cols) {
+        case 2: ggml_vec_dot_q3_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 2); return;
+        case 3: ggml_vec_dot_q3_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 3); return;
+        case 4: ggml_vec_dot_q3_K_q8_K_rows_avx2_n(n, n_rows, vx, bx, vy, out, 4); return;
+        default: break;
+    }
+#endif
+    for (int r = 0; r < n_rows; ++r) {
+        const void * xr = (const char *)vx + (size_t)r * bx;
+        for (int c = 0; c < n_cols; ++c) {
+            ggml_vec_dot_q3_K_q8_K(n, &out[c][r], 0, xr, 0, vy[c], 0, 1);
+        }
+    }
+}
+
 void ggml_vec_dot_q4_K_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols) {
     assert(n % QK_K == 0 && n_cols >= 1 && n_cols <= 4);
