@@ -20,6 +20,15 @@ static void require(bool ok, const std::string & message) {
     }
 }
 
+// ISA flags are private to ggml-cpu. Only the SIMD kernels clear bsums on zero blocks.
+static bool clears_zero_block_sums() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return ggml_cpu_has_neon();
+#else
+    return ggml_cpu_has_avx2() || ggml_cpu_has_avx512();
+#endif
+}
+
 static void check_row(ggml_from_float_t quant_fn, const std::vector<float> & x, const char * label) {
     const int64_t n = static_cast<int64_t>(x.size());
     const int64_t nb = n / QK_K;
@@ -42,13 +51,11 @@ static void check_row(ggml_from_float_t quant_fn, const std::vector<float> & x, 
         if (ref[ib].d != 0.0f) {
             require(std::memcmp(got[ib].bsums, ref[ib].bsums, sizeof(ref[ib].bsums)) == 0,
                     std::string(label) + ": bsums mismatch at block " + std::to_string(ib));
-        } else {
-#if defined(__AVX512F__) || defined(__AVX2__) || (defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)))
+        } else if (clears_zero_block_sums()) {
             for (int g = 0; g < QK_K / 16; ++g) {
                 require(got[ib].bsums[g] == 0,
                         std::string(label) + ": non-zero bsum for zero block " + std::to_string(ib));
             }
-#endif
         }
     }
 }
@@ -129,7 +136,7 @@ int main() {
             ++cases;
         }
 
-        std::printf("Q8K_QUANT_UNIT_TEST_OK cases=%d\n", cases);
+        std::printf("Q8K_QUANT_UNIT_TEST_OK cases=%d check_zero_bsums=%d\n", cases, clears_zero_block_sums());
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "Q8K_QUANT_UNIT_TEST_FAILED: %s\n", error.what());
