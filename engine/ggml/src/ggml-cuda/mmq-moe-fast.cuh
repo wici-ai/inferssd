@@ -1,9 +1,14 @@
 #pragma once
 
-// High-bandwidth 2-stage cp.async sparse MoE MMQ kernels for Q4_K and Q5_K (BM=64, BN=8, sm_80+).
+// High-bandwidth 2-stage cp.async sparse MoE MMQ kernels for Q4_K and Q5_K (BM=64, BN=8/16/32, sm_80+).
 // Compacts non-empty (expert, col_tile) pairs into a contiguous active_tiles list so empty experts
 // launch zero work, and overlaps async global->SMEM weight/activation fetches with register unpack
 // and mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 Tensor Core math.
+//
+// Each tile unpacks its 64 weight rows once and dynamically iterates over n_groups = ceil(n_cols / 8)
+// active 8-column activation groups (1 <= n_groups <= MAX_G), so sparse experts (<= 8 cols) pay
+// BN=8 activation/MMA cost while skewed hot experts (> 8 cols) reuse unpacked weights across up to
+// 32 columns in a single weight load.
 
 #include "common.cuh"
 #include "mma.cuh"
@@ -68,27 +73,42 @@ static __device__ __forceinline__ void moe_decode_k45_scale_min(
     m_f  = __uint2float_rn(m);
 }
 
-// Load 2 K-slices (256 elems) of up to 8 columns of block_q8_1_mmq into sY[stage].
-// sY[stage] layout: [2 slices][8 cols] of block_q8_1_mmq (2 * 8 * 144 = 2304 B = 144 x 16B).
-template <int NTHREADS>
-static __device__ __forceinline__ void moe_issue_load_y256(
+// Load 2 K-slices (256 elems) for n_groups active 8-column groups of block_q8_1_mmq into sY.
+// Only active columns (lc < g_n_cols) issue global cp.async loads; padded columns zero-fill SMEM
+// locally so sparse tiles avoid redundant L2 traffic while keeping SMEM fully initialized.
+template <int NTHREADS, int MAX_G>
+static __device__ __forceinline__ void moe_issue_load_y256_groups(
         uint8_t * dstY,
         const block_q8_1_mmq * y_blocks,
         const int kb,
         const int64_t ncols_y,
         const int col_base,
         const int n_cols,
+        const int n_groups,
         const int tid) {
+    constexpr int NB_Y_GROUP = 2 * 8 * (int) sizeof(block_q8_1_mmq); // 2304 B
     #pragma unroll
-    for (int v = tid; v < 144; v += NTHREADS) {
-        const int sl_col = v / 9;       // 0..15
-        const int c16    = v - sl_col * 9;
-        const int sl     = sl_col >> 3; // 0..1
-        const int lc     = sl_col & 7;  // 0..7
-        const int c_use  = lc < n_cols ? lc : (n_cols - 1);
-        const uint8_t * src = reinterpret_cast<const uint8_t *>(
-            y_blocks + (size_t) (kb * 2 + sl) * (size_t) ncols_y + (size_t) (col_base + c_use)) + c16 * 16;
-        moe_cp_async_16(dstY + v * 16, src);
+    for (int g = 0; g < MAX_G; ++g) {
+        if (g >= n_groups) {
+            break;
+        }
+        const int g_col_base = col_base + g * 8;
+        const int g_n_cols   = min(8, n_cols - g * 8);
+        uint8_t * dst_g      = dstY + g * NB_Y_GROUP;
+        #pragma unroll
+        for (int v = tid; v < 144; v += NTHREADS) {
+            const int sl_col = v / 9;       // 0..15
+            const int c16    = v - sl_col * 9;
+            const int sl     = sl_col >> 3; // 0..1
+            const int lc     = sl_col & 7;  // 0..7
+            if (lc < g_n_cols) {
+                const uint8_t * src = reinterpret_cast<const uint8_t *>(
+                    y_blocks + (size_t) (kb * 2 + sl) * (size_t) ncols_y + (size_t) (g_col_base + lc)) + c16 * 16;
+                moe_cp_async_16(dst_g + v * 16, src);
+            } else {
+                *reinterpret_cast<uint4 *>(dst_g + v * 16) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
     }
 }
 
@@ -120,7 +140,7 @@ static __global__ void mmq_build_active_moe_tiles_kernel(
         uint32_t * __restrict__ active_tiles,
         int32_t * __restrict__ active_meta,
         const int n_experts,
-        const int mmq_x) {
+        const int tile_n) {
     const int tid = threadIdx.x;
     if (tid == 0) {
         active_meta[0] = 0;
@@ -130,7 +150,7 @@ static __global__ void mmq_build_active_moe_tiles_kernel(
     for (int zt = tid; zt < n_experts; zt += blockDim.x) {
         const int col_diff = expert_bounds[zt + 1] - expert_bounds[zt];
         if (col_diff > 0) {
-            const int nt   = (col_diff + mmq_x - 1) / mmq_x;
+            const int nt   = (col_diff + tile_n - 1) / tile_n;
             const int base = atomicAdd(&active_meta[0], nt);
             for (int jt = 0; jt < nt; ++jt) {
                 active_tiles[base + jt] = (uint32_t(zt) << 16) | uint32_t(jt);
@@ -139,41 +159,44 @@ static __global__ void mmq_build_active_moe_tiles_kernel(
     }
 }
 
-template <ggml_type TYPE, int C_IDX>
+// Compute one 64-element Q4_K or Q5_K chunk (even 32 + odd 32) across n_groups active 8-column groups.
+// Unpacks the 64 weight rows once in registers and reuses them across all active groups in the tile.
+template <ggml_type TYPE, int C_IDX, int MAX_G>
 static __device__ __forceinline__ void moe_q45k_chunk_compute(
-        const uint8_t * b0_ptr, const uint8_t * b1_ptr,
-        const float2 dm0, const float2 dm1,
+        const uint8_t * b0,
+        const uint8_t * b1,
+        const float2 dm0,
+        const float2 dm1,
         const uint32_t s00, const uint32_t s01, const uint32_t s02,
         const uint32_t s10, const uint32_t s11, const uint32_t s12,
         const uint8_t * curY,
-        const int grp, const int t4,
-        float acc[4]) {
-    constexpr int Q_OFF  = (TYPE == GGML_TYPE_Q4_K) ? 16 : 48; // offset of qs[128]
-    const uint32_t * qs0 = reinterpret_cast<const uint32_t *>(b0_ptr + Q_OFF + C_IDX * 32);
-    const uint32_t * qs1 = reinterpret_cast<const uint32_t *>(b1_ptr + Q_OFF + C_IDX * 32);
-    const uint32_t q0_lo = qs0[t4];
-    const uint32_t q0_hi = qs0[4 + t4];
-    const uint32_t q1_lo = qs1[t4];
-    const uint32_t q1_hi = qs1[4 + t4];
+        const int n_groups,
+        const int grp,
+        const int t4,
+        float acc[MAX_G][4]) {
+    constexpr int QS_OFF     = (TYPE == GGML_TYPE_Q4_K) ? 16 : 48;
+    constexpr int NB_Y_GROUP = 2 * 8 * (int) sizeof(block_q8_1_mmq); // 2304 B
+    const uint32_t * q0 = reinterpret_cast<const uint32_t *>(b0 + QS_OFF + C_IDX * 32);
+    const uint32_t * q1 = reinterpret_cast<const uint32_t *>(b1 + QS_OFF + C_IDX * 32);
+    const uint32_t w0_lo = q0[t4], w0_hi = q0[4 + t4];
+    const uint32_t w1_lo = q1[t4], w1_hi = q1[4 + t4];
 
     uint32_t a_e[4] = {
-        q0_lo & 0x0F0F0F0Fu, q1_lo & 0x0F0F0F0Fu,
-        q0_hi & 0x0F0F0F0Fu, q1_hi & 0x0F0F0F0Fu
+        w0_lo & 0x0F0F0F0Fu, w1_lo & 0x0F0F0F0Fu,
+        w0_hi & 0x0F0F0F0Fu, w1_hi & 0x0F0F0F0Fu
     };
     uint32_t a_o[4] = {
-        (q0_lo >> 4) & 0x0F0F0F0Fu, (q1_lo >> 4) & 0x0F0F0F0Fu,
-        (q0_hi >> 4) & 0x0F0F0F0Fu, (q1_hi >> 4) & 0x0F0F0F0Fu
+        (w0_lo >> 4) & 0x0F0F0F0Fu, (w1_lo >> 4) & 0x0F0F0F0Fu,
+        (w0_hi >> 4) & 0x0F0F0F0Fu, (w1_hi >> 4) & 0x0F0F0F0Fu
     };
 
     if constexpr (TYPE == GGML_TYPE_Q5_K) {
-        const uint32_t * qh0 = reinterpret_cast<const uint32_t *>(b0_ptr + 16);
-        const uint32_t * qh1 = reinterpret_cast<const uint32_t *>(b1_ptr + 16);
-        const uint32_t h0_lo = qh0[t4];
-        const uint32_t h0_hi = qh0[4 + t4];
-        const uint32_t h1_lo = qh1[t4];
-        const uint32_t h1_hi = qh1[4 + t4];
-        constexpr int BE = 2 * C_IDX;
-        constexpr int BO = 2 * C_IDX + 1;
+        const uint32_t * h0 = reinterpret_cast<const uint32_t *>(b0 + 16);
+        const uint32_t * h1 = reinterpret_cast<const uint32_t *>(b1 + 16);
+        const uint32_t h0_lo = h0[t4], h0_hi = h0[4 + t4];
+        const uint32_t h1_lo = h1[t4], h1_hi = h1[4 + t4];
+        constexpr uint32_t BE = 2 * C_IDX;
+        constexpr uint32_t BO = 2 * C_IDX + 1;
         a_e[0] |= ((h0_lo >> BE) & 0x01010101u) << 4;
         a_e[1] |= ((h1_lo >> BE) & 0x01010101u) << 4;
         a_e[2] |= ((h0_hi >> BE) & 0x01010101u) << 4;
@@ -195,39 +218,46 @@ static __device__ __forceinline__ void moe_q45k_chunk_compute(
     const float d0o = dm0.x * s0o, n0o = dm0.y * m0o;
     const float d1o = dm1.x * s1o, n1o = dm1.y * m1o;
 
-    constexpr int Y_SL  = C_IDX >> 1;
-    constexpr int Y_SE  = (C_IDX & 1) * 2;
-    constexpr int Y_SO  = Y_SE + 1;
-    const block_q8_1_mmq * y_slice = reinterpret_cast<const block_q8_1_mmq *>(curY) + Y_SL * 8;
-    const block_q8_1_mmq * yb      = y_slice + grp;
+    constexpr int Y_SL = C_IDX >> 1;
+    constexpr int Y_SE = (C_IDX & 1) * 2;
+    constexpr int Y_SO = Y_SE + 1;
 
-    const uint32_t * ye = reinterpret_cast<const uint32_t *>(yb->qs + Y_SE * 32);
-    const uint32_t * yo = reinterpret_cast<const uint32_t *>(yb->qs + Y_SO * 32);
-    uint32_t be[2] = { ye[t4], ye[4 + t4] };
-    uint32_t bo[2] = { yo[t4], yo[4 + t4] };
+    #pragma unroll
+    for (int g = 0; g < MAX_G; ++g) {
+        if (g >= n_groups) {
+            break;
+        }
+        const block_q8_1_mmq * y_slice = reinterpret_cast<const block_q8_1_mmq *>(curY + g * NB_Y_GROUP) + Y_SL * 8;
+        const block_q8_1_mmq * yb      = y_slice + grp;
 
-    int32_t cz[4] = {0, 0, 0, 0}, re[4], ro[4];
-    moe_mma_m16n8k32_s8(re, a_e, be, cz);
-    moe_mma_m16n8k32_s8(ro, a_o, bo, cz);
+        const uint32_t * ye = reinterpret_cast<const uint32_t *>(yb->qs + Y_SE * 32);
+        const uint32_t * yo = reinterpret_cast<const uint32_t *>(yb->qs + Y_SO * 32);
+        uint32_t be[2] = { ye[t4], ye[4 + t4] };
+        uint32_t bo[2] = { yo[t4], yo[4 + t4] };
 
-    const block_q8_1_mmq * yc0 = y_slice + (2 * t4 + 0);
-    const block_q8_1_mmq * yc1 = y_slice + (2 * t4 + 1);
-    const float2 dsc0e = __half22float2(yc0->ds4[Y_SE]);
-    const float2 dsc1e = __half22float2(yc1->ds4[Y_SE]);
-    const float2 dsc0o = __half22float2(yc0->ds4[Y_SO]);
-    const float2 dsc1o = __half22float2(yc1->ds4[Y_SO]);
+        int32_t cz[4] = {0, 0, 0, 0}, re[4], ro[4];
+        moe_mma_m16n8k32_s8(re, a_e, be, cz);
+        moe_mma_m16n8k32_s8(ro, a_o, bo, cz);
 
-    acc[0] += __int2float_rn(re[0]) * d0e * dsc0e.x - n0e * dsc0e.y
-            + __int2float_rn(ro[0]) * d0o * dsc0o.x - n0o * dsc0o.y;
-    acc[1] += __int2float_rn(re[1]) * d0e * dsc1e.x - n0e * dsc1e.y
-            + __int2float_rn(ro[1]) * d0o * dsc1o.x - n0o * dsc1o.y;
-    acc[2] += __int2float_rn(re[2]) * d1e * dsc0e.x - n1e * dsc0e.y
-            + __int2float_rn(ro[2]) * d1o * dsc0o.x - n1o * dsc0o.y;
-    acc[3] += __int2float_rn(re[3]) * d1e * dsc1e.x - n1e * dsc1e.y
-            + __int2float_rn(ro[3]) * d1o * dsc1o.x - n1o * dsc1o.y;
+        const block_q8_1_mmq * yc0 = y_slice + (2 * t4 + 0);
+        const block_q8_1_mmq * yc1 = y_slice + (2 * t4 + 1);
+        const float2 dsc0e = __half22float2(yc0->ds4[Y_SE]);
+        const float2 dsc1e = __half22float2(yc1->ds4[Y_SE]);
+        const float2 dsc0o = __half22float2(yc0->ds4[Y_SO]);
+        const float2 dsc1o = __half22float2(yc1->ds4[Y_SO]);
+
+        acc[g][0] += __int2float_rn(re[0]) * d0e * dsc0e.x - n0e * dsc0e.y
+                   + __int2float_rn(ro[0]) * d0o * dsc0o.x - n0o * dsc0o.y;
+        acc[g][1] += __int2float_rn(re[1]) * d0e * dsc1e.x - n0e * dsc1e.y
+                   + __int2float_rn(ro[1]) * d0o * dsc1o.x - n0o * dsc1o.y;
+        acc[g][2] += __int2float_rn(re[2]) * d1e * dsc0e.x - n1e * dsc0e.y
+                   + __int2float_rn(ro[2]) * d1o * dsc0o.x - n1o * dsc0o.y;
+        acc[g][3] += __int2float_rn(re[3]) * d1e * dsc1e.x - n1e * dsc1e.y
+                   + __int2float_rn(ro[3]) * d1o * dsc1o.x - n1o * dsc1o.y;
+    }
 }
 
-template <ggml_type TYPE>
+template <ggml_type TYPE, int MAX_G>
 static __global__ __launch_bounds__(128)
 void moe_q45k_cpasync_kernel(
         const char * __restrict__ x,
@@ -245,10 +275,12 @@ void moe_q45k_cpasync_kernel(
         const uint3 nty_fd) {
 #if defined(MMQ_MOE_FAST_CPASYNC)
     constexpr int BM = 64;
+    constexpr int BN = 8 * MAX_G;
     constexpr int NB_W = (TYPE == GGML_TYPE_Q4_K) ? 144 : 176;
     constexpr int VEC16_PER_BLK = NB_W / 16; // 9 (Q4_K) or 11 (Q5_K)
     constexpr int W_VEC16 = BM * VEC16_PER_BLK;
-    constexpr int NB_Y_STAGE = 2 * 8 * sizeof(block_q8_1_mmq); // 2304 B
+    constexpr int NB_W_STAGE = BM * NB_W;
+    constexpr int NB_Y_STAGE = MAX_G * 2 * 8 * (int) sizeof(block_q8_1_mmq);
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -262,13 +294,18 @@ void moe_q45k_cpasync_kernel(
     const int kb_total    = stride_row_x;
 
     extern __shared__ uint8_t smem[];
-    uint8_t * sW[2] = { smem, smem + BM * NB_W };
-    uint8_t * sY[2] = { smem + 2 * BM * NB_W, smem + 2 * BM * NB_W + NB_Y_STAGE };
-    __shared__ int ids_dst_s[8];
+    __shared__ int ids_dst_s[BN];
 
     const block_q8_1_mmq * y_blocks = reinterpret_cast<const block_q8_1_mmq *>(y);
 
-    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+    // Balanced contiguous tile partitioning: each CTA processes consecutive row-tiles of the
+    // same active expert for DRAM row-buffer locality and L1/L2 reuse of activations/bounds.
+    const int q     = total_tiles / (int) gridDim.x;
+    const int r     = total_tiles - q * (int) gridDim.x;
+    const int t_beg = (int) blockIdx.x * q + min((int) blockIdx.x, r);
+    const int t_end = t_beg + q + ((int) blockIdx.x < r ? 1 : 0);
+
+    for (int tile = t_beg; tile < t_end; ++tile) {
         const int active_idx  = fastdiv(tile, nty_fd);
         const int it          = tile - active_idx * nty;
         const uint32_t packed = active_tiles[active_idx];
@@ -277,11 +314,12 @@ void moe_q45k_cpasync_kernel(
 
         const int col_low  = expert_bounds[zt];
         const int col_high = expert_bounds[zt + 1];
-        const int col_base = col_low + jt * 8;
-        const int n_cols   = min(8, col_high - col_base);
+        const int col_base = col_low + jt * BN;
+        const int n_cols   = min(BN, col_high - col_base);
+        const int n_groups = (n_cols + 7) >> 3;
         const int m0       = it * BM;
 
-        if (tid < 8) {
+        if (tid < BN) {
             const int idx = col_base + tid;
             ids_dst_s[tid] = tid < n_cols ? ids_dst[idx] : 0;
         }
@@ -289,10 +327,14 @@ void moe_q45k_cpasync_kernel(
         const uint8_t * W_base = reinterpret_cast<const uint8_t *>(x)
             + ((size_t) zt * (size_t) stride_channel_x + (size_t) m0 * (size_t) stride_row_x) * NB_W;
 
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc[MAX_G][4];
+        #pragma unroll
+        for (int g = 0; g < MAX_G; ++g) {
+            acc[g][0] = 0.0f; acc[g][1] = 0.0f; acc[g][2] = 0.0f; acc[g][3] = 0.0f;
+        }
 
-        auto issue_load = [&](int kb, int stage) {
-            uint8_t * dstW = sW[stage];
+        auto issue_load = [&](int kb, int st) {
+            uint8_t * dstW = smem + st * NB_W_STAGE;
             #pragma unroll
             for (int v = tid; v < W_VEC16; v += 128) {
                 const int row = v / VEC16_PER_BLK;
@@ -300,7 +342,8 @@ void moe_q45k_cpasync_kernel(
                 const uint8_t * src = W_base + ((size_t) row * (size_t) stride_row_x + kb) * NB_W + c16 * 16;
                 moe_cp_async_16(dstW + v * 16, src);
             }
-            moe_issue_load_y256<128>(sY[stage], y_blocks, kb, ncols_y, col_base, n_cols, tid);
+            uint8_t * dstY = smem + 2 * NB_W_STAGE + st * NB_Y_STAGE;
+            moe_issue_load_y256_groups<128, MAX_G>(dstY, y_blocks, kb, ncols_y, col_base, n_cols, n_groups, tid);
             moe_cp_async_commit();
         };
 
@@ -316,8 +359,8 @@ void moe_q45k_cpasync_kernel(
             }
             __syncthreads();
 
-            const uint8_t * curW = sW[stage];
-            const uint8_t * curY = sY[stage];
+            const uint8_t * curW = smem + stage * NB_W_STAGE;
+            const uint8_t * curY = smem + 2 * NB_W_STAGE + stage * NB_Y_STAGE;
 
             const int r0 = warp * 16 + grp;
             const int r1 = r0 + 8;
@@ -332,10 +375,10 @@ void moe_q45k_cpasync_kernel(
             const uint32_t s11 = *reinterpret_cast<const uint32_t *>(b1 + 8);
             const uint32_t s12 = *reinterpret_cast<const uint32_t *>(b1 + 12);
 
-            moe_q45k_chunk_compute<TYPE, 0>(b0, b1, dm0, dm1, s00, s01, s02, s10, s11, s12, curY, grp, t4, acc);
-            moe_q45k_chunk_compute<TYPE, 1>(b0, b1, dm0, dm1, s00, s01, s02, s10, s11, s12, curY, grp, t4, acc);
-            moe_q45k_chunk_compute<TYPE, 2>(b0, b1, dm0, dm1, s00, s01, s02, s10, s11, s12, curY, grp, t4, acc);
-            moe_q45k_chunk_compute<TYPE, 3>(b0, b1, dm0, dm1, s00, s01, s02, s10, s11, s12, curY, grp, t4, acc);
+            moe_q45k_chunk_compute<TYPE, 0, MAX_G>(b0, b1, dm0, dm1, s00, s01, s02, s10, s11, s12, curY, n_groups, grp, t4, acc);
+            moe_q45k_chunk_compute<TYPE, 1, MAX_G>(b0, b1, dm0, dm1, s00, s01, s02, s10, s11, s12, curY, n_groups, grp, t4, acc);
+            moe_q45k_chunk_compute<TYPE, 2, MAX_G>(b0, b1, dm0, dm1, s00, s01, s02, s10, s11, s12, curY, n_groups, grp, t4, acc);
+            moe_q45k_chunk_compute<TYPE, 3, MAX_G>(b0, b1, dm0, dm1, s00, s01, s02, s10, s11, s12, curY, n_groups, grp, t4, acc);
 
             stage ^= 1;
             __syncthreads();
@@ -343,7 +386,14 @@ void moe_q45k_cpasync_kernel(
 
         const int r0 = m0 + warp * 16 + grp;
         const int r1 = r0 + 8;
-        moe_write_back_bn8(acc, r0, r1, n_cols, t4, ids_dst_s, dst, stride_col_dst);
+        #pragma unroll
+        for (int g = 0; g < MAX_G; ++g) {
+            if (g >= n_groups) {
+                break;
+            }
+            const int g_n_cols = min(8, n_cols - g * 8);
+            moe_write_back_bn8(acc[g], r0, r1, g_n_cols, t4, ids_dst_s + g * 8, dst, stride_col_dst);
+        }
         __syncthreads();
     }
 #else
@@ -352,18 +402,28 @@ void moe_q45k_cpasync_kernel(
 #endif
 }
 
-template <ggml_type TYPE>
+template <ggml_type TYPE, int MAX_G>
 static inline int moe_q45k_cpasync_max_blocks_per_sm(int dev_id, size_t smem) {
     static std::atomic<int> cache[GGML_CUDA_MAX_DEVICES];
     int mb = cache[dev_id].load(std::memory_order_relaxed);
     if (mb > 0) {
         return mb;
     }
-    CUDA_SET_SHARED_MEMORY_LIMIT((moe_q45k_cpasync_kernel<TYPE>), smem);
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, moe_q45k_cpasync_kernel<TYPE>, 128, smem));
+    CUDA_SET_SHARED_MEMORY_LIMIT((moe_q45k_cpasync_kernel<TYPE, MAX_G>), smem);
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, moe_q45k_cpasync_kernel<TYPE, MAX_G>, 128, smem));
     mb = mb > 0 ? mb : 1;
     cache[dev_id].store(mb, std::memory_order_relaxed);
     return mb;
+}
+
+static inline int ggml_cuda_moe_fast_select_max_g(const int64_t ncols_max) {
+    if (ncols_max <= 8) {
+        return 1; // BN = 8
+    }
+    if (ncols_max <= 16) {
+        return 2; // BN = 16
+    }
+    return 4;     // BN = 32
 }
 
 template <ggml_type TYPE>
@@ -390,13 +450,14 @@ static inline bool ggml_cuda_moe_fast_eligible(
             ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
             return false;
         }
-        constexpr int BN = 8;
+        constexpr int BN_BASE = 8;
         // Packing invariant: active_tiles packs (zt << 16) | jt with zt < nchannels_y and jt < ncols_dst.
-        // Tile-width crossover: BN=8 fits single-tile active experts cleanly up to avg_cols <= BN (ncols_dst <= BN * nchannels_x).
-        if (mmq_x != BN || !has_ids || has_x_channel_ids || nsamples_y != 1 ||
+        // Tile-width crossover: active-tile cp.async handles sparse (<= 8 cols) and skewed hot experts
+        // (up to BN=32 cols/tile) cleanly whenever avg_cols <= BN_BASE (ncols_dst <= 8 * nchannels_x).
+        if (mmq_x != BN_BASE || !has_ids || has_x_channel_ids || nsamples_y != 1 ||
             nchannels_y != nchannels_x || nchannels_y < 2 || nchannels_y > 65535 ||
             ncols_dst <= 0 || ncols_dst > 65535 ||
-            ncols_dst > (int64_t) BN * nchannels_x) {
+            ncols_dst > (int64_t) BN_BASE * nchannels_x) {
             return false;
         }
         if (ncols_x <= 0 || (ncols_x % QK_K) != 0) {
@@ -409,56 +470,65 @@ static inline bool ggml_cuda_moe_fast_eligible(
             return false;
         }
         constexpr int BM = 64;
-        if (nrows_x < BM || (nrows_x % BM) != 0 || nrows_x > INT32_MAX) {
+        if (nrows_x < BM || (nrows_x % BM) != 0) {
             return false;
         }
-        if ((x != nullptr && (((uintptr_t) x) & 15u) != 0u) ||
-            (y != nullptr && (((uintptr_t) y) & 15u) != 0u)) {
+        if ((((uintptr_t) x) & 15u) != 0 || (((uintptr_t) y) & 15u) != 0) {
             return false;
         }
         return true;
     }
 }
 
+template <ggml_type TYPE, int MAX_G>
+static void ggml_cuda_launch_moe_fast_cpasync_g(
+        const mmq_args & args,
+        uint32_t * active_tiles,
+        int32_t * active_meta,
+        const int nsm,
+        cudaStream_t stream) {
+    constexpr int BM   = 64;
+    constexpr int BN   = 8 * MAX_G;
+    constexpr int NB_W = (TYPE == GGML_TYPE_Q4_K) ? 144 : 176;
+    constexpr size_t smem = 2 * (BM * NB_W + MAX_G * 2 * 8 * sizeof(block_q8_1_mmq));
+    const int nty = (int) (args.nrows_x / BM);
+    const uint3 nty_fd = init_fastdiv_values(nty);
+    const int64_t max_tiles = (int64_t) nty * args.ncols_dst;
+    const int dev_id = ggml_cuda_get_device();
+    const int ctas_per_sm = moe_q45k_cpasync_max_blocks_per_sm<TYPE, MAX_G>(dev_id, smem);
+    const int n_ctas = (int) std::min<int64_t>((int64_t) nsm * ctas_per_sm, max_tiles);
+    if (n_ctas <= 0) {
+        return;
+    }
+    mmq_build_active_moe_tiles_kernel<<<1, 256, 0, stream>>>(
+        args.expert_bounds, active_tiles, active_meta, (int) args.nchannels_y, BN);
+    CUDA_SET_SHARED_MEMORY_LIMIT((moe_q45k_cpasync_kernel<TYPE, MAX_G>), smem);
+    moe_q45k_cpasync_kernel<TYPE, MAX_G><<<n_ctas, 128, smem, stream>>>(
+        args.x, args.y, args.ids_dst, args.expert_bounds, args.dst,
+        active_tiles, active_meta, (int) args.nrows_x, (int) args.stride_row_x,
+        args.stride_channel_x, args.ncols_y, args.nrows_dst, nty_fd);
+}
+
 template <ggml_type TYPE>
 static void ggml_cuda_launch_moe_fast_cpasync(
         const mmq_args & args,
-        const uint32_t * active_tiles,
-        const int32_t * active_meta,
+        uint32_t * active_tiles,
+        int32_t * active_meta,
         const int nsm,
         cudaStream_t stream) {
     if constexpr (TYPE == GGML_TYPE_Q4_K || TYPE == GGML_TYPE_Q5_K) {
-        constexpr int BM   = 64;
-        constexpr int NB_W = (TYPE == GGML_TYPE_Q4_K) ? 144 : 176;
-        constexpr size_t smem = 2 * (BM * NB_W + 2 * 8 * sizeof(block_q8_1_mmq));
-        const int nty = (int) (args.nrows_x / BM);
-        const uint3 nty_fd = init_fastdiv_values(nty);
-        const int64_t max_tiles = (int64_t) nty * args.ncols_dst;
-        const int dev_id = ggml_cuda_get_device();
-        const int ctas_per_sm = moe_q45k_cpasync_max_blocks_per_sm<TYPE>(dev_id, smem);
-        const int n_ctas = (int) std::min<int64_t>((int64_t) nsm * ctas_per_sm, max_tiles);
-        if (n_ctas <= 0) {
-            return;
+        const int max_g = ggml_cuda_moe_fast_select_max_g(args.ncols_max);
+        if (max_g == 1) {
+            ggml_cuda_launch_moe_fast_cpasync_g<TYPE, 1>(args, active_tiles, active_meta, nsm, stream);
+        } else if (max_g == 2) {
+            ggml_cuda_launch_moe_fast_cpasync_g<TYPE, 2>(args, active_tiles, active_meta, nsm, stream);
+        } else {
+            ggml_cuda_launch_moe_fast_cpasync_g<TYPE, 4>(args, active_tiles, active_meta, nsm, stream);
         }
-        moe_q45k_cpasync_kernel<TYPE><<<n_ctas, 128, smem, stream>>>(
-            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst,
-            active_tiles, active_meta, (int) args.nrows_x, (int) args.stride_row_x,
-            args.stride_channel_x, args.ncols_y, args.nrows_dst, nty_fd);
     } else {
         GGML_UNUSED_VARS(args, active_tiles, active_meta, nsm, stream);
         GGML_ABORT("ggml_cuda_launch_moe_fast_cpasync called for unsupported type");
     }
-}
-
-#else
-
-template <ggml_type TYPE>
-static inline bool ggml_cuda_moe_fast_eligible(
-        const int, const int, const bool, const bool,
-        const int64_t, const int64_t, const int64_t,
-        const int64_t, const int64_t, const int64_t,
-        const int64_t, const void *, const void *) {
-    return false;
 }
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

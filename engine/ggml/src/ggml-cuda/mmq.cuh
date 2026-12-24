@@ -4770,8 +4770,6 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
             GGML_ASSERT(args.ids_dst != nullptr && args.expert_bounds != nullptr);
             int32_t  * active_meta  = reinterpret_cast<int32_t *>(tmp_fixup.ptr);
             uint32_t * active_tiles = reinterpret_cast<uint32_t *>(tmp_fixup.ptr) + 2;
-            mmq_build_active_moe_tiles_kernel<<<1, 256, 0, stream>>>(
-                args.expert_bounds, active_tiles, active_meta, (int) args.nchannels_y, mmq_x);
             ggml_cuda_launch_moe_fast_cpasync<type>(
                 args, active_tiles, active_meta, ggml_cuda_info().devices[id].nsm, stream);
             return;
