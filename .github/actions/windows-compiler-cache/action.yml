@@ -23,21 +23,7 @@ runs:
         "SCCACHE_GHA_ENABLED=false" >> $env:GITHUB_ENV
         "SCCACHE_BASEDIRS=$env:GITHUB_WORKSPACE;$env:RUNNER_TEMP" >> $env:GITHUB_ENV
         "SCCACHE_LOG=warn" >> $env:GITHUB_ENV
-        if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
-          # Isolate sccache daemon ports across concurrent runner slots on the same Windows host.
-          $slotKey = "$($env:RUNNER_NAME):$($env:BACKEND)"
-          $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash(
-            [System.Text.Encoding]::UTF8.GetBytes($slotKey)
-          )
-          $port = 4230 + ([BitConverter]::ToUInt16($hash, 0) % 700)
-          # Keep runtime state and logs outside GITHUB_WORKSPACE and RUNNER_TEMP so the daemon
-          # never holds open handles in per-job directories cleaned between runs.
-          $runtimeDir = Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-sccache-runtime'
-          New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
-          $errorLog = Join-Path $runtimeDir "sccache-$safeBackend-$port.log"
-          "SCCACHE_SERVER_PORT=$port" >> $env:GITHUB_ENV
-          "SCCACHE_ERROR_LOG=$errorLog" >> $env:GITHUB_ENV
-        } else {
+        if ($env:RUNNER_ENVIRONMENT -ne 'self-hosted') {
           $errorLog = Join-Path $env:RUNNER_TEMP "sccache-$safeBackend.log"
           "SCCACHE_ERROR_LOG=$errorLog" >> $env:GITHUB_ENV
         }
@@ -70,105 +56,8 @@ runs:
     - name: Reset persistent sccache server
       if: runner.environment == 'self-hosted'
       shell: pwsh
+      env:
+        BACKEND: ${{ inputs.backend }}
+        GCS_BUCKET: ${{ inputs.gcs-bucket }}
       run: |
-        $ErrorActionPreference = 'Stop'
-        $PSNativeCommandUseErrorActionPreference = $false
-        $port = [int]$env:SCCACHE_SERVER_PORT
-        if ($port -le 0) {
-          throw 'SCCACHE_SERVER_PORT must be set to a positive port on self-hosted runners.'
-        }
-        $sccache = (Get-Command sccache -CommandType Application -ErrorAction Stop).Source
-
-        function Get-ListeningPids([int]$LocalPort) {
-          if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
-            try {
-              return @(
-                Get-NetTCPConnection -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue |
-                  Select-Object -ExpandProperty OwningProcess -Unique |
-                  Where-Object { $_ -gt 0 }
-              )
-            } catch {
-              # Fall back to netstat if CIM queries are unavailable.
-            }
-          }
-          $ownerPids = [System.Collections.Generic.HashSet[int]]::new()
-          $pattern = "^\s*TCP\s+\S+:$LocalPort\s+\S+\s+LISTENING\s+(\d+)\s*$"
-          foreach ($line in (& netstat -ano -p tcp 2>$null)) {
-            if ($line -match $pattern) {
-              $ownerPid = [int]$Matches[1]
-              if ($ownerPid -gt 0) { [void]$ownerPids.Add($ownerPid) }
-            }
-          }
-          return @($ownerPids)
-        }
-
-        function Wait-PortFree([int]$LocalPort, [int]$TimeoutMs) {
-          $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
-          while ([DateTime]::UtcNow -lt $deadline) {
-            if ((Get-ListeningPids $LocalPort).Count -eq 0) { return $true }
-            Start-Sleep -Milliseconds 100
-          }
-          return ((Get-ListeningPids $LocalPort).Count -eq 0)
-        }
-
-        # Self-hosted Windows jobs run directly on a persistent host with SCCACHE_IDLE_TIMEOUT=0,
-        # so a daemon can outlive the job that started it and leave later jobs bound to wedged state.
-        # Stop any leftover daemon on this slot's port with a bounded timeout, then start fresh.
-        $stopPsi = [System.Diagnostics.ProcessStartInfo]::new($sccache, '--stop-server')
-        $stopPsi.UseShellExecute = $false
-        $stopPsi.RedirectStandardOutput = $true
-        $stopPsi.RedirectStandardError = $true
-        $stopProc = [System.Diagnostics.Process]::Start($stopPsi)
-        try {
-          $outTask = $stopProc.StandardOutput.ReadToEndAsync()
-          $errTask = $stopProc.StandardError.ReadToEndAsync()
-          if (-not $stopProc.WaitForExit(5000)) {
-            Write-Warning "sccache --stop-server on port $port timed out after 5s; terminating stop client."
-            try { $stopProc.Kill() } catch {}
-            [void]$stopProc.WaitForExit(2000)
-          } elseif ($stopProc.ExitCode -eq 0) {
-            Write-Host "Stopped previous sccache server on port $port."
-          }
-          try { [void]$outTask.Wait(1000) } catch {}
-          try { [void]$errTask.Wait(1000) } catch {}
-        } finally {
-          $stopProc.Dispose()
-        }
-
-        if (-not (Wait-PortFree $port 2000)) {
-          foreach ($ownerPid in (Get-ListeningPids $port)) {
-            $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-            if (-not $proc) { continue }
-            if ($proc.ProcessName -ieq 'sccache') {
-              Write-Warning "Force-terminating lingering sccache daemon PID $ownerPid on port $port."
-              Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
-            } else {
-              throw "Port $port is already in use by non-sccache process '$($proc.ProcessName)' (PID $ownerPid)."
-            }
-          }
-          if (-not (Wait-PortFree $port 3000)) {
-            throw "Port $port did not become free after terminating lingering sccache server."
-          }
-        }
-
-        if ($env:SCCACHE_ERROR_LOG -and (Test-Path -LiteralPath $env:SCCACHE_ERROR_LOG)) {
-          Remove-Item -LiteralPath $env:SCCACHE_ERROR_LOG -Force -ErrorAction SilentlyContinue
-        }
-
-        $runtimeDir = Join-Path $env:RUNNER_TOOL_CACHE 'inferssd-sccache-runtime'
-        New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
-        Push-Location -LiteralPath $runtimeDir
-        try {
-          & $sccache --start-server
-          $startExit = $LASTEXITCODE
-        } finally {
-          Pop-Location
-        }
-        if ($startExit -ne 0) {
-          if ($env:SCCACHE_ERROR_LOG -and (Test-Path -LiteralPath $env:SCCACHE_ERROR_LOG)) {
-            Write-Host '--- sccache error log ---'
-            Get-Content -LiteralPath $env:SCCACHE_ERROR_LOG -Tail 100
-          }
-          exit $startExit
-        }
-        Write-Host "Started fresh sccache server on port $port."
+        & "${{ github.action_path }}/reset-sccache.ps1" -Backend $env:BACKEND -GcsBucket $env:GCS_BUCKET
