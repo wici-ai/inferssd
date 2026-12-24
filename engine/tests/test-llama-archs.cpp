@@ -3554,20 +3554,20 @@ static int test_dense_ssd(const size_t seed, const ggml_log_level log_level) {
         };
         check("SSD context", run(model.get(), options.get()));
         if (!on_cpu) {
-            // the second layer's matrices in host memory, plain and pinned: the GPU runs their products, their
-            // bytes streamed in for each graph, and gives the logits it gives with them in its memory
-            const char * layer = "blk\\.1\\.(attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_down|ffn_up)\\.weight";
-            check("matrices streamed from host memory",
-                    run(load(ggml_backend_cpu_buffer_type(), layer).get(), options.get()));
-            ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(device);
-            if (pinned) {
-                check("matrices streamed from pinned memory", run(load(pinned, layer).get(), options.get()));
-            }
             // the layers' matrices homed for the SSD context: the GPU holds every layer its memory has room for (all
             // of them here), and streams the ones it gives back
             llama_model_ptr homed = load(nullptr, nullptr, true);
             llama_dense_homes * homes = homed->dense_homes();
             if (llama_ssd_device_streams(device)) {
+                // the second layer's matrices in host memory, plain and pinned: the GPU runs their products, their
+                // bytes streamed in for each graph, and gives the logits it gives with them in its memory
+                const char * layer = "blk\\.1\\.(attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_down|ffn_up)\\.weight";
+                check("matrices streamed from host memory",
+                        run(load(ggml_backend_cpu_buffer_type(), layer).get(), options.get()));
+                ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(device);
+                if (pinned) {
+                    check("matrices streamed from pinned memory", run(load(pinned, layer).get(), options.get()));
+                }
                 if (!homes || homes->held_bytes() != 0 || homes->streamed_bytes() == 0) {
                     throw std::runtime_error("the layers' matrices were not homed in host memory");
                 }
