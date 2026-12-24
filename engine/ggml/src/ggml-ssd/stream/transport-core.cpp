@@ -42,6 +42,7 @@ struct stream_item_state {
     uint64_t device_offset = 0;
     uint64_t ready_token = 0;
     uint64_t release_token = 0;
+    uint64_t release_seq = 0;
     int64_t used = -1;
     bool pinned = true;
     int file = -1;
@@ -59,6 +60,7 @@ struct stream_state {
     std::vector<stream_item_state> items;
     uint64_t ring_bytes = 0, pass_bytes = 0;
     uint64_t plan_barrier_token = 0;
+    uint64_t release_seq = 0;
     int64_t used = 0;
     int64_t issued = 0;
     int64_t released = -1;
@@ -137,15 +139,36 @@ int64_t overwritten(const stream_state & s, int64_t position) {
 }
 
 void resolve_wait_release(const stream_state & s, int64_t position, int64_t & out_item, uint64_t & out_token) {
-    const int64_t before = overwritten(s, position);
+    out_item = -1;
     out_token = s.plan_barrier_token;
-    if (before >= 0) {
-        const size_t n = s.items.size();
-        const size_t idx = size_t(before % int64_t(n));
-        out_item = int64_t(idx);
-        out_token = std::max(out_token, s.items[idx].release_token);
-    } else {
-        out_item = -1;
+    const int64_t before = overwritten(s, position);
+    if (before < 0 || s.ring_bytes == 0) {
+        return;
+    }
+    const size_t n = s.items.size();
+    const auto & cur = s.items[size_t(position % int64_t(n))];
+    const uint64_t p_off = cur.start % s.ring_bytes;
+    const uint64_t p_end = p_off + cur.bytes;
+    // Wait for the latest compute-stream release across every earlier position whose physical ring
+    // slice overlaps [p_off, p_end). Any position older than position - n was already superseded in
+    // the same physical slice by position r + n within [position - n, position - 1].
+    const int64_t first_r = std::max<int64_t>(0, position - int64_t(n));
+    uint64_t latest_seq = 0;
+    for (int64_t r = before; r >= first_r; --r) {
+        const size_t idx = size_t(r % int64_t(n));
+        const auto & prev = s.items[idx];
+        const uint64_t r_off = prev.start % s.ring_bytes;
+        const uint64_t r_end = r_off + prev.bytes;
+        if (r_off >= p_end || p_off >= r_end) {
+            continue;
+        }
+        if (s.released_at[idx] == r) {
+            if (prev.release_seq > latest_seq) {
+                latest_seq = prev.release_seq;
+                out_item = int64_t(idx);
+            }
+            out_token = std::max(out_token, prev.release_token);
+        }
     }
 }
 
@@ -510,6 +533,7 @@ bool stream_drop(transport_owner & owner) noexcept {
     s.released = -1;
     s.ring_bytes = s.pass_bytes = 0;
     s.plan_barrier_token = 0;
+    s.release_seq = 0;
     s.worker_needed = false;
     return ok;
 }
@@ -677,6 +701,7 @@ bool stream_use_impl(transport_owner & owner, size_t index, void * stream_ptr, b
             it.copied = -1;
             it.ready_token = 0;
             it.release_token = 0;
+            it.release_seq = 0;
         }
         for (auto & at : s.released_at) {
             at = -1;
@@ -732,6 +757,7 @@ bool stream_release_impl(transport_owner & owner, size_t index, void * stream_pt
         return false;
     }
     item.release_token = rel_token;
+    item.release_seq = ++s.release_seq;
     s.released_at[index] = item.used;
     const int64_t n = int64_t(s.items.size());
     while (s.released + 1 < s.used && s.released_at[size_t((s.released + 1) % n)] == s.released + 1) {
