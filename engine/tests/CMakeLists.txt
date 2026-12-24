@@ -1715,6 +1715,8 @@ MUL_MAT_ID(type_a=q3_K,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256)")
 llama_build(test-backend-ops.cpp get-model.cpp)
 llama_test(test-backend-ops ARGS test -o "${LLAMA_BACKEND_OPS_SMOKE_FILTER}")
 llama_test(test-backend-ops NAME test-backend-ops-full LABEL backend-full ARGS test)
+llama_test(test-backend-ops NAME backend_ops_init_uniform_strided_int LABEL unit ARGS --test-init-uniform-strided-int)
+inferssd_ci_test(test-backend-ops backend_ops_init_uniform_strided_int)
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
