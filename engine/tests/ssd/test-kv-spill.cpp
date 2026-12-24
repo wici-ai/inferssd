@@ -8342,6 +8342,52 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                          ggml_backend_buffer_is_host(model->pos_embd->buffer),
                          "gov-i-3f: tied GPT-2 shared token_embd on GPU0 while keeping position_embd on CPU") && ok;
         }
+
+        // 3g (F1 metadata loader): llama_model_init_from_user (ml.files.empty()) synthesizes
+        // missing optional weights as F32 and never shares TENSOR_DUPLICATED allocations. With
+        // only a 128 x 8192 F16 token_embd.weight (2 MiB) in metadata and 5 MiB free VRAM, the
+        // synthesized 4 MiB F32 output fits on GPU0 only if token_embd stays on CPU.
+        {
+            gguf_context_ptr g(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_LLAMA, g.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(8192)); // F16 tok_embd = 2 MiB, synthesized F32 output = 4 MiB
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(512));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(2));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> w(
+                ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }), ggml_free);
+            auto * tok_meta = ggml_new_tensor_2d(w.get(), GGML_TYPE_F16, 128, 8192);
+            ggml_set_name(tok_meta, "token_embd.weight");
+            gguf_add_tensor(g.get(), tok_meta);
+
+            gov_streaming_gpu sgpu("FakeGovStreamI3UserMeta", /*is_unified=*/false, 5 * MiB, 256 * MiB);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(g.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+            ok = require(model != nullptr &&
+                         model->output != nullptr &&
+                         model->tok_embd != nullptr &&
+                         model->tok_embd != model->output &&
+                         model->output->buffer != nullptr &&
+                         !ggml_backend_buffer_is_host(model->output->buffer) &&
+                         model->tok_embd->buffer != nullptr &&
+                         ggml_backend_buffer_is_host(model->tok_embd->buffer),
+                         "gov-i-3g: llama_model_init_from_user kept tok_embd on CPU instead of assuming tied sharing") && ok;
+        }
     }
 
     return ok;

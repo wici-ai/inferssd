@@ -435,17 +435,23 @@ llama_context::llama_context(
                             role, ggml_backend_buft_name(buft)));
                 }
             };
-            // An own-output DFlash draft borrows only target->tok_embd (a few token rows per step).
-            // When the target's embedding table lives on a backend the draft does not attach (such as
-            // a homed GPU target paired with a CPU-only --spec-draft-device none draft), stage those
-            // rows on the host via ggml_backend_tensor_get while preserving strict buffer checks for
-            // shared-head embeddings, output, and output.scale.
+            // When a DFlash draft borrows target->tok_embd (a few token rows per step) and its
+            // output head is accessible (either the draft has its own output, or target->output
+            // and target->output_s are supported by the draft's backends), stage those rows on the
+            // host via ggml_backend_tensor_get whenever target->tok_embd is on an unattached
+            // backend (e.g. a homed GPU target paired with a CPU-only --spec-draft-device none
+            // draft). Strict buffer rejection remains in force whenever borrowed output or
+            // output.scale is inaccessible.
+            const bool borrowed_output_supported =
+                    model.output != nullptr ||
+                    (target && is_borrowed_supported(target->output) && is_borrowed_supported(target->output_s));
             const bool dflash_stages_tok_embd =
-                    model.arch == LLM_ARCH_DFLASH && !model.tok_embd && model.output != nullptr &&
+                    model.arch == LLM_ARCH_DFLASH && !model.tok_embd &&
                     target && target->tok_embd && target->tok_embd->buffer &&
                     ggml_is_contiguous(target->tok_embd) &&
                     target->tok_embd->nb[1] == ggml_row_size(target->tok_embd->type, target->tok_embd->ne[0]) &&
-                    !is_borrowed_supported(target->tok_embd);
+                    !is_borrowed_supported(target->tok_embd) &&
+                    borrowed_output_supported;
             cparams.dflash_stage_borrowed_tok_embd = dflash_stages_tok_embd;
             if ((!model.tok_embd || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && target && !dflash_stages_tok_embd) {
                 check_borrowed_buffer(target->tok_embd, "embedding");

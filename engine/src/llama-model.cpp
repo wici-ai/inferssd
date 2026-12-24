@@ -5566,8 +5566,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     // has comfortable memory headroom (or output is already tied to token_embd on the same device).
     // Applies equally to single-GPU homed dense models: tied embeddings share the GPU output buffer at
     // zero extra VRAM, while untied embeddings still require full-model resident_bytes + spare_req headroom.
+    // Skipped for metadata-only virtual models (`ml.files.empty()`, e.g. `llama_model_init_from_user`), where
+    // the loader synthesizes missing tensors as F32 without sharing `TENSOR_DUPLICATED` allocations.
     // Keeps PLE/Engram tables on CPU and never starves layers or KV cache on tight-VRAM GPUs.
-    if (n_gpu_layers > 0 && !devices.empty() && n_layer > 0) {
+    if (n_gpu_layers > 0 && !devices.empty() && n_layer > 0 && !ml.files.empty()) {
         ggml_backend_dev_t dev0 = pimpl->dev_layer[0].dev;
         const enum ggml_backend_dev_type dev0_type = ggml_backend_dev_type(dev0);
         if (dev0_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev0_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -5590,40 +5592,17 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             size_t    tok_bytes  = 0;
             bool      has_output = false;
 
-            if (!ml.files.empty()) {
-                if (const auto * tok_w = ml.get_weight(tok_name.c_str())) {
-                    tok_type  = tok_w->tensor->type;
-                    tok_ne0   = tok_w->tensor->ne[0];
-                    tok_ne1   = tok_w->tensor->ne[1];
-                    tok_bytes = ggml_nbytes(tok_w->tensor);
-                }
-                has_output = ml.get_weight(out_name.c_str()) != nullptr;
-            } else if (ml.metadata) {
-                const int64_t tid = gguf_find_tensor(ml.metadata, tok_name.c_str());
-                if (tid != -1) {
-                    tok_type  = gguf_get_tensor_type(ml.metadata, tid);
-                    tok_ne0   = hparams.n_embd;
-                    tok_ne1   = vocab.n_tokens();
-                    tok_bytes = gguf_get_tensor_size(ml.metadata, tid);
-                }
-                has_output = gguf_find_tensor(ml.metadata, out_name.c_str()) != -1;
+            if (const auto * tok_w = ml.get_weight(tok_name.c_str())) {
+                tok_type  = tok_w->tensor->type;
+                tok_ne0   = tok_w->tensor->ne[0];
+                tok_ne1   = tok_w->tensor->ne[1];
+                tok_bytes = ggml_nbytes(tok_w->tensor);
             }
+            has_output = ml.get_weight(out_name.c_str()) != nullptr;
 
             if (!tok_overridden && tok_type != GGML_TYPE_COUNT && tok_ne0 > 0 && tok_ne1 > 0 && tok_bytes > 0 &&
                     pimpl->dev_layer[0].buft_list != nullptr) {
-                ggml_context_ptr probe_ctx;
-                ggml_tensor * tok_meta = !ml.files.empty() ? ml.get_tensor_meta(tok_name.c_str()) : nullptr;
-                if (tok_meta == nullptr) {
-                    ggml_init_params probe_p = {
-                        /*.mem_size   =*/ ggml_tensor_overhead() * 4,
-                        /*.mem_buffer =*/ nullptr,
-                        /*.no_alloc   =*/ true,
-                    };
-                    probe_ctx.reset(ggml_init(probe_p));
-                    if (probe_ctx) {
-                        tok_meta = ggml_new_tensor_2d(probe_ctx.get(), tok_type, tok_ne0, tok_ne1);
-                    }
-                }
+                ggml_tensor * tok_meta = ml.get_tensor_meta(tok_name.c_str());
 
                 ggml_backend_buffer_type_t buft_tok = tok_meta
                     ? llama_model_loader::select_weight_buft(hparams, tok_meta, GGML_OP_GET_ROWS, pimpl->dev_layer[0].buft_list)
@@ -5664,22 +5643,11 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     // or expert caching will place in GPU-accessible memory) so input embeddings are only
                     // promoted when the whole model fits with comfortable headroom for KV and prefill graphs.
                     uint64_t resident_bytes = 0;
-                    if (!ml.files.empty()) {
-                        for (const auto & kv : ml.weights_map) {
-                            if (is_host_only_table(kv.first)) {
-                                continue;
-                            }
-                            resident_bytes += ggml_nbytes(kv.second.tensor);
+                    for (const auto & kv : ml.weights_map) {
+                        if (is_host_only_table(kv.first)) {
+                            continue;
                         }
-                    } else if (ml.metadata) {
-                        const int64_t n_meta = gguf_get_n_tensors(ml.metadata);
-                        for (int64_t i = 0; i < n_meta; ++i) {
-                            const std::string tname = gguf_get_tensor_name(ml.metadata, i);
-                            if (is_host_only_table(tname)) {
-                                continue;
-                            }
-                            resident_bytes += gguf_get_tensor_size(ml.metadata, i);
-                        }
+                        resident_bytes += ggml_nbytes(kv.second.tensor);
                     }
 
                     size_t dev0_layers = 0;
