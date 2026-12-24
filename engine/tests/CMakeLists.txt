@@ -466,6 +466,7 @@ inferssd_ci_test(test-vulkan-large-ubatch vulkan_large_ubatch)
 add_executable(test-ssd-gpu-contract ssd/test-ssd-gpu-contract.cpp)
 target_compile_features(test-ssd-gpu-contract PRIVATE cxx_std_17)
 target_include_directories(test-ssd-gpu-contract PRIVATE ../ggml/src ../ggml/include)
+target_link_libraries(test-ssd-gpu-contract PRIVATE ggml-ssd-stream)
 add_test(NAME ssd_gpu_contract COMMAND test-ssd-gpu-contract)
 inferssd_ci_test(test-ssd-gpu-contract ssd_gpu_contract)
 

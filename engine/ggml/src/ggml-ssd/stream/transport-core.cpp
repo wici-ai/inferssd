@@ -29,6 +29,9 @@ constexpr size_t drive_slots = 8;
     std::abort();
 }
 
+// A position counts uses across passes. A copy waits for the last released position
+// whose bytes it overwrites in the device ring. Compute waits for the copy, then
+// records the release after queuing the last split that reads those bytes.
 struct stream_item_state {
     std::string name;
     const void * host = nullptr;
@@ -768,28 +771,24 @@ void * stream_transport_create(const runtime_services * services,
                                void * backend_ctx,
                                char * error,
                                size_t error_size) noexcept {
-    if (!services || !ops || !backend_ctx) {
-        if (ops && ops->destroy_backend && backend_ctx) {
-            ops->destroy_backend(backend_ctx);
+    // Keep ownership through both owner construction and worker startup.
+    const auto destroy = [ops](void * ctx) noexcept {
+        if (ops && ops->destroy_backend) {
+            ops->destroy_backend(ctx);
         }
+    };
+    std::unique_ptr<void, decltype(destroy)> backend(backend_ctx, destroy);
+    if (!services || !ops || !backend_ctx) {
         if (error && error_size) {
             std::snprintf(error, error_size, "invalid context transport services");
         }
         return nullptr;
     }
     try {
-        auto * owner = new transport_owner(*services, ops, backend_ctx);
-        try {
-            owner->worker = std::thread(copy_worker, std::ref(*owner));
-        } catch (...) {
-            if (ops->destroy_backend && owner->backend) {
-                ops->destroy_backend(owner->backend);
-                owner->backend = nullptr;
-            }
-            delete owner;
-            throw;
-        }
-        return owner;
+        auto owner = std::make_unique<transport_owner>(*services, ops, backend.get());
+        owner->worker = std::thread(copy_worker, std::ref(*owner));
+        backend.release();
+        return owner.release();
     } catch (const std::exception & failure) {
         if (error && error_size) {
             std::snprintf(error, error_size, "%s", failure.what());
