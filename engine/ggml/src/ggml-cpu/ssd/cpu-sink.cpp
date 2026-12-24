@@ -961,6 +961,7 @@ struct ssd_cpu_sink {
     // Measured CPU time of each decode expert of the layer, and its running mean on this machine.
     std::vector<double> expert_cpu_us;
     ssd::place::decode_learning learning;
+    bool live_costs = true; // testing::execution_policy::live_costs; true in every configured server
     // Measured-cost placement policy between GPU-mapped decode slots and overlapping CPU-sink decode.
     ssd::place::mapped_decode_policy slot_policy;
     uint64_t slot_token = 0;
@@ -1117,7 +1118,7 @@ struct ssd_cpu_sink {
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
     bool bf16_up_gate = false, bf16_down = false;
 
-    ssd_cpu_sink(int depth, const ssd_expert_layout * experts, const sink_configuration & input = {}) :
+    ssd_cpu_sink(int depth, const ssd_expert_layout * experts, const sink_configuration & input) :
         configuration(input), ring_experts(depth), layout(ssd::store::checked_layout(experts)), slots(depth),
         cache(sink_cache_options(configuration, layout)),
         ready_first(configuration.policy.ready_first),
@@ -1241,7 +1242,10 @@ struct ssd_cpu_sink {
         };
         lookahead.enabled = configuration.policy.prefill_lookahead;
         lookahead.fail_every = configuration.policy.lookahead_fail_every;
-        if (!configuration.production) { lookahead.fixed_windows_us = configuration.policy.lookahead_windows_us; }
+        if (!configuration.production) {
+            lookahead.fixed_windows_us = configuration.policy.lookahead_windows_us;
+            live_costs = configuration.policy.live_costs;
+        }
         // the reads into the arena (the decode prefetch's, the grouped prefill's read-ahead) land before it goes
         cache.before_unmap = [](void * p) {
             auto * sink = static_cast<ssd_cpu_sink *>(p);
@@ -1724,7 +1728,7 @@ struct ssd_cpu_sink {
         double read_us = 0;
         {
             std::lock_guard<std::mutex> lock(prefetch.mutex);
-            read_us = prefetch.read_time.count ? prefetch.read_time.median_us() : 0;
+            read_us = live_costs && prefetch.read_time.count ? prefetch.read_time.median_us() : 0;
             for (size_t b = 0; b < prefetch.window.bins.size(); ++b) {
                 if (prefetch.window.bins[b]) { windows.emplace_back(std::exp2((double(b) + 0.5) / 32.0) - 1.0, double(prefetch.window.bins[b])); }
             }
@@ -2620,6 +2624,10 @@ struct ssd_cpu_sink {
         return ssd::place::make_table(vram.cost, vram.prior, learning, vram.learning, measured,
             vram.lane_geometry(), ntokens, route_bytes);
     }
+    // The drive's sample of this call's reads.
+    double read_sample_us() const {
+        return live_costs ? current.io_us : ssd::place::start_read_us(vram.prior, current.read_bytes);
+    }
     // For the decode plan: the MB still to land of each request whose RAM hit a prefetch still reads (the roles not
     // read yet, taken in their read order; a role being read counts whole), 0 for every other request.
     std::vector<double> prefetch_pending_mb() {
@@ -2733,7 +2741,8 @@ struct ssd_cpu_sink {
     // After the layer: its measured lanes' time (reads issued to the tier's finish) against the plan's, the drive's
     // and the layer's fixed time as samples, the receipts.
     void observe_decode_layer(double lanes_us, double total_us) {
-        const double fixed = ssd::place::observe_layer(learning, current.read_bytes, current.io_us, lanes_us, total_us);
+        const double fixed = ssd::place::observe_layer(learning, current.read_bytes, read_sample_us(), lanes_us,
+            live_costs ? total_us : lanes_us);
         if (!plan.valid) { return; }
         ++place.layers;
         if (vram.token != place.last_token) { ++place.tokens; place.last_token = vram.token; }
@@ -2797,6 +2806,10 @@ struct ssd_cpu_sink {
         const ssd_place_table table = place_table(1);
         const auto placed = ssd_place_layer(table, 1, slots.size(), items.data(), items.size(), limits);
         const double cpu_only_no_io_us = double(total_routes) * table.cpu_one_us;
+        if (!live_costs) {
+            io_or_wait_us = read_sample_us();
+            total_us = mapped ? io_or_wait_us : placed.time;
+        }
         slot_policy.observe_layer(size_t(index), ntokens, nslots, requests.size(), mapped,
             placed.time, placed.drive, cpu_only_no_io_us, learning.fixed_us,
             total_us, io_or_wait_us, !io_requests.empty(), has_pending);
@@ -3536,7 +3549,7 @@ struct ssd_cpu_sink {
         if (vram.host_ready()) { vram.host_api->costs2(vram.context, &costs); }
         double resident = 0, host = 0;
         if (costs.in_place) { vram.host_costs(resident, host); }
-        const auto cost = ssd::place::miss_costs(ssd, learning.cpu_expert_us, current.io_us, costs.in_place != 0, host);
+        const auto cost = ssd::place::miss_costs(ssd, learning.cpu_expert_us, read_sample_us(), costs.in_place != 0, host);
         if (ram && vram.decode && cost.ram_us > 0) { vram.seen_ram_miss = true; }
         vram.set_miss_cost((ram || vram.seen_ram_miss) ? cost.ram_us : 0.0, ssd ? cost.drive_us : 0.0);
     }
@@ -4639,7 +4652,7 @@ struct ssd_cpu_sink {
             lookahead.issued = lookahead.landed = lookahead.failed = 0;
             if (layer < 0 || layer != next_routed(lookahead.pass_layer)) { lookahead_end_pass(); }
             lookahead.pass_layer = layer;
-            if (window_us >= 0) { lookahead.pass_windows_us.push_back(window_us); }
+            if (window_us >= 0 && live_costs) { lookahead.pass_windows_us.push_back(window_us); }
         }
         lookahead.landed_entries.clear();
         lookahead.landed_staging.clear();
@@ -5734,7 +5747,9 @@ struct ssd_cpu_sink {
                 const double expert_us = expert_cpu_us[i] + share(i, down_us);
                 const double uses = double(route_begin[i + 1] - route_begin[i]);
                 for (size_t use = route_begin[i]; use < route_begin[i + 1]; ++use) {
-                    ssd::place::observe_expert(learning, { expert_us / uses, expert_cpu_us[i] / uses, io_requests.empty(), moved });
+                    ssd::place::observe_expert(learning, live_costs ?
+                        ssd::place::expert_feedback{ expert_us / uses, expert_cpu_us[i] / uses, io_requests.empty(), moved } :
+                        ssd::place::start_expert(vram.prior, io_requests.empty(), moved));
                 }
                 if (!expert_upload_started[i]) {
                     const void * data[3] = { payload(i, 0), payload(i, 1), payload(i, 2) };
@@ -5873,9 +5888,10 @@ struct ssd_cpu_sink {
         }
         for (const auto & r : requests) { ensure_hit_aligned(r); }
         current.wait_io_us += elapsed_us(wait_start);
-        ssd::place::observe_read_rate(learning, current.read_bytes, current.io_us);
-        if (current.read_bytes && current.io_us > 0.0) {
-            learning.reads.emplace_back(double(current.read_bytes) / 1e6, current.io_us);
+        const double read_us = read_sample_us();
+        ssd::place::observe_read_rate(learning, current.read_bytes, read_us);
+        if (current.read_bytes && read_us > 0.0) {
+            learning.reads.emplace_back(double(current.read_bytes) / 1e6, read_us);
             if (learning.reads.size() > 64) { learning.reads.pop_front(); }
         }
         const auto held = std::find_if(cache.layers.begin(), cache.layers.end(), [&](const auto & l) { return l.id == layer; });
@@ -6352,7 +6368,8 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
             const double compute_us = elapsed_us(compute_start);
             sink->current.compute_us += compute_us;
             // the grouped path's line, from the passes of the batched engine (a one-token pass is priced as decode)
-            sink->vram.observe_prefill_cpu(request.prefill_routes, compute_us);
+            sink->vram.observe_prefill_cpu(request.prefill_routes, sink->live_costs ? compute_us :
+                ssd::place::start_expert_us(sink->vram.prior, request.prefill_routes));
             if (sink->profile_enabled) { sink->current.compute_cpu_us += sink_thread_cpu_us() - cpu_start; }
             if (slot) {
                 std::lock_guard<std::mutex> lock(sink->io_mutex);
@@ -6394,8 +6411,8 @@ bool ssd_cpu_sink_stream_hybrid(struct ssd_cpu_sink * sink, int32_t layer, const
         if (prefill_admit_ticket) { prefill_admit_ticket.commit(); }
         sink->slot_import_release_pass();
         sink->vram.calibrate_prefill(sink->current.compute_us, *batch, sink->current.read_bytes,
-            sink->current.io_us - sink->current.io_credit_wait_us, elapsed_us(start),
-            [&] { return sink->place_table(batch->ntokens, route_bytes); });
+            sink->live_costs ? sink->current.io_us - sink->current.io_credit_wait_us : sink->read_sample_us(),
+            elapsed_us(start), [&] { return sink->place_table(batch->ntokens, route_bytes); });
         if (!sink->requests.empty()) { sink->vram.set_host_demand(sink->host_demand()); }
         // CPU-consumed RAM leases were released immediately. Transient GPU
         // sources remain leased until finish drained H2D and compute. Completed
@@ -6482,7 +6499,9 @@ extern "C" struct ssd_cpu_sink * ssd_cpu_sink_create(
     sink_error(error, error_size, "");
     try {
         if (ring_experts < 1 || ring_experts > 32) { throw std::runtime_error("CPU sink requires 1..32 ring experts"); }
-        return new ssd_cpu_sink(ring_experts, layout);
+        sink_configuration value;
+        value.policy.live_costs = true; // Only testing::create defaults to fixed costs.
+        return new ssd_cpu_sink(ring_experts, layout, value);
     } catch (const std::exception & e) {
         sink_error(error, error_size, e.what());
         return nullptr;
@@ -7183,7 +7202,7 @@ static bool sink_run_decode(
             sink->current.wait_io_us += elapsed_us(wait_start);
             if (!sink->io_error.empty()) { throw std::runtime_error(sink->io_error); }
         }
-        ssd::place::observe_read_rate(sink->learning, sink->current.read_bytes, sink->current.io_us);
+        ssd::place::observe_read_rate(sink->learning, sink->current.read_bytes, sink->read_sample_us());
         sink->vram.finish(sink->expert_output.data(), size_t(sink->latent), sink->cache, sink->requests);
         const double lanes_us = elapsed_us(sink->plan.start);
         sink->report_miss_cost();

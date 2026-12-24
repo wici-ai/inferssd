@@ -271,6 +271,7 @@ struct ggml_metal_device_props {
 typedef struct ggml_metal_event * ggml_metal_event_t;
 
 void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
+void ggml_metal_event_encode_signal_value(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf, uint64_t value);
 void ggml_metal_event_encode_wait  (ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
 
 ggml_metal_device_t ggml_metal_device_init(int device);
@@ -291,6 +292,7 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev);
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev);
 void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev);
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev);
+bool ggml_metal_device_event_wait_value(ggml_metal_device_t dev, ggml_metal_event_t ev, uint64_t value);
 
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total);
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op);

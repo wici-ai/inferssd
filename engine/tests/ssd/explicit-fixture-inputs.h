@@ -108,7 +108,7 @@ struct fixture_inputs {
             "host_machine_room",
             "cache_prefill_slots", "cache_layer_quotas", "vram_budget", "vram_async",
             "vram_deferred", "vram_prefill", "decode_import_window_bytes", "decode_import_cap_bytes",
-            "decode_import_probe_min_bytes", "place_costs", "trace", "timeline", "profile",
+            "decode_import_probe_min_bytes", "place_costs", "live_costs", "trace", "timeline", "profile",
             "mrc", "ledger"
         };
         if (std::none_of(std::begin(recognized), std::end(recognized), [&](const char * item) { return key == item; })) {
@@ -201,7 +201,7 @@ struct fixture_inputs {
         FIXTURE_BOOL(cache_keep); FIXTURE_BOOL(cache_prefill_read); FIXTURE_BOOL(cache_prefill_admit); FIXTURE_BOOL(cache_elastic);
         FIXTURE_BOOL(cache_partial_reclaim); FIXTURE_BOOL(cache_reclaimable_file);
         FIXTURE_BOOL(vram_async); FIXTURE_BOOL(vram_deferred);
-        FIXTURE_BOOL(vram_prefill); FIXTURE_BOOL(prefill_lookahead);
+        FIXTURE_BOOL(vram_prefill); FIXTURE_BOOL(prefill_lookahead); FIXTURE_BOOL(live_costs);
         FIXTURE_INT(poll_us); FIXTURE_INT(dynamic_chunk_rows); FIXTURE_INT(decode_participants);
         FIXTURE_INT(prefetch_depth); FIXTURE_INT(prefetch_fail_every); FIXTURE_INT(prefetch_throw_drain);
         FIXTURE_INT(prefetch_throw_schedule); FIXTURE_INT(cache_reserve_bytes); FIXTURE_INT(cache_prefill_slots);

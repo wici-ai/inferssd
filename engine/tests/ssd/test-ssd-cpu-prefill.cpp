@@ -1251,7 +1251,6 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
         require(mock.pass_bytes == initial, "host refusal leaked the GPU pass");
     }
 
-    double est_cpu_exp_us = 0.0;
     auto run_decode_step = [&](executor & ex, uint64_t epoch, uint64_t token, int layer,
             const std::vector<int32_t> & ids, uint64_t expected_hits, uint64_t expected_admit) {
         begin_decode(ex, epoch, token);
@@ -1265,14 +1264,6 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
                 std::string("bounded decode step failed: ") + err);
         require(st.cache_hits == expected_hits && st.cache_admitted == expected_admit,
                 "bounded decode step cache hit/admit mismatch");
-        if (expected_admit == 0 && st.experts > 0) {
-            const double per = (st.up_gate_us + st.hidden_quantize_us + st.down_reduce_us) / double(st.experts);
-            if (per > 0.0) {
-                for (uint64_t k = 0; k < st.experts; ++k) {
-                    est_cpu_exp_us = est_cpu_exp_us > 0.0 ? 0.9 * est_cpu_exp_us + 0.1 * per : per;
-                }
-            }
-        }
     };
 
     // Sub-tests A-D: ALL-hit tracking with 0 gpu_batch, committed-only partial-window upgrade,
@@ -1283,6 +1274,11 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
         mock.min_cache_bytes = size_t(slot_unit);
         mock_scope guard(active_mock, &mock);
         fixture_inputs local = make_local(0);
+        // The plan compares the mock GPU's time an expert with the CPU's start value, one second: no machine's clock
+        // gives this fixture's experts that, so a sink that learned its costs from the clock would move nothing below.
+        local.set("place_costs", "cpu_fixed_us=1000000,cpu_route_us=0");
+        constexpr double gpu_too_slow_us = 1e9, gpu_faster_us = 1e5;
+        mock.host_expert_us = gpu_too_slow_us;
         uint64_t tok = 1;
         {
             executor ge(local, f, threads, depth);
@@ -1293,7 +1289,7 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
                     std::string("bounded decode cache configure: ") + error);
 
             // A1: Admit only slot 0 (expert 1); slot 1 in window 0 is NOT committed yet.
-            // With host_expert_us=1e6, gpu_batch takes 0 experts, yet ALL-hit tracking must promote [0, 1)
+            // With gpu_too_slow_us, gpu_batch takes 0 experts, yet ALL-hit tracking must promote [0, 1)
             // on hit 2 without including uncommitted slot 1.
             run_decode_step(ge, 21, tok++, 1, { 1 }, 0, 1);
             run_decode_step(ge, 21, tok++, 1, { 1 }, 1, 0);
@@ -1332,14 +1328,14 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
             run_decode_step(ge, 21, tok++, 1, { 1, 2 }, 2, 0);
             run_decode_step(ge, 21, tok++, 1, { 3, 4 }, 2, 0);
             mock.host_call_us = 0.0;
-            mock.host_expert_us = std::max(0.1, est_cpu_exp_us > 0.0 ? est_cpu_exp_us : 10.0);
+            mock.host_expert_us = gpu_faster_us;
             mock.accept_host_launch = true;
             mock.last_batch_size = mock.last_batch_covered = 0;
             run_decode_step(ge, 21, tok++, 1, { 5, 6, 1, 2 }, 4, 0);
-            require(mock.host_launches >= 1 && mock.last_batch_size >= 1 &&
-                    mock.last_batch_covered == std::min<size_t>(mock.last_batch_size, 2),
-                    "plan_decode_layer did not prioritize zero-copy covered RAM hits ahead of uncovered hits");
-            mock.host_expert_us = 1e6;
+            require(mock.host_launches >= 1 && mock.last_batch_size == 2 && mock.last_batch_covered == 2,
+                    "plan_decode_layer did not move exactly the two zero-copy covered RAM hits: batch=" +
+                    std::to_string(mock.last_batch_size) + " covered=" + std::to_string(mock.last_batch_covered));
+            mock.host_expert_us = gpu_too_slow_us;
             mock.accept_host_launch = false;
 
             // C: Strict cap enforcement + LRU thrash protection + cold LRU eviction.
@@ -1387,7 +1383,7 @@ static void bounded_decode_hot_import_tests(fixture_inputs & inputs, fixture & f
             run_decode_step(ge, 21, tok++, 1, { 1, 2 }, 2, 0);
             require(mock.last_batch_size == 0 && mock.last_batch_covered == 0,
                     "evicted cold window 0 was unexpectedly launched copy-backed to GPU");
-            mock.host_expert_us = 1e6;
+            mock.host_expert_us = gpu_too_slow_us;
             mock.accept_host_launch = false;
 
             // C2: Hotter-victim protection: window 1 accumulated >= 50 active hits, so after 35 idle layers

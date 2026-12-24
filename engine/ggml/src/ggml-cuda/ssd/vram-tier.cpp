@@ -47,6 +47,7 @@ struct ggml_memory_query {
     using anchor_fn=void (*)(int);
     using state_fn=void (*)(int,size_t *,size_t *);
     get_fn get=ggml_cuda_reserve_free_memory;
+    get_fn raw_get=ggml_backend_cuda_get_device_memory;
     unified_fn unified=ggml_backend_cuda_device_is_unified;
     reserve_fn set_reserve=ggml_cuda_set_memory_reserve;
     reserve_fn hold=ggml_cuda_reserve_hold,release=ggml_cuda_reserve_release;
@@ -1096,11 +1097,24 @@ struct tier {
         *freed=0;
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         // On unified memory every allocation comes out of the DRAM the tier holds, whatever the phase: its blocks answer
-        // any that would fail while no layer holds them. A discrete GPU gives them back only while a phase armed the
-        // reclaimer (a prefill's reserve); otherwise the next quiescent token boundary does (watermark_tick, owed).
+        // any that would fail while no layer holds them. On a discrete GPU, an unarmed decode allocation that still fits
+        // in raw physical free memory (dipping only into the reserve) defers to the next quiescent token boundary
+        // (watermark_tick, owed); once raw free memory is below the request, deferring would fail immediately in
+        // ggml_cuda_reserve_memory(), so a quiescent tier reclaims blocks synchronously instead.
         if(!elastic_active || poisoned)return poisoned?-1:0;
         const int later=!unified && blocks.size()>1?GGML_CUDA_RECLAIM_LATER:0;
-        if(!reclaimer_armed && !unified){owed=owed || later;return later;}
+        size_t raw_free=0,raw_total=0;
+        bool have_raw=false;
+        if(!unified && requested>0){
+            cuda_check(cudaSetDevice(device));
+            const auto & q=ggml_memory_query::instance();
+            if(q.raw_get){q.raw_get(device,&raw_free,&raw_total);}
+            else{cuda_check(cudaMemGetInfo(&raw_free,&raw_total));}
+            have_raw=raw_total>0;
+        }
+        const bool can_defer=ssd::gpu::cuda_unarmed_reclaim_can_defer(unified,requested,have_raw,raw_free);
+        const bool raw_short=!unified && have_raw && requested>raw_free;
+        if(!reclaimer_armed && can_defer){owed=owed || later;return later;}
         // A live layer holds its slots: the allocation fails as it would without the tier. Deferred uploads alone do
         // not stop a reclaim (reclaim_last_blocks waits for them and aborts the ones in the freed blocks).
         if(busy()){
@@ -1115,14 +1129,12 @@ struct tier {
         if(requested>0 && blocks.size()>1){
             size_t free_bytes=0,total=0;
             cuda_check(cudaSetDevice(device));mem_info(&free_bytes,&total);
-            if(total>0){
-                const size_t reserve=(!unified && watermark)?(watermark_low_mib<<20):0;
-                constexpr size_t page_bytes=size_t(2)<<20;
-                const size_t req_aligned=requested>(SIZE_MAX-(page_bytes-1))?SIZE_MAX:ssd::gpu::device_pages(requested);
-                const size_t need=req_aligned>SIZE_MAX-reserve?SIZE_MAX:req_aligned+reserve;
-                const size_t shortfall=need>free_bytes?need-free_bytes:0;
-                n_blocks=blocks_for_shortfall(shortfall,blocks.size());
-            }
+            const size_t reserve=(!unified && watermark)?(watermark_low_mib<<20):0;
+            constexpr size_t page_bytes=size_t(2)<<20;
+            const size_t req_aligned=requested>(SIZE_MAX-(page_bytes-1))?SIZE_MAX:ssd::gpu::device_pages(requested);
+            const size_t shortfall=ssd::gpu::cuda_reclaim_shortfall(
+                req_aligned,free_bytes,total>0,reserve,raw_free,raw_short);
+            n_blocks=blocks_for_shortfall(shortfall,blocks.size());
         }
         const size_t before=capacity_bytes;
         if(!reclaim_last_blocks(n_blocks,"oom",true))return 0;

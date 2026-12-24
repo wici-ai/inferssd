@@ -11,6 +11,7 @@ ggml_add_backend_library(ggml-metal
                          ggml-metal-common.cpp
                          ggml-metal-context.m
                          ggml-metal-ops.cpp
+                         metal-dense-transport.cpp
                          ../ggml-ssd/gpu/graph-lane.cpp
                         )
 

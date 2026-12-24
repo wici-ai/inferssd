@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-vulkan/vulkan-admission.h"
 
 #include <cmath>
 #include <cstdint>
@@ -122,9 +123,330 @@ bool run_case(ggml_backend_t vk, ggml_backend_t cpu, const char * name,
     return true;
 }
 
+bool test_sync_staging_chunking_unit() {
+    constexpr size_t KiB = size_t(1) << 10;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // 1. Oversized 150 MiB request is capped at kVkSyncStagingMaxBytes (16 MiB); never asks for 150 MiB.
+    {
+        std::vector<size_t> attempts;
+        size_t alloc_size = 0;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            0, 150 * MiB, 1024 * MiB, [&](size_t sz) {
+                attempts.push_back(sz);
+                alloc_size = sz;
+                return true;
+            });
+        if (!ok || attempts.size() != 1 || alloc_size != ssd::gpu::kVkSyncStagingMaxBytes) {
+            std::fprintf(stderr, "sync_staging cap check failed (ok=%d size=%zu)\n", int(ok), alloc_size);
+            return false;
+        }
+    }
+
+    // 2. Under tight Vulkan heap pressure (e.g. 8 MiB request with only 1.5 MiB free),
+    //    step down by halving without failing at 8 MiB.
+    {
+        std::vector<size_t> attempts;
+        size_t alloc_size = 0;
+        const size_t free_limit = 1536 * KiB;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            0, 8 * MiB, 1024 * MiB, [&](size_t sz) {
+                attempts.push_back(sz);
+                if (sz <= free_limit) {
+                    alloc_size = sz;
+                    return true;
+                }
+                return false;
+            });
+        if (!ok || alloc_size != 1 * MiB || attempts.size() != 4 ||
+                attempts[0] != 8 * MiB || attempts[1] != 4 * MiB ||
+                attempts[2] != 2 * MiB || attempts[3] != 1 * MiB) {
+            std::fprintf(stderr, "sync_staging step-down check failed (ok=%d size=%zu n=%zu)\n",
+                         int(ok), alloc_size, attempts.size());
+            return false;
+        }
+    }
+
+    // 3. Existing working staging buffer is preserved and reused at 0 free bytes when growth OOMs.
+    {
+        size_t current = 256 * KiB;
+        std::vector<size_t> attempts;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            current, 150 * MiB, 1024 * MiB, [&](size_t sz) {
+                attempts.push_back(sz);
+                return false; // 0 free bytes for any larger replacement
+            });
+        if (!ok || attempts.empty() || attempts.back() <= current) {
+            std::fprintf(stderr, "sync_staging existing-buffer reuse check failed (ok=%d n=%zu)\n",
+                         int(ok), attempts.size());
+            return false;
+        }
+    }
+
+    // 4. Already-large-enough buffer makes zero allocation calls.
+    {
+        size_t calls = 0;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            ssd::gpu::kVkSyncStagingMaxBytes, 150 * MiB, 1024 * MiB, [&](size_t) {
+                ++calls;
+                return true;
+            });
+        if (!ok || calls != 0) {
+            std::fprintf(stderr, "sync_staging zero-alloc reuse check failed\n");
+            return false;
+        }
+    }
+
+    // 5. With no existing buffer and 0 bytes free even at the 4 KiB floor, returns false cleanly.
+    {
+        std::vector<size_t> attempts;
+        const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            0, 8 * MiB, 1024 * MiB, [&](size_t sz) {
+                attempts.push_back(sz);
+                return false;
+            });
+        if (ok || attempts.empty() || attempts.back() != ssd::gpu::kVkSyncStagingMinBytes) {
+            std::fprintf(stderr, "sync_staging floor-exhaustion check failed\n");
+            return false;
+        }
+    }
+
+    // 6. 1D contiguous, 2D multi-row, and 2D sub-row chunking reproduce exact packed bytes.
+    auto check_2d = [](size_t width, size_t height, size_t spitch, size_t staging_cap) -> bool {
+        const size_t src_bytes = height == 1 ? width : (height - 1) * spitch + width;
+        std::vector<uint8_t> src(src_bytes);
+        for (size_t i = 0; i < src.size(); ++i) {
+            src[i] = uint8_t((i * 131 + 17) & 0xFFu);
+        }
+        std::vector<uint8_t> dst(width * height, 0xCCu);
+        size_t chunks = 0;
+        ssd::gpu::vk_for_each_2d_staging_chunk(width, height, spitch, staging_cap,
+            [&](size_t dst_rel, size_t src_rel, size_t chunk_w, size_t chunk_rows) {
+                ++chunks;
+                if (chunk_w * chunk_rows > staging_cap) {
+                    std::fprintf(stderr, "chunk exceeded staging_cap (%zu > %zu)\n",
+                                 chunk_w * chunk_rows, staging_cap);
+                    std::abort();
+                }
+                for (size_t r = 0; r < chunk_rows; ++r) {
+                    std::memcpy(dst.data() + dst_rel + r * chunk_w,
+                                src.data() + src_rel + r * (chunk_rows == 1 ? 0 : spitch),
+                                chunk_w);
+                }
+            });
+        if (chunks == 0) {
+            return false;
+        }
+        for (size_t r = 0; r < height; ++r) {
+            const size_t s_off = height == 1 ? 0 : r * spitch;
+            if (std::memcmp(dst.data() + r * width, src.data() + s_off, width) != 0) {
+                std::fprintf(stderr, "2D chunk mismatch at row %zu\n", r);
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!check_2d(100000, 1, 0, 4096) ||
+        !check_2d(300, 17, 512, 1024) ||
+        !check_2d(300, 17, 512, 128) ||
+        !check_2d(512, 16, 512, 1500)) {
+        return false;
+    }
+
+    // 7. End-to-end constrained-allocator unpinned transfer simulation (512 KiB with 64 KiB cap):
+    //    must step down staging capacity to <= 64 KiB and transfer non-repeating bytes exactly.
+    {
+        constexpr size_t total_bytes = 512 * KiB;
+        constexpr size_t heap_cap    = 64 * KiB;
+        std::vector<uint8_t> src(total_bytes), dst(total_bytes, 0x5Au);
+        for (size_t i = 0; i < total_bytes; ++i) {
+            src[i] = uint8_t(((i * 131u) ^ (i >> 8) ^ (i >> 16)) & 0xFFu);
+        }
+        std::vector<uint8_t> staging;
+        const bool alloc_ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+            staging.size(), total_bytes, 1024 * MiB, [&](size_t sz) {
+                if (sz > heap_cap) {
+                    return false;
+                }
+                staging.resize(sz);
+                return true;
+            });
+        if (!alloc_ok || staging.empty() || staging.size() > heap_cap) {
+            std::fprintf(stderr, "sync_staging constrained transfer alloc failed (ok=%d sz=%zu)\n",
+                         int(alloc_ok), staging.size());
+            return false;
+        }
+        size_t chunks = 0;
+        ssd::gpu::vk_for_each_2d_staging_chunk(total_bytes, 1, 0, staging.size(),
+            [&](size_t dst_off, size_t src_off, size_t chunk_w, size_t) {
+                ++chunks;
+                std::memcpy(staging.data(), src.data() + src_off, chunk_w);
+                std::memcpy(dst.data() + dst_off, staging.data(), chunk_w);
+            });
+        if (chunks != total_bytes / heap_cap || src != dst) {
+            std::fprintf(stderr, "sync_staging constrained transfer mismatch (chunks=%zu)\n", chunks);
+            return false;
+        }
+    }
+
+    std::printf("  PASS %-32s\n", "sync_staging_chunking_unit");
+    return true;
+}
+
+bool test_vulkan_unpinned_large_transfer(ggml_backend_t vk, ggml_backend_dev_t vk_dev) {
+    // Non-repeating pattern mixing high index bits and chunk markers so offset-zero bugs cannot pass.
+    auto fill_non_repeating = [](std::vector<float> & buf, uint32_t salt) {
+        for (size_t i = 0; i < buf.size(); ++i) {
+            const uint32_t lo = uint32_t(i);
+            const uint32_t hi = uint32_t(i >> 16);
+            const uint32_t h  = ((lo * 2654435761u) ^ ((hi + 1u) * 2246822519u) ^ (salt * 3266489917u));
+            buf[i] = float(int32_t(h >> 8) - (1 << 23)) / 1024.0f;
+        }
+    };
+
+    // 1. Exercise > kVkSyncStagingMaxBytes (20 MiB > 16 MiB) unpinned host<->device roundtrip
+    //    on both buffer set/get and async set_tensor/get_tensor paths.
+    {
+        constexpr size_t n_floats = (size_t(20) << 20) / sizeof(float);
+        ggml_init_params params { ggml_tensor_overhead() * 4, nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_floats);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, vk);
+        if (!buf) {
+            ggml_free(ctx);
+            std::fprintf(stderr, "unpinned_large_transfer: failed to allocate 20 MiB tensor\n");
+            return false;
+        }
+        std::vector<float> src(n_floats), dst(n_floats, 0.0f);
+        fill_non_repeating(src, 1u);
+        ggml_backend_tensor_set(t, src.data(), 0, src.size() * sizeof(float));
+        ggml_backend_tensor_get(t, dst.data(), 0, dst.size() * sizeof(float));
+        bool ok = (src == dst);
+        if (ok) {
+            std::fill(dst.begin(), dst.end(), 0.0f);
+            fill_non_repeating(src, 2u);
+            ggml_backend_tensor_set_async(vk, t, src.data(), 0, src.size() * sizeof(float));
+            ggml_backend_tensor_get_async(vk, t, dst.data(), 0, dst.size() * sizeof(float));
+            ggml_backend_synchronize(vk);
+            ok = (src == dst);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        if (!ok) {
+            std::fprintf(stderr, "unpinned_large_transfer: 20 MiB roundtrip mismatch\n");
+            return false;
+        }
+        std::printf("  PASS %-32s (20 MiB)\n", "unpinned_large_transfer");
+    }
+
+    // 2. Real-Vulkan constrained staging transfer (64 KiB cap across 2 MiB = 32 chunks):
+    //    proves the unpinned transfer completes byte-for-byte under staging OOM pressure,
+    //    reuses an existing staging buffer at 0 free bytes for growth, and keeps gc.contexts
+    //    and command buffers O(1) across many chunks on both transfer and compute queue paths.
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(vk_dev);
+    using set_limit_fn = void (*)(size_t);
+    using reset_fn     = void (*)(ggml_backend_t);
+    using stats_fn     = void (*)(ggml_backend_t, size_t *, size_t *, size_t *, size_t *, size_t *);
+    auto set_limit = reinterpret_cast<set_limit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_set_sync_staging_limit"));
+    auto reset_stg = reinterpret_cast<reset_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_reset_sync_staging"));
+    auto get_stats = reinterpret_cast<stats_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_get_sync_staging_stats"));
+    if (set_limit && reset_stg && get_stats) {
+        struct limit_guard {
+            set_limit_fn fn;
+            ~limit_guard() { fn(0); }
+        } guard{ set_limit };
+
+        constexpr size_t cap_bytes = size_t(64) << 10; // 64 KiB
+        constexpr size_t xfer_bytes = size_t(2) << 20; // 2 MiB (32 chunks)
+        constexpr size_t n_floats = xfer_bytes / sizeof(float);
+
+        ggml_init_params params { ggml_tensor_overhead() * 4, nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_floats);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, vk);
+        if (!buf) {
+            ggml_free(ctx);
+            std::fprintf(stderr, "constrained_staging: failed to allocate 2 MiB tensor\n");
+            return false;
+        }
+
+        std::vector<float> src(n_floats), dst(n_floats, 0.0f);
+        reset_stg(vk);
+        ggml_backend_synchronize(vk);
+        set_limit(cap_bytes);
+
+        size_t ctx_stg_0 = 0, dev_stg_0 = 0, gc_0 = 0, comp_0 = 0, xfer_0 = 0;
+        get_stats(vk, &ctx_stg_0, &dev_stg_0, &gc_0, &comp_0, &xfer_0);
+
+        fill_non_repeating(src, 3u);
+        ggml_backend_tensor_set(t, src.data(), 0, xfer_bytes);
+        ggml_backend_tensor_get(t, dst.data(), 0, xfer_bytes);
+        bool ok = (src == dst);
+
+        if (ok) {
+            std::fill(dst.begin(), dst.end(), 0.0f);
+            fill_non_repeating(src, 4u);
+            ggml_backend_tensor_set_async(vk, t, src.data(), 0, xfer_bytes);
+            ggml_backend_tensor_get_async(vk, t, dst.data(), 0, xfer_bytes);
+            size_t ctx_stg_1 = 0, dev_stg_1 = 0, gc_1 = 0, comp_1 = 0, xfer_1 = 0;
+            get_stats(vk, &ctx_stg_1, &dev_stg_1, &gc_1, &comp_1, &xfer_1);
+            ggml_backend_synchronize(vk);
+
+            const bool bounded_stg = ctx_stg_1 <= cap_bytes && dev_stg_1 <= cap_bytes;
+            const bool bounded_res = (gc_1 - gc_0) <= 4 && (comp_1 - comp_0) <= 4 && (xfer_1 - xfer_0) <= 4;
+            if (src != dst || !bounded_stg || !bounded_res) {
+                std::fprintf(stderr,
+                    "constrained_staging(64KiB/32chunks) failed: eq=%d ctx_stg=%zu dev_stg=%zu d_gc=%zu d_comp=%zu d_xfer=%zu\n",
+                    int(src == dst), ctx_stg_1, dev_stg_1, gc_1 - gc_0, comp_1 - comp_0, xfer_1 - xfer_0);
+                ok = false;
+            }
+        }
+
+        // Now drop limit to 1 byte (0 bytes free for growth) with existing 64 KiB staging buffer:
+        // must reuse existing staging without destroying it or failing.
+        if (ok) {
+            set_limit(1);
+            std::fill(dst.begin(), dst.end(), 0.0f);
+            fill_non_repeating(src, 5u);
+            ggml_backend_tensor_set(t, src.data(), 0, xfer_bytes);
+            ggml_backend_tensor_get(t, dst.data(), 0, xfer_bytes);
+            if (src != dst) {
+                std::fprintf(stderr, "constrained_staging(0-free reuse sync) mismatch\n");
+                ok = false;
+            }
+        }
+        if (ok) {
+            std::fill(dst.begin(), dst.end(), 0.0f);
+            fill_non_repeating(src, 6u);
+            ggml_backend_tensor_set_async(vk, t, src.data(), 0, xfer_bytes);
+            ggml_backend_tensor_get_async(vk, t, dst.data(), 0, xfer_bytes);
+            ggml_backend_synchronize(vk);
+            if (src != dst) {
+                std::fprintf(stderr, "constrained_staging(0-free reuse async) mismatch\n");
+                ok = false;
+            }
+        }
+
+        set_limit(0);
+        reset_stg(vk);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        if (!ok) {
+            return false;
+        }
+        std::printf("  PASS %-32s (64 KiB cap, 32 chunks, O(1) cmds)\n", "constrained_staging_transfer");
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
+    if (!test_sync_staging_chunking_unit()) {
+        std::printf("FAIL\n");
+        return 1;
+    }
     ggml_backend_load_all();
     ggml_backend_dev_t vk_dev = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -153,6 +475,9 @@ int main() {
                 ggml_backend_dev_description(vk_dev), (long long) N_LARGE);
 
     bool ok = true;
+
+    // 0. > 16 MiB unpinned host<->device staging roundtrip & constrained 64 KiB staging test
+    ok = ok && test_vulkan_unpinned_large_transfer(vk, vk_dev);
 
     // 1. RMS_NORM X-dim > 65535 (hidden-dim norm)
     ok = ok && run_case(vk, cpu, "rms_norm_x_66k", [](ggml_context * ctx) {
