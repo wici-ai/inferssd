@@ -21,7 +21,7 @@
 
 ## Models
 
-Tested GGUF files, by provider:
+Tested models and their GGUF providers:
 
 <table>
 <thead>
@@ -41,6 +41,8 @@ Tested GGUF files, by provider:
 <tr><td>Ergo</td><td align="right">1.1T</td><td align="right">55B</td><td><a href="https://huggingface.co/ggml-org/Ergo-GGUF">ggml-org</a></td></tr>
 </tbody>
 </table>
+
+The Qwen4 and Qwen3.8 counts exclude their n-gram embedding tables (20B and 51B parameters, respectively) and multi-token prediction heads.
 
 [Supported models](docs/models/compatibility.md) lists every supported architecture.
 
@@ -76,7 +78,11 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 ```
 
-`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M) and `google/gemma-4-E4B-it-qat-q4_0-gguf`. For any other GGUF from the [Models](#models) table, download all of its files to one folder and pass the first with `-m`:
+`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M) and `google/gemma-4-E4B-it-qat-q4_0-gguf`.
+
+To load a [model](#models) with `-m`, download all shards of one quantization to the same folder and pass the first shard. For ISTA-DASLab's Qwen4 and DeepSeek builds, follow the provider's instructions to link or copy the shared embedding file under the final shard name (`-00002-of-00002.gguf` for Qwen4, `-00006-of-00006.gguf` for DeepSeek).
+
+For example, to run Unsloth's DeepSeek UD-IQ1_S:
 
 ```sh
 hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local-dir ~/models/deepseek

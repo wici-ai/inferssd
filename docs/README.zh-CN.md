@@ -24,11 +24,11 @@
 
 ## 模型
 
-测试过的 GGUF 文件，按提供方列出：
+测试过的模型及其 GGUF 文件提供方：
 
 <table>
 <thead>
-<tr><th width="290" align="left">模型</th><th width="105" align="right">总参数</th><th width="105" align="right">激活参数</th><th width="338" align="left">GGUF 提供方</th></tr>
+<tr><th width="290" align="left">模型</th><th width="105" align="right">参数量</th><th width="105" align="right">激活参数</th><th width="338" align="left">GGUF 提供方</th></tr>
 </thead>
 <tbody>
 <tr><td>Gemma 4 E4B</td><td align="right">7.5B</td><td align="right">–</td><td><a href="https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf">Google</a></td></tr>
@@ -44,6 +44,8 @@
 <tr><td>Ergo</td><td align="right">1.1T</td><td align="right">55B</td><td><a href="https://huggingface.co/ggml-org/Ergo-GGUF">ggml-org</a></td></tr>
 </tbody>
 </table>
+
+Qwen4 和 Qwen3.8 的参数量不含 n-gram 嵌入表（分别为 20B 和 51B 参数）和多词元预测头。
 
 支持的全部架构见[支持的模型](models/compatibility.md)。
 
@@ -79,7 +81,11 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 ```
 
-`-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）、`unsloth/Qwen4-35B-A3B-GGUF`（UD-Q4_K_M）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。上面[模型](#模型)表中的其他 GGUF，请把它的所有文件下载到同一个文件夹，再用 `-m` 指定第一个文件：
+`-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）、`unsloth/Qwen4-35B-A3B-GGUF`（UD-Q4_K_M）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。
+
+用 `-m` 加载[模型](#模型)时，请将同一量化版本的所有分片下载到同一文件夹，并指定第一个分片。对于 ISTA-DASLab 提供的 Qwen4 和 DeepSeek，请按提供方的说明，将共享嵌入文件链接或复制为最后一个分片，文件名以 `-00002-of-00002.gguf`（Qwen4）或 `-00006-of-00006.gguf`（DeepSeek）结尾。
+
+以 Unsloth 的 DeepSeek UD-IQ1_S 为例：
 
 ```sh
 hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local-dir ~/models/deepseek
