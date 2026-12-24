@@ -65,15 +65,18 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 
         y[i].d = GGML_CPU_FP32_TO_FP16(d);
 
+        int32x4_t vi[8];
         for (int j = 0; j < 8; j++) {
-            const float32x4_t v  = vmulq_n_f32(srcv[j], id);
-            const int32x4_t   vi = vcvtnq_s32_f32(v);
-
-            y[i].qs[4*j + 0] = vgetq_lane_s32(vi, 0);
-            y[i].qs[4*j + 1] = vgetq_lane_s32(vi, 1);
-            y[i].qs[4*j + 2] = vgetq_lane_s32(vi, 2);
-            y[i].qs[4*j + 3] = vgetq_lane_s32(vi, 3);
+            vi[j] = vcvtnq_s32_f32(vmulq_n_f32(srcv[j], id));
         }
+
+        const int16x8_t v01 = vcombine_s16(vqmovn_s32(vi[0]), vqmovn_s32(vi[1]));
+        const int16x8_t v23 = vcombine_s16(vqmovn_s32(vi[2]), vqmovn_s32(vi[3]));
+        const int16x8_t v45 = vcombine_s16(vqmovn_s32(vi[4]), vqmovn_s32(vi[5]));
+        const int16x8_t v67 = vcombine_s16(vqmovn_s32(vi[6]), vqmovn_s32(vi[7]));
+
+        vst1q_s8(y[i].qs +  0, vcombine_s8(vqmovn_s16(v01), vqmovn_s16(v23)));
+        vst1q_s8(y[i].qs + 16, vcombine_s8(vqmovn_s16(v45), vqmovn_s16(v67)));
     }
 #else
     GGML_UNUSED(nb);
