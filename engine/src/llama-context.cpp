@@ -1251,21 +1251,12 @@ void llama_context::teardown_dense_homes_and_reclaimers() noexcept {
     }
 }
 
-void llama_context::sync_dense_homes_peer_invalidation() {
+void llama_context::sync_dense_homes_peer_invalidation_under_use() {
     llama_dense_homes * homes = model.dense_homes();
     if (!homes || homes->empty()) {
         return;
     }
-    const bool flagged = dense_homes_peer_invalidated.load(std::memory_order_acquire);
-    const uint64_t cur_gen = homes->generation();
-    if (!flagged && cur_gen == dense_homes_synced_gen) {
-        return;
-    }
-    // Reconcile under the homes reader protocol so any in-flight peer scoped_mutate finishes
-    // writing weight bindings and bumping generation before we clear invalidation state or
-    // observe streamed_bytes() for KV ring accounting (F3).
-    llama_dense_homes::scoped_use use_guard(homes);
-    dense_homes_peer_invalidated.store(false, std::memory_order_release);
+    const bool flagged = dense_homes_peer_invalidated.exchange(false, std::memory_order_acq_rel);
     const uint64_t settled_gen = homes->generation();
     if (flagged || settled_gen != dense_homes_synced_gen) {
         if (sched) { ggml_backend_sched_synchronize(sched.get()); }
@@ -1281,6 +1272,23 @@ void llama_context::sync_dense_homes_peer_invalidation() {
         }
         dense_homes_synced_gen = settled_gen;
     }
+}
+
+void llama_context::sync_dense_homes_peer_invalidation() {
+    llama_dense_homes * homes = model.dense_homes();
+    if (!homes || homes->empty()) {
+        return;
+    }
+    const bool flagged = dense_homes_peer_invalidated.load(std::memory_order_acquire);
+    const uint64_t cur_gen = homes->generation();
+    if (!flagged && cur_gen == dense_homes_synced_gen) {
+        return;
+    }
+    // Reconcile under the homes reader protocol so any in-flight peer scoped_mutate finishes
+    // writing weight bindings and bumping generation before we clear invalidation state or
+    // observe streamed_bytes() for KV ring accounting (F3).
+    llama_dense_homes::scoped_use use_guard(homes);
+    sync_dense_homes_peer_invalidation_under_use();
 }
 
 llama_context::~llama_context() {
@@ -2110,6 +2118,28 @@ uint32_t llama_context::kv_device_spilled_layers_for_test(ggml_backend_dev_t dev
     return it != kv_spill_budget->device_spilled_layers.end() ? it->second : 0;
 }
 
+size_t llama_context::kv_device_stage_reserve_for_test(ggml_backend_dev_t dev, uint32_t cells) const {
+    if (!kv_spill_budget || !dev) {
+        return 0;
+    }
+    const auto sp_it = kv_spill_budget->device_spilled_layers.find(dev);
+    if (sp_it == kv_spill_budget->device_spilled_layers.end() || sp_it->second == 0) {
+        return 0;
+    }
+    const auto row_it = kv_spill_budget->stage_row_bytes.find(dev);
+    const size_t row = row_it != kv_spill_budget->stage_row_bytes.end() ? row_it->second : 0;
+    return row * size_t(cells) + sizeof(float) * size_t(cells);
+}
+
+ggml_backend_buffer_type_t llama_context::kv_swap_host_buft_for_test(ggml_backend_buffer_type_t buft) {
+    if (!kv_spill_budget) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t prev = kv_spill_budget->host_buft;
+    kv_spill_budget->host_buft = buft;
+    return prev;
+}
+
 size_t llama_context::required_dense_ring_bytes() const {
     if (!ssd_runtime || !ssd_runtime->services.gpu_transport) {
         return 0;
@@ -2487,6 +2517,7 @@ void llama_context::pin_dense_layers() {
     mutate_guard.reset();
     // the graphs split before stream the matrices from where they were
     if (pinned) {
+        dense_homes_synced_gen = homes->generation();
         if (gf_res_prev) {
             gf_res_prev->reset();
         }
@@ -2530,6 +2561,7 @@ bool llama_context::unpin_dense_layers(size_t bytes) {
         }
         return false;
     }
+    dense_homes_synced_gen = homes->generation();
     host_note_memory_change();
     LLAMA_LOG_INFO("[ssd_dense_homes] event=unpin freed_mib=%.1f pinned_mib=%.1f\n",
             freed / 1048576.0, homes->pinned_bytes() / 1048576.0);
@@ -4148,10 +4180,16 @@ void llama_context::finish_ssd_kv_pass(bool allow_defer) {
 
 bool llama_context::fit_prefill_cells(uint32_t count) {
     if (sched) { synchronize(); }
-    sync_dense_homes_peer_invalidation();
-    refresh_kv_host_limit();
     const uint32_t generation = memory->get_generation();
-    const bool fitted = memory->fit_cells(count);
+    bool fitted = false;
+    {
+        // Hold the homes reader lock across peer reconciliation and KV admission so a peer
+        // context cannot evict resident dense weights out from under our planned KV device_limit.
+        llama_dense_homes::scoped_use homes_guard(model.dense_homes());
+        sync_dense_homes_peer_invalidation_under_use();
+        refresh_kv_host_limit();
+        fitted = memory->fit_cells(count);
+    }
     if (memory->get_generation() != generation) {
         host_note_memory_change();
         update_ssd_kv_page_cache_policy(/*force=*/true);
@@ -6457,9 +6495,14 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             if (sched) { synchronize(); }
             cpu_sink_runtime->begin(nullptr, 0, false);
         }
-        sync_dense_homes_peer_invalidation();
-        if (n_cells && !memory->reserve_cells(n_cells)) {
-            cells_refused = true;
+        if (n_cells) {
+            llama_dense_homes::scoped_use homes_guard(model.dense_homes());
+            sync_dense_homes_peer_invalidation_under_use();
+            if (!memory->reserve_cells(n_cells)) {
+                cells_refused = true;
+            }
+        } else {
+            sync_dense_homes_peer_invalidation();
         }
         // A prompt's own graph is reserved here when something asked for a reserve before its first ubatch (the
         // request's sampler, the draft head's next-token embeddings): one that does not fit takes a smaller ubatch,
@@ -10143,7 +10186,9 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
-
+        if (sched) { synchronize(); }
+        llama_dense_homes::scoped_use homes_guard(model.dense_homes());
+        sync_dense_homes_peer_invalidation_under_use();
         memory->state_read(io);
     }
 
@@ -10168,6 +10213,9 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     GGML_UNUSED(seq_id);
 
     if (memory) {
+        if (sched) { synchronize(); }
+        llama_dense_homes::scoped_use homes_guard(model.dense_homes());
+        sync_dense_homes_peer_invalidation_under_use();
         const auto refusals = n_state_resource_refusals;
         try {
             memory->state_read(io, seq_id, flags);

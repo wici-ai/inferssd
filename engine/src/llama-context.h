@@ -336,6 +336,8 @@ struct llama_context {
     size_t kv_device_limit_for_test(ggml_backend_dev_t dev) const;
     size_t kv_device_used_for_test(ggml_backend_dev_t dev) const;
     uint32_t kv_device_spilled_layers_for_test(ggml_backend_dev_t dev) const;
+    size_t kv_device_stage_reserve_for_test(ggml_backend_dev_t dev, uint32_t cells) const;
+    ggml_backend_buffer_type_t kv_swap_host_buft_for_test(ggml_backend_buffer_type_t buft);
     size_t kv_dense_ring_deducted_for_test() const { return kv_dense_ring_deducted; }
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
@@ -518,6 +520,7 @@ private:
     void publish_homes_device_held() noexcept;
     void publish_homes_device_held_dense(uint64_t dense_unified_bytes) noexcept;
     void sync_dense_homes_peer_invalidation();
+    void sync_dense_homes_peer_invalidation_under_use();
     void teardown_dense_homes_and_reclaimers() noexcept;
     // Shared host memory governance for both MoE (via cpu_sink_runtime) and Dense (via ssd_runtime->host).
     bool has_ssd_host() const noexcept;
