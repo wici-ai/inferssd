@@ -4670,13 +4670,13 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         if (ggml_cuda_moe_fast_eligible<type>(
-                cc, mmq_x, in.has_ids, in.has_x_channel_ids,
+                id, cc, mmq_x, in.has_ids, in.has_x_channel_ids,
                 in.ncols_x, in.nrows_x, in.ncols_dst,
                 in.nchannels_x, in.nchannels_y, in.nsamples_y,
                 in.stride_row_x_bytes, in.x, in.y)) {
             plan.mode          = MMQ_LAUNCH_MOE_FAST_CPASYNC;
             plan.fixup_needed  = false;
-            plan.scratch_elems = (size_t) in.ncols_dst + 2;
+            plan.scratch_elems = 0;
         }
     }
 #endif
@@ -4768,10 +4768,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         if (plan.mode == MMQ_LAUNCH_MOE_FAST_CPASYNC) {
             GGML_ASSERT(args.ids_dst != nullptr && args.expert_bounds != nullptr);
-            int32_t  * active_meta  = reinterpret_cast<int32_t *>(tmp_fixup.ptr);
-            uint32_t * active_tiles = reinterpret_cast<uint32_t *>(tmp_fixup.ptr) + 2;
             ggml_cuda_launch_moe_fast_cpasync<type>(
-                args, active_tiles, active_meta, ggml_cuda_info().devices[id].nsm, stream);
+                args, ggml_cuda_info().devices[id].nsm, stream);
             return;
         }
     }
@@ -4881,7 +4879,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         if (ggml_cuda_moe_fast_eligible<type>(
-                cc, 8, args.ids_dst != nullptr, args.x_channel_ids != nullptr,
+                id, cc, 8, args.ids_dst != nullptr, args.x_channel_ids != nullptr,
                 args.ncols_x, args.nrows_x, args.ncols_dst,
                 args.nchannels_x, args.nchannels_y, args.nsamples_y,
                 args.stride_row_x * (int64_t) ggml_type_size(type), args.x, args.y)) {
@@ -4926,7 +4924,7 @@ mmq_launch_plan mul_mat_q_plan(const int id, const mmq_plan_input & in) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         if (ggml_cuda_moe_fast_eligible<type>(
-                cc, 8, in.has_ids, in.has_x_channel_ids,
+                id, cc, 8, in.has_ids, in.has_x_channel_ids,
                 in.ncols_x, in.nrows_x, in.ncols_dst,
                 in.nchannels_x, in.nchannels_y, in.nsamples_y,
                 in.stride_row_x_bytes, in.x, in.y)) {

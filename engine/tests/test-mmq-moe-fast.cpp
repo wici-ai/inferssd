@@ -157,11 +157,12 @@ int main() {
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 128,  8, 2, 16, false, "Q5_K-K512-N128-E8-avg4");
     // One row tile, exactly BN columns per expert on average, and two tiles per active expert.
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512,  64,  8, 2, 32, false, "Q4_K-K512-N64-E8-avg8");
-    // Exercise MAX_G=1 (BN=8, n_tok=8), MAX_G=2 (BN=16, n_tok=16), and MAX_G=4 (BN=32, n_tok=64 multi-tile skewed)
-    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512, 128, 32, 4,  8, true,  "Q4_K-K512-N128-E32-bn8");
+    // Exercise MMVQ dispatch boundary (n_tok=8), MAX_G=2 (BN=16, n_tok=16), and MAX_G=4 (BN=32, n_tok=64 single-tile
+    // and n_tok=65 where skewed expert 3 receives 33 columns across two BN=32 tiles)
+    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512, 128, 32, 4,  8, true,  "Q4_K-K512-N128-E32-n8-mmvq-boundary");
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 256, 64, 4, 16, true,  "Q5_K-K512-N256-E64-bn16-skew");
-    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 256, 64, 4, 64, true,  "Q5_K-K512-N256-E64-bn32-skew");
-    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512, 128, 64, 4, 64, true,  "Q4_K-K512-N128-E64-bn32-skew");
+    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 256, 64, 4, 65, true,  "Q5_K-K512-N256-E64-bn32-multitile-skew");
+    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512, 128, 65, 4, 65, true,  "Q4_K-K512-N128-E65-bn32-multitile-skew");
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512,  96, 32, 4, 16, false, "Q4_K-fallback-N96");
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 128,  4, 2, 24, false, "Q5_K-fallback-dense-avg12");
 
