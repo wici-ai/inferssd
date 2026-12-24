@@ -951,6 +951,14 @@ void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t 
     [cmd_buf encodeSignalEvent:event value:atomic_fetch_add_explicit(&ev->value, 1, memory_order_relaxed) + 1];
 }
 
+void ggml_metal_event_encode_signal_value(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw, uint64_t value) {
+    id<MTLSharedEvent> event = (id<MTLSharedEvent>)ev->obj;
+
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    [cmd_buf encodeSignalEvent:event value:value];
+}
+
 void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf_raw) {
     id<MTLSharedEvent> event = (id<MTLSharedEvent>)ev->obj;
 
@@ -961,8 +969,15 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
 
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
     id<MTLSharedEvent> event = [dev->mtl_device newSharedEvent];
+    if (!event) {
+        return NULL;
+    }
 
     ggml_metal_event_t ev = calloc(1, sizeof(struct ggml_metal_event));
+    if (!ev) {
+        [event release];
+        return NULL;
+    }
 
     ev->obj = (__bridge void *)event;
     ev->value = 0;
@@ -971,6 +986,9 @@ ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
 }
 
 void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev) {
+    if (!ev) {
+        return;
+    }
     id<MTLSharedEvent> event = ev->obj;
     [event release];
 
@@ -987,6 +1005,18 @@ void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_eve
     }
 
     GGML_UNUSED(dev);
+}
+
+bool ggml_metal_device_event_wait_value(ggml_metal_device_t dev, ggml_metal_event_t ev, uint64_t value) {
+    if (!ev || !ev->obj) {
+        return false;
+    }
+    if (value == 0) {
+        return true;
+    }
+    id<MTLSharedEvent> event = (id<MTLSharedEvent>)ev->obj;
+    GGML_UNUSED(dev);
+    return [event waitUntilSignaledValue:value timeoutMS:60000];
 }
 
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {

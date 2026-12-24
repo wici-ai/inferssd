@@ -22,6 +22,10 @@ check. The release check runs the candidate commit on each device and model list
 - Test at the layer that owns the behavior. Build the state it acts on directly (a task result, a queue, a cache
   entry) instead of reaching it through HTTP, a race between threads or a sleep, so the case gives the same result on
   every run.
+- A hosted runner stalls and shares its CPUs, so a time measured there must not decide a result. The SSD executor's
+  fixtures place by the start costs (`place_costs`) and by the idle windows a case gives (`lookahead_windows_us`)
+  instead of the clock. Set `live_costs=1` only in a case about the learning itself, and assert nothing that a stall
+  could change.
 - Add a case to the existing test executable for the code it covers. Start a new executable only for code that no test
   covers yet. Each extra target adds a link step on every platform that builds it.
 - A model run does not replace the [regression test for a behavior fix](pr-verification.md#evidence-by-kind-of-change).

@@ -4950,8 +4950,8 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
         // while keeping all slots empty (cold cache). On pass 1, layer 2's read-ahead, planned in layer 1's call,
         // borrows layer 3's empty slots; layer 3's, planned in layer 2's call, finds its own slots lent to layer 2
         // and borrows layer 1's empty slots. Both serve the same outputs, and layer 2's newly valid slots stay intact
-        // on the next call and across decode begin. The checked pass leaves each read-ahead a gap to read in, as the
-        // GPU's work between two layers does.
+        // on the next call and across decode begin. The checked pass waits for each read-ahead's reads, as the GPU's work
+        // between two layers leaves it time to.
         constexpr int quota = 4;
         const auto y3 = graph(3, y2);
         auto sink = make_sink(inputs, f, threads, depth);
@@ -4961,7 +4961,9 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
         require(bool(prefill), error);
         auto call = [&](const tensors & meta, int next, const std::vector<float> & input, std::vector<float> & output,
                 bool gap = false) {
-            if (gap) { std::this_thread::sleep_for(std::chrono::milliseconds(300)); }
+            if (gap) {
+                require(ssd::cpu::testing::wait_lookahead_idle(sink.get(), 5000), "borrowing read-ahead: its reads did not end");
+            }
             if (next) { ssd_cpu_sink_prefill_hint(sink.get(), next, ids.data(), ntokens, nslots); }
             output.assign(input.size(), 0.0f);
             ssd_cpu_prefill_stats stats = {};
@@ -5093,7 +5095,9 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
             };
             stderr_capture capture;
             call(meta1, x, r.y1);
-            if (gap) { std::this_thread::sleep_for(std::chrono::milliseconds(300)); }
+            if (gap) {
+                require(ssd::cpu::testing::wait_lookahead_idle(h.sink.get(), 5000), "fresh slots: the read-ahead's reads did not end");
+            }
             r.layer2 = call(meta2, r.y1, r.y2);
             r.log = capture.read();
             return r;

@@ -65,6 +65,9 @@ void card_get(int, size_t * free_bytes, size_t * total) {
     card_budget.observe(now);
     *free_bytes = card_budget.free_bytes(now, card_reserve); *total = size_t(64) << 30;
 }
+void card_raw_get(int, size_t * free_bytes, size_t * total) {
+    *free_bytes = card_free(); *total = size_t(64) << 30;
+}
 bool card_unified(int) { return false; }
 void card_hold(int, size_t bytes) { card_budget.hold(bytes); }
 void card_release(int, size_t bytes) { card_budget.release(bytes); }
@@ -426,7 +429,7 @@ int main() {
     // A reserve on a discrete card is kept against what this process holds: other processes cannot take the tier's
     // memory, and what they release beyond the reserve is grown into.
     {
-        query.get = card_get; query.unified = card_unified; query.hold = card_hold; query.release = card_release;
+        query.get = card_get; query.raw_get = card_raw_get; query.unified = card_unified; query.hold = card_hold; query.release = card_release;
         query.anchor = card_anchor; query.state = card_state;
         inputs.set("tier.watermark", "1");
         inputs.set("tier.max_slots", "200");
@@ -473,11 +476,34 @@ int main() {
         token(7);
         require(t.slot_locations.size() == 64, "the tier did not grow back");
 
-        // Mid-decode the tier cannot give back at once: it says it will, so the allocation goes through.
+        // Mid-decode the tier cannot give back at once when raw free covers the request: it says it will, so the allocation goes through.
         size_t freed = 0;
         require(t.reclaim_one(4096, &freed) == GGML_CUDA_RECLAIM_LATER && freed == 0 && t.slot_locations.size() == 64,
                 "a discrete tier did not defer a decode allocation to its next boundary");
+
+        // When external GPU processes exhaust physical free VRAM (raw_free == 0 < requested):
+        // (1) While a layer is actively live (busy() == true), unarmed reclaim must still refuse
+        //     cleanly without freeing blocks or poisoning the tier.
+        card_others = line + stride / 2;
+        require(card_free() == 0, "external pressure did not drive raw card free to 0");
+        const size_t decode_req = (size_t(4) << 20) + 327680; // ~4.31 MiB
+        const uint64_t refusals_before = t.live_reclaim_refusals;
+        lifecycle_prepare(t, &k, 1, &slot);
+        freed = 0;
+        require(t.reclaim_one(decode_req, &freed) == GGML_CUDA_RECLAIM_LATER && freed == 0 &&
+                t.slot_locations.size() == 64 && t.live_reclaim_refusals == refusals_before + 1 && !t.poisoned,
+                "a live discrete layer did not refuse unarmed reclaim when raw free was below the request");
         t.finish(out.data(), 256);
+
+        // (2) Once the layer finishes and the discrete tier is quiescent (e.g. a decode graph
+        //     realloc before layer compute), deferring with RECLAIM_LATER would fail
+        //     ggml_cuda_reserve_memory()'s `size <= free` guard, so the tier must reclaim
+        //     synchronously instead.
+        freed = 0;
+        require(t.reclaim_one(decode_req, &freed) == 1 && freed >= decode_req &&
+                t.slot_locations.size() < 64 && card_free() >= decode_req && !t.poisoned,
+                "an unarmed quiescent discrete tier did not reclaim when raw free was below the request");
+        card_others = 0;
     }
     // Multi-block batched reactive OOM reclaim: requested == 0 and shortfall == 0 free exactly 1 block,
     // while a large request frees ceil(shortfall / block_bytes) blocks in a single call with single-pass

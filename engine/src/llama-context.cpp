@@ -3239,6 +3239,10 @@ bool llama_context::reclaim_device_homes(size_t bytes) {
                 ggml_backend_sched_synchronize(sched.get());
             }
             cpu_sink_runtime->release_pass();
+            if (gf_res_prev) {
+                gf_res_prev->reset();
+            }
+            clear_gf_cache();
             (void) cpu_sink_runtime->release_tier();
             const uint64_t after = cpu_sink_runtime->tier_device_bytes_for(nullptr);
             if (after < before) {
@@ -4771,7 +4775,8 @@ bool llama_context::reserve_graph_ubatch(uint32_t ubatch, uint32_t horizon) {
 // The prompt's first ubatch could not reserve its graph: the largest smaller ubatch whose stand-in graph fits
 // (llama_prefill_ubatch_search below the size that failed), the batch to be split again with it. Every pass of a smaller
 // ubatch reads its layers' experts again. Each failure lowers the bound, so a prompt ends in a graph that fits or none.
-bool llama_context::prefill_refit() {
+bool llama_context::prefill_refit(uint32_t min_ubatch) {
+    min_ubatch = std::max<uint32_t>(1u, min_ubatch);
     if (!cpu_prefill_actual_shape_active || !cpu_prefill_reserve_pending || cparams.n_ubatch <= 1) { return false; }
     const int64_t start_us = ggml_time_us();
     if (cpu_prefill_used_memo) {
@@ -4780,6 +4785,7 @@ bool llama_context::prefill_refit() {
     }
     const prefill_refit_failure initial_fail = last_prefill_refit_failure;
     const uint32_t failed = cparams.n_ubatch;
+    if (min_ubatch > failed) { return false; }
     // Release the prior/unreserved scheduler before trimming idle decode graphs and sampling live VRAM.
     drop_scheduler();
     // Explicitly release idle RAM-cache host imports before retrying smaller prompt ubatches so
@@ -4868,9 +4874,14 @@ bool llama_context::prefill_refit() {
                     avail_for_est, tel.needed_bytes, hint.min_step);
             }
         }
-        fallback = llama_prefill_ubatch_search(failed, cpu_prefill_graph_granularity, [&](uint32_t ubatch) {
-            return ubatch < failed && try_reserve(ubatch);
-        }, hint);
+        if (failed > min_ubatch) {
+            fallback = llama_prefill_ubatch_search(failed, cpu_prefill_graph_granularity, [&](uint32_t ubatch) {
+                return ubatch >= min_ubatch && ubatch < failed && try_reserve(ubatch);
+            }, hint);
+            if (!fallback && min_ubatch > 1 && try_reserve(min_ubatch)) {
+                fallback = min_ubatch;
+            }
+        }
     }
     if (!fallback) {
         LLAMA_LOG_ERROR("[ssd_cpu_prefill_graph] event=activate_failed requested_tokens=%u target_ubatch=%u "
@@ -6497,6 +6508,12 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         *prefill_batch_prefix = uint32_t(balloc->get_batch().pos[0]);
         cpu_prefill_horizon = sched_reserve_n_ctx = prefill_horizon_for(*prefill_batch_prefix + n_tokens_all);
         cpu_prefill_reserve_pending = true;
+    } else if (cpu_prefill_actual_shape_active && !cpu_sink_cache_batch_decode && n_tokens_all > 1) {
+        // Prompts that call llama_decode() for multiple batches inside one prefill phase (such as
+        // multimodal image and trailing text chunks after a single llama_ssd_prefill_phase(true))
+        // disarmed the reclaimer when the earlier batch completed. Re-arm before this batch so its
+        // graph reserve sizes pass working memory and can trigger prefill_refit() on OOM.
+        cpu_prefill_reserve_pending = true;
     }
 
     // A splittable pass can be refused before submission. Reservation synchronizes
@@ -6564,7 +6581,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                 refit_pass = true;
                 return false;
             }
-            if (!prefill_refit()) {
+            if (!prefill_refit(cparams.causal_attn ? 1u : n_tokens_all)) {
                 throw;
             }
         }
@@ -6955,7 +6972,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
                         refit_pass = true;
                         return 1;
                     }
-                    if (prefill_refit()) {
+                    if (prefill_refit(cparams.causal_attn ? 1u : n_tokens_all)) {
                         refit = true;
                         break;
                     }

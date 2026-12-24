@@ -8259,26 +8259,78 @@ static void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<v
     }
 }
 
-static void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size) {
-    if (device->sync_staging == nullptr || device->sync_staging->size < size) {
-        VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
-        ggml_vk_destroy_buffer(device->sync_staging);
+static std::atomic<size_t> g_vk_sync_staging_test_limit{0};
+
+static void ggml_vk_ensure_sync_staging_slot(vk_device& device, vk_buffer& slot, size_t size, bool exact = false) {
+    if (size == 0) {
+        return;
+    }
+    const size_t current_size = slot ? slot->size : 0;
+    const size_t test_limit = g_vk_sync_staging_test_limit.load(std::memory_order_relaxed);
+    if (exact) {
+        if (current_size >= size) {
+            return;
+        }
+        VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_slot(exact=" << size << ")");
+        if (test_limit > 0 && size > test_limit) {
+            throw vk::OutOfDeviceMemoryError("Simulated sync staging allocation limit exceeded");
+        }
         ssd::gpu::vk_oom_reclaimer_suppress suppress;
-        device->sync_staging = ggml_vk_create_buffer_check(device, size,
+        vk_buffer candidate = ggml_vk_create_buffer_check(device, size,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        ggml_vk_destroy_buffer(slot);
+        slot = std::move(candidate);
+        return;
+    }
+    const size_t max_alloc = std::min<size_t>(device->max_buffer_size, device->suballocation_block_size);
+    std::exception_ptr last_oom;
+    size_t last_failed_size = size;
+    const bool ok = ssd::gpu::vk_ensure_sync_staging_capacity(
+        current_size, size, max_alloc, [&](size_t attempt) -> bool {
+            VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_slot(" << attempt << ")");
+            ssd::gpu::vk_oom_reclaimer_suppress suppress;
+            try {
+                if (test_limit > 0 && attempt > test_limit) {
+                    throw vk::OutOfDeviceMemoryError("Simulated sync staging allocation limit exceeded");
+                }
+                vk_buffer candidate = ggml_vk_create_buffer(device, attempt, {
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                });
+                ggml_vk_destroy_buffer(slot);
+                slot = std::move(candidate);
+                return true;
+            } catch (const vk::OutOfDeviceMemoryError &) {
+                last_oom = std::current_exception();
+                last_failed_size = attempt;
+                return false;
+            } catch (const vk::OutOfHostMemoryError &) {
+                last_oom = std::current_exception();
+                last_failed_size = attempt;
+                return false;
+            }
+        });
+    if (!ok) {
+        std::cerr << "ggml_vulkan: Memory allocation of size " << last_failed_size << " failed." << std::endl;
+        if (last_oom) {
+            try {
+                std::rethrow_exception(last_oom);
+            } catch (const vk::SystemError & e) {
+                std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+                throw;
+            }
+        }
+        throw vk::OutOfDeviceMemoryError("Failed to allocate synchronous staging buffer");
     }
 }
 
+static void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size, bool exact = false) {
+    ggml_vk_ensure_sync_staging_slot(device, device->sync_staging, size, exact);
+}
+
 static void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, size_t size) {
-    if (ctx->sync_staging == nullptr || ctx->sync_staging->size < size) {
-        VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
-        ggml_vk_destroy_buffer(ctx->sync_staging);
-        ssd::gpu::vk_oom_reclaimer_suppress suppress;
-        ctx->sync_staging = ggml_vk_create_buffer_check(ctx->device, size,
-            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
-            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
-    }
+    ggml_vk_ensure_sync_staging_slot(ctx->device, ctx->sync_staging, size, /*exact=*/false);
 }
 
 static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_context& subctx, vk_buffer& dst, size_t offset, const ggml_tensor * tensor, bool sync_staging = false) {
@@ -8350,7 +8402,7 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
     // Staging buffer required
     vk_buffer& staging = ctx->device->sync_staging;
     const uint64_t copy_size = ts*ne/bs;
-    ggml_vk_ensure_sync_staging_buffer(ctx->device, copy_size);
+    ggml_vk_ensure_sync_staging_buffer(ctx->device, copy_size, /*exact=*/true);
     VkBufferCopy buf_copy{ 0, offset, copy_size };
 
     ggml_vk_sync_buffers(ctx, subctx);
@@ -8415,7 +8467,7 @@ static bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, siz
 
     // Staging buffer required
     const size_t copy_size = width*height;
-    ggml_vk_ensure_sync_staging_buffer(dst->device, copy_size);
+    ggml_vk_ensure_sync_staging_buffer(dst->device, copy_size, /*exact=*/true);
 
     vk_buffer& staging_buffer = dst->device->sync_staging;
 
@@ -8444,6 +8496,9 @@ static bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t
 
 static void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d(" << width << ", " << height << ")");
+    if (width == 0 || height == 0) {
+        return;
+    }
     // Buffer is already mapped
     if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -8454,24 +8509,50 @@ static void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * 
     } else {
         std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
 
-        vk_context subctx = ggml_vk_create_temporary_context(dst->device->transfer_queue.cmd_pool);
-        ggml_vk_ctx_begin(dst->device, subctx);
-        bool ret = ggml_vk_buffer_write_2d_async(subctx, dst, offset, src, spitch, width, height, true);
-        GGML_ASSERT(ret);
-        ggml_vk_ctx_end(subctx);
+        vk_buffer pinned_buf = nullptr;
+        size_t pinned_offset = 0;
+        ggml_vk_host_get(dst->device, src, pinned_buf, pinned_offset);
+        if (pinned_buf != nullptr) {
+            vk_context subctx = ggml_vk_create_temporary_context(dst->device->transfer_queue.cmd_pool);
+            ggml_vk_ctx_begin(dst->device, subctx);
+            bool ret = ggml_vk_buffer_write_2d_async(subctx, dst, offset, src, spitch, width, height, false);
+            GGML_ASSERT(ret);
+            ggml_vk_ctx_end(subctx);
 
-        for (auto& cpy : subctx->in_memcpys) {
-            memcpy(cpy.dst, cpy.src, cpy.n);
+            ggml_vk_submit(subctx, dst->device->fence);
+            VK_CHECK(dst->device->device.waitForFences({ dst->device->fence }, true, UINT64_MAX), "vk_buffer_write_2d waitForFences");
+            dst->device->device.resetFences({ dst->device->fence });
+            ggml_vk_queue_command_pools_cleanup(dst->device);
+            return;
         }
 
-        for (auto& mset : subctx->memsets) {
-            memset(mset.dst, mset.val, mset.n);
-        }
+        ggml_vk_ensure_sync_staging_buffer(dst->device, width * height);
+        vk_buffer & staging_buffer = dst->device->sync_staging;
+        const size_t staging_cap = staging_buffer->size;
 
-        ggml_vk_submit(subctx, dst->device->fence);
-        VK_CHECK(dst->device->device.waitForFences({ dst->device->fence }, true, UINT64_MAX), "vk_buffer_write_2d waitForFences");
-        dst->device->device.resetFences({ dst->device->fence });
-        ggml_vk_queue_command_pools_cleanup(dst->device);
+        ssd::gpu::vk_for_each_2d_staging_chunk(width, height, spitch, staging_cap,
+            [&](size_t dst_rel, size_t src_rel, size_t chunk_width, size_t chunk_rows) {
+                const size_t chunk_bytes = chunk_width * chunk_rows;
+                if (chunk_rows == 1) {
+                    memcpy(staging_buffer->ptr, (const uint8_t *) src + src_rel, chunk_bytes);
+                } else {
+                    for (size_t i = 0; i < chunk_rows; ++i) {
+                        memcpy((uint8_t *) staging_buffer->ptr + i * chunk_width,
+                               (const uint8_t *) src + src_rel + i * spitch, chunk_width);
+                    }
+                }
+                vk_context subctx = ggml_vk_create_temporary_context(dst->device->transfer_queue.cmd_pool);
+                ggml_vk_ctx_begin(dst->device, subctx);
+                VkBufferCopy buf_copy = { 0, offset + dst_rel, chunk_bytes };
+                ggml_vk_sync_buffers(nullptr, subctx);
+                vkCmdCopyBuffer(subctx->s->buffer->buf, (VkBuffer) staging_buffer->buffer, (VkBuffer) dst->buffer, 1, &buf_copy);
+                ggml_vk_ctx_end(subctx);
+
+                ggml_vk_submit(subctx, dst->device->fence);
+                VK_CHECK(dst->device->device.waitForFences({ dst->device->fence }, true, UINT64_MAX), "vk_buffer_write_2d waitForFences");
+                dst->device->device.resetFences({ dst->device->fence });
+                ggml_vk_queue_command_pools_cleanup(dst->device);
+            });
     }
 }
 
@@ -8524,7 +8605,7 @@ static bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size
 
     // Fall back to staging buffer
     const size_t copy_size = dpitch * height;
-    ggml_vk_ensure_sync_staging_buffer(src->device, copy_size);
+    ggml_vk_ensure_sync_staging_buffer(src->device, copy_size, /*exact=*/true);
 
     vk_buffer& staging_buffer = src->device->sync_staging;
 
@@ -8541,6 +8622,9 @@ static bool ggml_vk_buffer_read_async(vk_context subctx, vk_buffer& src, size_t 
 
 static void ggml_vk_buffer_read(vk_buffer& src, size_t offset, void * dst, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_read(" << src->buffer << ", " << offset << ", " << size << ")");
+    if (size == 0) {
+        return;
+    }
 
     // If the device is not an UMA device the memory is host-accessible through rebar. While writing
     // through PCIe is sufficient fast reading back data from PCIe is slower than going through
@@ -8552,20 +8636,45 @@ static void ggml_vk_buffer_read(vk_buffer& src, size_t offset, void * dst, size_
     } else {
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
 
-        vk_context subctx = ggml_vk_create_temporary_context(src->device->transfer_queue.cmd_pool);
-        ggml_vk_ctx_begin(src->device, subctx);
-        bool ret = ggml_vk_buffer_read_async(subctx, src, offset, dst, size, true);
-        GGML_ASSERT(ret);
-        ggml_vk_sync_host(subctx);
-        ggml_vk_ctx_end(subctx);
+        vk_buffer pinned_buf = nullptr;
+        size_t pinned_offset = 0;
+        ggml_vk_host_get(src->device, dst, pinned_buf, pinned_offset);
+        if (pinned_buf != nullptr) {
+            vk_context subctx = ggml_vk_create_temporary_context(src->device->transfer_queue.cmd_pool);
+            ggml_vk_ctx_begin(src->device, subctx);
+            bool ret = ggml_vk_buffer_read_async(subctx, src, offset, dst, size, false);
+            GGML_ASSERT(ret);
+            ggml_vk_sync_host(subctx);
+            ggml_vk_ctx_end(subctx);
 
-        ggml_vk_submit(subctx, src->device->fence);
-        VK_CHECK(src->device->device.waitForFences({ src->device->fence }, true, UINT64_MAX), "vk_buffer_read waitForFences");
-        src->device->device.resetFences({ src->device->fence });
-        ggml_vk_queue_command_pools_cleanup(src->device);
+            ggml_vk_submit(subctx, src->device->fence);
+            VK_CHECK(src->device->device.waitForFences({ src->device->fence }, true, UINT64_MAX), "vk_buffer_read waitForFences");
+            src->device->device.resetFences({ src->device->fence });
+            ggml_vk_queue_command_pools_cleanup(src->device);
+            return;
+        }
 
-        for (auto& cpy : subctx->out_memcpys) {
-            memcpy(cpy.dst, cpy.src, cpy.n);
+        ggml_vk_ensure_sync_staging_buffer(src->device, size);
+        vk_buffer & staging_buffer = src->device->sync_staging;
+        const size_t staging_cap = staging_buffer->size;
+
+        for (size_t done = 0; done < size; ) {
+            const size_t chunk = std::min(size - done, staging_cap);
+            vk_context subctx = ggml_vk_create_temporary_context(src->device->transfer_queue.cmd_pool);
+            ggml_vk_ctx_begin(src->device, subctx);
+            ggml_vk_sync_buffers(nullptr, subctx);
+            vk::BufferCopy slice{ offset + done, 0, chunk };
+            subctx->s->buffer->buf.copyBuffer(src->buffer, staging_buffer->buffer, { slice });
+            ggml_vk_sync_host(subctx);
+            ggml_vk_ctx_end(subctx);
+
+            ggml_vk_submit(subctx, src->device->fence);
+            VK_CHECK(src->device->device.waitForFences({ src->device->fence }, true, UINT64_MAX), "vk_buffer_read waitForFences");
+            src->device->device.resetFences({ src->device->fence });
+            ggml_vk_queue_command_pools_cleanup(src->device);
+
+            memcpy((uint8_t *) dst + done, staging_buffer->ptr, chunk);
+            done += chunk;
         }
     }
 }
@@ -8595,13 +8704,31 @@ static void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& sr
         ggml_vk_queue_command_pools_cleanup(src->device);
     } else {
         VK_LOG_DEBUG("ggml_vk_buffer_copy(MULTI_DEVICE, " << size << ")");
-        // Copy device to device
+        // Copy device to device in bounded staging chunks
+        std::scoped_lock guard(src->device->mutex, dst->device->mutex);
         ggml_vk_ensure_sync_staging_buffer(src->device, size);
+        vk_buffer & staging = src->device->sync_staging;
+        const size_t staging_cap = staging->size;
+        for (size_t done = 0; done < size; ) {
+            const size_t chunk = std::min(size - done, staging_cap);
+            // Copy to src staging buffer with explicit host-visibility barrier before CPU read
+            vk_context subctx = ggml_vk_create_temporary_context(src->device->transfer_queue.cmd_pool);
+            ggml_vk_ctx_begin(src->device, subctx);
+            ggml_vk_sync_buffers(nullptr, subctx);
+            vk::BufferCopy slice{ src_offset + done, 0, chunk };
+            subctx->s->buffer->buf.copyBuffer(src->buffer, staging->buffer, { slice });
+            ggml_vk_sync_host(subctx);
+            ggml_vk_ctx_end(subctx);
 
-        // Copy to src staging buffer
-        ggml_vk_buffer_copy(src->device->sync_staging, 0, src, src_offset, size);
-        // Copy to dst buffer
-        ggml_vk_buffer_write_2d(dst, dst_offset, src->device->sync_staging->ptr, 0, size, 1);
+            ggml_vk_submit(subctx, src->device->fence);
+            VK_CHECK(src->device->device.waitForFences({ src->device->fence }, true, UINT64_MAX), "vk_buffer_copy waitForFences");
+            src->device->device.resetFences({ src->device->fence });
+            ggml_vk_queue_command_pools_cleanup(src->device);
+
+            // Copy to dst buffer
+            ggml_vk_buffer_write_2d(dst, dst_offset + done, staging->ptr, 0, chunk, 1);
+            done += chunk;
+        }
     }
 }
 
@@ -16686,6 +16813,44 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
     return &ctx->device->buffer_type;
 }
 
+// Submit one synchronous staging chunk on an already-idle context (after chunk 0's
+// ggml_vk_synchronize drained prior queue work) using a temporary context and immediately
+// recycling its command buffer so live gc.contexts and command buffers stay O(1).
+static void ggml_vk_sync_staging_chunk_submit(
+        ggml_backend_vk_context * ctx,
+        vk_command_pool &         pool,
+        vk_buffer &               buf,
+        size_t                    dev_offset,
+        void *                    host_ptr,
+        size_t                    chunk,
+        bool                      is_read) {
+    if (!is_read) {
+        memcpy(ctx->sync_staging->ptr, host_ptr, chunk);
+    }
+    vk_context chunk_ctx = ggml_vk_create_temporary_context(pool);
+    ggml_vk_ctx_begin(ctx->device, chunk_ctx);
+    vk_command_buffer * chunk_cmd_buf = chunk_ctx->s ? chunk_ctx->s->buffer : nullptr;
+    ggml_vk_sync_buffers(nullptr, chunk_ctx);
+    if (is_read) {
+        vk::BufferCopy slice{ dev_offset, 0, chunk };
+        chunk_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, { slice });
+        ggml_vk_sync_host(chunk_ctx);
+    } else {
+        vk::BufferCopy slice{ 0, dev_offset, chunk };
+        chunk_ctx->s->buffer->buf.copyBuffer(ctx->sync_staging->buffer, buf->buffer, { slice });
+    }
+    ggml_vk_ctx_end(chunk_ctx);
+    ggml_vk_submit(chunk_ctx, ctx->fence);
+    ggml_vk_wait_for_fence(ctx);
+    if (chunk_cmd_buf) {
+        chunk_cmd_buf->in_use = false;
+        chunk_cmd_buf->buf.reset();
+    }
+    if (is_read) {
+        memcpy(host_ptr, ctx->sync_staging->ptr, chunk);
+    }
+}
+
 static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_async(" << size << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -16720,16 +16885,30 @@ static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor
 
     if (!ret) {
         ggml_vk_ensure_sync_staging_buffer(ctx, size);
+        const size_t staging_cap = ctx->sync_staging->size;
+        const size_t first_chunk = std::min(size, staging_cap);
         ggml_vk_sync_buffers(nullptr, cpy_ctx);
 
         vk::BufferCopy buffer_cpy;
         buffer_cpy.srcOffset = 0;
         buffer_cpy.dstOffset = dst_offset;
-        buffer_cpy.size = size;
+        buffer_cpy.size = first_chunk;
 
         cpy_ctx->s->buffer->buf.copyBuffer(ctx->sync_staging->buffer, buf->buffer, { buffer_cpy });
-        deferred_memcpy(ctx->sync_staging->ptr, data, size, &cpy_ctx->in_memcpys);
+        deferred_memcpy(ctx->sync_staging->ptr, data, first_chunk, &cpy_ctx->in_memcpys);
         ggml_vk_synchronize(ctx);
+
+        vk_command_pool & chunk_pool = ctx->device->async_use_transfer_queue
+            ? ctx->transfer_cmd_pool
+            : ctx->compute_cmd_pool;
+        for (size_t done = first_chunk; done < size; ) {
+            const size_t chunk = std::min(size - done, staging_cap);
+            ggml_vk_sync_staging_chunk_submit(
+                ctx, chunk_pool, buf, dst_offset + done,
+                const_cast<uint8_t *>(static_cast<const uint8_t *>(data) + done),
+                chunk, /*is_read=*/false);
+            done += chunk;
+        }
     }
 }
 
@@ -16761,19 +16940,30 @@ static void ggml_backend_vk_get_tensor_async(ggml_backend_t backend, const ggml_
 
     bool ret = ggml_vk_buffer_read_async(compute_ctx, buf, src_offset, data, size);
 
-    // If that failed, copy synchronously through a staging buffer
+    // If that failed, copy synchronously through a bounded staging buffer
     if (!ret) {
         ggml_vk_ensure_sync_staging_buffer(ctx, size);
+        const size_t staging_cap = ctx->sync_staging->size;
+        const size_t first_chunk = std::min(size, staging_cap);
         ggml_vk_sync_buffers(nullptr, compute_ctx);
 
         vk::BufferCopy buffer_cpy;
         buffer_cpy.srcOffset = src_offset;
         buffer_cpy.dstOffset = 0;
-        buffer_cpy.size = size;
+        buffer_cpy.size = first_chunk;
 
         compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, { buffer_cpy });
-        deferred_memcpy(data, ctx->sync_staging->ptr, size, &compute_ctx->out_memcpys);
+        deferred_memcpy(data, ctx->sync_staging->ptr, first_chunk, &compute_ctx->out_memcpys);
         ggml_vk_synchronize(ctx);
+
+        for (size_t done = first_chunk; done < size; ) {
+            const size_t chunk = std::min(size - done, staging_cap);
+            ggml_vk_sync_staging_chunk_submit(
+                ctx, ctx->compute_cmd_pool, buf, src_offset + done,
+                static_cast<uint8_t *>(data) + done,
+                chunk, /*is_read=*/true);
+            done += chunk;
+        }
     }
 }
 
@@ -16844,6 +17034,14 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
 
     bool do_transfer = !ctx->compute_ctx.expired();
 
+    vk_command_buffer * transfer_cmd_buf = nullptr;
+    if (ctx->device->async_use_transfer_queue && !ctx->transfer_ctx.expired()) {
+        vk_context tctx = ctx->transfer_ctx.lock();
+        if (tctx && tctx->s) {
+            transfer_cmd_buf = tctx->s->buffer;
+        }
+    }
+
     if (ggml_vk_submit_transfer_ctx(ctx)) {
         ctx->submit_pending = true;
     }
@@ -16892,6 +17090,10 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         if (cmd_buf) {
             cmd_buf->in_use = false;
             cmd_buf->buf.reset();
+        }
+        if (transfer_cmd_buf) {
+            transfer_cmd_buf->in_use = false;
+            transfer_cmd_buf->buf.reset();
         }
     }
 
@@ -20715,6 +20917,44 @@ static void ggml_backend_vk_set_abort_callback(ggml_backend_t backend, ggml_abor
     ctx->abort_callback_data = abort_callback_data;
 }
 
+static void ggml_backend_vk_test_set_sync_staging_limit(size_t max_bytes) {
+    g_vk_sync_staging_test_limit.store(max_bytes, std::memory_order_relaxed);
+}
+
+static void ggml_backend_vk_test_reset_sync_staging(ggml_backend_t backend) {
+    if (!backend || !backend->context) {
+        return;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    ggml_vk_synchronize(ctx);
+    ggml_vk_destroy_buffer(ctx->sync_staging);
+    if (ctx->device) {
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        ggml_vk_destroy_buffer(ctx->device->sync_staging);
+    }
+}
+
+static void ggml_backend_vk_test_get_sync_staging_stats(
+        ggml_backend_t backend,
+        size_t *       ctx_staging_size,
+        size_t *       dev_staging_size,
+        size_t *       gc_contexts,
+        size_t *       compute_cmds,
+        size_t *       transfer_cmds) {
+    if (!backend || !backend->context) {
+        return;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    if (ctx_staging_size) { *ctx_staging_size = ctx->sync_staging ? ctx->sync_staging->size : 0; }
+    if (dev_staging_size) {
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        *dev_staging_size = ctx->device->sync_staging ? ctx->device->sync_staging->size : 0;
+    }
+    if (gc_contexts)   { *gc_contexts   = ctx->gc.contexts.size(); }
+    if (compute_cmds)  { *compute_cmds  = ctx->compute_cmd_pool.cmd_buffers.size(); }
+    if (transfer_cmds) { *transfer_cmds = ctx->transfer_cmd_pool.cmd_buffers.size(); }
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
@@ -20772,6 +21012,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
         return (void *) ggml_backend_vk_buft_get_last_alloc_failure;
+    }
+    if (strcmp(name, "ggml_vk_test_set_sync_staging_limit") == 0) {
+        return (void *) ggml_backend_vk_test_set_sync_staging_limit;
+    }
+    if (strcmp(name, "ggml_vk_test_reset_sync_staging") == 0) {
+        return (void *) ggml_backend_vk_test_reset_sync_staging;
+    }
+    if (strcmp(name, "ggml_vk_test_get_sync_staging_stats") == 0) {
+        return (void *) ggml_backend_vk_test_get_sync_staging_stats;
     }
     return nullptr;
 }

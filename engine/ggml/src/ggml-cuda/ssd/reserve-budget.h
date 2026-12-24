@@ -78,4 +78,40 @@ inline void cuda_admission_headroom(
     }
 }
 
+// On a discrete GPU, an unarmed elastic tier defers decode allocations that only dip into the
+// context reserve (leaving GGML_CUDA_RECLAIM_LATER to the next quiescent token boundary). Once
+// raw physical free VRAM is below `requested`, ggml_cuda_reserve_memory() cannot accept
+// RECLAIM_LATER (its guard requires `size <= free`), so deferring would fail immediately.
+[[nodiscard]] inline bool cuda_unarmed_reclaim_can_defer(
+        bool   unified,
+        size_t requested,
+        bool   have_raw,
+        size_t raw_free) noexcept {
+    if (unified) {
+        return false;
+    }
+    return requested == 0 || !have_raw || requested <= raw_free;
+}
+
+// Required bytes to reclaim in a single pass so both the reserve-budget margin and raw card
+// free memory cover `req_aligned` (rounded to 2 MiB device pages).
+[[nodiscard]] inline size_t cuda_reclaim_shortfall(
+        size_t req_aligned,
+        size_t budget_free,
+        bool   have_budget,
+        size_t reserve,
+        size_t raw_free,
+        bool   raw_short) noexcept {
+    size_t shortfall = 0;
+    if (have_budget) {
+        const size_t need = req_aligned > SIZE_MAX - reserve ? SIZE_MAX : req_aligned + reserve;
+        shortfall = need > budget_free ? need - budget_free : 0;
+    }
+    if (raw_short) {
+        const size_t raw_need = req_aligned > raw_free ? req_aligned - raw_free : 0;
+        shortfall = std::max(shortfall, raw_need);
+    }
+    return shortfall;
+}
+
 }} // namespace ssd::gpu
