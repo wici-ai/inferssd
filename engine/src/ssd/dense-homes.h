@@ -82,7 +82,9 @@ public:
     size_t plan_hold(size_t budget) const;
     // holds the next layers in order while their copies fit in `budget` bytes of the device's memory: the bytes held
     // anew; a layer held gives up its pinned copy. The work queued on the device must not read the matrices meanwhile.
-    size_t hold(size_t budget);
+    // When `upload_backend` is non-null and matches the target device, async pinned uploads reuse it (and synchronize
+    // before returning) instead of initializing a temporary backend.
+    size_t hold(size_t budget, ggml_backend_t upload_backend = nullptr);
     // a pinned copy of the next streamed layer without one, the last in order first (the last to be held again): false
     // when there is none or it cannot be had
     bool pin_next();

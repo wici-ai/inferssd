@@ -1672,7 +1672,7 @@ add_test(NAME ssd_expert_homes COMMAND test-ssd-expert-homes)
 set_tests_properties(ssd_expert_homes PROPERTIES LABELS main)
 inferssd_ci_test(test-ssd-expert-homes ssd_expert_homes)
 
-add_executable(test-ssd-dense-homes ssd/test-ssd-dense-homes.cpp ../src/ssd/dense-homes.cpp ../src/llama-impl.cpp)
+add_executable(test-ssd-dense-homes ssd/test-ssd-dense-homes.cpp ../src/ssd/dense-homes.cpp ../src/llama-mmap.cpp ../src/llama-impl.cpp)
 target_compile_features(test-ssd-dense-homes PRIVATE cxx_std_17)
 target_include_directories(test-ssd-dense-homes PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src)
 target_link_libraries(test-ssd-dense-homes PRIVATE ggml-base ggml-ssd Threads::Threads)

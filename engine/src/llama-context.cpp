@@ -2362,7 +2362,14 @@ void llama_context::hold_dense_layers(bool reserve_after) {
             return;
         }
         pinned_before = homes->pinned_bytes();
-        held = homes->hold(budget);
+        ggml_backend_t dev_backend = nullptr;
+        for (const auto & b : backends) {
+            if (ggml_backend_get_device(b.get()) == homes->device()) {
+                dev_backend = b.get();
+                break;
+            }
+        }
+        held = homes->hold(budget, dev_backend);
         // If zero-ring full-residency was attempted but device allocation stopped early (e.g. VRAM
         // fragmentation), layers still stream and require ring_bytes_for(largest): give back just
         // enough of the newly-held layers so keep_streaming stays free for the stream ring.
