@@ -720,6 +720,13 @@ if (TARGET ggml-cpu)
     add_test(NAME ssd_bf16_dot COMMAND test-ssd-bf16-dot)
     set_property(TEST ssd_bf16_dot PROPERTY LABELS unit)
     inferssd_ci_test(test-ssd-bf16-dot ssd_bf16_dot)
+
+    add_executable(test-ssd-mxfp4-dot ssd/test-ssd-mxfp4-dot.cpp)
+    target_compile_features(test-ssd-mxfp4-dot PRIVATE cxx_std_17)
+    target_link_libraries(test-ssd-mxfp4-dot PRIVATE ggml-cpu ggml-base)
+    add_test(NAME ssd_mxfp4_dot COMMAND test-ssd-mxfp4-dot)
+    set_property(TEST ssd_mxfp4_dot PROPERTY LABELS unit)
+    inferssd_ci_test(test-ssd-mxfp4-dot ssd_mxfp4_dot)
 endif()
 
 # The RAM cache's lease metadata against real file identities, on every OS.
@@ -1073,8 +1080,8 @@ if (TARGET ggml-cpu)
     target_include_directories(test-ssd-cpu-prefill PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
     target_link_libraries(test-ssd-cpu-prefill PRIVATE ggml-ssd-host ggml-cpu ggml-base Threads::Threads)
     add_test(NAME ssd_cpu_prefill COMMAND test-ssd-cpu-prefill)
-    # A manual x86 kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
-    if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
+    # A manual kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64|ARM64" AND NOT WIN32)
         add_executable(test-ssd-mxfp4-gemm ssd/test-ssd-mxfp4-gemm.cpp)
         target_include_directories(test-ssd-mxfp4-gemm PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
         target_link_libraries(test-ssd-mxfp4-gemm PRIVATE ggml-cpu ggml-base)

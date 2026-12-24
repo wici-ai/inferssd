@@ -51,12 +51,18 @@ void ggml_vec_dot_q8_0_q8_0_rows(int n, int n_rows, const void * GGML_RESTRICT v
 #endif
 
 void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
-#if defined(__x86_64__) || defined(_M_X64)
-// Two Q8_0 columns against one unmodified MXFP4 weight row. Each output keeps
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+// Multi-column Q8_0 against one unmodified MXFP4 weight row. Each output keeps
 // ggml_vec_dot_mxfp4_q8_0's pairwise block accumulation and final reduction.
 void ggml_vec_dot_mxfp4_q8_0_2x(int n, float * s, const void * vx, const void * vy0, const void * vy1);
 void ggml_vec_dot_mxfp4_q8_0_4x(int n, float * s, const void * vx,
         const void * vy0, const void * vy1, const void * vy2, const void * vy3);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+// Multi-row, multi-column (n_cols in 1..4) MXFP4 x Q8_0 kernel (i8mm + NEON),
+// writing out[c][row] bit-identically to ggml_vec_dot_mxfp4_q8_0.
+void ggml_vec_dot_mxfp4_q8_0_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
+        const void * const * vy, float * const * out, int n_cols);
 #endif
 void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
