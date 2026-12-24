@@ -4992,6 +4992,95 @@ bool test_workspace_and_scratch_shortfall_gating(
                 }
             }
         }
+
+        // 10i-5: Multi-batch prompt inside a single llama_ssd_prefill_phase(true) (such as a
+        //        multimodal prompt decoding an image chunk followed by a larger text chunk in the
+        //        same tick without re-entering llama_ssd_prefill_phase): batch 1 clears
+        //        cpu_prefill_reserve_pending, and batch 2 MUST re-arm pass reservation so
+        //        reserve_workspace/reserve_pass runs and triggers prefill_refit() on OOM.
+        {
+            fake_fit_gpu igpu("FakeWorkspaceGPU_10i-5", GGML_BACKEND_DEVICE_TYPE_IGPU, 84 * MiB, 128 * MiB);
+            igpu.track_allocations = true;
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+            mp.devices       = devs;
+            mp.n_gpu_layers  = 999;
+            mp.defer_experts = true;
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(partial_path.string().c_str(), mp), llama_model_free);
+            if (!require(bool(model), "10i-5: loaded partial-fit tiny moe model")) {
+                ok = false;
+            } else {
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx           = 0;
+                cp.n_batch         = 1024;
+                cp.n_ubatch        = 1024;
+                cp.type_k          = GGML_TYPE_F16;
+                cp.type_v          = GGML_TYPE_F16;
+                cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                cp.n_threads       = 1;
+                cp.n_threads_batch = 1;
+                cp.ssd_options     = partial_opts.get();
+
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                auto * kv = ctx ? get_kv(ctx.get()) : nullptr;
+                if (!require(ctx && kv && llama_ssd_prefill_phase(ctx.get(), true, 1024, 1024) &&
+                             kv->grow_cells(16384),
+                             "10i-5: opened single prefill phase for multi-batch prompt")) {
+                    ok = false;
+                } else {
+                    // Batch 1 (smaller chunk, e.g. image): succeeds and disarms cpu_prefill_reserve_pending.
+                    std::vector<llama_token> batch1_tokens(64, 1);
+                    llama_batch batch1 = llama_batch_get_one(batch1_tokens.data(), int32_t(batch1_tokens.size()));
+                    const int rc1 = llama_decode(ctx.get(), batch1);
+                    llama_synchronize(ctx.get());
+                    ok = require(rc1 == 0 && llama_n_ubatch(ctx.get()) == 1024 &&
+                                 llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 63,
+                                 "10i-5: first prompt batch decoded cleanly") && ok;
+
+                    // Batch 2 (larger trailing text chunk) WITHOUT calling llama_ssd_prefill_phase again:
+                    // refuse pass workspace above 256 tokens; batch 2 must re-arm pass reservation and
+                    // refit ubatch from 1024 -> 256 instead of skipping reserve_pass/reserve_workspace.
+                    take_room_status_guard::s_ws_min_tokens   = 256;
+                    take_room_status_guard::s_ws_fail         = { SSD_RESERVE_FAIL_RESOURCE, true, 96 * MiB, true };
+                    take_room_status_guard::s_ws_credit_ctx   = nullptr;
+                    take_room_status_guard::s_ws_credit_dev   = nullptr;
+                    take_room_status_guard::s_ws_reclaim_base = 0;
+                    take_room_status_guard::s_ws_intercepted  = 0;
+                    take_room_status_guard::s_ws_active       = true;
+
+                    std::vector<llama_token> batch2_tokens(512, 1);
+                    llama_batch batch2 = llama_batch_get_one(batch2_tokens.data(), int32_t(batch2_tokens.size()));
+                    const int rc2 = llama_decode(ctx.get(), batch2);
+                    llama_synchronize(ctx.get());
+                    take_room_status_guard::s_ws_active = false;
+
+                    ok = require(rc2 == 0 && take_room_status_guard::s_ws_intercepted > 0 &&
+                                 llama_n_ubatch(ctx.get()) == 256 &&
+                                 llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == 575,
+                                 "10i-5: second prompt batch re-armed pass reserve and refitted ubatch 1024 -> 256") && ok;
+
+                    // 10i-6: Non-causal batch inside the same prefill phase must still re-arm pass reserve
+                    //        and NEVER shrink n_ubatch below its token count.
+                    llama_set_causal_attn(ctx.get(), false);
+                    take_room_status_guard::s_ws_min_tokens  = 128;
+                    take_room_status_guard::s_ws_intercepted = 0;
+                    take_room_status_guard::s_ws_active      = true;
+
+                    std::vector<llama_token> nc_tokens(256, 1);
+                    llama_batch nc_batch = llama_batch_get_one(nc_tokens.data(), int32_t(nc_tokens.size()));
+                    const int rc_nc = llama_decode(ctx.get(), nc_batch);
+                    take_room_status_guard::s_ws_active = false;
+                    llama_set_causal_attn(ctx.get(), true);
+
+                    ok = require(rc_nc < 0 && take_room_status_guard::s_ws_intercepted > 0 &&
+                                 llama_n_ubatch(ctx.get()) >= 256,
+                                 "10i-6: non-causal batch re-armed pass reserve without shrinking n_ubatch below n_tokens") && ok;
+                }
+            }
+        }
     }
 
     // 10j: Backend scratch refusal across two discrete GPUs (clean context per subcase).
