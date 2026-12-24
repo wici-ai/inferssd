@@ -836,6 +836,16 @@ bool test_ngram_and_paired_dispatch(
     return true;
 }
 
+// These shared-head DFlash fixtures can stage contiguous token rows. A device
+// may support GET_ROWS but leave the output projection on the CPU.
+bool cpu_can_use_shared_output(const llama_model * target) {
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto accessible = [cpu](const ggml_tensor * t) {
+        return cpu && t && t->buffer && ggml_backend_dev_supports_buft(cpu, ggml_backend_buffer_get_type(t->buffer));
+    };
+    return accessible(target->output) && (!target->output_s || accessible(target->output_s));
+}
+
 bool test_draft_device_selection(
         const char * label,
         llama_model * tgt_model,
@@ -868,16 +878,7 @@ bool test_draft_device_selection(
         return false;
     }
 
-    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    auto borrowed_needs_non_cpu = [&](const ggml_tensor * t) {
-        if (!t || !t->buffer) {
-            return false;
-        }
-        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
-        return !cpu_dev || !ggml_backend_dev_supports_buft(cpu_dev, buft);
-    };
-    const bool expect_reject_cpu_only_draft =
-            borrowed_needs_non_cpu(tgt_model->tok_embd) || borrowed_needs_non_cpu(tgt_model->output);
+    const bool expect_accept = cpu_can_use_shared_output(tgt_model);
 
     common_params_speculative sparams;
     sparams.type = COMMON_SPECULATIVE_TYPE_NONE;
@@ -892,13 +893,13 @@ bool test_draft_device_selection(
     sparams.draft.cparams.n_threads_batch = 2;
 
     common_speculative * spec = common_speculative_init(sparams, tgt_ctx);
-    const bool ok = expect_reject_cpu_only_draft ? (spec == nullptr) : (spec != nullptr);
+    const bool ok = (spec != nullptr) == expect_accept;
     if (!ok) {
-        std::fprintf(stderr, "[%s] unexpected result for CPU-only draft with %s borrowed weights\n",
-                label, expect_reject_cpu_only_draft ? "non-CPU" : "CPU-accessible");
+        std::fprintf(stderr, "[%s] unexpected result for CPU-only draft with %s shared output\n",
+                label, expect_accept ? "accessible" : "inaccessible");
     } else {
         std::printf("[PASS] %s (cpu-only draft %s)\n",
-                label, expect_reject_cpu_only_draft ? "rejected for non-CPU borrowed weight" : "accepted for CPU-accessible borrowed weight");
+                label, expect_accept ? "accepted for accessible shared output" : "rejected for inaccessible shared output");
     }
 
     common_speculative_free(spec);
@@ -2861,8 +2862,8 @@ bool test_dflash_tensor_scales(
                 // Case 4 (F3): Homed GPU Muse Glimmer target (ample VRAM promotes tok_embd onto GPU)
                 // paired with CPU-only (--spec-draft-device none) DFlash drafts. A CPU-only own-output
                 // draft must initialize and decode numerically identical logits by staging borrowed
-                // target->tok_embd rows on host, while a CPU-only shared-head draft must still fail
-                // context init cleanly on the incompatible GPU output buffer.
+                // target->tok_embd rows on host. A CPU-only shared-head draft additionally needs
+                // access to the actual output buffer selected for the target.
                 const auto own_mg_path = tmp / "dflash-scale-own-mg.gguf";
                 drafter_spec s_own_mg;
                 s_own_mg.with_own_output = true;
@@ -2923,7 +2924,8 @@ bool test_dflash_tensor_scales(
                 dc4.ctx_other = homed_tgt_ctx;
                 llama_context * shared_ctx4 = llama_init_from_model(dft_shared_cpu4, dc4);
                 llama_context * own_ctx4    = llama_init_from_model(dft_own_cpu4,    dc4);
-                bool f3_ok = (shared_ctx4 == nullptr) && (own_ctx4 != nullptr);
+                const bool expect_shared = cpu_can_use_shared_output(mg_homed);
+                bool f3_ok = ((shared_ctx4 != nullptr) == expect_shared) && (own_ctx4 != nullptr);
                 if (f3_ok) {
                     // Run feature fusion + two token draft passes (verifying staged borrowed rows + graph reuse).
                     const int32_t n_ctx_tok = 2;
@@ -2987,8 +2989,8 @@ bool test_dflash_tensor_scales(
                 llama_free(homed_tgt_ctx);
                 llama_model_free(mg_homed);
                 if (!f3_ok) {
-                    std::fprintf(stderr, "[%s] homed GPU Muse Glimmer + CPU-only own-output DFlash check failed (shared_rejected=%d own_accepted=%d)\n",
-                            label, shared_ctx4 == nullptr, own_ctx4 != nullptr);
+                    std::fprintf(stderr, "[%s] homed GPU Muse Glimmer + CPU-only DFlash check failed (expected_shared=%d shared_accepted=%d own_accepted=%d)\n",
+                            label, expect_shared, shared_ctx4 != nullptr, own_ctx4 != nullptr);
                     return false;
                 }
 
