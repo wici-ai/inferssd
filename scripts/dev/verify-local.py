@@ -482,6 +482,10 @@ _DIAG_PROSE_STOP = frozenset({
     "from", "got", "invalid", "is", "missing", "not", "permission", "returned", "timed",
     "timeout", "via", "vs", "was", "when", "while", "with", "without", "->", "=>",
 })
+_EXT_LEAF_STOP = frozenset({
+    "because", "denied", "error", "exited", "failed", "invalid", "missing", "permission",
+    "returned", "timed", "timeout", "->", "=>",
+})
 _BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
 
 
@@ -497,10 +501,10 @@ def _is_single_segment_http_route(text, start):
         j += 1
     if j == start + 1:
         return False
-    token = text[start:j]
-    if token.lower() in _KNOWN_SINGLE_ROUTES:
-        return True
     if _HTTP_METHOD_PREFIX_RE.search(text[:start]):
+        return True
+    token = text[start:j]
+    if token in _KNOWN_SINGLE_ROUTES and (j == n or text[j] in ")]},;:"):
         return True
     return False
 
@@ -530,14 +534,41 @@ def _starts_next_path_or_url(text, idx):
 
 
 def _after_sep_has_path_continuation(text, idx, seps):
-    """Return True if `text[idx:]` has another path separator or a file extension in the immediate token."""
+    """Return True if `text[idx:]` continues into another path separator or a (possibly spaced) file name."""
     n = len(text)
-    j = idx
-    while j < n and not text[j].isspace() and text[j] not in _HARD_PATH_DELIMS and text[j] != ")":
-        if text[j] in seps:
+    paren = 0
+    word_start = idx
+    i = idx
+    while i < n:
+        ch = text[i]
+        if ch in seps:
+            return i > idx and not text[i - 1].isspace() and paren == 0
+        if ch in _HARD_PATH_DELIMS or ch in "\r\n":
+            break
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0:
+                break
+            paren -= 1
+        elif ch.isspace():
+            if paren == 0:
+                word = text[word_start:i]
+                if word.lower() in _EXT_LEAF_STOP:
+                    return False
+                if _FILE_EXT_RE.search(word):
+                    return True
+                if i + 1 < n and _starts_next_path_or_url(text, i + 1):
+                    return False
+            while i + 1 < n and text[i + 1].isspace():
+                i += 1
+            word_start = i + 1
+        i += 1
+    if paren == 0 and word_start < i:
+        tail = text[word_start:i]
+        if tail.lower() not in _EXT_LEAF_STOP and _FILE_EXT_RE.search(tail):
             return True
-        j += 1
-    return bool(_FILE_EXT_RE.search(text[idx:j]))
+    return False
 
 
 def _find_next_dir_sep(text, pos, seps):
@@ -557,7 +588,7 @@ def _find_next_dir_sep(text, pos, seps):
                 has_bridge = any(w.lower() in _BRIDGE_PREPOSITIONS for w in prev_words)
                 has_ext = any(_FILE_EXT_RE.search(w) for w in prev_words)
                 has_cont = _after_sep_has_path_continuation(text, i + 1, seps)
-                if (has_bridge and has_ext) or (not has_cont and (has_bridge or has_ext)):
+                if not has_cont and (has_bridge or has_ext):
                     return -1
             return i
         if ch in _HARD_PATH_DELIMS or ch in "\r\n":
@@ -676,9 +707,12 @@ def _scan_unquoted_path(text, start, seps, prefix_end, require_sep):
         if w_end == w_start:
             break
         word = text[w_start:w_end]
-        if word.lower() in _DIAG_PROSE_STOP:
+        w_low = word.lower()
+        if w_low in _EXT_LEAF_STOP:
             words_ok = False
             break
+        if w_low in _DIAG_PROSE_STOP:
+            words_ok = False
         if _FILE_EXT_RE.search(word):
             ext_end = w_end
             break

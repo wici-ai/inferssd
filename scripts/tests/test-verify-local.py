@@ -1549,12 +1549,17 @@ class VerifyLocalTests(unittest.TestCase):
                     rows = [line for line in rendered.splitlines() if line.startswith("| `session`")]
                     self.assertEqual(rows, ["| `session` | FAIL | - | resources descriptor not found: `<local-path>` |"])
 
-        # Launcher model-query error rows: spaced top-level mounts and directories containing
-        # prose words like `with` must be redacted at any depth while keeping raw errors intact.
+        # Launcher model-query error rows: spaced top-level mounts (including names starting with
+        # route words like `/Models`), spaced filenames, and directories containing prose words or
+        # extension-like prefixes must be redacted completely while keeping raw errors intact.
         for model_path in (
             "/Model Store/fixture/m.gguf",
+            "/Models Backup/fixture/m.gguf",
             "/mnt/Models with Spaces/m.gguf",
             "/mnt/Models with Spaces/fixture/m.gguf",
+            "/mnt/Models with Long Names/My Model.gguf",
+            "/mnt/Models with Long Names/my model with spaces.gguf",
+            "/mnt/Project.dev for Testing/fixture/m.gguf",
         ):
             with self.subTest(model_path=model_path):
                 raw_err = f"inferssd: the engine cannot read the model {model_path}: invalid header"
