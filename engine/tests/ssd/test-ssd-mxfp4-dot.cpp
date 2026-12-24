@@ -83,10 +83,16 @@ static void fill_mxfp4_random(uint8_t * dst, int n_rows, size_t row_stride, int 
                 blk[0] = edge_exps[(r * 7 + ib) % (sizeof(edge_exps) / sizeof(edge_exps[0]))];
                 const uint8_t pat = ((r + ib) & 1) ? 0x76u : 0xe5u;
                 for (int j = 0; j < 16; ++j) { blk[1 + j] = (j == 0 && (ib & 2)) ? 0x00u : pat; }
-            } else {
+            } else if (mode == 2) {
                 // All-zero weights.
                 blk[0] = 127;
                 std::memset(blk + 1, 0, 16);
+            } else {
+                // High-magnitude correlated nibbles producing odd 15-16 bit integer dot sums,
+                // so (e * d_y) * sumi exceeds 24-bit FP32 precision and exposes FMA contraction order.
+                blk[0] = uint8_t(126 + ((r + ib) & 3));
+                std::memset(blk + 1, 0x77, 16);
+                blk[1] = 0x71;
             }
         }
     }
@@ -116,8 +122,21 @@ static void fill_q8_0(ggml_from_float_t quant_q8, uint8_t * dst, int n_cols, siz
                     qs[j] = ((j + c + ib) & 3) ? mag : int8_t(-mag);
                 }
             }
-        } else {
+        } else if (mode == 2) {
             std::memset(col, 0, col_stride);
+        } else {
+            // Odd 11-bit FP16 significands paired with correlated high-magnitude int8 values.
+            const int nb = n / k_qk_mxfp4;
+            for (int ib = 0; ib < nb; ++ib) {
+                uint8_t * blk = col + size_t(ib) * k_q8_0_block_bytes;
+                const uint16_t bits = uint16_t(0x3c01u + ((c * 19 + ib * 31) & 0x3feu));
+                std::memcpy(blk, &bits, sizeof(bits));
+                int8_t * qs = reinterpret_cast<int8_t *>(blk + 2);
+                for (int j = 0; j < 32; ++j) {
+                    qs[j] = int8_t(125 - ((j + c + ib) & 3));
+                }
+                qs[0] = int8_t(127 - ((c + ib) & 1) * 2);
+            }
         }
     }
 }
@@ -204,7 +223,7 @@ int main() {
                 check_case(mx_traits, q8_traits->from_float, n, n_rows, pad, 0, rng);
                 ++cases;
             }
-            for (int mode : { 1, 2 }) {
+            for (int mode : { 1, 2, 3 }) {
                 for (int n_rows : { 1, 2, 3, 4, 5, 16 }) {
                     check_case(mx_traits, q8_traits->from_float, n, n_rows, 0, mode, rng);
                     ++cases;

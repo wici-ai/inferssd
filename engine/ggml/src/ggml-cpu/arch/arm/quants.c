@@ -834,6 +834,28 @@ void ggml_vec_dot_q4_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+#if defined(__ARM_NEON)
+static inline float ggml_arm_mxfp4_pair_sum(float d0, int32_t a0, float d1, int32_t a1) {
+#if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+    // Under -ffp-contract=fast, d0 * a0 + d1 * a1 has two contractible products,
+    // so GCC can fuse opposite terms between 1x and multi-row/column loops.
+    // Pinning p0 in a register selects fma(d1, a1, d0 * a0) consistently under
+    // fast contraction while still emitting two separate muls under -ffp-contract=off.
+    float p0 = d0 * (float)a0;
+    __asm__("" : "+w"(p0));
+    return p0 + d1 * (float)a1;
+#elif defined(__aarch64__) && defined(__clang__)
+    // Pin p1 in a register to match Clang's 1x contraction fma(d0, a0, d1 * a1)
+    // under fast contraction while still emitting separate muls under -ffp-contract=off.
+    float p1 = d1 * (float)a1;
+    __asm__("" : "+w"(p1));
+    return d0 * (float)a0 + p1;
+#else
+    return d0 * (float)a0 + d1 * (float)a1;
+#endif
+}
+#endif
+
 #if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
 static inline float ggml_arm_mxfp4_e8m0_half(uint8_t e) {
     return ggml_table_f32_e8m0_half[e];
@@ -890,9 +912,9 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
         prod_1 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q4b.val[0], q8b.val[0]), q4b.val[1], q8b.val[1]);
         prod_2 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q4b.val[2], q8b.val[2]), q4b.val[3], q8b.val[3]);
 
-        sumf +=
-            GGML_E8M0_TO_FP32_HALF(x[ib + 0].e) * GGML_CPU_FP16_TO_FP32(y[ib + 0].d) * vaddvq_s32(prod_1) +
-            GGML_E8M0_TO_FP32_HALF(x[ib + 1].e) * GGML_CPU_FP16_TO_FP32(y[ib + 1].d) * vaddvq_s32(prod_2);
+        sumf += ggml_arm_mxfp4_pair_sum(
+            GGML_E8M0_TO_FP32_HALF(x[ib + 0].e) * GGML_CPU_FP16_TO_FP32(y[ib + 0].d), vaddvq_s32(prod_1),
+            GGML_E8M0_TO_FP32_HALF(x[ib + 1].e) * GGML_CPU_FP16_TO_FP32(y[ib + 1].d), vaddvq_s32(prod_2));
     }
 
 #endif
@@ -917,10 +939,10 @@ static inline void ggml_arm_mxfp4_acc_pair_2x2(float s[4],
     int32_t a0[4], a1[4];
     vst1q_s32(a0, p0);
     vst1q_s32(a1, p1);
-    s[0] += e00 * dy00 * a0[0] + e10 * dy10 * a1[0];
-    s[1] += e00 * dy01 * a0[1] + e10 * dy11 * a1[1];
-    s[2] += e01 * dy00 * a0[2] + e11 * dy10 * a1[2];
-    s[3] += e01 * dy01 * a0[3] + e11 * dy11 * a1[3];
+    s[0] += ggml_arm_mxfp4_pair_sum(e00 * dy00, a0[0], e10 * dy10, a1[0]);
+    s[1] += ggml_arm_mxfp4_pair_sum(e00 * dy01, a0[1], e10 * dy11, a1[1]);
+    s[2] += ggml_arm_mxfp4_pair_sum(e01 * dy00, a0[2], e11 * dy10, a1[2]);
+    s[3] += ggml_arm_mxfp4_pair_sum(e01 * dy01, a0[3], e11 * dy11, a1[3]);
 }
 
 static inline void ggml_arm_mxfp4_acc_single_2x2(float s[4],
@@ -988,8 +1010,10 @@ void ggml_vec_dot_mxfp4_q8_0_2x(int n, float * s, const void * vx, const void * 
         vst1_s32(a1, p1);
         const float e0 = ggml_arm_mxfp4_e8m0_half(x[ib + 0].e);
         const float e1 = ggml_arm_mxfp4_e8m0_half(x[ib + 1].e);
-        sum0 += e0 * GGML_CPU_FP16_TO_FP32(y0[ib + 0].d) * a0[0] + e1 * GGML_CPU_FP16_TO_FP32(y0[ib + 1].d) * a1[0];
-        sum1 += e0 * GGML_CPU_FP16_TO_FP32(y1[ib + 0].d) * a0[1] + e1 * GGML_CPU_FP16_TO_FP32(y1[ib + 1].d) * a1[1];
+        sum0 += ggml_arm_mxfp4_pair_sum(e0 * GGML_CPU_FP16_TO_FP32(y0[ib + 0].d), a0[0],
+                                        e1 * GGML_CPU_FP16_TO_FP32(y0[ib + 1].d), a1[0]);
+        sum1 += ggml_arm_mxfp4_pair_sum(e0 * GGML_CPU_FP16_TO_FP32(y1[ib + 0].d), a0[1],
+                                        e1 * GGML_CPU_FP16_TO_FP32(y1[ib + 1].d), a1[1]);
     }
     if (ib < nb) {
         const int32x2_t p0 = ggml_arm_mxfp4_dot_1x2_block(&x[ib], &y0[ib], &y1[ib], values, m4b);
@@ -1031,10 +1055,14 @@ void ggml_vec_dot_mxfp4_q8_0_4x(int n, float * s, const void * vx,
         vst1q_s32(a1, p1);
         const float e0 = ggml_arm_mxfp4_e8m0_half(x[ib + 0].e);
         const float e1 = ggml_arm_mxfp4_e8m0_half(x[ib + 1].e);
-        sum[0] += e0 * GGML_CPU_FP16_TO_FP32(y0[ib + 0].d) * a0[0] + e1 * GGML_CPU_FP16_TO_FP32(y0[ib + 1].d) * a1[0];
-        sum[1] += e0 * GGML_CPU_FP16_TO_FP32(y1[ib + 0].d) * a0[1] + e1 * GGML_CPU_FP16_TO_FP32(y1[ib + 1].d) * a1[1];
-        sum[2] += e0 * GGML_CPU_FP16_TO_FP32(y2[ib + 0].d) * a0[2] + e1 * GGML_CPU_FP16_TO_FP32(y2[ib + 1].d) * a1[2];
-        sum[3] += e0 * GGML_CPU_FP16_TO_FP32(y3[ib + 0].d) * a0[3] + e1 * GGML_CPU_FP16_TO_FP32(y3[ib + 1].d) * a1[3];
+        sum[0] += ggml_arm_mxfp4_pair_sum(e0 * GGML_CPU_FP16_TO_FP32(y0[ib + 0].d), a0[0],
+                                          e1 * GGML_CPU_FP16_TO_FP32(y0[ib + 1].d), a1[0]);
+        sum[1] += ggml_arm_mxfp4_pair_sum(e0 * GGML_CPU_FP16_TO_FP32(y1[ib + 0].d), a0[1],
+                                          e1 * GGML_CPU_FP16_TO_FP32(y1[ib + 1].d), a1[1]);
+        sum[2] += ggml_arm_mxfp4_pair_sum(e0 * GGML_CPU_FP16_TO_FP32(y2[ib + 0].d), a0[2],
+                                          e1 * GGML_CPU_FP16_TO_FP32(y2[ib + 1].d), a1[2]);
+        sum[3] += ggml_arm_mxfp4_pair_sum(e0 * GGML_CPU_FP16_TO_FP32(y3[ib + 0].d), a0[3],
+                                          e1 * GGML_CPU_FP16_TO_FP32(y3[ib + 1].d), a1[3]);
     }
     if (ib < nb) {
         const int32x4_t p0 = ggml_arm_mxfp4_dot_1x4_block(&x[ib], &y0[ib], &y1[ib], &y2[ib], &y3[ib], values, m4b);
@@ -1386,10 +1414,14 @@ static GGML_ARM_NOINLINE void ggml_arm_mxfp4_rows_4x1_neon(
             vst1q_s32(a1, p1);
             const float dy0 = GGML_CPU_FP16_TO_FP32(y0[ib + 0].d);
             const float dy1 = GGML_CPU_FP16_TO_FP32(y0[ib + 1].d);
-            sum[0] += ggml_arm_mxfp4_e8m0_half(x0[ib + 0].e) * dy0 * a0[0] + ggml_arm_mxfp4_e8m0_half(x0[ib + 1].e) * dy1 * a1[0];
-            sum[1] += ggml_arm_mxfp4_e8m0_half(x1[ib + 0].e) * dy0 * a0[1] + ggml_arm_mxfp4_e8m0_half(x1[ib + 1].e) * dy1 * a1[1];
-            sum[2] += ggml_arm_mxfp4_e8m0_half(x2[ib + 0].e) * dy0 * a0[2] + ggml_arm_mxfp4_e8m0_half(x2[ib + 1].e) * dy1 * a1[2];
-            sum[3] += ggml_arm_mxfp4_e8m0_half(x3[ib + 0].e) * dy0 * a0[3] + ggml_arm_mxfp4_e8m0_half(x3[ib + 1].e) * dy1 * a1[3];
+            sum[0] += ggml_arm_mxfp4_pair_sum(ggml_arm_mxfp4_e8m0_half(x0[ib + 0].e) * dy0, a0[0],
+                                              ggml_arm_mxfp4_e8m0_half(x0[ib + 1].e) * dy1, a1[0]);
+            sum[1] += ggml_arm_mxfp4_pair_sum(ggml_arm_mxfp4_e8m0_half(x1[ib + 0].e) * dy0, a0[1],
+                                              ggml_arm_mxfp4_e8m0_half(x1[ib + 1].e) * dy1, a1[1]);
+            sum[2] += ggml_arm_mxfp4_pair_sum(ggml_arm_mxfp4_e8m0_half(x2[ib + 0].e) * dy0, a0[2],
+                                              ggml_arm_mxfp4_e8m0_half(x2[ib + 1].e) * dy1, a1[2]);
+            sum[3] += ggml_arm_mxfp4_pair_sum(ggml_arm_mxfp4_e8m0_half(x3[ib + 0].e) * dy0, a0[3],
+                                              ggml_arm_mxfp4_e8m0_half(x3[ib + 1].e) * dy1, a1[3]);
         }
         if (ib < nb) {
             const int32x4_t p0 = ggml_arm_mxfp4_dot_4x1_block(&x0[ib], &x1[ib], &x2[ib], &x3[ib], &y0[ib], values, m4b);
