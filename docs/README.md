@@ -39,7 +39,7 @@
 ## Benchmarks
 
 - [Benchmark methodology & historical archives](benchmarks/methodology.md): measurement definitions, reproduction protocol, and archived Oct 2026 4K snapshots.
-- [Historical 4K comparison data (Oct 2026)](benchmarks/current-comparison.json): machine-readable table matching the README snapshot.
+- [Historical 4K comparison data (Oct 2026)](benchmarks/current-comparison.json): machine-readable data of the archived comparison tables.
 - [Benchmark tool](../scripts/bench/README.md), [diffusion benchmarks](../scripts/bench/diffusion/README.md) & [fixed prompts](../scripts/bench/prompts/README.md): measure a machine and model on Linux, macOS or Windows with the `512`/`4K` prompts, plus DiT offload baselines.
 - [Real-client traces](../scripts/dev/traces/README.md): the sanitized Claude Code and Codex requests that pre-PR E2E checks replay.
 

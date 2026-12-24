@@ -16,30 +16,37 @@
   <a href="../LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
   <a href="../README.md">English</a>
 </p>
-<p align="center">macOS（Metal） &nbsp;·&nbsp; Windows 10/11（CUDA · Vulkan · ROCm 开发中） &nbsp;·&nbsp; Linux（CUDA · ROCm · Vulkan）</p>
+<p align="center">macOS（Metal） &nbsp;·&nbsp; Windows 10/11（CUDA · Vulkan） &nbsp;·&nbsp; Linux（CUDA · ROCm · Vulkan） &nbsp;·&nbsp; FreeBSD（Vulkan）</p>
 
 本文译自英文 README，内容以[英文版](../README.md)为准。
 
-**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，提供浏览器聊天界面和 OpenAI 兼容的 API。它可以运行多种量化版本的 **DeepSeek-V4.1-Flash-1017** 和 **Qwen3.8 Flash Next**，以及 **Muse-Spark-Open**、**Qwen3.6-35B-A3B**、**Qwen4-35B-A3B** 和 **Gemma4 E4B**。
+**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，提供浏览器聊天界面和 OpenAI 兼容的 API。它可以运行从 **Qwen4-35B-A3B** 到 **DeepSeek-V4.1-Flash-1017**，直至 1.1 万亿参数的 **Ergo** 等模型。
 
 ## 模型
 
-| 模型 | 参数量 |
-| --- | --- |
-| DeepSeek-V4.1-Flash-1017 | 总参数 763B / 激活参数 8–16B |
-| Muse-Spark-Open | 总参数 816B / 激活参数 42B |
-| Qwen3.8 Flash Next | 总参数 177B / A3B |
-| Qwen4-35B-A3B | 主模型 35B / 激活参数 3B，另有 20B n-gram 嵌入表 |
-| Qwen3.6-35B-A3B | 总参数 35B / 激活参数 3B |
-| Gemma4 E4B | 总参数 7.46B / E4B |
+InferSSD 用下列提供方的 GGUF 文件测试过，文件都按发布的原样使用。仓库中的量化版本并非全部测试过。
 
-测试过的 GGUF 文件都按发布者发布的原样使用。每个模型的量化版本、发布者和文件大小见英文 README 的 [Models](../README.md#models)。
+| 模型 | 参数量（总 / 激活） | GGUF 提供方 |
+| --- | --- | --- |
+| Gemma 4 E4B | 7.5B | [Google](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) |
+| Inkling-2-Mini | 26B / 3.4B | [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) |
+| Qwen3.6-35B-A3B | 35B / 3B | [Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) |
+| Qwen4-35B-A3B | 35B / 3B | [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+| NemoChonk-Nano-Preview | 95B / 6.7B | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) |
+| Qwen3.8-Flash-Next | 125B / 6B | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) · [Bartowski](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF) |
+| GLM-5.3-Flash | 320B / 18B | [Unsloth](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) |
+| NemoChonk-Flash-Preview | 422B / 24B | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF) |
+| DeepSeek-V4.1-Flash-1017 | 763B / 8–16B | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) · [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF) |
+| Muse-Spark-Open | 816B / 42B | [Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF) |
+| Ergo | 1.1T / 55B | [ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF) |
+
+Qwen4-35B-A3B 和 Qwen3.8-Flash-Next 另有 20B 和 51B 参数的 n-gram 嵌入表。支持的全部架构和可以输入图片的模型见[支持的模型](models/compatibility.md)。
 
 ## 性能
 
-> **历史快照（2026 年 10 月）**。英文 README 中的 4K 性能对比表保留了当时的测量结果。此后，`main` 的算子、I/O 和调度优化已在[部分工作负载](benchmarks/methodology.md#historical-benchmark-snapshots-oct-2026)上提高了吞吐量。
+[最新版本的发布页](https://github.com/wici-ai/inferssd/releases/latest)按模型和测试机器列出了预填充和解码速度，机器从核显笔记本到 DGX Spark 都有。
 
-InferSSD 与 llama.cpp、Colibri 在各台测试机器上的历史对比数据见英文 README 的 [Performance benchmarks](../README.md#performance-benchmarks)，长期适用的测量方法与历史归档详情见 [methodology.md](benchmarks/methodology.md)。
+要测量自己的机器，请使用[评测工具](../scripts/bench/README.md)。[评测方法](benchmarks/methodology.md)说明了各项指标的定义，并保留了 2026 年 10 月与 llama.cpp、Colibri 的对比数据。
 
 ## 开始使用
 
@@ -57,7 +64,7 @@ curl -fsSL https://github.com/wici-ai/inferssd/releases/latest/download/install.
 irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
 ```
 
-在 macOS 15 或更高版本（Apple 芯片）以及 Windows 10 或 11（x64）上，安装程序会下载该版本预编译的 [macOS](getting-started/macos-package.md) 或 [Windows](getting-started/windows-package.md) 包，不需要开发工具。在 Linux 上，它会针对机器的 CPU 和 GPU 从源码编译该版本，大约需要 2 到 12 分钟，需要 Git、Python 3.9 或更高版本、C/C++ 编译器、带 cgroup v2 的 systemd，以及与 GPU 对应的 CUDA 工具包或 ROCm HIP SDK。安装程序在独立环境中工作，不使用 `sudo`。如果它打印了 PATH 说明，请按说明操作。在带 NVIDIA GPU 的 Linux 上，也可以用该版本的 [Docker 镜像](getting-started/docker.md)，不需要编译。
+在 macOS 15 或更高版本（Apple 芯片）以及 Windows 10 或 11（x64）上，安装程序会下载该版本预编译的 [macOS](getting-started/macos-package.md) 或 [Windows](getting-started/windows-package.md) 包，不需要开发工具。Windows 包支持 CUDA 和 Vulkan，ROCm 正在开发中。在 Linux 上，它会针对机器的 CPU 和 GPU 从源码编译该版本，大约需要 2 到 12 分钟，需要 Git、Python 3.9 或更高版本、C/C++ 编译器、带 cgroup v2 的 systemd，以及与 GPU 对应的 CUDA 工具包或 ROCm HIP SDK。安装程序在独立环境中工作，不使用 `sudo`。如果它打印了 PATH 说明，请按说明操作。在带 NVIDIA GPU 的 Linux 上，也可以用该版本的 [Docker 镜像](getting-started/docker.md)，不需要编译。在 FreeBSD 上请直接运行 `inferssd-server`，`inferssd` 启动器不支持该系统。
 
 然后启动模型：
 
@@ -69,7 +76,7 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 ```
 
-`-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）、`unsloth/Qwen4-35B-A3B-GGUF`（UD-Q4_K_M）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。英文 README 的 [Models](../README.md#models) 中的其他文件，请把它的所有文件下载到同一个文件夹，再用 `-m` 指定第一个文件：
+`-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）、`unsloth/Qwen4-35B-A3B-GGUF`（UD-Q4_K_M）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。上面[模型](#模型)表中的其他 GGUF，请把它的所有文件下载到同一个文件夹，再用 `-m` 指定第一个文件：
 
 ```sh
 hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local-dir ~/models/deepseek

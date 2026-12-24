@@ -15,144 +15,35 @@
   <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
   <a href="docs/README.zh-CN.md">简体中文</a>
 </p>
-<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan · ROCm in progress) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan) &nbsp;·&nbsp; FreeBSD (Vulkan, direct server)</p>
+<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan) &nbsp;·&nbsp; FreeBSD (Vulkan)</p>
 
-**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs **DeepSeek-V4.1-Flash-1017** and **Qwen3.8 Flash Next** in many quantizations, as well as **Muse-Spark-Open**, **Qwen3.6-35B-A3B**, **Qwen4-35B-A3B** and **Gemma4 E4B**.
+**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs models from **Qwen4-35B-A3B** to **DeepSeek-V4.1-Flash-1017** and the 1.1-trillion-parameter **Ergo**.
 
 ## Models
 
-These are the tested GGUF files, used as their publishers released them. Expand a model for its files.
+InferSSD is tested with GGUF files from these providers, used as they released them. Not every quantization in a repository is tested.
 
-<details>
-<summary><b>DeepSeek-V4.1-Flash-1017</b> · 763B total / 8–16B active · 10 GGUFs</summary>
+| Model | Parameters (total / active) | GGUF providers |
+| --- | --- | --- |
+| Gemma 4 E4B | 7.5B | [Google](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) |
+| Inkling-2-Mini | 26B / 3.4B | [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) |
+| Qwen3.6-35B-A3B | 35B / 3B | [Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) |
+| Qwen4-35B-A3B | 35B / 3B | [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+| NemoChonk-Nano-Preview | 95B / 6.7B | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) |
+| Qwen3.8-Flash-Next | 125B / 6B | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) · [Bartowski](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF) |
+| GLM-5.3-Flash | 320B / 18B | [Unsloth](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) |
+| NemoChonk-Flash-Preview | 422B / 24B | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF) |
+| DeepSeek-V4.1-Flash-1017 | 763B / 8–16B | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) · [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF) |
+| Muse-Spark-Open | 816B / 42B | [Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF) |
+| Ergo | 1.1T / 55B | [ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF) |
 
-| Quantization | Publisher | Size (GB) |
-| --- | --- | ---: |
-| [UD-IQ1_S](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ1_S) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 233.0 |
-| [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ1_M) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 250.4 |
-| [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ2_XXS) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 300.5 |
-| [UD-Q2_K_XL](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-Q2_K_XL) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 334.8 |
-| [UD-IQ3_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ3_XXS) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 394.7 |
-| [UD-IQ3_S](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ3_S) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 423.6 |
-| [UD-Q3_K_XL](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-Q3_K_XL) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 485.1 |
-| [UD-Q4_K_XL](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-Q4_K_XL) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 500.7 |
-| [Q8_0](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/Q8_0) | [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF) | 508.0 |
-| [UD-Q8_K_XL](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-Q8_K_XL) | [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | 508.4 |
-
-mrfakename's Q8_0 keeps the official bit widths: routed experts stay native 4-bit MXFP4, and FP8 tensors become 8-bit Q8_0. See [weight-format details](docs/benchmarks/methodology.md#checkpoint-formats).
-
-</details>
-
-<details>
-<summary><b>Muse-Spark-Open</b> · 816B total / 42B active · 1 GGUF</summary>
-
-| Quantization | Publisher | Size (GB) |
-| --- | --- | ---: |
-| [UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/main/UD-Q4_K_XL) | [Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF) | 505.5 |
-
-</details>
-
-<details>
-<summary><b>Qwen4-35B-A3B</b> · 35B / 3B active + 20B n-gram table · 3 GGUFs</summary>
-
-| Quantization | Publisher | Size (GB) |
-| --- | --- | ---: |
-| [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M) | [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 35.2 |
-| [UD-Q8_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q8_K_XL) | [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 62.3 |
-| [BF16](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old/blob/main/Qwen4-35B-A3B-BF16.gguf) | [ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old) | 111.1 |
-
-Unsloth's quantizations come in 2 shards (the second holds the n-gram embedding table); keep both shards together when loading by path. For image input, pass the matching [F16 projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf) with `--mmproj`.
-
-</details>
-
-<details>
-<summary><b>Qwen3.8 Flash Next</b> · 177B total / A3B · 14 GGUFs</summary>
-
-| Quantization | Publisher | Size (GB) |
-| --- | --- | ---: |
-| [UD-IQ1_S](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ1_S) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 66.4 |
-| [Q2_0](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main/Q2_0) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | 66.4 |
-| [UD-IQ1_M](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ1_M) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 68.0 |
-| [IQ2_XS](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main/IQ2_XS) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | 68.0 |
-| [UD-Q2_0](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q2_0) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 70.5 |
-| [UD-IQ2_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ2_XS) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 75.8 |
-| [IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main/IQ3_XXS) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | 75.8 |
-| [UD-Q2_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q2_K_XL) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 79.6 |
-| [UD-IQ3_XXS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ3_XXS) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 83.6 |
-| [IQ3_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main/IQ3_S) | [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | 83.6 |
-| [UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q3_K_XL) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 89.5 |
-| [UD-IQ4_XS](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-IQ4_XS) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 93.7 |
-| [IQ4_XS](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF/tree/main/Qwen3.8-Flash-Next-IQ4_XS) | [Bartowski](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF) | 97.7 |
-| [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL) | [Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | 111.3 |
-
-</details>
-
-<details>
-<summary><b>Qwen3.6-35B-A3B</b> · 35B total / 3B active · 1 GGUF</summary>
-
-| Quantization | Publisher | Size (GB) |
-| --- | --- | ---: |
-| [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/blob/main/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf) | [Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | 22.4 |
-
-</details>
-
-<details>
-<summary><b>Gemma4 E4B</b> · 7.46B total / E4B · 1 GGUF</summary>
-
-| Quantization | Publisher | Size (GB) |
-| --- | --- | ---: |
-| [QAT Q4_0](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf/blob/main/gemma-4-E4B_q4_0-it.gguf) | [Google](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) | 5.2 |
-
-</details>
+Qwen4-35B-A3B and Qwen3.8-Flash-Next also have n-gram embedding tables of 20B and 51B parameters. [Supported models](docs/models/compatibility.md) lists every supported architecture and the models that take images.
 
 ## Performance benchmarks
 
-> **Historical snapshot (October 2026).** These tables predate kernel, I/O and placement optimizations on `main`. Later measurements show gains on [specific workloads](docs/benchmarks/methodology.md#historical-benchmark-snapshots-oct-2026). To measure a current build, use the [benchmark methodology](docs/benchmarks/methodology.md#measurement-definitions) and the [benchmark tool](scripts/bench/README.md).
+The [latest release](https://github.com/wici-ai/inferssd/releases/latest) lists prefill and decode speeds by model and test machine, from a laptop with an integrated GPU to DGX Spark.
 
-**4K prompt tier · 256 output tokens · decode measured over tokens 129–256.** All rates are in **token/s**; higher is faster. The multiple next to each **InferSSD** rate is its speedup over llama.cpp on the same hardware. On every machine, llama.cpp and InferSSD run DeepSeek's [mrfakename Q8_0](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/Q8_0) and Muse's [Unsloth UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF/tree/main/UD-Q4_K_XL); on the MacBook Pro they run them with Metal, and Colibri runs the official Safetensors on CPU. See [measurement details and historical archives](docs/benchmarks/methodology.md).
-
-### Test hardware
-
-| Hardware | CPU (cores) | GPU | Memory | SSD |
-| --- | --- | --- | --- | --- |
-| MacBook&nbsp;Pro | Apple&nbsp;M5&nbsp;Max&nbsp;(18) | 40-core | 48&nbsp;GB&nbsp;unified | 2&nbsp;TB&nbsp;internal |
-| RTX&nbsp;5060&nbsp;Ti | Intel&nbsp;Core&nbsp;3&nbsp;100U&nbsp;(6) | RTX&nbsp;5060&nbsp;Ti | 8&nbsp;GB&nbsp;+&nbsp;16&nbsp;GB&nbsp;VRAM | 2&nbsp;TB&nbsp;PCIe&nbsp;4&nbsp;×4 |
-| RTX&nbsp;5090 | Intel&nbsp;Core&nbsp;Ultra&nbsp;5&nbsp;230F&nbsp;(10) | RTX&nbsp;5090 | 32&nbsp;GB&nbsp;+&nbsp;32&nbsp;GB&nbsp;VRAM | 2&nbsp;TB&nbsp;PCIe&nbsp;5&nbsp;×4 |
-| DGX&nbsp;Spark | NVIDIA&nbsp;GB10&nbsp;(20) | Blackwell | 128&nbsp;GB&nbsp;unified | 4&nbsp;TB&nbsp;PCIe&nbsp;5&nbsp;×4 |
-
-Unified memory is shared by the CPU and GPU. SSD capacities are nominal. See [hardware details](docs/benchmarks/methodology.md#hardware-details) for SSD models, CPU core layouts, and configuration notes.
-
-### DeepSeek-V4.1-Flash-1017 · mrfakename Q8_0
-
-<table>
-<thead>
-<tr><th rowspan="2">Hardware</th><th colspan="3">Prefill (token/s)</th><th colspan="3">Decode (token/s)</th></tr>
-<tr><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th></tr>
-</thead>
-<tbody>
-<tr><td>MacBook&nbsp;Pro</td><td align="right">5.929</td><td align="right">0.708</td><td align="right"><b>28.766</b>&nbsp;(4.85×)</td><td align="right">0.873</td><td align="right">0.437</td><td align="right"><b>2.874</b>&nbsp;(3.29×)</td></tr>
-<tr><td>RTX 5060 Ti</td><td align="right">6.950</td><td align="right">7.020</td><td align="right"><b>75.100</b>&nbsp;(10.81×)</td><td align="right">0.242</td><td align="right">0.900</td><td align="right"><b>2.550</b>&nbsp;(10.54×)</td></tr>
-<tr><td>RTX 5090</td><td align="right">8.060</td><td align="right">39.210</td><td align="right"><b>164.500</b>&nbsp;(20.41×)</td><td align="right">0.867</td><td align="right">1.878</td><td align="right"><b>7.270</b>&nbsp;(8.39×)</td></tr>
-<tr><td>DGX Spark</td><td align="right">2.730</td><td align="right">0.826</td><td align="right"><b>127.500</b>&nbsp;(46.70×)</td><td align="right">1.608</td><td align="right">0.356</td><td align="right"><b>7.260</b>&nbsp;(4.51×)</td></tr>
-</tbody>
-</table>
-
-### Muse-Spark-Open · Unsloth UD-Q4_K_XL
-
-<table>
-<thead>
-<tr><th rowspan="2">Hardware</th><th colspan="3">Prefill (token/s)</th><th colspan="3">Decode (token/s)</th></tr>
-<tr><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th></tr>
-</thead>
-<tbody>
-<tr><td>MacBook&nbsp;Pro</td><td align="right">3.140</td><td align="right">N/S</td><td align="right"><b>14.503</b>&nbsp;(4.62×)</td><td align="right">0.153</td><td align="right">N/S</td><td align="right"><b>1.097</b>&nbsp;(7.17×)</td></tr>
-<tr><td>RTX 5060 Ti</td><td align="right">3.410</td><td align="right">N/S</td><td align="right"><b>52.100</b>&nbsp;(15.28×)</td><td align="right">0.059</td><td align="right">N/S</td><td align="right"><b>0.219</b>&nbsp;(3.71×)</td></tr>
-<tr><td>RTX 5090</td><td align="right">4.000</td><td align="right">N/S</td><td align="right"><b>106.600</b>&nbsp;(26.65×)</td><td align="right">0.155</td><td align="right">N/S</td><td align="right"><b>1.520</b>&nbsp;(9.81×)</td></tr>
-<tr><td>DGX Spark</td><td align="right">1.740</td><td align="right">N/S</td><td align="right"><b>83.900</b>&nbsp;(48.22×)</td><td align="right">0.120</td><td align="right">N/S</td><td align="right"><b>2.140</b>&nbsp;(17.83×)</td></tr>
-</tbody>
-</table>
-
-**N/S** means the tested version of Colibri did not support Muse.
+To measure your own machine, use the [benchmark tool](scripts/bench/README.md). The [benchmark methodology](docs/benchmarks/methodology.md) defines the measurements and keeps the October 2026 comparison with llama.cpp and Colibri.
 
 ## Get started
 
@@ -170,7 +61,7 @@ On Windows, in PowerShell:
 irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | iex
 ```
 
-On macOS 15 or later on Apple silicon and on Windows 10 or 11 x64, the installer downloads the release's prebuilt [macOS](docs/getting-started/macos-package.md) or [Windows](docs/getting-started/windows-package.md) package, with no developer tools. On Linux it builds the release from source for the machine's CPU and GPU, which takes about 2 to 12 minutes and needs Git, Python 3.9 or later, a C/C++ compiler, systemd with cgroup v2, and the CUDA toolkit or the ROCm HIP SDK for the GPU. The installer works in a private environment and uses no `sudo`. Follow the printed PATH instruction if it shows one. On Linux with an NVIDIA GPU, the release's [Docker image](docs/getting-started/docker.md) runs it with no build.
+On macOS 15 or later on Apple silicon and on Windows 10 or 11 x64, the installer downloads the release's prebuilt [macOS](docs/getting-started/macos-package.md) or [Windows](docs/getting-started/windows-package.md) package, with no developer tools. The Windows package supports CUDA and Vulkan; ROCm on Windows is in progress. On Linux it builds the release from source for the machine's CPU and GPU, which takes about 2 to 12 minutes and needs Git, Python 3.9 or later, a C/C++ compiler, systemd with cgroup v2, and the CUDA toolkit or the ROCm HIP SDK for the GPU. The installer works in a private environment and uses no `sudo`. Follow the printed PATH instruction if it shows one. On Linux with an NVIDIA GPU, the release's [Docker image](docs/getting-started/docker.md) runs it with no build. On FreeBSD, run `inferssd-server` directly; the `inferssd` launcher does not support it.
 
 Then start a model:
 
@@ -182,7 +73,7 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 ```
 
-`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M) and `google/gemma-4-E4B-it-qat-q4_0-gguf`. For any other file in [Models](#models), download all of its files to one folder and pass the first with `-m`:
+`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M) and `google/gemma-4-E4B-it-qat-q4_0-gguf`. For any other GGUF from the [Models](#models) table, download all of its files to one folder and pass the first with `-m`:
 
 ```sh
 hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local-dir ~/models/deepseek

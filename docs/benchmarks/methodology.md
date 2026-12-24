@@ -1,6 +1,6 @@
 # Benchmark methodology
 
-[Back to README performance snapshot](../../README.md#performance-benchmarks) · [Benchmark tool](../../scripts/bench/README.md) · [Fixed prompts](../../scripts/bench/prompts/README.md)
+[Back to README](../../README.md#performance-benchmarks) · [Latest release figures](https://github.com/wici-ai/inferssd/releases/latest) · [Benchmark tool](../../scripts/bench/README.md) · [Fixed prompts](../../scripts/bench/prompts/README.md)
 
 This page separates **timeless measurement definitions and reproduction protocols** from the **historical October 2026 benchmark snapshots** retained below as archived baselines.
 
@@ -15,7 +15,7 @@ This page separates **timeless measurement definitions and reproduction protocol
 | Speedup (×) | `engine rate / llama.cpp rate`; llama.cpp = 1.00× |
 | Request time saved | `(1 - InferSSD time / llama.cpp time) × 100%` |
 
-`T128` and `T256` are cumulative generation times after prefill. The first output token comes from prefill, so the first window contains 127 subsequent decode intervals; archived 256-token records consistently use the `128 / T128` convention. The README comparison tables report the **last 128-token window on every platform**.
+`T128` and `T256` are cumulative generation times after prefill. The first output token comes from prefill, so the first window contains 127 subsequent decode intervals; archived 256-token records consistently use the `128 / T128` convention. The [comparison tables](#comparison-tables) report the **last 128-token window on every platform**.
 
 Summary rates are formatted to three decimal places without changing their numeric values; padded zeros do not imply additional measurement precision. Speedup ratios use `engine rate / llama.cpp rate`, rounded half up to two decimal places and displayed with the multiplication sign (for example, `3.16×`). The baseline is `1.00×`; ratios below `1.00×` indicate lower throughput. `N/S` means unsupported in the tested version and has no numeric rate or speedup. Cross-engine comparisons of complete configurations do not isolate the benefit of a single optimization or support a pooled speedup across machines.
 
@@ -40,13 +40,56 @@ For an unfinished prefill, `input_tokens / elapsed_prefill` is an **upper bound*
 
 ## Historical benchmark snapshots (Oct 2026)
 
-> **October 2026 archive.** The [README performance tables](../../README.md#performance-benchmarks) match [current-comparison.json](current-comparison.json). Later measurements on [Metal](https://github.com/wici-ai/inferssd/pull/613) and [integrated Vulkan GPUs](https://github.com/wici-ai/inferssd/pull/621) show gains on other workloads. The archived tables do not measure current `main` or its deployment defaults.
+> **October 2026 archive.** The [comparison tables](#comparison-tables) match [current-comparison.json](current-comparison.json). Later measurements on [Metal](https://github.com/wici-ai/inferssd/pull/613) and [integrated Vulkan GPUs](https://github.com/wici-ai/inferssd/pull/621) show gains on other workloads. The archived tables do not measure current `main` or its deployment defaults.
 
-The historical README comparisons use the **4K prompt tier** (the input package's label, not context capacity or an exact token count, since chat templates add tokens). All displayed decode rates use **tokens 129–256 of a 256-token output**, confirmed for RTX 5060 Ti, RTX 5090, and DGX Spark on **2026-10-25**. Mac runs used an **8192-token context**, one request, greedy sampling, no prompt-cache reuse, and EOS suppression. Device specifications are listed in [Test hardware](../../README.md#test-hardware).
+The comparisons use the **4K prompt tier** (the input package's label, not context capacity or an exact token count, since chat templates add tokens). All displayed decode rates use **tokens 129–256 of a 256-token output**, confirmed for RTX 5060 Ti, RTX 5090, and DGX Spark on **2026-10-25**. Mac runs used an **8192-token context**, one request, greedy sampling, no prompt-cache reuse, and EOS suppression. Device specifications are listed in [Hardware details](#hardware-details).
+
+### Comparison tables
+
+All rates are in **token/s**; higher is faster. The multiple next to each **InferSSD** rate is its speedup over llama.cpp on the same hardware. On every machine, llama.cpp and InferSSD run the same GGUF; on the MacBook Pro they use Metal, and Colibri runs the official Safetensors on CPU.
+
+#### DeepSeek-V4.1-Flash-1017 · mrfakename Q8_0
+
+<table>
+<thead>
+<tr><th rowspan="2">Hardware</th><th colspan="3">Prefill (token/s)</th><th colspan="3">Decode (token/s)</th></tr>
+<tr><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th></tr>
+</thead>
+<tbody>
+<tr><td>MacBook&nbsp;Pro</td><td align="right">5.929</td><td align="right">0.708</td><td align="right"><b>28.766</b>&nbsp;(4.85×)</td><td align="right">0.873</td><td align="right">0.437</td><td align="right"><b>2.874</b>&nbsp;(3.29×)</td></tr>
+<tr><td>RTX 5060 Ti</td><td align="right">6.950</td><td align="right">7.020</td><td align="right"><b>75.100</b>&nbsp;(10.81×)</td><td align="right">0.242</td><td align="right">0.900</td><td align="right"><b>2.550</b>&nbsp;(10.54×)</td></tr>
+<tr><td>RTX 5090</td><td align="right">8.060</td><td align="right">39.210</td><td align="right"><b>164.500</b>&nbsp;(20.41×)</td><td align="right">0.867</td><td align="right">1.878</td><td align="right"><b>7.270</b>&nbsp;(8.39×)</td></tr>
+<tr><td>DGX Spark</td><td align="right">2.730</td><td align="right">0.826</td><td align="right"><b>127.500</b>&nbsp;(46.70×)</td><td align="right">1.608</td><td align="right">0.356</td><td align="right"><b>7.260</b>&nbsp;(4.51×)</td></tr>
+</tbody>
+</table>
+
+#### Muse-Spark-Open · Unsloth UD-Q4_K_XL
+
+<table>
+<thead>
+<tr><th rowspan="2">Hardware</th><th colspan="3">Prefill (token/s)</th><th colspan="3">Decode (token/s)</th></tr>
+<tr><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th><th>llama.cpp</th><th>Colibri</th><th>InferSSD</th></tr>
+</thead>
+<tbody>
+<tr><td>MacBook&nbsp;Pro</td><td align="right">3.140</td><td align="right">N/S</td><td align="right"><b>14.503</b>&nbsp;(4.62×)</td><td align="right">0.153</td><td align="right">N/S</td><td align="right"><b>1.097</b>&nbsp;(7.17×)</td></tr>
+<tr><td>RTX 5060 Ti</td><td align="right">3.410</td><td align="right">N/S</td><td align="right"><b>52.100</b>&nbsp;(15.28×)</td><td align="right">0.059</td><td align="right">N/S</td><td align="right"><b>0.219</b>&nbsp;(3.71×)</td></tr>
+<tr><td>RTX 5090</td><td align="right">4.000</td><td align="right">N/S</td><td align="right"><b>106.600</b>&nbsp;(26.65×)</td><td align="right">0.155</td><td align="right">N/S</td><td align="right"><b>1.520</b>&nbsp;(9.81×)</td></tr>
+<tr><td>DGX Spark</td><td align="right">1.740</td><td align="right">N/S</td><td align="right"><b>83.900</b>&nbsp;(48.22×)</td><td align="right">0.120</td><td align="right">N/S</td><td align="right"><b>2.140</b>&nbsp;(17.83×)</td></tr>
+</tbody>
+</table>
+
+**N/S** means the tested version of Colibri did not support Muse.
 
 ### Hardware details
 
-The [README hardware table](../../README.md#test-hardware) separates system memory, dedicated VRAM, SSD capacity, and SSD interface. Capacities use the nominal device specifications; operating-system readings may be lower and may use GiB instead of GB.
+| Hardware | CPU (cores) | GPU | Memory | SSD |
+| --- | --- | --- | --- | --- |
+| MacBook&nbsp;Pro | Apple&nbsp;M5&nbsp;Max&nbsp;(18) | 40-core | 48&nbsp;GB&nbsp;unified | 2&nbsp;TB&nbsp;internal |
+| RTX&nbsp;5060&nbsp;Ti | Intel&nbsp;Core&nbsp;3&nbsp;100U&nbsp;(6) | RTX&nbsp;5060&nbsp;Ti | 8&nbsp;GB&nbsp;+&nbsp;16&nbsp;GB&nbsp;VRAM | 2&nbsp;TB&nbsp;PCIe&nbsp;4&nbsp;×4 |
+| RTX&nbsp;5090 | Intel&nbsp;Core&nbsp;Ultra&nbsp;5&nbsp;230F&nbsp;(10) | RTX&nbsp;5090 | 32&nbsp;GB&nbsp;+&nbsp;32&nbsp;GB&nbsp;VRAM | 2&nbsp;TB&nbsp;PCIe&nbsp;5&nbsp;×4 |
+| DGX&nbsp;Spark | NVIDIA&nbsp;GB10&nbsp;(20) | Blackwell | 128&nbsp;GB&nbsp;unified | 4&nbsp;TB&nbsp;PCIe&nbsp;5&nbsp;×4 |
+
+Unified memory is shared by the CPU and GPU. Capacities use the nominal device specifications; operating-system readings may be lower and may use GiB instead of GB.
 
 | System | CPU core layout | Model SSD |
 | --- | --- | --- |
@@ -61,11 +104,11 @@ The RTX 5060 Ti's 16 GB VRAM and 2 TB SSD, and DGX Spark's 4 TB SSD, were checke
 
 The RTX 5090 host has **32 GB of system memory**. Archived experiments also include a 13.98 GB process-memory limit; installed RAM and a process limit are distinct. Those archived runs are not mapped to individual summary values, and the summary does not establish matched RAM budgets across all engines.
 
-Storage probe rates are omitted from the README because they are workload-dependent measurements, not device specifications or expert-loading throughput.
+Storage probe rates are omitted because they are workload-dependent measurements, not device specifications or expert-loading throughput.
 
 ### Engine configurations
 
-The configurations in this section describe the archived October 2026 runs. Current deployment uses the typed interface in [Quick start](../getting-started/quickstart.md); the README summary rates include subsequent Mac and RTX 5090 updates and are not assigned the older runs' timing artifacts.
+The configurations in this section describe the archived October 2026 runs. Current deployment uses the typed interface in [Quick start](../getting-started/quickstart.md); the comparison tables include subsequent Mac and RTX 5090 updates and are not assigned the older runs' timing artifacts.
 
 **MacBook Pro · DeepSeek.** The baseline is the `vcruz305/llama.cpp` DeepSeek-support fork at `5210c7c5ed61dddaee6ed476623abf4b63093d16`. Its batch flags were omitted, giving defaults **2048/512**. InferSSD was tested at predecessor-codebase revision `8010461f77190413416387ce50b86532fad2fdb4` (merged as `aee25da468cbdbb7c72d2293f86262d6933da657`), using **4096/4096**, adaptation off, and an **8 GiB LFU** expert cache. Both use the same GGUF, prompt, template, 8/12 decode/prefill threads, Metal dense computation, and CPU routed experts. Each 4K result is one run. The baseline uses default batching; its context, threads, placement, and sampling are explicitly configured.
 
@@ -94,7 +137,7 @@ The Mac llama.cpp and InferSSD runs use the same GGUF. Mac Colibri uses the offi
 
 ### Decode windows and request time
 
-All rows below use the **4K prompt tier**. Rates are token/s; times exclude model loading. Each MacBook Pro row is one archived run. These earlier October 2026 timings do not correspond to the newer InferSSD rates in the README snapshot.
+All rows below use the **4K prompt tier**. Rates are token/s; times exclude model loading. Each MacBook Pro row is one archived run. These earlier October 2026 timings do not correspond to the newer InferSSD rates in the comparison tables.
 
 | Model / system | Engine | Input tokens | First 128 (token/s) | Last 128 (token/s) | Request time (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -108,11 +151,11 @@ For MacBook Pro DeepSeek, prefill took **692.14 s** with llama.cpp, **218.96 s**
 
 ### Data provenance
 
-The Mac results were checked against saved configurations and summaries; the completed Colibri run was retrieved from the test machine. The dated comparison snapshots use the tester-supplied **4K** matrix recorded on **2026-10-22**; the README snapshot includes subsequent Mac and RTX 5090 updates. The RTX 5090 CPU is corrected to **Core Ultra 5 230F**, and its SSD interface to **PCIe Gen5 ×4**; the previously supplied 32 GB VRAM and 2 TB capacity are retained. Linux rates remain tester-reported summaries; confirming the decode definition does not constitute a new timing measurement. The hardware review on **2026-10-26** fills the RTX 5060 Ti VRAM and SSD fields and the DGX Spark SSD fields from archived setup records; see [hardware details](#hardware-details). The tester confirmed on the same date that the current Muse baseline values supersede earlier incomplete runs and use the stated final 128-token window.
+The Mac results were checked against saved configurations and summaries; the completed Colibri run was retrieved from the test machine. The dated comparison snapshots use the tester-supplied **4K** matrix recorded on **2026-10-22**; the comparison tables include subsequent Mac and RTX 5090 updates. The RTX 5090 CPU is corrected to **Core Ultra 5 230F**, and its SSD interface to **PCIe Gen5 ×4**; the previously supplied 32 GB VRAM and 2 TB capacity are retained. Linux rates remain tester-reported summaries; confirming the decode definition does not constitute a new timing measurement. The hardware review on **2026-10-26** fills the RTX 5060 Ti VRAM and SSD fields and the DGX Spark SSD fields from archived setup records; see [hardware details](#hardware-details). The tester confirmed on the same date that the current Muse baseline values supersede earlier incomplete runs and use the stated final 128-token window.
 
 The MacBook Pro DeepSeek inputs are identified by:
 
 - **Prompt ZIP SHA256:** `22dd769cf8bbcf599efcd8b72195c89f21dc33d320323856d1eed2a90f59a1fe`
 - **Chat template SHA256:** `f6b5ab27e4bd357866487dd71a5026affe1d272c2d6411bcf82fb5937b00abff`
 
-Historical machine-readable **4K-only** data: [README snapshot data](current-comparison.json), [verified Mac runs](performance-20261020-4k.json), [comparison data](reported-comparison-20261022-4k.json), and [baseline calculations](baseline-comparison-20261022-4k.json). These snapshots cover the four platforms shown in the README. The prompt package identified above is not distributed with this repository; new measurements should use the fixed prompts in [scripts/bench/prompts](../../scripts/bench/prompts/README.md). The [setup commands](../getting-started/quickstart.md) are deployment examples.
+Historical machine-readable **4K-only** data: [comparison table data](current-comparison.json), [verified Mac runs](performance-20261020-4k.json), [comparison data](reported-comparison-20261022-4k.json), and [baseline calculations](baseline-comparison-20261022-4k.json). These snapshots cover the four platforms in the comparison tables. The prompt package identified above is not distributed with this repository; new measurements should use the fixed prompts in [scripts/bench/prompts](../../scripts/bench/prompts/README.md). The [setup commands](../getting-started/quickstart.md) are deployment examples.

@@ -1,10 +1,10 @@
 {
-  "source": "Summary rates shown in the README performance tables; no new measurements.",
+  "source": "Summary rates shown in the comparison tables of methodology.md; no new measurements.",
   "units": "token/s",
   "baseline": "llama.cpp",
   "speedup_definition": "engine throughput / llama.cpp throughput; ROUND_HALF_UP to two decimal places",
   "decode_definition": "256 output tokens; decode rate measured over tokens 129–256",
-  "unsupported": "null corresponds to N/S in README",
+  "unsupported": "null corresponds to N/S in the comparison tables",
   "rows": [
     {
       "model": "DeepSeek-V4.1-Flash-1017",

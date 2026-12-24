@@ -12,7 +12,7 @@ Every platform uses `wici-ai/inferssd`. A release has one version, `<yymmdd>.<bu
 - For a manual source build, install Git, CMake, Ninja, a C/C++ compiler, and Python 3.9 or later. macOS also needs the Xcode Command Line Tools; Linux needs a compatible CUDA toolkit on a machine with an NVIDIA GPU, or the ROCm HIP SDK on a machine whose AMD GPU runs on ROCm. Prebuilt macOS and Windows packages need none of these tools.
 - Choose a [tested GGUF checkpoint](../../README.md#models). `cli -hf` and `serve -hf` download all shards of a model's quantization. For offline launches with `-m`, obtain a complete local copy and keep all shards together.
 - Plan storage for the checkpoint. The benchmarked DeepSeek GGUF files take about **473 GiB**; an optional DeepSeek expert pack adds about **269 GiB**, and a Muse pack about **450 GiB**. The framework can index GGUF experts directly, so a pack is optional and must match its source checkpoint.
-- Choose CPU, cache and process-memory budgets for your machine. The README benchmark settings describe their recorded runs, not universal deployment defaults.
+- Choose CPU, cache and process-memory budgets for your machine. The settings in the [benchmark archive](../benchmarks/methodology.md#engine-configurations) describe their recorded runs, not universal deployment defaults.
 
 ## One-command installation
 
