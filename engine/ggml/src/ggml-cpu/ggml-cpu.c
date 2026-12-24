@@ -351,6 +351,9 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot                  = ggml_vec_dot_q2_K_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
+#if defined(__aarch64__) || defined(_M_ARM64)
+        .vec_dot_rows             = ggml_vec_dot_q2_K_q8_K_rows,
+#endif
     },
     [GGML_TYPE_Q3_K] = {
         .from_float               = quantize_row_q3_K,
