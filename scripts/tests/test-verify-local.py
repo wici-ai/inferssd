@@ -1418,8 +1418,9 @@ class VerifyLocalTests(unittest.TestCase):
         self.assertIn("`<local-path>`", md_scen)
         self.assertIn(r"\|", md_scen)
 
-        # Custom mount points, spaces in path components, quoted paths, and UNC shares
-        # must be redacted completely while preserving API endpoints, URLs, and trailing prose.
+        # Custom mount points, words like `and` inside directory names, parentheses inside components,
+        # spaces, quoted paths, and UNC shares must be redacted completely while preserving API
+        # endpoints, URLs, outer punctuation, and trailing prose.
         path_cases = [
             (
                 "resources descriptor not found: /Volumes/Work/fixture/resources.json",
@@ -1430,12 +1431,32 @@ class VerifyLocalTests(unittest.TestCase):
                 "resources descriptor not found: `<local-path>`",
             ),
             (
-                r"resources descriptor not found: C:\Program Files\My Workspace\fixture\resources.json",
+                "resources descriptor not found: /Volumes/Research and Dev/fixture/resources.json",
                 "resources descriptor not found: `<local-path>`",
             ),
             (
-                r"resources descriptor not found: \\fileserver\My Share\Project Files\resources.json",
+                "resources descriptor not found: /Volumes/Build (Debug)/fixture/resources.json",
                 "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                "resources descriptor not found: /Volumes/Research and Dev/Build (Debug)",
+                "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                r"resources descriptor not found: C:\Program Files (x86)\My Workspace\fixture\resources.json",
+                "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                r"resources descriptor not found: C:\Program Files (x86)/Research and Dev/fixture/resources.json",
+                "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                r"resources descriptor not found: \\fileserver\Research and Dev\Build (Debug)\resources.json",
+                "resources descriptor not found: `<local-path>`",
+            ),
+            (
+                "failed to open (/Volumes/Research and Dev/Build (Debug)/resources.json) (errno 2)",
+                "failed to open (`<local-path>`) (errno 2)",
             ),
             (
                 "failed to open '/Volumes/Research and Dev/my resources.json' for read/write",
@@ -1446,6 +1467,18 @@ class VerifyLocalTests(unittest.TestCase):
                 "POST http://127.0.0.1:8080/v1/chat/completions failed at `<local-path>` for read/write",
             ),
             (
+                "failed to open /tmp/a/b for read/write",
+                "failed to open `<local-path>` for read/write",
+            ),
+            (
+                "failed at /Volumes/Work/a.json (status 500/503)",
+                "failed at `<local-path>` (status 500/503)",
+            ),
+            (
+                "copy /Volumes/Research and Dev/a.json to /Volumes/Build (Debug)/b.json",
+                "copy `<local-path>` to `<local-path>`",
+            ),
+            (
                 "GET /props and POST /v1/messages/count_tokens failed on /data/My Drive/fixture.json",
                 "GET /props and POST /v1/messages/count_tokens failed on `<local-path>`",
             ),
@@ -1453,6 +1486,34 @@ class VerifyLocalTests(unittest.TestCase):
         for raw, expected in path_cases:
             with self.subTest(raw=raw):
                 self.assertEqual(verify_local._format_markdown_error(raw), expected)
+
+        # End-to-end check through run_e2e missing-descriptor errors: full path stays in result
+        # dict (for verification.json), while rendered Markdown session row redacts the whole path.
+        with tempfile.TemporaryDirectory() as td:
+            for missing_desc in (
+                Path(td) / "Research and Dev" / "fixture" / "resources.json",
+                Path(td) / "Build (Debug)" / "fixture" / "resources.json",
+            ):
+                with self.subTest(missing_desc=str(missing_desc)):
+                    res = verify_local.run_e2e(
+                        build_dir=Path(td),
+                        framework_src=verify_local.ROOT / "framework" / "src",
+                        model_path=Path(td) / "m.gguf",
+                        machine_path=Path(td) / "machine.json",
+                        trace_paths={},
+                        e2e_context=None,
+                        e2e_output_tokens=64,
+                        port=0,
+                        out_dir=Path(td) / "out",
+                        extra_sets=(),
+                        timeout=60,
+                        drop_cache=False,
+                        explicit_resources=missing_desc,
+                    )
+                    self.assertIn(str(missing_desc.resolve()), res["error"])
+                    rendered = verify_local.format_markdown_summary(e2e=res)
+                    rows = [line for line in rendered.splitlines() if line.startswith("| `session`")]
+                    self.assertEqual(rows, ["| `session` | FAIL | - | resources descriptor not found: `<local-path>` |"])
 
         # Truncation must not split an inline `<local-path>` code span in half.
         long_err = ("x" * 150) + " /Volumes/Work/fixture/resources.json tail"
