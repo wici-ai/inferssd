@@ -1118,7 +1118,7 @@ struct ssd_cpu_sink {
     ggml_from_float_t quantize_input = nullptr, quantize_hidden = nullptr;
     bool bf16_up_gate = false, bf16_down = false;
 
-    ssd_cpu_sink(int depth, const ssd_expert_layout * experts, const sink_configuration & input = {}) :
+    ssd_cpu_sink(int depth, const ssd_expert_layout * experts, const sink_configuration & input) :
         configuration(input), ring_experts(depth), layout(ssd::store::checked_layout(experts)), slots(depth),
         cache(sink_cache_options(configuration, layout)),
         ready_first(configuration.policy.ready_first),
@@ -6499,7 +6499,9 @@ extern "C" struct ssd_cpu_sink * ssd_cpu_sink_create(
     sink_error(error, error_size, "");
     try {
         if (ring_experts < 1 || ring_experts > 32) { throw std::runtime_error("CPU sink requires 1..32 ring experts"); }
-        return new ssd_cpu_sink(ring_experts, layout);
+        sink_configuration value;
+        value.policy.live_costs = true; // Only testing::create defaults to fixed costs.
+        return new ssd_cpu_sink(ring_experts, layout, value);
     } catch (const std::exception & e) {
         sink_error(error, error_size, e.what());
         return nullptr;

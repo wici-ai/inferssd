@@ -210,7 +210,7 @@ struct llama_context {
     bool moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens,
                                     uint32_t * batch_limit = nullptr);
     // The first ubatch of a prompt whose own graph does not fit: a smaller ubatch for the batch's next split.
-    bool prefill_refit();
+    bool prefill_refit(uint32_t min_ubatch = 1);
     // at load, after the load's passes: the expert caches filled from the drive (llama_ssd_preload)
     bool ssd_preload();
     // the wall time the CPU expert sink's calls took, in microseconds (llama_ssd_sink_time_us)

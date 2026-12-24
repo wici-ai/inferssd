@@ -455,6 +455,14 @@ target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src
 target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
 add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
 
+if (GGML_METAL AND LLAMA_SSD_STORE)
+    # The hosted Metal GPU lacks the SIMD-group reduction needed for Q8_0 MUL_MAT.
+    # On a unified Metal GPU with that support, run bin/test-ssd-dense-stream-metal from the build directory.
+    add_executable(test-ssd-dense-stream-metal ssd/test-metal-dense-stream.cpp)
+    target_compile_features(test-ssd-dense-stream-metal PRIVATE cxx_std_17)
+    target_include_directories(test-ssd-dense-stream-metal PRIVATE ../src ../include ../ggml/src)
+    target_link_libraries(test-ssd-dense-stream-metal PRIVATE llama ggml ggml-cpu ggml-ssd)
+endif()
 add_executable(test-vulkan-large-ubatch ssd/test-vulkan-large-ubatch.cpp)
 target_compile_features(test-vulkan-large-ubatch PRIVATE cxx_std_17)
 target_include_directories(test-vulkan-large-ubatch PRIVATE ../ggml/src)
@@ -466,6 +474,7 @@ inferssd_ci_test(test-vulkan-large-ubatch vulkan_large_ubatch)
 add_executable(test-ssd-gpu-contract ssd/test-ssd-gpu-contract.cpp)
 target_compile_features(test-ssd-gpu-contract PRIVATE cxx_std_17)
 target_include_directories(test-ssd-gpu-contract PRIVATE ../ggml/src ../ggml/include)
+target_link_libraries(test-ssd-gpu-contract PRIVATE ggml-ssd-stream)
 add_test(NAME ssd_gpu_contract COMMAND test-ssd-gpu-contract)
 inferssd_ci_test(test-ssd-gpu-contract ssd_gpu_contract)
 

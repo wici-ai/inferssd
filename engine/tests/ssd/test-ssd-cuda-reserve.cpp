@@ -133,10 +133,43 @@ static void unified_and_discrete_admission_headroom() {
     require(free_h == 0 && overage_h == 64 * mib);
 }
 
+// Unarmed discrete-GPU reclaim defers only when raw physical free VRAM covers the request
+// (matching ggml_cuda_reserve_memory's `size <= free` guard). Once raw free drops below the
+// request (e.g. external GPU processes exhausted free VRAM), deferral is refused so a quiescent
+// tier reclaims synchronously with shortfall covering both budget and raw physical deficit.
+static void unarmed_discrete_raw_free_reclaim_policy() {
+    constexpr size_t mib = size_t{1} << 20;
+
+    // Unified memory never defers unarmed allocations.
+    require(!ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/true, 4 * mib, true, 64 * mib));
+    require(!ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/true, 0, true, 64 * mib));
+
+    // Discrete GPU: zero/unknown size or raw_free >= requested may defer to next token boundary.
+    require(ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 0, true, 0));
+    require(ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4 * mib, /*have_raw=*/false, 0));
+    require(ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4 * mib, true, 4 * mib));
+    require(ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4096, true, 2 * mib));
+
+    // Discrete GPU: raw_free < requested must NOT defer (RECLAIM_LATER would fail immediately).
+    require(!ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4 * mib + 327680, true, 0));
+    require(!ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4 * mib + 327680, true, 4 * mib));
+
+    // Shortfall covers max(budget shortfall, raw physical shortfall), even when watermark=0
+    // (reserve=0) causes reserve_budget's masked budget_free (1024 MiB) to hide raw_free == 0.
+    const size_t req_aligned = ssd::gpu::device_pages(4 * mib + 327680); // 6 MiB
+    require(req_aligned == 6 * mib);
+    require(ssd::gpu::cuda_reclaim_shortfall(req_aligned, 1024 * mib, true, 1024 * mib, 0, true) == 6 * mib);
+    require(ssd::gpu::cuda_reclaim_shortfall(req_aligned, 1024 * mib, true, 0, 0, true) == 6 * mib);
+    require(ssd::gpu::cuda_reclaim_shortfall(40 * mib, 1024 * mib, true, 0, 4 * mib, true) == 36 * mib);
+    require(ssd::gpu::cuda_reclaim_shortfall(40 * mib, 1024 * mib, true, 1024 * mib, 100 * mib, false) == 40 * mib);
+    require(ssd::gpu::cuda_reclaim_shortfall(SIZE_MAX, 1024 * mib, true, 1024 * mib, 0, true) == SIZE_MAX);
+}
+
 int main() {
     reserve_is_kept_against_what_this_process_holds();
     two_reserve_admission_deficit();
     unified_and_discrete_admission_headroom();
+    unarmed_discrete_raw_free_reclaim_policy();
     ssd::gpu::reserve_registry<2> registry;
     const int first = 1, second = 2, other = 3, zero = 4;
     constexpr size_t mib = size_t{1} << 20;

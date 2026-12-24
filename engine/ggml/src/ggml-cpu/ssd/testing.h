@@ -23,15 +23,15 @@ struct execution_policy {
     // read-ahead completion fails.
     bool prefill_lookahead = false;
     uint64_t lookahead_fail_every = 0;
-    std::vector<double> lookahead_windows_us; // explicit test windows fed to the lookahead planner (empty: measured clock)
+    std::vector<double> lookahead_windows_us; // When empty, only live_costs collects measured windows.
     std::string cache_policy = "window", cache_allocation = "priority";
     bool cache_keep = false, cache_prefill_read = false, cache_prefill_admit = false, cache_elastic = false, cache_partial_reclaim = false;
     bool cache_reclaimable_file = false;
     uint64_t cache_reserve_bytes = 512ull << 20; // the reserve a configured server runs with
-    // The memory of the machine a case runs on (host::ledger_terms::machine_room), of which only the test's own process
-    // uses any: what the caches admit then follows from the case, whatever else runs beside it. 0 is the real machine
-    // and its cgroup, for a case about reading those.
-    uint64_t host_machine_room = 8ull << 30;
+    // A fixture's machine (host::ledger_terms::machine_room): this much memory, of which only the test's own process uses
+    // any. 0 is the real machine and its cgroup, so a sink made without a fixture asks those; the fixtures' inputs set
+    // theirs (explicit-fixture-inputs.h).
+    uint64_t host_machine_room = 0;
     size_t cache_prefill_slots = 0;
     std::map<int32_t, size_t> cache_layer_quotas;
     uint64_t vram_budget = 0;
@@ -39,9 +39,8 @@ struct execution_policy {
     uint64_t decode_import_window_bytes = 0, decode_import_cap_bytes = 0, decode_import_probe_min_bytes = 0;
     ssd::gpu::testing::tier_options tier;
     std::map<std::string, double> place_costs;
-    // Whether the placement learns its costs from the clock, as a configured server's does. Off, each sample is the time
-    // the start values (place_costs) give the same work and no idle window is measured (lookahead_windows_us gives them):
-    // what a case places then follows from its inputs alone, and a stall of the machine it runs on cannot change it.
+    // Use measured placement costs as a configured server does. By default the sink derives CPU and drive samples
+    // from place_costs, assumes zero layer overhead and uses only explicit lookahead windows.
     bool live_costs = false;
 };
 

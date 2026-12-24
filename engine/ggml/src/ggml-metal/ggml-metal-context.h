@@ -27,7 +27,11 @@ enum ggml_status ggml_metal_graph_compute (ggml_metal_t ctx, struct ggml_cgraph 
 void             ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf);
 
 void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev);
+bool ggml_metal_event_signal_value(ggml_metal_t ctx, ggml_metal_event_t ev, uint64_t value);
 void ggml_metal_event_wait  (ggml_metal_t ctx, ggml_metal_event_t ev);
+
+void         ggml_metal_set_ssd_services(ggml_metal_t ctx, const void * services);
+const void * ggml_metal_get_ssd_services(ggml_metal_t ctx);
 
 ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx);
 

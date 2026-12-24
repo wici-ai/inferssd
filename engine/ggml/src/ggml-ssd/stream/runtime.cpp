@@ -21,7 +21,7 @@ const ggml_backend_sched_ssd_hooks runtime::hooks_{
 };
 
 runtime::~runtime() {
-    if (ring_) { ggml_backend_buffer_free(ring_); } // freeing device memory waits for the copies into it
+    release_ring();
 }
 
 void runtime::attach(ggml_backend_sched_t scheduler) {
@@ -97,7 +97,8 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             const uint64_t size = bytes[size_t(k)];
             if (at % ring + size > ring) { at = (at / ring + 1) * ring; }
             if (ggml_backend_tensor_alloc(ring_, copies[k], base + at % ring) != GGML_STATUS_SUCCESS) { return false; }
-            items[size_t(k)] = {weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at};
+            items[size_t(k)] = {
+                weights[k]->name, weights[k]->data, ggml_nbytes(weights[k]), base + at % ring, at, ring_, at % ring};
             at += size;
         }
         const uint64_t pass = (at + ring - 1) / ring * ring;

@@ -62,7 +62,8 @@ static std::string tensor_name(int layer, int role) {
 // pread, ahead of libc's in this process (the sink's library calls it through the dynamic linker): a read of an armed
 // (fd, offset) waits in it until the test lets it go, so that a prefetch read runs past windows for as long as a test
 // needs, without timing assumptions. before_meminfo runs once, at the next read of /proc/meminfo: the host ledger
-// reads it once a measure of the room, after the cgroup's files. Every other read passes through at once.
+// reads it once a measure of the room, after the cgroup's files. memory_max stands in for what every cgroup's
+// memory.max says, with nothing used under it. Every other read passes through at once.
 struct pread_hold {
     std::mutex mutex;
     std::condition_variable cv;
@@ -71,20 +72,33 @@ struct pread_hold {
     bool armed = false;
     int waiting = 0;
     std::function<void()> before_meminfo;
+    std::string memory_max;
+    int memory_max_reads = 0;
     static pread_hold & get() { static pread_hold & h = *new pread_hold; return h; } // outlives every thread
 };
-static bool reads_meminfo(int fd) {
-    char target[32] = {};
+static std::string read_path(int fd) {
+    char target[4096] = {};
     const std::string link = "/proc/self/fd/" + std::to_string(fd);
     const ssize_t n = readlink(link.c_str(), target, sizeof(target) - 1);
-    return n > 0 && !std::strcmp(target, "/proc/meminfo");
+    return n > 0 ? std::string(target, size_t(n)) : std::string();
 }
+static bool reads_meminfo(int fd) { return read_path(fd) == "/proc/meminfo"; }
 static ssize_t held_pread(int fd, void * buffer, size_t bytes, int64_t offset) {
     auto & h = pread_hold::get();
     std::function<void()> hook;
     {
         std::unique_lock<std::mutex> lock(h.mutex);
         if (h.before_meminfo && reads_meminfo(fd)) { hook.swap(h.before_meminfo); }
+        if (!h.memory_max.empty()) {
+            const std::string path = read_path(fd), name = path.substr(path.find_last_of('/') + 1);
+            if (path.rfind("/sys/fs/cgroup/", 0) == 0 && (name == "memory.max" || name == "memory.current")) {
+                const std::string text = name == "memory.max" ? h.memory_max + "\n" : "0\n";
+                h.memory_max_reads += name == "memory.max" && !offset;
+                const size_t n = uint64_t(offset) < text.size() ? std::min(bytes, text.size() - size_t(offset)) : 0;
+                std::memcpy(buffer, text.data() + (n ? size_t(offset) : 0), n);
+                return ssize_t(n);
+            }
+        }
         if (h.armed && fd == h.fd && std::find(h.offsets.begin(), h.offsets.end(), uint64_t(offset)) != h.offsets.end()) {
             ++h.waiting;
             h.cv.notify_all();
@@ -2693,8 +2707,51 @@ static void fixture_machine_case() {
     std::printf("case=fixture_machine status=PASS available_less_figure=%lld\n",
             (long long) (int64_t(available) - int64_t(beyond)));
 }
+// The CPU-only factory (ssd_cpu_sink_create) has no fixture: its caller's memory limit decides what fits, on either side
+// of the fixtures' figure. Only the question is asked, nothing is allocated.
+static void cpu_only_factory_limit_case() {
+    fixture f;
+    make_synthetic(f);
+    char error[512] = {};
+    const auto layout = f.layout(error, sizeof(error));
+    require(bool(layout), error);
+#if defined(__linux__)
+    ssd_host_ledger live;
+    live.locate();
+    std::string text;
+    if (live.cgroup.empty() || !live.get(live.cgroup + "/memory.max", text)) {
+        std::printf("case=cpu_only_factory_limit status=SKIP reason=no cgroup v2 memory.max\n");
+        return;
+    }
+    auto fits = [&](uint64_t limit, uint64_t bytes) {
+        auto & h = pread_hold::get();
+        { std::lock_guard<std::mutex> lock(h.mutex); h.memory_max = std::to_string(limit); h.memory_max_reads = 0; }
+        sink_ptr sink(ssd_cpu_sink_create(2, layout->abi(), error, sizeof(error)), layout);
+        const bool result = sink && ssd_cpu_sink_cache_make_room(sink.get(), bytes, 0);
+        int reads = 0;
+        { std::lock_guard<std::mutex> lock(h.mutex); h.memory_max.clear(); reads = h.memory_max_reads; }
+        require(bool(sink), std::string("CPU-only factory: ") + error);
+        require(reads > 0, "CPU-only factory: the ledger did not read the cgroup's memory.max");
+        return result;
+    };
+    require(!fits(1ull << 30, 2ull << 30), "CPU-only factory: 2 GiB fit under a 1 GiB memory.max");
+    require(fits(2 * fixture_machine_bytes, fixture_machine_bytes + (1ull << 30)),
+            "CPU-only factory: a memory.max above the fixtures' machine did not decide");
+#else
+    // The machine itself is the limit: as many bytes as it has never fit beside the process, and more than the
+    // fixtures' figure fit a machine with room for them.
+    uint64_t machine = 0;
+    require(ssd::host::native::physical(machine), "CPU-only factory: the machine's memory cannot be read");
+    sink_ptr sink(ssd_cpu_sink_create(2, layout->abi(), error, sizeof(error)), layout);
+    require(bool(sink), std::string("CPU-only factory: ") + error);
+    const uint64_t bytes = machine > fixture_machine_bytes + (2ull << 30) ? fixture_machine_bytes : machine;
+    ssd::host::native_ledger live;
+    require(ssd_cpu_sink_cache_make_room(sink.get(), bytes, 0) == live.measure(bytes).within_limits(bytes),
+            "CPU-only factory: the machine's own limit did not decide");
+#endif
+    std::printf("case=cpu_only_factory_limit status=PASS\n");
+}
 static void cache_load_tests(fixture_inputs & inputs, int threads, int depth) {
-    fixture_machine_case();
     scoped_fixture_input policy_env(inputs, "cache_policy", "lru");
     scoped_fixture_input allocation_env(inputs, "cache_allocation", "uniform");
     scoped_fixture_input keep_env(inputs, "cache_keep", "1");
@@ -4180,7 +4237,7 @@ static void production_cache_admission_test() {
     // on its own client, even though it shares the execution_policy type with the test factory.
     auto peer = owner->make_client();
     ssd::host::client_config machine;
-    machine.machine_room_bytes = ssd::cpu::testing::execution_policy().host_machine_room;
+    machine.machine_room_bytes = fixture_machine_bytes;
     require(peer && peer.value->configure(machine), "production cache admission: fixture host configuration");
     require(bool(client.value->configure({})), "production cache admission: default host configuration");
     const ssd::runtime_services services{ nullptr, nullptr, client.value.get() };
@@ -7412,6 +7469,8 @@ int main(int argc, char ** argv) {
         if (cache_mode) {
             require(!registered_lifecycle && pack.empty() && prefix.empty() && options.jsonl.empty() && options.resident_dir.empty(),
                     "cache tests cannot be combined with other test modes or real-pack measurement");
+            fixture_machine_case();
+            cpu_only_factory_limit_case();
             production_cache_admission_test();
             cache_tests(inputs, options.threads, ring_set ? options.ring_experts : 2);
         } else if (registered_lifecycle) {
