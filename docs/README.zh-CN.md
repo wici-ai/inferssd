@@ -20,11 +20,11 @@
 
 本文译自英文 README，内容以[英文版](../README.md)为准。
 
-**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，提供浏览器聊天界面和 OpenAI 兼容的 API。它可以运行从 **Qwen4-35B-A3B** 到 **DeepSeek-V4.1-Flash-1017**，直至 1.1 万亿参数的 **Ergo** 等模型。
+**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，提供浏览器聊天界面和 OpenAI 兼容的 API。
 
 ## 模型
 
-InferSSD 用下列提供方的 GGUF 文件测试过，文件都按发布的原样使用。仓库中的量化版本并非全部测试过。
+测试过的 GGUF 文件，按提供方列出：
 
 | 模型 | 参数量（总 / 激活） | GGUF 提供方 |
 | --- | --- | --- |
@@ -40,13 +40,11 @@ InferSSD 用下列提供方的 GGUF 文件测试过，文件都按发布的原�
 | Muse-Spark-Open | 816B / 42B | [Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF) |
 | Ergo | 1.1T / 55B | [ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF) |
 
-Qwen4-35B-A3B 和 Qwen3.8-Flash-Next 另有 20B 和 51B 参数的 n-gram 嵌入表。支持的全部架构和可以输入图片的模型见[支持的模型](models/compatibility.md)。
+支持的全部架构见[支持的模型](models/compatibility.md)。
 
 ## 性能
 
-[最新版本的发布页](https://github.com/wici-ai/inferssd/releases/latest)按模型和测试机器列出了预填充和解码速度，机器从核显笔记本到 DGX Spark 都有。
-
-要测量自己的机器，请使用[评测工具](../scripts/bench/README.md)。[评测方法](benchmarks/methodology.md)说明了各项指标的定义，并保留了 2026 年 10 月与 llama.cpp、Colibri 的对比数据。
+[最新版本的发布页](https://github.com/wici-ai/inferssd/releases/latest)按模型和测试机器列出了预填充和解码速度。要测量自己的机器，请使用[评测工具](../scripts/bench/README.md)，各项指标的定义见[评测方法](benchmarks/methodology.md)。
 
 ## 开始使用
 

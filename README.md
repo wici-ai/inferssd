@@ -17,11 +17,11 @@
 </p>
 <p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan) &nbsp;·&nbsp; FreeBSD (Vulkan)</p>
 
-**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs models from **Qwen4-35B-A3B** to **DeepSeek-V4.1-Flash-1017** and the 1.1-trillion-parameter **Ergo**.
+**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API.
 
 ## Models
 
-InferSSD is tested with GGUF files from these providers, used as they released them. Not every quantization in a repository is tested.
+Tested GGUF files, by provider:
 
 | Model | Parameters (total / active) | GGUF providers |
 | --- | --- | --- |
@@ -37,13 +37,11 @@ InferSSD is tested with GGUF files from these providers, used as they released t
 | Muse-Spark-Open | 816B / 42B | [Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF) |
 | Ergo | 1.1T / 55B | [ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF) |
 
-Qwen4-35B-A3B and Qwen3.8-Flash-Next also have n-gram embedding tables of 20B and 51B parameters. [Supported models](docs/models/compatibility.md) lists every supported architecture and the models that take images.
+[Supported models](docs/models/compatibility.md) lists every supported architecture.
 
 ## Performance benchmarks
 
-The [latest release](https://github.com/wici-ai/inferssd/releases/latest) lists prefill and decode speeds by model and test machine, from a laptop with an integrated GPU to DGX Spark.
-
-To measure your own machine, use the [benchmark tool](scripts/bench/README.md). The [benchmark methodology](docs/benchmarks/methodology.md) defines the measurements and keeps the October 2026 comparison with llama.cpp and Colibri.
+The [latest release](https://github.com/wici-ai/inferssd/releases/latest) lists prefill and decode speeds by model and test machine. To measure your own machine, use the [benchmark tool](scripts/bench/README.md); the [benchmark methodology](docs/benchmarks/methodology.md) defines the measurements.
 
 ## Get started
 
