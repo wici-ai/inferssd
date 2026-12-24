@@ -2978,7 +2978,7 @@ bool test_vulkan_admission_and_vmm_rounding(
         const std::filesystem::path & directory,
         const llama_ssd_options * opts);
 bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
-bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts, bool * skipped_out);
 bool test_retained_sched_survives_cpu_scratch_reclaim(const std::filesystem::path & directory);
 
 bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, uint32_t n_layer = 4, bool shexp_q4k = false) {
@@ -3112,7 +3112,7 @@ struct apple_host_fixture {
 #endif
 };
 
-bool test_ssd_moe_admission(const std::filesystem::path & directory) {
+bool test_ssd_moe_admission(const std::filesystem::path & directory, bool * skipped_out) {
     const auto moe_path = directory / "tiny-moe-refit.gguf";
     if (!write_tiny_moe_gguf(moe_path, /*n_expert=*/2)) {
         return false;
@@ -3151,7 +3151,7 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     }
     {
         apple_host_fixture fixture(opts.get(), /*unified=*/true);
-        ok = fixture.ok && test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get()) && ok;
+        ok = fixture.ok && test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get(), skipped_out) && ok;
     }
     ok = test_retained_sched_survives_cpu_scratch_reclaim(directory) && ok;
     return ok;
@@ -6427,7 +6427,31 @@ bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path &
 // Test 12 (F1): A decode graph built over mapped RAM-cache slots that fits GPU working set only after
 // reserve_compute_graph() calls release_host_imports() must invalidate and rebuild against the new slot
 // generation (CPU expert path) instead of allocating/executing tensors backed by freed slot buffers.
-bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts) {
+bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts, bool * skipped_out) {
+#if defined(__linux__)
+    {
+        auto probe_owner = std::make_shared<ssd::host::process_arbiter>();
+        auto probe_made  = probe_owner->make_client();
+        bool has_finite_cgroup = false;
+        if (probe_made) {
+            ssd::host::client_config pcfg = {};
+            if (probe_made.value->configure(pcfg)) {
+                if (auto m = probe_made.value->measure(0); m && m.value.cgroup != ssd::host::room_unreadable) {
+                    has_finite_cgroup = true;
+                }
+            }
+        }
+        if (!has_finite_cgroup) {
+            std::printf("12: skipped, mapped RAM-cache slots require a finite cgroup v2 memory.max on Linux\n");
+            if (skipped_out) {
+                *skipped_out = true;
+            }
+            return true;
+        }
+    }
+#else
+    (void) skipped_out;
+#endif
     bool ok = true;
     constexpr size_t KiB = size_t(1) << 10;
     constexpr size_t MiB = size_t(1) << 20;
@@ -6875,6 +6899,7 @@ int main() {
     fake_gpu_growable gpu(cpu);
 
     bool ok = require(!error, "temp spill directory created");
+    bool skipped = false;
     if (ok) {
         ok = test_hadamard_conversion_equivalence(cpu) && ok;
         ok = test_mixed_layer_attention_accuracy(cpu) && ok;
@@ -6884,13 +6909,17 @@ int main() {
         ok = test_ineligible_caches_and_fit_context() && ok;
         ok = test_quota_coordination_and_proactive_q8(cpu, gpu, directory) && ok;
         ok = test_ssd_q8_retention_and_recovery(cpu, gpu, directory) && ok;
-        ok = test_ssd_moe_admission(directory) && ok;
+        ok = test_ssd_moe_admission(directory, &skipped) && ok;
         ok = test_q8_restore_rollback_fallback(cpu, gpu, directory) && ok;
     }
 
     std::filesystem::remove_all(directory, error);
     ggml_backend_free(cpu);
     if (ok) {
+        if (skipped) {
+            std::printf("kv_dynamic_q8: skipped, mapped RAM-cache slot case requires a finite cgroup v2 memory.max on Linux\n");
+            return 77;
+        }
         std::printf("kv_dynamic_q8: ok\n");
     }
     return ok ? 0 : 1;
