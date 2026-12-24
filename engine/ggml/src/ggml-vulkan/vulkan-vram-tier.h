@@ -64,7 +64,8 @@ bool vk_prefill_scatter_add_async(ggml_backend_t backend,
                                   const vk_prefill_scatter_item * items,
                                   size_t count);
 
-// Resident VRAM tier provider for discrete Vulkan GPUs.
-const provider_v1 * vulkan_vram_tier_provider();
+// Resident VRAM tier provider for discrete Vulkan GPUs. Pass with_dense_transport=false for
+// devices lacking timeline-semaphore async support or CPU/software Vulkan devices.
+const provider_v1 * vulkan_vram_tier_provider(bool with_dense_transport = true);
 
 }} // namespace ssd::gpu
