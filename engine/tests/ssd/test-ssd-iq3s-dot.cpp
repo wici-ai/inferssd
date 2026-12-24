@@ -94,8 +94,8 @@ int main() {
         require(iq3s_traits && iq3s_traits->vec_dot && iq3s_traits->vec_dot_type == GGML_TYPE_Q8_K,
                 "IQ3_S CPU traits incomplete");
         require(q8k_traits && q8k_traits->from_float, "Q8_K CPU traits incomplete");
-#if defined(__aarch64__) || defined(_M_ARM64)
-        require(iq3s_traits->vec_dot_rows != nullptr, "IQ3_S vec_dot_rows must be registered on ARM64");
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+        require(iq3s_traits->vec_dot_rows != nullptr, "IQ3_S vec_dot_rows must be registered on x86-64/ARM64");
 #endif
 
         std::mt19937 rng(20261224u);
@@ -110,12 +110,15 @@ int main() {
             }
         }
         if (iq3s_traits->vec_dot_rows) {
-            std::vector<uint8_t> dummy_y(ggml_row_size(GGML_TYPE_Q8_K, 256), 0);
-            float dummy_out = 123.0f;
-            const void * vy[1] = { dummy_y.data() };
-            float * out[1] = { &dummy_out };
-            iq3s_traits->vec_dot_rows(256, 0, nullptr, 0, vy, out, 1);
-            require(dummy_out == 123.0f, "zero-row vec_dot_rows modified output");
+            const void * vy[4] = {};
+            float sentinels[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+            float * out[4] = { &sentinels[0], &sentinels[1], &sentinels[2], &sentinels[3] };
+            for (int n_cols = 1; n_cols <= 4; ++n_cols) {
+                iq3s_traits->vec_dot_rows(256, 0, nullptr, 0, vy, out, n_cols);
+                for (int c = 0; c < 4; ++c) {
+                    require(same_bits(sentinels[c], float(c + 1)), "zero-row vec_dot_rows modified output");
+                }
+            }
         }
         std::printf("IQ3S_DOT_UNIT_TEST_OK cases=%d vec_dot_rows=%d\n",
                 cases, iq3s_traits->vec_dot_rows ? 1 : 0);
