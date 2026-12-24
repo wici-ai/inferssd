@@ -334,6 +334,8 @@ struct llama_context {
     // shrank dense_text_ubatch under memory pressure (cparams.n_ubatch stays the configured capacity).
     uint32_t dense_active_ubatch() const;
     size_t kv_device_limit_for_test(ggml_backend_dev_t dev) const;
+    size_t kv_device_used_for_test(ggml_backend_dev_t dev) const;
+    uint32_t kv_device_spilled_layers_for_test(ggml_backend_dev_t dev) const;
     size_t kv_dense_ring_deducted_for_test() const { return kv_dense_ring_deducted; }
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
@@ -479,8 +481,10 @@ private:
     bool   kv_budget_calibrated   = false;
     uint32_t kv_spilled_layers = 0;
     bool kv_default_pipeline = false;
-    // Keep kv_spill_budget->device_limit synchronized with whether dense_homes currently needs
-    // a GPU stream ring (streamed_bytes() > 0) so fully resident dense models reclaim ring bytes.
+    // Keep kv_spill_budget->device_limit synchronized with whether dense streaming currently needs
+    // a GPU stream ring (homed streamed layers, unhomed host weights, or a live ring) so fully
+    // resident dense models reclaim ring bytes while partial offload keeps ring headroom reserved.
+    size_t required_dense_ring_bytes() const;
     void sync_kv_dense_ring_reserve();
     // Estimate baseline GPU compute scratch before initial sched_reserve() has populated kv_base_compute_bytes.
     size_t estimate_dense_compute_bytes(ggml_backend_dev_t dev) const;
@@ -540,6 +544,7 @@ private:
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
     uint64_t dense_homes_consumer_id = 0;
+    uint64_t dense_homes_synced_gen = 0;
     std::atomic<bool> dense_homes_peer_invalidated { false };
     mutable std::mutex homes_publish_mtx_;
     uint64_t published_dense_unified_bytes = 0;

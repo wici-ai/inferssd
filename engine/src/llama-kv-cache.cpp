@@ -5217,6 +5217,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         size_t steady_device      = 0;
         size_t peak_host          = 0;
         size_t peak_device        = 0;
+        std::map<ggml_backend_dev_t, size_t> steady_device_by_dev;
         for (const auto & layer : layers) {
             if (layer.tier == kv_tier::SSD || layer.n_committed >= n) {
                 continue;
@@ -5228,6 +5229,9 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             const size_t   d_host_phys = (layer.tier == kv_tier::HOST || layer.home_is_host)
                 ? layer.row_bytes * delta : 0;
             const size_t   d_device = layer_device_bytes(layer, layer.tier, delta);
+            if (d_device > 0 && !layer.home_is_host && layer.home_dev) {
+                steady_device_by_dev[layer.home_dev] += d_device;
+            }
             // Reallocation allocates both replacement K/V stores before freeing the old ones;
             // include the overlapping old bytes in the peak admission request while keeping
             // steady-state accounting (final_host/final_device and budget_account) separate.
@@ -5270,9 +5274,37 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         // rolls back to each layer's prior committed size before canceling the commit ticket.
         std::vector<std::pair<size_t, uint32_t>> grown;
         size_t failed_idx = SIZE_MAX;
+        std::map<ggml_backend_dev_t, size_t> limits_before;
+        if (spill_budget) {
+            limits_before = spill_budget->device_limit;
+            spill_budget->device_limit_exceeded = false;
+        }
         const auto allocate = [&] {
             grown.clear();
             failed_idx = SIZE_MAX;
+            if (spill_budget) {
+                for (const auto & [dev, add_bytes] : steady_device_by_dev) {
+                    const auto lim_it = spill_budget->device_limit.find(dev);
+                    if (lim_it == spill_budget->device_limit.end() || lim_it->second == SIZE_MAX) {
+                        continue;
+                    }
+                    const auto prev_it = limits_before.find(dev);
+                    const size_t prev_lim = prev_it != limits_before.end() ? prev_it->second : SIZE_MAX;
+                    if (lim_it->second >= prev_lim) {
+                        continue;
+                    }
+                    const auto used_it = spill_budget->device_used.find(dev);
+                    const size_t used_dev = used_it != spill_budget->device_used.end() ? used_it->second : 0;
+                    const auto sp_it = spill_budget->device_spilled_layers.find(dev);
+                    const size_t stage_res = (sp_it != spill_budget->device_spilled_layers.end() && sp_it->second > 0)
+                        ? device_stage_reserve(dev, n)
+                        : 0;
+                    if (used_dev + add_bytes + stage_res > lim_it->second) {
+                        spill_budget->device_limit_exceeded = true;
+                        return false;
+                    }
+                }
+            }
             for (size_t i = 0; i < layers.size(); ++i) {
                 kv_layer & layer = layers[i];
                 if (layer.tier == kv_tier::SSD || layer.n_committed >= n) {
@@ -5441,6 +5473,26 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         }
         if (committed) {
             break;
+        }
+
+        if (spill_budget && spill_budget->device_limit_exceeded) {
+            spill_budget->device_limit_exceeded = false;
+            std::vector<std::pair<kv_tier, bool>> before_tiers;
+            before_tiers.reserve(layers.size());
+            for (const auto & l : layers) {
+                before_tiers.emplace_back(l.tier, l.quantized);
+            }
+            plan_and_apply_spills(n_old, n, restoring);
+            bool changed = false;
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (layers[i].tier != before_tiers[i].first || layers[i].quantized != before_tiers[i].second) {
+                    changed = true;
+                    break;
+                }
+            }
+            if (changed) {
+                continue;
+            }
         }
 
         const bool prefer_device = peak_device > 0 &&
