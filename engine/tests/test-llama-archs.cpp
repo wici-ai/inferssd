@@ -4280,7 +4280,7 @@ static std::vector<llm_arch> get_audit_archs(const llm_arch target_arch) {
 
 // Explicit per-architecture bounds when all layers are offloaded to a single GPU.
 // By default tok_embd stays in host memory (1 leading CPU split + 1 GPU split = 2).
-// Gemma 3n / Gemma 4 also keep per_layer_tok_embd in host memory, hoisted into the same leading CPU split (2 splits).
+// Gemma 3n / Gemma 4 / HY-V4 Flash also keep per_layer_tok_embd in host memory, hoisted into the same leading CPU split (2 splits).
 // DeepSeek-V4.1 adds 2 mid-graph host-pinned Engram lookups (DSV41_ENGRAM_LAYERS = {1, 3}),
 // each adding a GPU -> CPU -> GPU transition (2 + 2 * 2 = 6 splits).
 static int max_expected_gpu_splits(const llm_arch arch) {
@@ -4294,7 +4294,7 @@ static size_t max_expected_cpu_nodes(const llm_arch arch) {
     if (arch == LLM_ARCH_DEEPSEEK41) {
         return 1 + DSV41_ENGRAM_LAYERS.size();
     }
-    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {
+    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_HY_V4_FLASH) {
         return 2; // tok_embd + per_layer_tok_embd
     }
     return 1; // tok_embd
