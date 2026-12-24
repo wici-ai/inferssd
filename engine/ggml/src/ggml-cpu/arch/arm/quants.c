@@ -3554,15 +3554,6 @@ static GGML_ARM_Q5K_NOINLINE void ggml_arm_q5_K_rows_2x4_i8mm(
     float * o2 = out[2];
     float * o3 = store_c3 ? out[3] : NULL;
 
-    int16x8_t y_sums[4][32];
-    const int cache_nb = nb <= 32 ? nb : 0;
-    for (int i = 0; i < cache_nb; ++i) {
-        y_sums[0][i] = ggml_arm_q5_K_bsums_pair(&y0[i]);
-        y_sums[1][i] = ggml_arm_q5_K_bsums_pair(&y1[i]);
-        y_sums[2][i] = ggml_arm_q5_K_bsums_pair(&y2[i]);
-        y_sums[3][i] = ggml_arm_q5_K_bsums_pair(&y3[i]);
-    }
-
     for (int r = 0; r + 1 < n_rows; r += 2) {
         const block_q5_K * GGML_RESTRICT x0 = (const block_q5_K *)(base + (size_t)(r + 0) * bx);
         const block_q5_K * GGML_RESTRICT x1 = (const block_q5_K *)(base + (size_t)(r + 1) * bx);
@@ -3575,10 +3566,10 @@ static GGML_ARM_Q5K_NOINLINE void ggml_arm_q5_K_rows_2x4_i8mm(
             ggml_arm_q5_K_decode_scales_mins(x0[i].scales, sc0, &mins0);
             ggml_arm_q5_K_decode_scales_mins(x1[i].scales, sc1, &mins1);
 
-            const int16x8_t ys0 = i < cache_nb ? y_sums[0][i] : ggml_arm_q5_K_bsums_pair(&y0[i]);
-            const int16x8_t ys1 = i < cache_nb ? y_sums[1][i] : ggml_arm_q5_K_bsums_pair(&y1[i]);
-            const int16x8_t ys2 = i < cache_nb ? y_sums[2][i] : ggml_arm_q5_K_bsums_pair(&y2[i]);
-            const int16x8_t ys3 = i < cache_nb ? y_sums[3][i] : ggml_arm_q5_K_bsums_pair(&y3[i]);
+            const int16x8_t ys0 = ggml_arm_q5_K_bsums_pair(&y0[i]);
+            const int16x8_t ys1 = ggml_arm_q5_K_bsums_pair(&y1[i]);
+            const int16x8_t ys2 = ggml_arm_q5_K_bsums_pair(&y2[i]);
+            const int16x8_t ys3 = ggml_arm_q5_K_bsums_pair(&y3[i]);
 
             const int32_t b00[4] = {
                 ggml_arm_q5_K_bias_dot(ys0, mins0), ggml_arm_q5_K_bias_dot(ys1, mins0),
@@ -3723,12 +3714,6 @@ static GGML_ARM_Q5K_NOINLINE void ggml_arm_q5_K_rows_2x2_i8mm(
     const uint8x16_t m4b  = vdupq_n_u8(0x0f);
     const uint8x16_t mone = vdupq_n_u8(1);
     const uint8x16_t mtwo = vdupq_n_u8(2);
-    int16x8_t y_sums[2][32];
-    const int cache_nb = nb <= 32 ? nb : 0;
-    for (int i = 0; i < cache_nb; ++i) {
-        y_sums[0][i] = ggml_arm_q5_K_bsums_pair(&y0[i]);
-        y_sums[1][i] = ggml_arm_q5_K_bsums_pair(&y1[i]);
-    }
 
     for (int r = 0; r + 1 < n_rows; r += 2) {
         const block_q5_K * GGML_RESTRICT x0 = (const block_q5_K *)(base + (size_t)(r + 0) * bx);
@@ -3741,8 +3726,8 @@ static GGML_ARM_Q5K_NOINLINE void ggml_arm_q5_K_rows_2x2_i8mm(
             ggml_arm_q5_K_decode_scales_mins(x0[i].scales, sc0, &mins0);
             ggml_arm_q5_K_decode_scales_mins(x1[i].scales, sc1, &mins1);
 
-            const int16x8_t ys0 = i < cache_nb ? y_sums[0][i] : ggml_arm_q5_K_bsums_pair(&y0[i]);
-            const int16x8_t ys1 = i < cache_nb ? y_sums[1][i] : ggml_arm_q5_K_bsums_pair(&y1[i]);
+            const int16x8_t ys0 = ggml_arm_q5_K_bsums_pair(&y0[i]);
+            const int16x8_t ys1 = ggml_arm_q5_K_bsums_pair(&y1[i]);
             const int32_t b00[4] = {
                 ggml_arm_q5_K_bias_dot(ys0, mins0), ggml_arm_q5_K_bias_dot(ys1, mins0),
                 ggml_arm_q5_K_bias_dot(ys0, mins1), ggml_arm_q5_K_bias_dot(ys1, mins1),
@@ -3851,15 +3836,6 @@ static GGML_ARM_Q5K_NOINLINE void ggml_arm_q5_K_rows_1x4_neon(
     const block_q8_K * y2 = (const block_q8_K *)(n_cols > 2 ? vy[2] : vy[0]);
     const block_q8_K * y3 = (const block_q8_K *)(n_cols > 3 ? vy[3] : vy[0]);
 
-    int16x8_t y_sums[4][32];
-    const int cache_nb = nb <= 32 ? nb : 0;
-    for (int i = 0; i < cache_nb; ++i) {
-        y_sums[0][i] = ggml_arm_q5_K_bsums_pair(&y0[i]);
-        y_sums[1][i] = ggml_arm_q5_K_bsums_pair(&y1[i]);
-        y_sums[2][i] = ggml_arm_q5_K_bsums_pair(&y2[i]);
-        y_sums[3][i] = ggml_arm_q5_K_bsums_pair(&y3[i]);
-    }
-
     for (int r = r_start; r < n_rows; ++r) {
         const block_q5_K * GGML_RESTRICT x = (const block_q5_K *)(base + (size_t)r * bx);
         float sumv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -3869,10 +3845,10 @@ static GGML_ARM_Q5K_NOINLINE void ggml_arm_q5_K_rows_1x4_neon(
             int16x8_t mins;
             ggml_arm_q5_K_decode_scales_mins(x[i].scales, sc, &mins);
 
-            const int16x8_t ys0 = i < cache_nb ? y_sums[0][i] : ggml_arm_q5_K_bsums_pair(&y0[i]);
-            const int16x8_t ys1 = i < cache_nb ? y_sums[1][i] : ggml_arm_q5_K_bsums_pair(&y1[i]);
-            const int16x8_t ys2 = i < cache_nb ? y_sums[2][i] : ggml_arm_q5_K_bsums_pair(&y2[i]);
-            const int16x8_t ys3 = i < cache_nb ? y_sums[3][i] : ggml_arm_q5_K_bsums_pair(&y3[i]);
+            const int16x8_t ys0 = ggml_arm_q5_K_bsums_pair(&y0[i]);
+            const int16x8_t ys1 = ggml_arm_q5_K_bsums_pair(&y1[i]);
+            const int16x8_t ys2 = ggml_arm_q5_K_bsums_pair(&y2[i]);
+            const int16x8_t ys3 = ggml_arm_q5_K_bsums_pair(&y3[i]);
             const int32_t b_arr[4] = {
                 ggml_arm_q5_K_bias_dot(ys0, mins),
                 ggml_arm_q5_K_bias_dot(ys1, mins),
