@@ -83,12 +83,12 @@ struct temp_file {
 };
 #endif
 
-std::vector<float> run_graph(ggml_backend_sched_t sched, const std::vector<ggml_tensor *> & w, ggml_tensor * r,
-                             int n_tokens, const std::vector<float> & x_data, ggml_status * status = nullptr,
-                             bool reuse_first_late = false) {
+std::vector<float> run_graph_dims(ggml_backend_sched_t sched, const std::vector<ggml_tensor *> & w, ggml_tensor * r,
+                                  int64_t k_dim, int64_t m_dim, int n_tokens, const std::vector<float> & x_data,
+                                  ggml_status * status = nullptr, bool reuse_first_late = false) {
     ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(params);
-    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_dim, n_tokens);
     ggml_set_input(x);
     ggml_tensor * out = ggml_mul_mat(ctx, r, x);
     for (size_t i = 0; i + 1 < w.size(); ++i) {
@@ -98,16 +98,16 @@ std::vector<float> run_graph(ggml_backend_sched_t sched, const std::vector<ggml_
         // Reuse w[0] after w[1..n-2] (spanning past the 4-slot ring) and before the reshaped w.back().
         out = ggml_add(ctx, out, ggml_mul_mat(ctx, w[0], x));
     }
-    ggml_tensor * x3 = ggml_cont(ctx, ggml_repeat(ctx, ggml_reshape_3d(ctx, x, K, n_tokens, 1),
-                                                  ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n_tokens, 2)));
-    ggml_tensor * y3 = ggml_mul_mat(ctx, ggml_reshape_3d(ctx, w.back(), K, M / 2, 2), x3);
-    out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, y3, 0, 2, 1, 3)), M, n_tokens));
+    ggml_tensor * x3 = ggml_cont(ctx, ggml_repeat(ctx, ggml_reshape_3d(ctx, x, k_dim, n_tokens, 1),
+                                                  ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_dim, n_tokens, 2)));
+    ggml_tensor * y3 = ggml_mul_mat(ctx, ggml_reshape_3d(ctx, w.back(), k_dim, m_dim / 2, 2), x3);
+    out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, y3, 0, 2, 1, 3)), m_dim, n_tokens));
     ggml_set_output(out);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
     ggml_backend_sched_reset(sched);
     require(ggml_backend_sched_alloc_graph(sched, gf), "graph allocation failed");
-    ggml_backend_tensor_set(x, x_data.data(), 0, sizeof(float) * K * n_tokens);
+    ggml_backend_tensor_set(x, x_data.data(), 0, sizeof(float) * size_t(k_dim) * n_tokens);
     const ggml_status computed = ggml_backend_sched_graph_compute(sched, gf);
     if (status) {
         *status = computed;
@@ -117,6 +117,37 @@ std::vector<float> run_graph(ggml_backend_sched_t sched, const std::vector<ggml_
         return {};
     }
     require(computed == GGML_STATUS_SUCCESS, "graph compute failed");
+    std::vector<float> result(size_t(m_dim) * n_tokens);
+    ggml_backend_tensor_get(out, result.data(), 0, sizeof(float) * result.size());
+    ggml_free(ctx);
+    return result;
+}
+
+std::vector<float> run_graph(ggml_backend_sched_t sched, const std::vector<ggml_tensor *> & w, ggml_tensor * r,
+                             int n_tokens, const std::vector<float> & x_data, ggml_status * status = nullptr,
+                             bool reuse_first_late = false) {
+    return run_graph_dims(sched, w, r, K, M, n_tokens, x_data, status, reuse_first_late);
+}
+
+// Short reuse without wraparound: out = r*x + w0*x + w1*x + w0*x (A, B, A).
+// Fits inside the 4-weight ring without wrapping, so both w0 and w1 must stay streamed.
+std::vector<float> run_short_reuse(ggml_backend_sched_t sched, ggml_tensor * w0, ggml_tensor * w1,
+                                   ggml_tensor * r, int n_tokens, const std::vector<float> & x_data) {
+    ggml_init_params params = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+    ggml_set_input(x);
+    ggml_tensor * out = ggml_mul_mat(ctx, r, x);
+    out = ggml_add(ctx, out, ggml_mul_mat(ctx, w0, x));
+    out = ggml_add(ctx, out, ggml_mul_mat(ctx, w1, x));
+    out = ggml_add(ctx, out, ggml_mul_mat(ctx, w0, x));
+    ggml_set_output(out);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_sched_reset(sched);
+    require(ggml_backend_sched_alloc_graph(sched, gf), "short-reuse graph allocation failed");
+    ggml_backend_tensor_set(x, x_data.data(), 0, sizeof(float) * K * n_tokens);
+    require(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS, "short-reuse graph compute failed");
     std::vector<float> result(size_t(M) * n_tokens);
     ggml_backend_tensor_get(out, result.data(), 0, sizeof(float) * result.size());
     ggml_free(ctx);
@@ -284,28 +315,128 @@ int run() {
         require(std::memcmp(all_got.data(), all_ref.data(), sizeof(float) * all_got.size()) == 0,
                 "Vulkan streamed product differs after plan changed back");
 
-        // Reused-weight lifetime test: w[0] is read at split 0 and again after w[4] before reshaped w[5].
-        // Shared ring placement must respect last-use lifetime (excluding w[0] from the ring rather than
-        // stalling the staging worker or clobbering slot 0 while w[1..5] still stream through the ring).
+        // Short reuse without wraparound (A, B, A): fits inside the 4-weight ring without wrapping,
+        // so the stream runtime must keep BOTH weights streamed rather than excluding A.
         for (int n_tokens : { 1, 64 }) {
-            std::vector<float> xr(size_t(K) * n_tokens);
-            for (float & v : xr) {
+            std::vector<float> xs(size_t(K) * n_tokens);
+            for (float & v : xs) {
                 v = normal(rng);
             }
-            const std::vector<float> ref_reuse = run_graph(sched, ref_w, r, n_tokens, xr, nullptr, /*reuse_first_late=*/true);
+            const std::vector<float> ref_short = run_short_reuse(sched, dev[0], dev[1], r, n_tokens, xs);
             for (int pass = 0; pass < 2; ++pass) {
                 ggml_backend_sched_ssd_copy_stats before = {};
                 ggml_backend_sched_ssd_copy_stats_get(sched, &before);
-                const std::vector<float> got_reuse = run_graph(sched, mixed, r, n_tokens, xr, nullptr, /*reuse_first_late=*/true);
+                const std::vector<float> got_short = run_short_reuse(sched, mixed[0], mixed[1], r, n_tokens, xs);
                 const copy_delta d = copies_since(sched, before);
-                require(std::memcmp(got_reuse.data(), ref_reuse.data(), sizeof(float) * got_reuse.size()) == 0,
-                        "reused-weight Vulkan streamed product differs at " + std::to_string(n_tokens) +
+                require(std::memcmp(got_short.data(), ref_short.data(), sizeof(float) * got_short.size()) == 0,
+                        "short-reuse Vulkan streamed product differs at " + std::to_string(n_tokens) +
                         " tokens, graph " + std::to_string(pass));
-                require(d.tensors == n_host - 1 && d.bytes == (n_host - 1) * nbytes,
-                        "reused-weight copies " + std::to_string(d.tensors));
-                std::printf("reuse tokens=%d graph=%d copies=%llu ahead=%llu\n", n_tokens, pass,
+                require(d.tensors == 2 && d.bytes == 2 * nbytes,
+                        "short-reuse dropped a weight: copies=" + std::to_string(d.tensors));
+                std::printf("short_reuse tokens=%d graph=%d copies=%llu ahead=%llu\n", n_tokens, pass,
                             (unsigned long long) d.tensors, (unsigned long long) d.ahead);
             }
+        }
+
+        // Reused-weight wraparound lifetime test: w[0] is read at split 0 and again after w[4] before reshaped w[5].
+        // Authoritative ring placement in runtime.cpp must exclude w[0] from the ring while w[1..5] still stream,
+        // for both mixed CPU+pinned weights and all-pinned Vulkan_Host weights.
+        for (bool use_all_pinned : { false, true }) {
+            const auto & src_w = use_all_pinned ? all_pinned : mixed;
+            const char * label = use_all_pinned ? "reuse_pinned" : "reuse_mixed";
+            for (int n_tokens : { 1, 64 }) {
+                std::vector<float> xr(size_t(K) * n_tokens);
+                for (float & v : xr) {
+                    v = normal(rng);
+                }
+                const std::vector<float> ref_reuse = run_graph(sched, ref_w, r, n_tokens, xr, nullptr, /*reuse_first_late=*/true);
+                for (int pass = 0; pass < 2; ++pass) {
+                    ggml_backend_sched_ssd_copy_stats before = {};
+                    ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+                    const std::vector<float> got_reuse = run_graph(sched, src_w, r, n_tokens, xr, nullptr, /*reuse_first_late=*/true);
+                    const copy_delta d = copies_since(sched, before);
+                    require(std::memcmp(got_reuse.data(), ref_reuse.data(), sizeof(float) * got_reuse.size()) == 0,
+                            std::string(label) + " Vulkan streamed product differs at " + std::to_string(n_tokens) +
+                            " tokens, graph " + std::to_string(pass));
+                    require(d.tensors == n_host - 1 && d.bytes == (n_host - 1) * nbytes,
+                            std::string(label) + " copies " + std::to_string(d.tensors));
+                    std::printf("%s tokens=%d graph=%d copies=%llu ahead=%llu\n", label, n_tokens, pass,
+                                (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+                }
+            }
+        }
+
+        // Large (>8 MiB) all-pinned wraparound reuse at 1 token: excluded weight w[0] (4096x4096 Q8_0 = 17 MiB)
+        // bypasses the <=8 MiB patch path and reaches ggml_backend_vk_cpy_tensor_async() into an exclusive normal
+        // graph buffer; when compute and transfer queue families differ, the copy must stay on the compute family.
+        {
+            constexpr int64_t K_big = 4096;
+            constexpr int64_t M_big = 4096;
+            const size_t big_nbytes = ggml_row_size(GGML_TYPE_Q8_0, K_big) * M_big;
+            ggml_context * big_pin_ctx = ggml_init(wparams);
+            ggml_context * big_dev_ctx = ggml_init(wparams);
+            std::vector<ggml_tensor *> big_pin(n_host), big_dev(n_host + 1);
+            for (int i = 0; i < n_host; ++i) {
+                big_pin[i] = ggml_new_tensor_2d(big_pin_ctx, GGML_TYPE_Q8_0, K_big, M_big);
+                ggml_format_name(big_pin[i], "blk.%d.ffn_gate.weight", i);
+            }
+            for (int i = 0; i <= n_host; ++i) {
+                big_dev[i] = ggml_new_tensor_2d(big_dev_ctx, GGML_TYPE_Q8_0, K_big, M_big);
+                ggml_format_name(big_dev[i], "big_dev.%d.weight", i);
+            }
+            ggml_backend_buffer_t big_pin_buf = ggml_backend_alloc_ctx_tensors_from_buft(big_pin_ctx, pinned_type);
+            ggml_backend_buffer_t big_dev_buf = ggml_backend_alloc_ctx_tensors(big_dev_ctx, gpu);
+            require(big_pin_buf && big_dev_buf, "large pinned reuse weight buffers");
+            ggml_backend_buffer_set_usage(big_pin_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_buffer_set_usage(big_dev_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+            // Deterministic non-trivial Q8_0 blocks (2-byte fp16 scale + 32 int8 quants = 34 bytes/block).
+            std::vector<uint8_t> big_q(big_nbytes);
+            const size_t n_blocks = big_nbytes / 34;
+            for (int i = 0; i <= n_host; ++i) {
+                for (size_t b = 0; b < n_blocks; ++b) {
+                    uint8_t * blk = big_q.data() + b * 34;
+                    // fp16 0x2400 = 2^-7 = 0.0078125 (small enough to avoid overflow across 4096 columns)
+                    blk[0] = 0x00;
+                    blk[1] = 0x24;
+                    const int8_t base_q = int8_t(((b * 7 + size_t(i) * 13) % 15) - 7);
+                    for (int j = 0; j < 32; ++j) {
+                        blk[2 + j] = uint8_t(int8_t(base_q + ((j & 3) - 1)));
+                    }
+                }
+                ggml_backend_tensor_set(big_dev[i], big_q.data(), 0, big_nbytes);
+                if (i < n_host) {
+                    ggml_backend_tensor_set(big_pin[i], big_q.data(), 0, big_nbytes);
+                }
+            }
+
+            std::vector<float> xb(static_cast<size_t>(K_big));
+            for (size_t i = 0; i < xb.size(); ++i) {
+                xb[i] = float(int(i % 11) - 5) * 0.125f;
+            }
+            const std::vector<ggml_tensor *> big_ref_w(big_dev.begin(), big_dev.begin() + n_host);
+            const std::vector<float> ref_big = run_graph_dims(
+                sched, big_ref_w, big_dev[n_host], K_big, M_big, 1, xb, nullptr, /*reuse_first_late=*/true);
+            for (int pass = 0; pass < 2; ++pass) {
+                ggml_backend_sched_ssd_copy_stats before = {};
+                ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+                const std::vector<float> got_big = run_graph_dims(
+                    sched, big_pin, big_dev[n_host], K_big, M_big, 1, xb, nullptr, /*reuse_first_late=*/true);
+                const copy_delta d = copies_since(sched, before);
+                require(std::memcmp(got_big.data(), ref_big.data(), sizeof(float) * got_big.size()) == 0,
+                        "large pinned reuse Vulkan product differs at graph " + std::to_string(pass));
+                require(d.tensors == n_host - 1 && d.bytes == (n_host - 1) * big_nbytes,
+                        "large pinned reuse copies " + std::to_string(d.tensors));
+                std::printf("reuse_pinned_17m tokens=1 graph=%d copies=%llu ahead=%llu\n", pass,
+                            (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+            }
+            // Drop ring/plan before freeing large buffers so no async copy still references big_pin_buf.
+            ggml_backend_sched_reset(sched);
+            runtime->stream.release_ring();
+            ggml_backend_buffer_free(big_pin_buf);
+            ggml_backend_buffer_free(big_dev_buf);
+            ggml_free(big_pin_ctx);
+            ggml_free(big_dev_ctx);
         }
     }
 
@@ -355,6 +486,24 @@ int run() {
                 std::printf("drive tokens=%d graph=%d copies=%llu ahead=%llu\n", n_tokens, pass,
                             (unsigned long long) d.tensors, (unsigned long long) d.ahead);
             }
+        }
+        // Short reuse (A, B, A) on a Direct I/O mapped file must stay streamed through the direct reader.
+        {
+            std::vector<float> xd(size_t(K) * 16);
+            for (float & v : xd) {
+                v = normal(rng);
+            }
+            const std::vector<float> ref_dshort = run_short_reuse(sched, dev[0], dev[1], r, 16, xd);
+            ggml_backend_sched_ssd_copy_stats before = {};
+            ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+            const std::vector<float> got_dshort = run_short_reuse(sched, filed[0], filed[1], r, 16, xd);
+            const copy_delta d = copies_since(sched, before);
+            require(std::memcmp(got_dshort.data(), ref_dshort.data(), sizeof(float) * got_dshort.size()) == 0,
+                    "drive short-reuse product differs");
+            require(d.tensors == 2 && d.bytes == 2 * nbytes,
+                    "drive short-reuse dropped a mapped weight: copies=" + std::to_string(d.tensors));
+            std::printf("drive_short_reuse tokens=16 copies=%llu ahead=%llu\n",
+                        (unsigned long long) d.tensors, (unsigned long long) d.ahead);
         }
         require(ftruncate(data.fd, off_t(offset[n_host - 1] + nbytes / 2)) == 0, "truncate failed");
         {

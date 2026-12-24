@@ -16881,6 +16881,12 @@ static void ggml_vk_sync_staging_chunk_submit(
     }
 }
 
+static bool ggml_vk_can_use_transfer_queue(const vk_device & device, const vk_buffer & dst_buf) {
+    return device->async_use_transfer_queue && dst_buf &&
+        (device->compute_queue.queue_family_index == device->transfer_queue.queue_family_index ||
+         dst_buf->concurrent_transfer);
+}
+
 static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_async(" << size << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -16891,10 +16897,12 @@ static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor
     }
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+    vk_buffer buf = buf_ctx->dev_buffer;
+    const bool use_transfer_queue = ggml_vk_can_use_transfer_queue(ctx->device, buf);
 
     vk_context cpy_ctx;
 
-    if (ctx->device->async_use_transfer_queue) {
+    if (use_transfer_queue) {
         if (ctx->transfer_ctx.expired()) {
             // Initialize new transfer context
             cpy_ctx = ggml_vk_create_context(ctx, ctx->transfer_cmd_pool);
@@ -16906,8 +16914,6 @@ static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor
     } else {
         cpy_ctx = ggml_vk_get_compute_ctx(ctx);
     }
-
-    vk_buffer buf = buf_ctx->dev_buffer;
 
     auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
 
@@ -16928,7 +16934,7 @@ static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor
         deferred_memcpy(ctx->sync_staging->ptr, data, first_chunk, &cpy_ctx->in_memcpys);
         ggml_vk_synchronize(ctx);
 
-        vk_command_pool & chunk_pool = ctx->device->async_use_transfer_queue
+        vk_command_pool & chunk_pool = use_transfer_queue
             ? ctx->transfer_cmd_pool
             : ctx->compute_cmd_pool;
         for (size_t done = first_chunk; done < size; ) {
@@ -17038,7 +17044,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         }
 
         vk_context cpy_ctx;
-        if (ctx->device->async_use_transfer_queue) {
+        if (ggml_vk_can_use_transfer_queue(ctx->device, dst_buf)) {
             if (ctx->transfer_ctx.expired()) {
                 cpy_ctx = ggml_vk_create_context(ctx, ctx->transfer_cmd_pool);
                 ctx->transfer_ctx = cpy_ctx;

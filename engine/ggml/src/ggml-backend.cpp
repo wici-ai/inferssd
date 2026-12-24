@@ -5338,80 +5338,24 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
                 }
             }
         }
-        // the items in copy order (a copy is read first by the split that copies it, so the reads list them so)
+        // the items in copy order (a copy is read first by the split that copies it, so the reads list them so).
+        // The stream runtime owns the ring layout and lifetime-conflict selection, returning which items were placed.
         if (found == sched->n_stream && stream_backend_id >= 0 && sched->n_copies == 1) {
-            auto drop_stream_item = [&](int idx) {
-                for (int m = idx; m + 1 < sched->n_stream; m++) {
-                    sched->stream_weights[m] = sched->stream_weights[m + 1];
-                    sched->stream_copies[m] = sched->stream_copies[m + 1];
-                    sched->stream_last_split[m] = sched->stream_last_split[m + 1];
-                    stream_first_split[static_cast<size_t>(m)] = stream_first_split[static_cast<size_t>(m + 1)];
-                }
-                sched->n_stream--;
-                stream_first_split.pop_back();
-            };
-
-            // A shared ring releases positions monotonically in copy order and overwrites earlier slots once
-            // later copies wrap past ring_bytes. Exclude any reused weight whose last use outlives a later
-            // streamed item, or any earlier item still live when a later copy would overwrite its ring slot,
-            // so the scheduler keeps that copy in normal graph memory instead of stalling or clobbering it.
-            int min_last = sched->n_splits;
-            for (int k = sched->n_stream - 1; k >= 0; k--) {
-                if (sched->stream_last_split[k] > min_last) {
-                    drop_stream_item(k);
-                } else {
-                    min_last = sched->stream_last_split[k];
-                }
-            }
-
-            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(sched->backends[stream_backend_id]);
-            const uint64_t align = std::max<uint64_t>(1, ggml_backend_buft_get_alignment(buft));
-            constexpr uint64_t ring_weights = 4;
-            while (sched->n_stream > 0) {
-                std::vector<uint64_t> bytes(static_cast<size_t>(sched->n_stream));
-                uint64_t largest = 0, total = 0;
+            std::unique_ptr<bool[]> selected(new bool[static_cast<size_t>(sched->n_stream)]());
+            if (sched->ssd_hooks->stream_place(sched->ssd_userdata, sched->backends[stream_backend_id],
+                    sched->stream_weights, sched->stream_copies, stream_first_split.data(),
+                    sched->stream_last_split, sched->n_stream, selected.get())) {
+                int kept = 0;
                 for (int k = 0; k < sched->n_stream; k++) {
-                    const uint64_t sz = ggml_backend_buft_get_alloc_size(buft, sched->stream_copies[k]);
-                    bytes[static_cast<size_t>(k)] = (sz + align - 1) / align * align;
-                    largest = std::max(largest, bytes[static_cast<size_t>(k)]);
-                    total += bytes[static_cast<size_t>(k)];
-                }
-                const uint64_t ring = std::min(total, ring_weights * largest);
-                std::vector<uint64_t> start(static_cast<size_t>(sched->n_stream));
-                uint64_t at = 0;
-                int conflict = -1;
-                for (int k = 0; k < sched->n_stream; k++) {
-                    const uint64_t sz = bytes[static_cast<size_t>(k)];
-                    if (ring > 0 && at % ring + sz > ring) {
-                        at = (at / ring + 1) * ring;
+                    if (selected[static_cast<size_t>(k)]) {
+                        sched->stream_weights[kept]    = sched->stream_weights[k];
+                        sched->stream_copies[kept]     = sched->stream_copies[k];
+                        sched->stream_last_split[kept] = sched->stream_last_split[k];
+                        kept++;
                     }
-                    start[static_cast<size_t>(k)] = at;
-                    const uint64_t end = at + sz;
-                    if (end > ring) {
-                        const uint64_t limit = end - ring;
-                        for (int r = k - 1; r >= 0; r--) {
-                            if (start[static_cast<size_t>(r)] < limit) {
-                                if (sched->stream_last_split[r] >= stream_first_split[static_cast<size_t>(k)]) {
-                                    conflict = (stream_first_split[static_cast<size_t>(r)] == stream_first_split[static_cast<size_t>(k)]) ? k : r;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    if (conflict >= 0) {
-                        break;
-                    }
-                    at = end;
                 }
-                if (conflict < 0) {
-                    break;
-                }
-                drop_stream_item(conflict);
-            }
-
-            if (sched->n_stream > 0) {
-                sched->stream_placed = sched->ssd_hooks->stream_place(sched->ssd_userdata,
-                    sched->backends[stream_backend_id], sched->stream_weights, sched->stream_copies, sched->n_stream);
+                sched->n_stream = kept;
+                sched->stream_placed = kept > 0;
             }
         }
     }
@@ -5510,7 +5454,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 void ggml_backend_sched_set_ssd_runtime(ggml_backend_sched_t sched,
         const struct ggml_backend_sched_ssd_hooks * hooks, void * userdata) {
     GGML_ASSERT(sched && !sched->is_alloc);
-    GGML_ASSERT(!hooks || (hooks->version == 2 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
+    GGML_ASSERT(!hooks || (hooks->version == 3 && hooks->size == sizeof(*hooks) && hooks->stream_home &&
         hooks->stream_place && hooks->stream_copy && hooks->stream_release && hooks->phase && hooks->stats &&
         hooks->reset));
     sched->ssd_hooks = hooks;
