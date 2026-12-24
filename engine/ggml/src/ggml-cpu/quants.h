@@ -96,10 +96,10 @@ void ggml_vec_dot_iq3_xxs_q8_K_rows(int n, int n_rows, const void * GGML_RESTRIC
         const void * const * vy, float * const * out, int n_cols);
 void ggml_vec_dot_iq3_s_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols);
-#endif
-#if defined(__aarch64__) || defined(_M_ARM64)
 void ggml_vec_dot_iq2_xs_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
 void ggml_vec_dot_iq2_s_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols);
 #endif

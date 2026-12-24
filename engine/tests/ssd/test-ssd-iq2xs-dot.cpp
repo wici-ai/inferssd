@@ -95,8 +95,8 @@ int main() {
         require(iq2_traits && iq2_traits->vec_dot && iq2_traits->vec_dot_type == GGML_TYPE_Q8_K,
                 "IQ2_XS CPU traits incomplete");
         require(q8k_traits && q8k_traits->from_float, "Q8_K CPU traits incomplete");
-#if defined(__aarch64__) || defined(_M_ARM64)
-        require(iq2_traits->vec_dot_rows != nullptr, "IQ2_XS vec_dot_rows must be registered on ARM64");
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+        require(iq2_traits->vec_dot_rows != nullptr, "IQ2_XS vec_dot_rows must be registered on x86-64/ARM64");
 #endif
 
         std::mt19937 rng(20261224u);
@@ -111,12 +111,15 @@ int main() {
             }
         }
         if (iq2_traits->vec_dot_rows) {
-            uint8_t dummy_w[74] = {};
-            uint8_t dummy_y[292] = {};
-            float dummy_o[1] = { 0.0f };
-            const void * vy[1] = { dummy_y };
-            float * out[1] = { dummy_o };
-            iq2_traits->vec_dot_rows(256, 0, dummy_w, sizeof(dummy_w), vy, out, 1);
+            const void * vy[4] = {};
+            float sentinels[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+            float * out[4] = { &sentinels[0], &sentinels[1], &sentinels[2], &sentinels[3] };
+            for (int n_cols = 1; n_cols <= 4; ++n_cols) {
+                iq2_traits->vec_dot_rows(256, 0, nullptr, 0, vy, out, n_cols);
+                for (int c = 0; c < 4; ++c) {
+                    require(same_bits(sentinels[c], float(c + 1)), "n_rows=0 modified output");
+                }
+            }
         }
         std::printf("IQ2XS_DOT_UNIT_TEST_OK cases=%d vec_dot_rows=%d\n",
                 cases, iq2_traits->vec_dot_rows ? 1 : 0);
