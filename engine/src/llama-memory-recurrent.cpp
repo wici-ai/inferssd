@@ -43,7 +43,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq = n_rs_seq;
     rs_idx.assign(mem_size, 0);
 
-    // Check if O(1)-VRAM strict-F32 GDN snapshot + replay rollback can replace allocating
+    // Check if 1-plane strict-F32 GDN snapshot + per-token replay inputs can replace allocating
     // (1 + n_rs_seq) full recurrent state planes.
     const bool has_gdn_replay_inputs = model.arch == LLM_ARCH_QWEN4EXP;
     const uint32_t s_v = hparams.ssm_d_state;

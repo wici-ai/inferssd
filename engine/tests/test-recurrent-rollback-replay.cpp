@@ -1,13 +1,15 @@
-// End-to-end regression test for O(1)-VRAM strict-F32 GDN speculative rollback replay:
+// End-to-end regression test for 1-plane strict-F32 GDN speculative rollback replay:
 // verifies that when a backend exposes GGML_GDN_REPLAY_PROC (e.g. CUDA), Qwen4 recurrent
-// memory allocates 1 live plane + strict-F32 pre-step/replay caches instead of (1 + n_rs_seq)
-// full planes, and matches exact ground-truth no-rollback decoding across:
+// memory allocates 1 live plane + 1 pre-step snapshot + per-token replay inputs instead of
+// (1 + n_rs_seq) full planes, and matches exact ground-truth no-rollback decoding across:
 //   1. Multi-sequence partial & deep speculative rollbacks (seq_rm)
 //   2. Cumulative double seq_rm before next decode
-//   3. Cross-sequence decode flushing another sequence's pending replay (and clearing rs_max)
-//   4. seq_cp after pending rollback
-//   5. state_seq_get_data / state_seq_set_data after pending rollback
+//   3. Cross-sequence decode flushing another sequence's pending replay while keeping rs_max
+//      for a subsequent deeper rollback on the same cell (F2)
+//   4. seq_cp after pending rollback, plus seq_cp -> seq_keep -> seq_rm on the copy (F1)
+//   5. state_seq_get_data / state_seq_set_data + state_seq_can_save_at after pending rollback
 //   6. state_seq_keep_at during a multi-token ubatch in replay mode (no OOB plane writes)
+//   7. Displaced idle cell swap in find_slot (no stale snapshot replay)
 
 #include "llama.h"
 #include "ggml.h"
