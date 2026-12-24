@@ -22,8 +22,9 @@ struct client_config {
     // host.budget_mib in bytes: the macOS/Windows envelope against process memory; 0 leaves the machine's memory.
     // Linux ignores it: its envelope is the cgroup's memory.max.
     uint64_t budget_bytes = 0;
-    // A fixture's stand-in for the rest of the machine (ledger_terms::machine_room); 0 in every configured server.
+    // A fixture's machine (ledger_terms::machine_room, machine_used); 0 and empty in every configured server.
     uint64_t machine_room_bytes = 0;
+    std::function<uint64_t()> machine_used;
 };
 
 // What the arbiter may ask of a context's expert caches before it refuses an

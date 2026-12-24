@@ -26,6 +26,10 @@ check. The release check runs the candidate commit on each device and model list
   fixtures place by the start costs (`place_costs`) and by the idle windows a case gives (`lookahead_windows_us`)
   instead of the clock. Set `live_costs=1` only in a case about the learning itself, and assert nothing that a stall
   could change.
+- The memory a hosted runner has free moves with everything else on it, so it must not decide a result either. The SSD
+  executor's fixtures run on a machine of their own (`host_machine_room`, 8 GiB) whose memory only the test's process
+  uses, the same on every OS. A context gets one from `host_fixture` in `test-kv-dynamic-q8.cpp`. Set
+  `host_machine_room=0` only in a case about reading the real machine or its cgroup.
 - Add a case to the existing test executable for the code it covers. Start a new executable only for code that no test
   covers yet. Each extra target adds a link step on every platform that builds it.
 - A model run does not replace the [regression test for a behavior fix](pr-verification.md#evidence-by-kind-of-change).
@@ -46,8 +50,8 @@ check. The release check runs the candidate commit on each device and model list
 
 Hosted CI runs the native tests labelled `ci`. On Linux, macOS and Windows it builds the target
 `inferssd-ci-tests` and runs `ctest -L ci`, which selects the `ci` tests that OS registers. On Linux the
-tests run in a systemd scope with an 8 GiB memory limit, which gives the RAM cache cases the finite cgroup v2
-limit they need. A test joins by calling `inferssd_ci_test(<executable target> <test>...)` next to its
+tests run in a systemd scope with an 8 GiB memory limit, the finite cgroup v2 limit that `ssd_cpu_sink_cache_load`
+reads. A test joins by calling `inferssd_ci_test(<executable target> <test>...)` next to its
 `add_test` in [engine/tests/CMakeLists.txt](../../engine/tests/CMakeLists.txt). The full suite selects tests by label.
 A missing executable, a skipped test or zero selected tests fails the job.
 

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 
 namespace ssd { namespace host {
 
@@ -109,10 +110,11 @@ struct ledger_terms {
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
     // The GPUs the process's contexts allocate on (context_client::use_gpu); only the Windows ledger reads it.
     gpu_set gpus;
-    // A fixture's stand-in for the rest of the machine (0: none); only the macOS and Windows ledger reads it. The
-    // memory available to a new allocation then reads as this figure less the process's own use, in place of the
-    // OS's figure, which every other process on the machine moves. A cgroup gives a Linux fixture the same.
+    // A fixture's machine (0: the real one): this much memory, used by nothing but the process, or by what
+    // machine_used counts where a case needs its slots to the byte. Both terms read it on every OS in place of the
+    // OS's figures and the cgroup's, which every other process on the machine or in the cgroup moves.
     uint64_t machine_room = 0;
+    std::function<uint64_t()> machine_used;
 
     [[nodiscard]] uint64_t floor() const noexcept { return add(add(file_reserve, margin), explicit_reserve); }
 

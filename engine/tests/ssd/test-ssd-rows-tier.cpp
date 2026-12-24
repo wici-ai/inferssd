@@ -261,7 +261,6 @@ int main(int argc, char ** argv) {
     } else { require(argc == 1, "usage: test-ssd-rows-tier [--threads N --ring-experts N]"); }
     test_resources::cpu_participants(threads - 1, 1);
     test_resources::io_ring();
-    test_resources::finite_envelope();
     for (const auto & kv : { std::pair<const char *, const char *>{ "ready_first", "1" }, { "early_up_gate", "1" },
             { "role_major", "1" }, { "nonblocking_down_sched", "1" }, { "dynamic_rows", "1" },
             { "dynamic_chunk_rows", "64" }, { "cache_policy", "lru" }, { "cache_allocation", "uniform" },

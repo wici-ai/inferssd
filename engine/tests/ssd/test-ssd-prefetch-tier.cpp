@@ -111,7 +111,6 @@ int main(int argc, char ** argv) {
     if (argc == 3 && !std::strcmp(argv[1], "--threads")) { threads = std::stoi(argv[2]); }
     else { require(argc == 1, "usage: test-ssd-prefetch-tier [--threads N]"); }
     test_resources::io_ring();
-    test_resources::finite_envelope();
     for (const auto & kv : { std::pair<const char *, const char *>{ "ready_first", "1" },
             { "early_up_gate", "1" },
             { "role_major", "1" }, { "nonblocking_down_sched", "1" },

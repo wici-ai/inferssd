@@ -155,10 +155,18 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
             at = end + 1;
         }
     }
+    // A fixture's machine: what of machine_room is used, the process's anonymous memory unless the fixture counts it.
+    // smaps_rollup walks the page tables, so a slot's commit or discard shows at once and to the byte; the counters
+    // behind statm and memory.current run behind by a batch a CPU.
+    bool fixture_use(uint64_t & used) const {
+        if (machine_used) { used = machine_used(); return true; }
+        std::string text;
+        return get("/proc/self/smaps_rollup", text) && field(text, "Anonymous", used);
+    }
     // Whether no ancestor of this process's cgroup has a finite memory.max: an unreadable envelope is then no limit,
     // not a missing one. False when the cgroup is unknown or a memory.max below the root cannot be read.
     bool unbounded() const {
-        if (cgroup.empty()) { return false; }
+        if (machine_room || cgroup.empty()) { return false; }
         const std::string root = "/sys/fs/cgroup";
         for (std::string path = cgroup, text; path.size() >= root.size();) {
             if (!get(path + "/memory.max", text)) { return path == root || path == root + "/"; }
@@ -189,6 +197,12 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     // MemAvailable less CmaFree from /proc/meminfo.
     bool memory_available(uint64_t & bytes, uint64_t * reclaimable = nullptr) const {
         std::string text;
+        if (machine_room) {
+            uint64_t used = 0;
+            if (!fixture_use(used)) { return false; }
+            bytes = machine_room > used ? machine_room - used : 0;
+            return true;
+        }
         if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
         if (reclaimable) { *reclaimable = meminfo_reclaimable_file(text); }
         return true;
@@ -199,6 +213,7 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom, uint64_t * reclaimable = nullptr) const {
         std::string text, zones, factor;
         headroom = 0;
+        if (machine_room) { return memory_available(bytes, reclaimable); }
         if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
         if (reclaimable) { *reclaimable = meminfo_reclaimable_file(text); }
         if (get("/proc/zoneinfo", zones) && get("/proc/sys/vm/watermark_boost_factor", factor)) {
@@ -215,6 +230,15 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     // are the same memory.max ancestors holding `extra` alone, file pages counted as use unless the LRU counts as
     // headroom; with none finite, nothing limits.
     void cgroup_term(uint64_t extra, room & r) const {
+        if (machine_room) {
+            uint64_t held = 0, short_by = 0, left = UINT64_MAX;
+            if (!fixture_use(held)) { return; }
+            held = ssd::host::add(held, device_held);
+            bound(machine_room, held, ssd::host::add(ssd::host::add(reserve, prefill_pages), extra), short_by, left);
+            set_envelope(short_by, left, r);
+            set_limits(lack(machine_room, held, extra), r);
+            return;
+        }
         if (cgroup.empty()) { return; }
         const size_t root = std::strlen("/sys/fs/cgroup");
         std::string path = cgroup, text;
@@ -313,7 +337,7 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     // up to the cap, and halves excess above max(file_baseline, file) per 30 s quiet interval without new refaults.
     // True when file_reserve changed.
     bool update_file_reserve() {
-        if (!unified) { return false; }
+        if (!unified || machine_room) { return false; } // a fixture's machine has no file pages
         uint64_t file = 0, refault = 0;
         if (!file_working_set(file, refault)) { return false; }
         const uint64_t cap = file_reserve_cap();

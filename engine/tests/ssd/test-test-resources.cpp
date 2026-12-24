@@ -37,31 +37,6 @@ int main() {
         // A missing ring is the fixtures' skip; the checks here still run.
         try { io_ring(); } catch (const unavailable & e) { std::printf("read ring unavailable: %s\n", e.what()); }
 
-#if defined(__linux__)
-        ssd_host_ledger ledger;
-        ledger.cgroup = "/sys/fs/cgroup/fixture";
-        ledger.reserve = 512ull << 20;
-        std::string limit = "max", current = "0";
-        ledger.read = [&](const std::string & path, std::string & value) {
-            if (path == "/sys/fs/cgroup/fixture/memory.max") { value = limit; return true; }
-            if (path == "/sys/fs/cgroup/fixture/memory.current") { value = current; return true; }
-            return false;
-        };
-        skipped([&] { finite_cgroup(ledger); });
-        limit = std::to_string(1ull << 30); finite_cgroup(ledger);
-        current = std::to_string(768ull << 20); finite_cgroup(ledger); // pressure is tested by the fixture
-        // A finite ancestor is sufficient; the immediate child may be unlimited.
-        ledger.cgroup += "/child"; current = "0";
-        auto ancestor = ledger.read;
-        ledger.read = [&](const std::string & path, std::string & value) {
-            if (path == "/sys/fs/cgroup/fixture/child/memory.max") { value = "max"; return true; }
-            return ancestor(path, value);
-        };
-        finite_cgroup(ledger);
-#else
-        finite_envelope(); // always finite and readable on the native ledger
-#endif
-
         // A fixture file: created empty and unique, read directly once it has an aligned page.
         const std::string path = temp_file("inferssd-test-resources"), other = temp_file("inferssd-test-resources");
         require(path != other && std::filesystem::is_regular_file(path) && std::filesystem::is_regular_file(other),
