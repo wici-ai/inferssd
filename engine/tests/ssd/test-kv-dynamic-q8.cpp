@@ -2375,6 +2375,7 @@ bool test_ineligible_caches_and_fit_context() {
         host_fixture fixture(opts.get(), /*unified=*/true);
 
         ok = require(model != nullptr && opts != nullptr, "fit: tiny llama and SSD options created") && ok;
+        ok = fixture.ok && ok;
         if (model && fixture.ok) {
             llama_context_params cp = llama_context_default_params();
             cp.n_ctx           = 0;

@@ -1832,8 +1832,8 @@ endforeach()
 
 # Registered SSD executor fixtures are environment-dependent even without models: device needs a
 # direct-I/O fixture file and the OS read ring; the RAM cache cases also commit their caches'
-# memory, so CI runs them one at a time, labelled cgroup on Linux and envelope on macOS and
-# Windows. Keep the portable policy/graph tests separate.
+# memory. The cgroup (Linux) and envelope (macOS and Windows) labels guide CI scheduling.
+# Keep the portable policy/graph tests separate.
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(ssd_envelope_label cgroup)
 else()

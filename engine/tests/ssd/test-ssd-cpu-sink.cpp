@@ -4176,6 +4176,13 @@ static void production_cache_admission_test() {
     auto owner = std::make_shared<ssd::host::process_arbiter>();
     auto client = owner->make_client();
     require(bool(client), "production cache admission: host client registration");
+    // Only a peer supplies the fixture's machine. The configured executor must keep the real host configuration
+    // on its own client, even though it shares the execution_policy type with the test factory.
+    auto peer = owner->make_client();
+    ssd::host::client_config machine;
+    machine.machine_room_bytes = ssd::cpu::testing::execution_policy().host_machine_room;
+    require(peer && peer.value->configure(machine), "production cache admission: fixture host configuration");
+    require(bool(client.value->configure({})), "production cache admission: default host configuration");
     const ssd::runtime_services services{ nullptr, nullptr, client.value.get() };
     const auto settings = ssd::settings::parse("", "", { { "vram.budget", "auto" } });
     require(bool(settings), settings.error);

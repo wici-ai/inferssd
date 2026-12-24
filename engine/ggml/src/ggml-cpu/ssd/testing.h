@@ -10,8 +10,7 @@ namespace ssd {
 namespace cpu {
 namespace testing {
 // Explicit construction policies for numerical and resource lifecycle fixtures. The
-// production configured factory always builds its canonical policy and never
-// consumes this structure or any ambient policy input.
+// configured factory builds its own policy and never takes policy inputs from a fixture.
 struct execution_policy {
     bool ready_first = false, early_up_gate = false, role_major = false;
     bool nonblocking_down_sched = false, dynamic_rows = false, read_fixed = false;

@@ -236,10 +236,8 @@ labels does not authorize a device run.
 A fixture returns 77 with a reason for insufficient CPU affinity (compute and I/O
 participants are reported separately), unavailable io_uring setup, unsupported
 aligned direct reads on its actual input filesystem, or a missing required finite
-cgroup on Linux. An unreadable native envelope on macOS or Windows is a failure.
-The finite-cgroup probe does not infer a payload budget: fixtures may change
-reserves or intentionally exercise pressure. Their explicit size and owned-scope
-rules remain authoritative, including the load-room minimum check. Use the
+cgroup on Linux. Cases that read the real cgroup check their own size and scope
+requirements, including the load-room minimum. Use the
 intended storage directory through `TMPDIR` (`TMP` on Windows); probing another
 mount does not establish that this fixture's filesystem supports direct I/O.
 
