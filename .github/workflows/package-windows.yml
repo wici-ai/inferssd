@@ -197,6 +197,13 @@ jobs:
             powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PACKAGER%" -Backend ${{ matrix.backend }} -OutputDirectory dist -Jobs %BUILD_JOBS%
           )
           if errorlevel 1 exit /b 1
+      - name: Print sccache error log on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          if ($env:SCCACHE_ERROR_LOG -and (Test-Path -LiteralPath $env:SCCACHE_ERROR_LOG)) {
+            Get-Content -LiteralPath $env:SCCACHE_ERROR_LOG -Tail 200
+          }
       - name: Verify the test package inline without developer tools
         if: ${{ !inputs.release_tag && inputs.fast_check != false }}
         shell: powershell

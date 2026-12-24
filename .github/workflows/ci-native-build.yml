@@ -99,6 +99,13 @@ jobs:
           set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
           cmake --preset windows-llvm -B "%INFERSSD_BUILD_DIR%" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache || exit /b 1
           cmake --build "%INFERSSD_BUILD_DIR%" --parallel %NUMBER_OF_PROCESSORS% --target inferssd-server inferssd-cpuprobe inferssd-ssdprobe inferssd-ci-tests || exit /b 1
+      - name: Print sccache error log on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          if ($env:SCCACHE_ERROR_LOG -and (Test-Path -LiteralPath $env:SCCACHE_ERROR_LOG)) {
+            Get-Content -LiteralPath $env:SCCACHE_ERROR_LOG -Tail 200
+          }
       - name: Package test binaries and manifest
         shell: pwsh
         run: |

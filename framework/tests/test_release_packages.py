@@ -520,9 +520,52 @@ def test_native_build_directory_hashes_cmakelists_and_configure_flags():
         encoding="utf-8"
     )
     assert "SCCACHE_SERVER_PORT=" in win_cache
+    assert "SCCACHE_ERROR_LOG=" in win_cache
     native_build = (ROOT / ".github/workflows/ci-native-build.yml").read_text(encoding="utf-8")
     assert 'rm -f "$RUNNER_TEMP/linux-ci-bundle.tar"' in native_build
     assert "windows-ci-bundle.zip" in native_build and "Remove-Item" in native_build
+
+
+def test_windows_compiler_cache_resets_persistent_sccache_daemon():
+    yaml = pytest.importorskip("yaml")
+    action = yaml.load(
+        (ROOT / ".github/actions/windows-compiler-cache/action.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    steps = action["runs"]["steps"]
+    by_name = {step["name"]: step for step in steps}
+    names = [step["name"] for step in steps]
+
+    cfg_run = by_name["Configure local compiler caching"]["run"]
+    assert "SCCACHE_SERVER_PORT=" in cfg_run
+    assert "SCCACHE_ERROR_LOG=" in cfg_run
+    assert "SCCACHE_LOG=" in cfg_run
+    assert "inferssd-sccache-runtime" in cfg_run
+
+    assert "Reset persistent sccache server" in by_name
+    assert names.index("Reset persistent sccache server") > names.index("Set up sccache")
+    reset_step = by_name["Reset persistent sccache server"]
+    assert reset_step["if"] == "runner.environment == 'self-hosted'"
+    assert reset_step["shell"] == "pwsh"
+    reset_run = reset_step["run"]
+    assert "--stop-server" in reset_run
+    assert "WaitForExit(" in reset_run
+    assert "ProcessName -ieq 'sccache'" in reset_run
+    assert "Stop-Process" in reset_run
+    assert "--start-server" in reset_run
+    assert "SCCACHE_ERROR_LOG" in reset_run
+
+    for wf_rel, job_name in (
+        (".github/workflows/accelerator-build.yml", "windows-cuda-compile"),
+        (".github/workflows/ci-native-build.yml", "windows"),
+        (".github/workflows/package-windows.yml", "build"),
+    ):
+        wf = yaml.load((ROOT / wf_rel).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        job_steps = wf["jobs"][job_name]["steps"]
+        diag_steps = [s for s in job_steps if s.get("name") == "Print sccache error log on failure"]
+        assert len(diag_steps) == 1, f"{wf_rel}:{job_name} missing sccache error log step"
+        assert diag_steps[0].get("if") == "failure()"
+        assert "SCCACHE_ERROR_LOG" in diag_steps[0].get("run", "")
 
 
 def test_native_build_directory_preserves_unrelated_iv_tool_and_evicts_vulkan_slots(tmp_path):
