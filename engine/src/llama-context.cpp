@@ -416,23 +416,38 @@ llama_context::llama_context(
         if ((model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) &&
                 cparams.ctx_other) {
             const auto * target = llama_get_model(cparams.ctx_other);
-            auto check_borrowed_buffer = [&](const ggml_tensor * t, const char * role) {
+            auto is_borrowed_supported = [&](const ggml_tensor * t) {
                 if (!t || !t->buffer) {
-                    return;
+                    return true;
                 }
                 ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
-                const bool supported = std::any_of(backends.begin(), backends.end(),
+                return std::any_of(backends.begin(), backends.end(),
                         [buft](const ggml_backend_ptr & b) {
                             return ggml_backend_supports_buft(b.get(), buft);
                         });
-                if (!supported) {
+            };
+            auto check_borrowed_buffer = [&](const ggml_tensor * t, const char * role) {
+                if (!is_borrowed_supported(t)) {
+                    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
                     throw std::runtime_error(format(
                             "paired draft backends cannot access target %s buffer (%s); "
                             "select a compatible draft device or keep the weight on a shared device",
                             role, ggml_backend_buft_name(buft)));
                 }
             };
-            if ((!model.tok_embd || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && target) {
+            // An own-output DFlash draft borrows only target->tok_embd (a few token rows per step).
+            // When the target's embedding table lives on a backend the draft does not attach (such as
+            // a homed GPU target paired with a CPU-only --spec-draft-device none draft), stage those
+            // rows on the host via ggml_backend_tensor_get while preserving strict buffer checks for
+            // shared-head embeddings, output, and output.scale.
+            const bool dflash_stages_tok_embd =
+                    model.arch == LLM_ARCH_DFLASH && !model.tok_embd && model.output != nullptr &&
+                    target && target->tok_embd && target->tok_embd->buffer &&
+                    ggml_is_contiguous(target->tok_embd) &&
+                    target->tok_embd->nb[1] == ggml_row_size(target->tok_embd->type, target->tok_embd->ne[0]) &&
+                    !is_borrowed_supported(target->tok_embd);
+            cparams.dflash_stage_borrowed_tok_embd = dflash_stages_tok_embd;
+            if ((!model.tok_embd || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && target && !dflash_stages_tok_embd) {
                 check_borrowed_buffer(target->tok_embd, "embedding");
             }
             if (!model.output && model.arch != LLM_ARCH_GEMMA4_ASSISTANT && target) {

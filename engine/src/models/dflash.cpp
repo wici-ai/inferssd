@@ -6,6 +6,89 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
+
+// Stage selected rows of a borrowed target embedding table into a small graph input tensor
+// when the draft's own backends cannot directly access the target's embedding buffer
+// (for example, an own-output --spec-draft-device none DFlash draft paired with a GPU target).
+class llm_graph_input_borrowed_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_borrowed_rows(
+            const ggml_tensor * table,
+            bool check_dspark_layout,
+            bool anchor_only,
+            int64_t n_rows,
+            int64_t stride,
+            int64_t max_block_size,
+            bool expect_embd)
+        : table(table),
+          check_dspark_layout(check_dspark_layout),
+          anchor_only(anchor_only),
+          n_rows(n_rows),
+          stride(stride),
+          max_block_size(max_block_size),
+          expect_embd(expect_embd) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (!rows || !row_ids || !table || !table->buffer) {
+            return;
+        }
+        const int64_t row_bytes = (int64_t) table->nb[1];
+        const int64_t n_vocab   = table->ne[1];
+        std::vector<uint8_t> staging((size_t) n_rows * (size_t) row_bytes, 0);
+        std::vector<int32_t> ids((size_t) n_rows);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            ids[(size_t) r] = (int32_t) r;
+            if (ubatch && ubatch->token) {
+                const int64_t src_idx = r * stride;
+                if (src_idx < (int64_t) ubatch->n_tokens) {
+                    const int32_t tok = ubatch->token[src_idx];
+                    if (tok >= 0 && tok < n_vocab) {
+                        ggml_backend_tensor_get(
+                                table,
+                                staging.data() + (size_t) r * (size_t) row_bytes,
+                                (size_t) tok * (size_t) row_bytes,
+                                (size_t) row_bytes);
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(rows, staging.data(), 0, staging.size());
+        ggml_backend_tensor_set(row_ids, ids.data(), 0, ids.size() * sizeof(ids[0]));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if (!params.ubatch.token) {
+            return false;
+        }
+        if ((params.ubatch.embd != nullptr) != expect_embd) {
+            return false;
+        }
+        const int64_t p_tokens = params.ubatch.n_tokens;
+        if (check_dspark_layout) {
+            const int64_t p_blocks     = params.ubatch.n_seqs_unq;
+            const int64_t p_block_size = p_blocks > 0 ? p_tokens / p_blocks : 0;
+            const bool    p_anchor     = p_block_size > 0 && p_tokens % p_blocks == 0 && p_block_size <= max_block_size;
+            if (p_anchor != anchor_only) {
+                return false;
+            }
+            if (anchor_only) {
+                return p_blocks == n_rows && p_block_size == stride;
+            }
+        }
+        return p_tokens == n_rows;
+    }
+
+    const ggml_tensor * table   = nullptr;
+    ggml_tensor *       rows    = nullptr; // [n_embd, n_rows] of table->type
+    ggml_tensor *       row_ids = nullptr; // I32 [n_rows] = {0, 1, ..., n_rows - 1}
+    const bool          check_dspark_layout = false;
+    const bool          anchor_only         = false;
+    const int64_t       n_rows              = 0;
+    const int64_t       stride              = 1;
+    const int64_t       max_block_size      = 0;
+    const bool          expect_embd         = false;
+};
 
 static ggml_tensor * dflash_mul_mat_aux(
         ggml_context * ctx,
@@ -201,17 +284,43 @@ ggml_tensor * llm_build_dflash::draft_output_rows(ggml_tensor * hidden) {
     return hidden;
 }
 
+ggml_tensor * llm_build_dflash::build_staged_borrowed_rows(
+        const ggml_tensor * embeddings,
+        bool check_dspark_layout,
+        bool anchor_only,
+        int64_t n_rows,
+        int64_t stride,
+        bool expect_embd) {
+    auto staged = std::make_unique<llm_graph_input_borrowed_rows>(
+            embeddings, check_dspark_layout, anchor_only, n_rows, stride, hparams.dflash_block_size, expect_embd);
+    staged->rows = ggml_new_tensor_2d(ctx0, embeddings->type, embeddings->ne[0], n_rows);
+    ggml_set_input(staged->rows);
+    staged->row_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
+    ggml_set_input(staged->row_ids);
+    auto * gathered = ggml_get_rows(ctx0, staged->rows, staged->row_ids);
+    res->add_input(std::move(staged));
+    return gathered;
+}
+
 ggml_tensor * llm_build_dflash::build_dspark_input(
-        const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings) {
+        const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings, bool expect_embd) {
     const int64_t blocks = ubatch.n_seqs_unq;
     const int64_t block_size = blocks > 0 ? n_tokens / blocks : 0;
     if (block_size == 0 || n_tokens % blocks != 0 || block_size > hparams.dflash_block_size) {
         // Graph reservation can present a full ubatch outside the trained block.
+        if (cparams.dflash_stage_borrowed_tok_embd) {
+            return build_staged_borrowed_rows(embeddings, /*check_dspark_layout=*/true, /*anchor_only=*/false, n_tokens, 1, expect_embd);
+        }
         return ggml_get_rows(ctx0, embeddings, tokens);
     }
 
-    auto * anchors = ggml_view_2d(ctx0, tokens, 1, blocks, tokens->nb[0] * block_size, 0);
-    anchors = ggml_get_rows(ctx0, embeddings, ggml_cont_1d(ctx0, anchors, blocks));
+    ggml_tensor * anchors = nullptr;
+    if (cparams.dflash_stage_borrowed_tok_embd) {
+        anchors = build_staged_borrowed_rows(embeddings, /*check_dspark_layout=*/true, /*anchor_only=*/true, blocks, block_size, expect_embd);
+    } else {
+        auto * anchor_ids = ggml_view_2d(ctx0, tokens, 1, blocks, tokens->nb[0] * block_size, 0);
+        anchors = ggml_get_rows(ctx0, embeddings, ggml_cont_1d(ctx0, anchor_ids, blocks));
+    }
     if (model.tok_norm) {
         anchors = build_norm(anchors, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
@@ -445,22 +554,34 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
     auto * output     = model.output   ? model.output   : target->output;
     auto * output_s   = model.output   ? model.output_s : (target ? target->output_s : nullptr);
 
-    auto tokens = std::make_unique<llm_graph_input_embd>(n_embd);
-    tokens->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    ggml_set_input(tokens->tokens);
-    res->t_inp_tokens = tokens->tokens;
+    const bool need_markov_context = model.dspark_markov_w1 != nullptr && hparams.dspark_f_rnn && ubatch.embd != nullptr;
+    const bool need_tokens_tensor =
+            !cparams.dflash_stage_borrowed_tok_embd ||
+            model.dflash_selector_hidden != nullptr ||
+            (model.dspark_markov_w1 != nullptr && (!hparams.dspark_f_rnn || need_markov_context));
 
+    ggml_tensor * inp_tokens     = nullptr;
     ggml_tensor * markov_context = nullptr;
-    if (hparams.dspark_f_rnn && ubatch.embd) {
-        tokens->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(tokens->embd);
-        markov_context = tokens->embd;
+    if (need_tokens_tensor) {
+        auto tokens = std::make_unique<llm_graph_input_embd>(n_embd);
+        tokens->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(tokens->tokens);
+        res->t_inp_tokens = tokens->tokens;
+        inp_tokens = tokens->tokens;
+
+        if (need_markov_context) {
+            tokens->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(tokens->embd);
+            markov_context = tokens->embd;
+        }
+        res->add_input(std::move(tokens));
     }
 
     auto * x = model.dspark_mask_embd
-            ? build_dspark_input(model, tokens->tokens, embeddings)
-            : ggml_get_rows(ctx0, embeddings, tokens->tokens);
-    res->add_input(std::move(tokens));
+            ? build_dspark_input(model, inp_tokens, embeddings, need_markov_context)
+            : (cparams.dflash_stage_borrowed_tok_embd
+                    ? build_staged_borrowed_rows(embeddings, /*check_dspark_layout=*/false, /*anchor_only=*/false, n_tokens, 1, need_markov_context)
+                    : ggml_get_rows(ctx0, embeddings, inp_tokens));
 
     if (model.tok_norm && !model.dspark_mask_embd) {
         x = build_norm(x, model.tok_norm, nullptr, LLM_NORM_RMS, -1);

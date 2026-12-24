@@ -973,7 +973,8 @@ llm_arch llm_arch_from_string(const std::string & name);
 
 const llm_tensor_info & llm_tensor_info_for(llm_tensor tensor);
 
-bool llm_arch_is_recurrent      (const llm_arch & arch);
-bool llm_arch_is_hybrid         (const llm_arch & arch);
-bool llm_arch_is_diffusion      (const llm_arch & arch);
-bool llm_arch_supports_sm_tensor(const llm_arch & arch);
+bool llm_arch_is_recurrent           (const llm_arch & arch);
+bool llm_arch_is_hybrid              (const llm_arch & arch);
+bool llm_arch_is_diffusion           (const llm_arch & arch);
+bool llm_arch_supports_sm_tensor     (const llm_arch & arch);
+bool llm_arch_ties_output_to_tok_embd(const llm_arch & arch);

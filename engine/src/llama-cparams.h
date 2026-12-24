@@ -45,6 +45,9 @@ struct llama_cparams {
     bool pipeline_parallel;
     bool ssd_engram_prefetch = false;
     bool ssd_hc_fused = true;
+    // Stage selected rows of borrowed target->tok_embd on host for own-output DFlash drafts
+    // whose backends (e.g. --spec-draft-device none) cannot directly access the target's embedding buffer.
+    bool dflash_stage_borrowed_tok_embd = false;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer + 1], extract layer input embeddings
 

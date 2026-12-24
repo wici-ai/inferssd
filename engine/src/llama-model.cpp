@@ -5609,35 +5609,51 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 has_output = gguf_find_tensor(ml.metadata, out_name.c_str()) != -1;
             }
 
-            if (!tok_overridden && tok_type != GGML_TYPE_COUNT && tok_ne0 > 0 && tok_ne1 > 0 && tok_bytes > 0) {
-                ggml_backend_buffer_type_t dev0_buft = ggml_backend_dev_buffer_type(dev0);
-                bool get_rows_ok = false;
-                if (dev0_buft != nullptr) {
+            if (!tok_overridden && tok_type != GGML_TYPE_COUNT && tok_ne0 > 0 && tok_ne1 > 0 && tok_bytes > 0 &&
+                    pimpl->dev_layer[0].buft_list != nullptr) {
+                ggml_context_ptr probe_ctx;
+                ggml_tensor * tok_meta = !ml.files.empty() ? ml.get_tensor_meta(tok_name.c_str()) : nullptr;
+                if (tok_meta == nullptr) {
                     ggml_init_params probe_p = {
-                        /*.mem_size   =*/ ggml_tensor_overhead() * 8,
+                        /*.mem_size   =*/ ggml_tensor_overhead() * 4,
                         /*.mem_buffer =*/ nullptr,
                         /*.no_alloc   =*/ true,
                     };
-                    ggml_context_ptr probe_ctx { ggml_init(probe_p) };
+                    probe_ctx.reset(ggml_init(probe_p));
                     if (probe_ctx) {
-                        ggml_tensor * w = ggml_new_tensor_2d(probe_ctx.get(), tok_type, tok_ne0, tok_ne1);
-                        ggml_tensor * b = ggml_new_tensor_1d(probe_ctx.get(), GGML_TYPE_I32, 1);
-                        ggml_tensor * op = ggml_get_rows(probe_ctx.get(), w, b);
-                        w->buffer = ggml_backend_buft_alloc_buffer(dev0_buft, 0);
-                        if (w->buffer) {
-                            get_rows_ok = ggml_backend_dev_supports_op(dev0, op);
-                            ggml_backend_buffer_free(w->buffer);
-                            w->buffer = nullptr;
-                        }
+                        tok_meta = ggml_new_tensor_2d(probe_ctx.get(), tok_type, tok_ne0, tok_ne1);
                     }
                 }
+
+                ggml_backend_buffer_type_t buft_tok = tok_meta
+                    ? llama_model_loader::select_weight_buft(hparams, tok_meta, GGML_OP_GET_ROWS, pimpl->dev_layer[0].buft_list)
+                    : nullptr;
+                const bool get_rows_ok =
+                    buft_tok != nullptr &&
+                    !ggml_backend_buft_is_host(buft_tok) &&
+                    ggml_backend_buft_get_device(buft_tok) == dev0;
 
                 if (get_rows_ok) {
                     size_t dev_free  = 0;
                     size_t dev_total = 0;
                     ggml_backend_dev_memory(dev0, &dev_free, &dev_total);
 
-                    const bool tied_on_dev0 = !has_output && pimpl->dev_output.dev == dev0;
+                    // Zero-cost sharing requires that the architecture actually creates a tied `output`
+                    // from `token_embd.weight` AND that `output` (GGML_OP_MUL_MAT) resolves to the exact
+                    // same buffer type context as `tok_embd` (GGML_OP_GET_ROWS). Non-tying architectures
+                    // (e.g. BERT) and split-buffer mismatches (e.g. single-GPU LLAMA_SPLIT_MODE_ROW where
+                    // `output` takes the split buffer while `tok_embd` falls back to the device buffer)
+                    // require full spare-memory headroom instead.
+                    const bool arch_ties_output = llm_arch_ties_output_to_tok_embd(arch);
+                    ggml_backend_buffer_type_t buft_out =
+                        (!has_output && arch_ties_output && pimpl->dev_output.dev == dev0 && pimpl->dev_output.buft_list != nullptr)
+                            ? llama_model_loader::select_weight_buft(hparams, tok_meta, GGML_OP_MUL_MAT, pimpl->dev_output.buft_list)
+                            : nullptr;
+                    const bool tied_on_dev0 =
+                        !has_output &&
+                        arch_ties_output &&
+                        pimpl->dev_output.dev == dev0 &&
+                        buft_out == buft_tok;
 
                     auto is_host_only_table = [](const std::string & tname) {
                         return tname == "per_layer_token_embd.weight" ||
@@ -5672,9 +5688,16 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             ++dev0_layers;
                         }
                     }
-                    const uint64_t dev0_resident = n_devices() > 1
+                    // If a tied output resolves to a different buffer type on dev0 than tok_embd
+                    // (e.g. split buffer for MUL_MAT vs device buffer for GET_ROWS), promoting
+                    // tok_embd allocates a second copy on dev0 beyond the single GGUF tensor.
+                    const uint64_t dup_tied_bytes =
+                        (!has_output && arch_ties_output && pimpl->dev_output.dev == dev0 && !tied_on_dev0)
+                            ? tok_bytes
+                            : 0;
+                    const uint64_t dev0_resident = (n_devices() > 1
                         ? (uint64_t) (resident_bytes * (double) dev0_layers / (double) n_layer) + tok_bytes
-                        : resident_bytes;
+                        : resident_bytes) + dup_tied_bytes;
 
                     constexpr uint64_t kInputOffloadMinSpare = 4ull << 30;
                     const uint64_t spare_req = std::max<uint64_t>(kInputOffloadMinSpare, (uint64_t) tok_bytes * 4);
@@ -5685,6 +5708,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
                     if (fits_budget) {
                         pimpl->dev_input = pimpl->dev_layer[0];
+                        ml.input_offload_tok_embd_only = true;
                         LLAMA_LOG_INFO("%s: placing input embeddings (%.2f MiB %s) on %s%s\n",
                                 __func__, tok_bytes / 1024.0 / 1024.0, ggml_type_name(tok_type),
                                 ggml_backend_dev_name(dev0), tied_on_dev0 ? " (tied with output)" : "");

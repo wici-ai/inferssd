@@ -322,8 +322,16 @@ struct llm_build_deepseek : public llm_graph_context {
 struct llm_build_dflash : public llm_graph_context {
     llm_build_dflash(const llama_model & model, const llm_graph_params & params);
 private:
+    ggml_tensor * build_staged_borrowed_rows(
+            const ggml_tensor * embeddings,
+            bool check_dspark_layout,
+            bool anchor_only,
+            int64_t n_rows,
+            int64_t stride,
+            bool expect_embd);
     ggml_tensor * draft_output_rows(ggml_tensor * hidden);
-    ggml_tensor * build_dspark_input(const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings);
+    ggml_tensor * build_dspark_input(
+            const llama_model & model, ggml_tensor * tokens, ggml_tensor * embeddings, bool expect_embd);
     void          build_dspark_output(
             const llama_model & model,
             ggml_tensor * tokens,

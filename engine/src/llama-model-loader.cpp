@@ -1235,7 +1235,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 }
 
 // find the first buffer type in the list that can use the tensor
-static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, ggml_op op, const buft_list_t * buft_list) {
+ggml_backend_buffer_type_t llama_model_loader::select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, ggml_op op, const buft_list_t * buft_list) {
     GGML_ASSERT(!buft_list->empty());
     for (const auto & cur : *buft_list) {
         ggml_backend_dev_t cur_dev = cur.first;
@@ -1355,7 +1355,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             case LLM_TENSOR_LAYER_INPUT:
                 // Per-layer token embedding tables (Gemma 3n/4, DeepSeek-V4.1, Qwen4exp) are large row-gather
                 // tables meant to stay host/mmap-backed even when token_embd is offloaded to GPU.
-                buft_list = (tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) ? buft_list_cpu : buft_list_input;
+                // When elastic placement promotes token_embd alone, keep other input tables (e.g.
+                // position_embd, token_types) on the CPU buffer list unless explicitly overridden.
+                buft_list = (tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD ||
+                             (input_offload_tok_embd_only && tn.tensor != LLM_TENSOR_TOKEN_EMBD))
+                    ? buft_list_cpu
+                    : buft_list_input;
                 break;
             case LLM_TENSOR_LAYER_OUTPUT:
                 buft_list = buft_list_output;

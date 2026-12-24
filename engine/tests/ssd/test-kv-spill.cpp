@@ -5782,6 +5782,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         int ordinal = 0;
         bool unified_flag = false;
         bool has_host_buft_flag = false;
+        bool has_split_buft_flag = false;
         bool fail_empty_stream_use = true;
         std::atomic<int> stream_use_calls{ 0 };
         std::atomic<int> stream_use_empty_failures{ 0 };
@@ -5792,6 +5793,7 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         std::function<bool(size_t size)> on_alloc_buffer;
         std::function<bool(size_t bytes)> on_set_committed;
         ggml_backend_buffer_type pin_buft{};
+        ggml_backend_buffer_type split_buft{};
 
         struct async_compute_ctrl {
             std::mutex mtx;
@@ -5994,6 +5996,18 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         static const char * growable_buft_name(ggml_backend_buffer_type_t b) {
             return static_cast<gov_streaming_gpu *>(b->device->context)->growable_name.c_str();
         }
+        static const char * split_buft_name(ggml_backend_buffer_type_t b) {
+            return static_cast<gov_streaming_gpu *>(b->device->context)->split_name.c_str();
+        }
+        static ggml_backend_buffer_type_t split_buffer_type_hook(int, const float *) {
+            auto * self = active_owner();
+            return (self && self->has_split_buft_flag) ? &self->split_buft : nullptr;
+        }
+        static bool dev_supports_buft_hook(ggml_backend_dev_t dev, ggml_backend_buffer_type_t b) {
+            auto * self = static_cast<gov_streaming_gpu *>(dev->context);
+            return fake_fit_gpu::dev_supports_buft(dev, b) ||
+                   (self->has_split_buft_flag && b == &self->split_buft);
+        }
         static void dev_memory_hook(ggml_backend_dev_t dev, size_t * free, size_t * total) {
             auto * self = static_cast<gov_streaming_gpu *>(dev->context);
             *free  = self->free_vram;
@@ -6024,6 +6038,12 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             if (std::strcmp(proc, "ggml_backend_buffer_set_committed") == 0) {
                 return reinterpret_cast<void *>(&gov_set_committed);
             }
+            if (std::strcmp(proc, "ggml_backend_split_buffer_type") == 0) {
+                auto * self = active_owner();
+                return (self && self->has_split_buft_flag)
+                    ? reinterpret_cast<void *>(&split_buffer_type_hook)
+                    : nullptr;
+            }
             return fake_fit_gpu::reg_get_proc_address(reg, proc);
         }
         static bool dev_supports_op_hook(ggml_backend_dev_t dev, const ggml_tensor * op) {
@@ -6048,17 +6068,23 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             return ggml_backend_cpu_buffer_type()->iface.alloc_buffer(b, size);
         }
         std::string growable_name;
-        gov_streaming_gpu(std::string dev_name_in, bool is_unified, size_t free_bytes, size_t total_bytes, bool has_host_buft = false)
+        std::string split_name;
+        gov_streaming_gpu(std::string dev_name_in, bool is_unified, size_t free_bytes, size_t total_bytes, bool has_host_buft = false, bool has_split_buft = false)
             : fake_fit_gpu(std::move(dev_name_in), GGML_BACKEND_DEVICE_TYPE_GPU, free_bytes, total_bytes),
               unified_flag(is_unified),
               has_host_buft_flag(has_host_buft),
-              growable_name(name + "_Growable") {
+              has_split_buft_flag(has_split_buft),
+              growable_name(name + "_Growable"),
+              split_name(name + "_Split") {
             buft.iface.get_name             = buft_name;
             buft.iface.alloc_buffer         = buft_alloc_hook;
             growable_buft.iface.get_name    = growable_buft_name;
+            split_buft                      = buft;
+            split_buft.iface.get_name       = split_buft_name;
             pin_buft                        = *ggml_backend_cpu_buffer_type();
             reg.iface.get_proc_address      = gov_proc_address;
             device.iface.get_memory         = dev_memory_hook;
+            device.iface.supports_buft      = dev_supports_buft_hook;
             device.iface.supports_op        = dev_supports_op_hook;
             device.iface.offload_op         = dev_offload_op_hook;
             device.iface.init_backend       = dev_init_backend_hook;
@@ -8088,6 +8114,233 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                 ok = require(ctx != nullptr && llama_decode(ctx.get(), llama_batch_get_one(toks, 4)) == 0,
                              "gov-i-3c: untied GPU0 tok_embd Dense context decoded cleanly") && ok;
             }
+        }
+
+        // 3d (F1a): Encoder-only BERT has no output.weight and creates no tied output.
+        // Under ssd_homes=true with tight VRAM (2 MiB < 4 MiB token_embd.weight), BERT must
+        // NOT take the tied zero-cost bypass and must keep token_embd on CPU so load succeeds.
+        {
+            const std::filesystem::path bert_path = directory / "gov_i3_bert.gguf";
+            gguf_context_ptr g(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_BERT, g.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,          llm_arch_name(LLM_ARCH_BERT));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                    uint32_t(8192)); // 128 x 8192 F32 = 4 MiB
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,                uint32_t(128));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,              uint32_t(128));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                   uint32_t(2));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,           uint32_t(192));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,          uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS,       1e-5f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,               "no_vocab");
+            ms.add_kv(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT,    uint32_t(2));
+
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> w(
+                ggml_init({ size_t(16) << 20, nullptr, false }), ggml_free);
+            auto add1 = [&](const std::string & nm, int64_t ne0) {
+                auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+                ggml_set_name(t, nm.c_str());
+                std::fill_n(static_cast<float *>(t->data), ne0, 1.0f);
+                gguf_add_tensor(g.get(), t);
+            };
+            auto add2 = [&](const std::string & nm, int64_t ne0, int64_t ne1) {
+                auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+                ggml_set_name(t, nm.c_str());
+                std::memset(t->data, 0, ggml_nbytes(t));
+                gguf_add_tensor(g.get(), t);
+            };
+            add2("token_embd.weight",     128, 8192);
+            add2("token_types.weight",    128, 2);
+            add2("position_embd.weight",  128, 128);
+            add1("token_embd_norm.weight", 128);
+            add1("token_embd_norm.bias",   128);
+            for (int il = 0; il < 2; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add2(p + "attn_q.weight",          128, 128);
+                add2(p + "attn_k.weight",          128, 128);
+                add2(p + "attn_v.weight",          128, 128);
+                add2(p + "attn_output.weight",     128, 128);
+                add1(p + "attn_output_norm.weight", 128);
+                add1(p + "attn_output_norm.bias",   128);
+                add2(p + "ffn_up.weight",          128, 192);
+                add2(p + "ffn_down.weight",        192, 128);
+                add1(p + "layer_output_norm.weight", 128);
+                add1(p + "layer_output_norm.bias",   128);
+            }
+            const bool wrote_bert = gguf_write_to_file(g.get(), bert_path.string().c_str(), false);
+            ok = require(wrote_bert, "gov-i-3d: wrote synthetic BERT GGUF") && ok;
+
+            gov_streaming_gpu sgpu("FakeGovStreamI3Bert", /*is_unified=*/false, 2 * MiB, 256 * MiB);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(bert_path.string().c_str(), mp), llama_model_free);
+            ok = require(model != nullptr &&
+                         model->output == nullptr &&
+                         model->tok_embd != nullptr &&
+                         model->tok_embd->buffer != nullptr &&
+                         ggml_backend_buffer_is_host(model->tok_embd->buffer),
+                         "gov-i-3d: encoder-only BERT kept token_embd on CPU under tight VRAM") && ok;
+        }
+
+        // 3e (F1b): Single-GPU LLAMA_SPLIT_MODE_ROW where split_buft accepts MUL_MAT (output)
+        // but rejects GET_ROWS (tok_embd). Because output and tok_embd resolve to different buffer
+        // types, promoting tok_embd would allocate a second 2 MiB copy on GPU0 (4 MiB > 3 MiB free).
+        // Under tight VRAM, tok_embd must stay on CPU while output uses split_buft.
+        {
+            const std::filesystem::path row_tied_path = directory / "gov_i3_row_tied.gguf";
+            gguf_context_ptr g(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_LLAMA, g.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(4096)); // 128 x 4096 F32 = 2 MiB
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(512));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(2));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> w(
+                ggml_init({ size_t(16) << 20, nullptr, false }), ggml_free);
+            auto add1 = [&](const std::string & nm, int64_t ne0) {
+                auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+                ggml_set_name(t, nm.c_str());
+                std::fill_n(static_cast<float *>(t->data), ne0, 1.0f);
+                gguf_add_tensor(g.get(), t);
+            };
+            auto add2 = [&](const std::string & nm, int64_t ne0, int64_t ne1) {
+                auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+                ggml_set_name(t, nm.c_str());
+                std::memset(t->data, 0, ggml_nbytes(t));
+                gguf_add_tensor(g.get(), t);
+            };
+            add2("token_embd.weight", 128, 4096);
+            add1("output_norm.weight", 128);
+            for (int il = 0; il < 2; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add1(p + "attn_norm.weight",   128);
+                add1(p + "ffn_norm.weight",    128);
+                add2(p + "attn_q.weight",      128, 128);
+                add2(p + "attn_k.weight",      128, 128);
+                add2(p + "attn_v.weight",      128, 128);
+                add2(p + "attn_output.weight", 128, 128);
+                add2(p + "ffn_gate.weight",    128, 192);
+                add2(p + "ffn_up.weight",      128, 192);
+                add2(p + "ffn_down.weight",    192, 128);
+            }
+            const bool wrote_row = gguf_write_to_file(g.get(), row_tied_path.string().c_str(), false);
+            ok = require(wrote_row, "gov-i-3e: wrote tied Llama GGUF for split-buft check") && ok;
+
+            gov_streaming_gpu sgpu("FakeGovStreamI3Row", /*is_unified=*/false, 3 * MiB, 256 * MiB,
+                                   /*has_host_buft=*/false, /*has_split_buft=*/true);
+            sgpu.on_supports_op = [&](const ggml_tensor * op) {
+                if (op->op == GGML_OP_GET_ROWS && op->src[0] && op->src[0]->buffer &&
+                        ggml_backend_buffer_get_type(op->src[0]->buffer) == &sgpu.split_buft) {
+                    return false;
+                }
+                return fake_fit_gpu::dev_supports_op(&sgpu.device, op);
+            };
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_ROW;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(row_tied_path.string().c_str(), mp), llama_model_free);
+            ok = require(model != nullptr &&
+                         model->output != nullptr &&
+                         model->tok_embd != nullptr &&
+                         model->tok_embd != model->output &&
+                         model->output->buffer != nullptr &&
+                         ggml_backend_buffer_get_type(model->output->buffer) == &sgpu.split_buft &&
+                         model->tok_embd->buffer != nullptr &&
+                         ggml_backend_buffer_is_host(model->tok_embd->buffer),
+                         "gov-i-3e: split-buft mismatch under LLAMA_SPLIT_MODE_ROW kept tok_embd on CPU") && ok;
+        }
+
+        // 3f (F2): Tied GPT-2 with a separate 4 MiB learned position_embd.weight and only 2 MiB
+        // free VRAM (room for the 1 MiB tied output + norms, not for position_embd). Tied promotion
+        // must share token_embd with output on GPU0 while keeping position_embd.weight on CPU.
+        {
+            const std::filesystem::path gpt2_path = directory / "gov_i3_gpt2.gguf";
+            gguf_context_ptr g(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_GPT2, g.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,    llm_arch_name(LLM_ARCH_GPT2));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,              uint32_t(2048)); // 128 x 2048 F32 = 1 MiB
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,          uint32_t(8192)); // 128 x 8192 F32 = 4 MiB position_embd
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,        uint32_t(128));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,             uint32_t(2));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,     uint32_t(192));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,    uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,         "no_vocab");
+
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> w(
+                ggml_init({ size_t(16) << 20, nullptr, false }), ggml_free);
+            auto add1 = [&](const std::string & nm, int64_t ne0) {
+                auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+                ggml_set_name(t, nm.c_str());
+                std::fill_n(static_cast<float *>(t->data), ne0, 1.0f);
+                gguf_add_tensor(g.get(), t);
+            };
+            auto add2 = [&](const std::string & nm, int64_t ne0, int64_t ne1) {
+                auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+                ggml_set_name(t, nm.c_str());
+                std::memset(t->data, 0, ggml_nbytes(t));
+                gguf_add_tensor(g.get(), t);
+            };
+            add2("token_embd.weight",    128, 2048);
+            add2("position_embd.weight", 128, 8192);
+            add1("output_norm.weight",   128);
+            add1("output_norm.bias",     128);
+            for (int il = 0; il < 2; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add1(p + "attn_norm.weight",   128);
+                add1(p + "attn_norm.bias",     128);
+                add2(p + "attn_qkv.weight",    128, 384);
+                add1(p + "attn_qkv.bias",      384);
+                add2(p + "attn_output.weight", 128, 128);
+                add1(p + "attn_output.bias",   128);
+                add1(p + "ffn_norm.weight",    128);
+                add1(p + "ffn_norm.bias",      128);
+                add2(p + "ffn_down.weight",    192, 128);
+                add1(p + "ffn_down.bias",      128);
+                add2(p + "ffn_up.weight",      128, 192);
+                add1(p + "ffn_up.bias",        192);
+            }
+            const bool wrote_gpt2 = gguf_write_to_file(g.get(), gpt2_path.string().c_str(), false);
+            ok = require(wrote_gpt2, "gov-i-3f: wrote tied GPT-2 GGUF with 4 MiB position_embd") && ok;
+
+            gov_streaming_gpu sgpu("FakeGovStreamI3Gpt2", /*is_unified=*/false, 2 * MiB, 256 * MiB);
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_load_from_file(gpt2_path.string().c_str(), mp), llama_model_free);
+            ok = require(model != nullptr &&
+                         model->tok_embd != nullptr &&
+                         model->output != nullptr &&
+                         model->tok_embd == model->output &&
+                         model->tok_embd->buffer != nullptr &&
+                         !ggml_backend_buffer_is_host(model->tok_embd->buffer) &&
+                         model->pos_embd != nullptr &&
+                         model->pos_embd->buffer != nullptr &&
+                         ggml_backend_buffer_is_host(model->pos_embd->buffer),
+                         "gov-i-3f: tied GPT-2 shared token_embd on GPU0 while keeping position_embd on CPU") && ok;
         }
     }
 

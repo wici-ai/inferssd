@@ -107,6 +107,10 @@ struct llama_model_loader {
     // Set by load_tensors while expert loading is deferred for an SSD executor: the
     // routed-expert tensors take the plain CPU buffer type, an ordinary mmap.
     bool map_deferred_experts = false;
+    // Set when elastic GPU input placement promotes LLM_TENSOR_TOKEN_EMBD alone onto a GPU
+    // buffer list; other LLM_TENSOR_LAYER_INPUT tensors (e.g. position_embd, token_types)
+    // remain on the CPU buffer list unless explicitly overridden.
+    bool input_offload_tok_embd_only = false;
     // Set for a model whose SSD context homes the layers' matrices (llama_model_params::ssd_homes): a repeating
     // layer's matrix (a weight of a matrix product) that a discrete GPU whose backend streams would hold takes the
     // plain CPU buffer type instead, the mapped GGUF under mmap; homed_matrices lists each with its layer.
@@ -225,6 +229,9 @@ struct llama_model_loader {
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
 
     const struct ggml_tensor * check_tensor_dims(const std::string & name, const std::vector<int64_t> & ne, bool required) const;
+
+    static ggml_backend_buffer_type_t select_weight_buft(
+        const llama_hparams & hparams, struct ggml_tensor * tensor, enum ggml_op op, const buft_list_t * buft_list);
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
