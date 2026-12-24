@@ -36,6 +36,7 @@ struct stream_item_state {
     std::string name;
     const void * host = nullptr;
     size_t bytes = 0;
+    size_t device_bytes = 0;
     void * device = nullptr;
     uint64_t start = 0;
     void * device_buffer = nullptr;
@@ -52,7 +53,7 @@ struct stream_item_state {
     bool worker_managed() const noexcept { return file >= 0 || !pinned; }
 
     stream_item to_item() const noexcept {
-        return { name.c_str(), host, bytes, device, start, device_buffer, device_offset };
+        return { name.c_str(), host, bytes, device, start, device_buffer, device_offset, device_bytes };
     }
 };
 
@@ -125,7 +126,7 @@ uint64_t virtual_start(const stream_state & s, int64_t position) {
 
 int64_t overwritten(const stream_state & s, int64_t position) {
     const auto & item = s.items[size_t(position % int64_t(s.items.size()))];
-    const uint64_t end = virtual_start(s, position) + item.bytes;
+    const uint64_t end = virtual_start(s, position) + item.device_bytes;
     if (end <= s.ring_bytes) {
         return -1;
     }
@@ -148,17 +149,18 @@ void resolve_wait_release(const stream_state & s, int64_t position, int64_t & ou
     const size_t n = s.items.size();
     const auto & cur = s.items[size_t(position % int64_t(n))];
     const uint64_t p_off = cur.start % s.ring_bytes;
-    const uint64_t p_end = p_off + cur.bytes;
+    const uint64_t p_end = p_off + cur.device_bytes;
     // Wait for the latest compute-stream release across every earlier position whose physical ring
-    // slice overlaps [p_off, p_end). Any position older than position - n was already superseded in
-    // the same physical slice by position r + n within [position - n, position - 1].
+    // device range [start % ring, start % ring + device_bytes) overlaps [p_off, p_end) (including
+    // backend-cleared padding beyond payload bytes). Any position older than position - n was already
+    // superseded in the same physical slice by position r + n within [position - n, position - 1].
     const int64_t first_r = std::max<int64_t>(0, position - int64_t(n));
     uint64_t latest_seq = 0;
     for (int64_t r = before; r >= first_r; --r) {
         const size_t idx = size_t(r % int64_t(n));
         const auto & prev = s.items[idx];
         const uint64_t r_off = prev.start % s.ring_bytes;
-        const uint64_t r_end = r_off + prev.bytes;
+        const uint64_t r_end = r_off + prev.device_bytes;
         if (r_off >= p_end || p_off >= r_end) {
             continue;
         }
@@ -588,8 +590,9 @@ bool stream_plan_impl(transport_owner & owner, const stream_item * items, size_t
     bool same = n == s.items.size() && ring_bytes == s.ring_bytes && pass_bytes == s.pass_bytes;
     for (size_t i = 0; same && i < n; ++i) {
         const auto & a = s.items[i];
+        const size_t dev_bytes = items[i].device_bytes ? items[i].device_bytes : items[i].bytes;
         same = a.name == items[i].name && a.host == items[i].host && a.bytes == items[i].bytes &&
-               a.device == items[i].device && a.start == items[i].start &&
+               a.device_bytes == dev_bytes && a.device == items[i].device && a.start == items[i].start &&
                a.device_buffer == items[i].device_buffer && a.device_offset == items[i].device_offset;
     }
     if (same) {
@@ -621,6 +624,7 @@ bool stream_plan_impl(transport_owner & owner, const stream_item * items, size_t
         item.name = items[i].name;
         item.host = items[i].host;
         item.bytes = items[i].bytes;
+        item.device_bytes = items[i].device_bytes ? items[i].device_bytes : items[i].bytes;
         item.device = items[i].device;
         item.start = items[i].start;
         item.device_buffer = items[i].device_buffer;

@@ -180,7 +180,8 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             }
             ++placed_count;
             items[pos] = {
-                weights[idx]->name, weights[idx]->data, ggml_nbytes(weights[idx]), base + at % ring, at, ring_, at % ring};
+                weights[idx]->name, weights[idx]->data, ggml_nbytes(weights[idx]), base + at % ring, at,
+                ring_, at % ring, size_t(all_bytes[size_t(idx)])};
         }
         const uint64_t pass = (at_end + ring - 1) / ring * ring;
         if (!gpu->transport->stream_plan(services_.gpu_transport, items.data(), items.size(), ring, pass, stream)) {

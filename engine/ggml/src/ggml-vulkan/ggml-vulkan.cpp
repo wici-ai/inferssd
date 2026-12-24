@@ -4,6 +4,7 @@
 #include "gpu/graph-lane.h"
 #include "vulkan-vram-tier.h"
 #include "vulkan-dense-transport.h"
+#include "stream/transport-core.h"
 #include "host/arbiter.h"
 #include <vulkan/vulkan_core.h>
 #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
@@ -21277,12 +21278,9 @@ bool vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client 
     }
 
     // When host import is unavailable, both the aligned raw block and the coherent Vulkan bounce
-    // buffer live in host-backed memory; admit both up front before touching either.
-    // Use non-reclaiming admission because stream_plan holds transport_owner::mutex and a
-    // synchronous cache reclaimer can call unpin_dense_layers -> release_ring -> stream_plan.
+    // buffer live in host-backed memory; admit both up front via the shared non-reclaiming helper.
     const size_t initial_admit = try_import ? total : total * 2;
-    auto primary_ticket = host->try_take_free(
-        initial_admit, 0, ssd::host::requester::outside, false, ssd::host::allocation_class::external);
+    auto primary_ticket = ssd::gpu::stream_transport_admit_stage(host, initial_admit);
     if (!primary_ticket) {
         return false;
     }
@@ -21312,7 +21310,7 @@ bool vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client 
     ssd::gpu::vk_oom_reclaimer_suppress suppress;
     vk_buffer buf;
     bool zero_copy = false;
-    ssd::result<ssd::host::allocation_ticket> bounce_ticket;
+    ssd::host::allocation_ticket bounce_ticket;
     bool took_bounce_ticket = false;
     bool primary_committed = false;
     try {
@@ -21323,10 +21321,9 @@ bool vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client 
             } else {
                 // Commit the already-touched raw block before admitting the fallback bounce buffer
                 // so the arbiter does not double-count raw in both pending bytes and measured RSS.
-                primary_ticket.value.commit();
+                primary_ticket.commit();
                 primary_committed = true;
-                bounce_ticket = host->try_take_free(
-                    total, 0, ssd::host::requester::outside, false, ssd::host::allocation_class::external);
+                bounce_ticket = ssd::gpu::stream_transport_admit_stage(host, total);
                 if (!bounce_ticket) {
                     free_raw();
                     (void) host->note_known_memory_change();
@@ -21360,20 +21357,20 @@ bool vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client 
     if (!buf) {
         free_raw();
         if (took_bounce_ticket && bounce_ticket) {
-            bounce_ticket.value.cancel();
+            bounce_ticket.cancel();
         }
         if (!primary_committed) {
-            primary_ticket.value.cancel();
+            primary_ticket.cancel();
         }
         (void) host->note_known_memory_change();
         return false;
     }
 
     if (!primary_committed) {
-        primary_ticket.value.commit();
+        primary_ticket.commit();
     }
     if (took_bounce_ticket && bounce_ticket) {
-        bounce_ticket.value.commit();
+        bounce_ticket.commit();
     }
 
     s->stage_host_raw  = raw;

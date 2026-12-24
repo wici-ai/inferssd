@@ -52,9 +52,8 @@ bool              vk_dense_stream_copy_pinned_async(vk_dense_stream * s,
 // Allocates `n_slots` staging slots of at least `slot_bytes` each, aligned to `align` (suitable
 // for Direct I/O) and backed by a zero-copy imported host vk_buffer when VK_EXT_external_memory_host
 // is available (or a host-visible coherent Vulkan bounce buffer otherwise). Admits the full actual
-// aligned host footprint (including the bounce buffer when needed) via non-reclaiming
-// `host->try_take_free()` before allocation, keeps each ticket alive through first touch, and
-// commits only on success.
+// aligned host footprint (including the bounce buffer when needed) via `stream_transport_admit_stage()`
+// before allocation, keeps each ticket alive through first touch, and commits only on success.
 bool              vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client * host,
                                               size_t n_slots, size_t slot_bytes,
                                               size_t align, void ** out_slot_ptrs) noexcept;

@@ -16,6 +16,9 @@ struct stream_item {
     uint64_t start;
     void * device_buffer = nullptr;
     uint64_t device_offset = 0;
+    // Full device allocation reserved in the ring (including backend padding cleared on the compute
+    // stream). Host reads/copies remain bounded by `bytes`; 0 defaults to `bytes`.
+    size_t device_bytes = 0;
 };
 
 // A model file the context maps at `base` (its first `bytes`), and a descriptor of it that reads around the page
