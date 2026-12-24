@@ -42,7 +42,7 @@ def _make_installation(tmp_path):
     for name in _SYSTEM_UTILS:
         resolved = shutil.which(name)
         if resolved:
-            (sysbin / name).symlink_to(resolved)
+            (sysbin / name).symlink_to(Path(resolved).absolute())
     helper = tools / "helper"
     helper.write_text(
         f"#!{sys.executable}\n"
@@ -200,11 +200,16 @@ def test_linux_vulkan_without_glslc_ignores_host_path(tmp_path, monkeypatch):
     host_glslc = host_bin / "glslc"
     host_glslc.write_text("#!/bin/sh\nexit 0\n")
     host_glslc.chmod(0o755)
-    monkeypatch.setenv("PATH", str(host_bin) + os.pathsep + os.environ["PATH"])
+    # A utility found via a relative PATH entry must still work from sysbin.
+    (host_bin / "sh").symlink_to("/bin/sh")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", host_bin.name, prepend=os.pathsep)
     monkeypatch.setenv("CUDACXX", "/host/nvcc")
     monkeypatch.setenv("HIPCXX", "/host/hipcc")
 
     _, _, env = _make_installation(tmp_path / "isolated")
+    assert "CUDACXX" not in env
+    assert "HIPCXX" not in env
     tools = Path(env["PATH"].split(os.pathsep)[0])
     (tools / "nvcc").unlink()
     env.update(TEST_SYSTEM="Linux", TEST_GPU_BACKEND="Vulkan")
