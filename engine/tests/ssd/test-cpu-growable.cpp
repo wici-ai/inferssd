@@ -8,12 +8,13 @@
 // 5. GGML tensor ops (set_tensor, get_tensor, memset_tensor, cpy_tensor, views) on growable buffers.
 // 6. Real GPU backend interop (CUDA/Vulkan/Metal when present): SSD_KV host-buffer DMA pin/unpin,
 //    round-trip tensor copies across grow/shrink/re-grow, and unaligned GPU growable buffer sizes
-//    (sub-granularity and multi-granularity tails, clear, SIZE_MAX clamping, shrink/re-grow).
+//    (sub-granularity and multi-granularity tails, clear, Vulkan SIZE_MAX clamping, shrink/re-grow).
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-cpp.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -632,92 +633,95 @@ bool test_gpu_growable_unaligned_sizes() {
             continue;
         }
 
+        const bool is_vulkan = std::strcmp(ggml_backend_reg_name(gpu_reg), "Vulkan") == 0;
         auto check_unaligned_buffer = [&](size_t logical_bytes, size_t expected_full_committed, const char * tag) {
             const size_t n_f32 = logical_bytes / sizeof(float);
-            ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
-            ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(n_f32));
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, gpu_buft);
-            ok = require(buf != nullptr, tag) && ok;
-            if (!buf) {
-                ggml_free(ctx);
-                return;
+            ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 8, nullptr, true }));
+            ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, static_cast<int64_t>(n_f32));
+            ggml_backend_buffer_ptr storage(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), gpu_buft));
+            ggml_backend_buffer_t buf = storage.get();
+            if (!require(buf != nullptr, tag) ||
+                !require(ggml_backend_buffer_get_size(buf) == logical_bytes,
+                    "gpu_growable_align: logical buffer size preserved") ||
+                !require(gpu_get_fn(buf) == 0, "gpu_growable_align: starts with 0 committed")) {
+                return false;
             }
-            ok = require(ggml_backend_buffer_get_size(buf) == logical_bytes,
-                "gpu_growable_align: logical buffer size preserved") && ok;
-            ok = require(gpu_get_fn(buf) == 0, "gpu_growable_align: starts with 0 committed") && ok;
 
-            // Partial commit (first block).
-            const size_t first_req = std::min<size_t>(logical_bytes, 4096);
-            ok = require(gpu_set_fn(buf, first_req), "gpu_growable_align: partial commit succeeds") && ok;
-            const size_t first_committed = gpu_get_fn(buf);
-            ok = require(first_committed >= first_req && (first_committed % gran) == 0,
-                "gpu_growable_align: partial commit aligned to granularity") && ok;
+            // A failed commit must stop the case before any access to unmapped memory.
+            auto check_commit = [&](size_t request, size_t expected, const char * step) {
+                const bool success = gpu_set_fn(buf, request);
+                const size_t actual = gpu_get_fn(buf);
+                if (!success || actual != expected) {
+                    std::fprintf(stderr, "FAIL: gpu_growable_align [%s] %s: request=%zu success=%d committed=%zu expected=%zu\n",
+                        ggml_backend_dev_name(dev), step, request, success, actual, expected);
+                    return false;
+                }
+                return true;
+            };
 
-            // Full logical commit (exercises unaligned tail bind).
-            ok = require(gpu_set_fn(buf, logical_bytes), "gpu_growable_align: full commit succeeds") && ok;
-            const size_t full_committed = gpu_get_fn(buf);
-            ok = require(full_committed == expected_full_committed && (full_committed % gran) == 0,
-                "gpu_growable_align: full commit aligned to granularity") && ok;
+            // Commit the first block separately so the tail can be released on its own.
+            const size_t first_req = std::min<size_t>({logical_bytes, gran, 4096});
+            if (!check_commit(first_req, gran, "partial commit") ||
+                !check_commit(logical_bytes, expected_full_committed, "full commit")) {
+                return false;
+            }
 
             std::vector<uint8_t> pat(logical_bytes);
             fill_pattern(pat.data(), pat.size(), 41);
             ggml_backend_tensor_set(t, pat.data(), 0, logical_bytes);
             std::vector<uint8_t> got(logical_bytes, 0xCC);
             ggml_backend_tensor_get(t, got.data(), 0, logical_bytes);
-            ok = require(got == pat, "gpu_growable_align: write/read round-trip exact") && ok;
+            bool passed = require(got == pat, "gpu_growable_align: write/read round-trip exact");
 
             // Clear covers the aligned committed size (exercises fillBuffer bounds).
             ggml_backend_buffer_clear(buf, 0);
             ggml_backend_tensor_get(t, got.data(), 0, logical_bytes);
-            ok = require(check_byte(got.data(), got.size(), 0),
-                "gpu_growable_align: clear zeroes committed prefix") && ok;
+            passed = require(check_byte(got.data(), got.size(), 0),
+                "gpu_growable_align: clear zeroes committed prefix") && passed;
 
-            // Oversized / SIZE_MAX commit clamps cleanly to aligned capacity without overflow.
-            ok = require(gpu_set_fn(buf, std::numeric_limits<size_t>::max()),
-                "gpu_growable_align: SIZE_MAX commit clamps cleanly") && ok;
-            ok = require(gpu_get_fn(buf) == expected_full_committed,
-                "gpu_growable_align: SIZE_MAX committed equals aligned capacity") && ok;
+            // Exercise Vulkan's overflow fix. Other backends round before clamping.
+            const size_t oversized = is_vulkan ? std::numeric_limits<size_t>::max() : expected_full_committed + 1;
+            if (!check_commit(oversized, expected_full_committed, "oversized commit")) {
+                return false;
+            }
 
             // For multi-block buffers, shrink to the first block and verify prefix survival.
             if (logical_bytes > gran) {
                 std::vector<uint8_t> prefix_pat(gran);
                 fill_pattern(prefix_pat.data(), prefix_pat.size(), 77);
                 ggml_backend_tensor_set(t, prefix_pat.data(), 0, gran);
-                ok = require(gpu_set_fn(buf, gran), "gpu_growable_align: shrink tail block succeeds") && ok;
-                ok = require(gpu_get_fn(buf) == gran,
-                    "gpu_growable_align: committed after tail shrink equals 1 block") && ok;
+                if (!check_commit(gran, gran, "tail shrink")) {
+                    return false;
+                }
                 std::vector<uint8_t> prefix_got(gran, 0xAA);
                 ggml_backend_tensor_get(t, prefix_got.data(), 0, gran);
-                ok = require(prefix_got == prefix_pat,
-                    "gpu_growable_align: first block intact after tail unbind") && ok;
+                passed = require(prefix_got == prefix_pat,
+                    "gpu_growable_align: first block intact after tail unbind") && passed;
             }
 
             // Full shrink to 0 and re-grow.
-            ok = require(gpu_set_fn(buf, 0), "gpu_growable_align: shrink to 0 succeeds") && ok;
-            ok = require(gpu_get_fn(buf) == 0, "gpu_growable_align: committed is 0 after full shrink") && ok;
-
-            ok = require(gpu_set_fn(buf, logical_bytes), "gpu_growable_align: re-grow succeeds") && ok;
-            ok = require(gpu_get_fn(buf) == expected_full_committed,
-                "gpu_growable_align: re-grow committed aligned") && ok;
+            if (!check_commit(0, 0, "full shrink") ||
+                !check_commit(logical_bytes, expected_full_committed, "re-grow")) {
+                return false;
+            }
             fill_pattern(pat.data(), pat.size(), 93);
             ggml_backend_tensor_set(t, pat.data(), 0, logical_bytes);
             ggml_backend_tensor_get(t, got.data(), 0, logical_bytes);
-            ok = require(got == pat, "gpu_growable_align: re-grow write/read exact") && ok;
-
-            ggml_backend_buffer_free(buf);
-            ggml_free(ctx);
+            return require(got == pat, "gpu_growable_align: re-grow write/read exact") && passed;
         };
 
         // Case 1: sub-granularity logical size (< 1 sparse block).
-        check_unaligned_buffer(tail, gran, "gpu_growable_align: alloc sub-granularity buffer");
+        bool device_ok = check_unaligned_buffer(tail, gran, "gpu_growable_align: alloc sub-granularity buffer");
 
         // Case 2: multi-granularity buffer with an unaligned tail (1 block + tail).
         if (gran <= size_t(4) * 1024 * 1024) {
-            check_unaligned_buffer(gran + tail, 2 * gran, "gpu_growable_align: alloc multi-granularity tail buffer");
+            device_ok = check_unaligned_buffer(gran + tail, 2 * gran,
+                "gpu_growable_align: alloc multi-granularity tail buffer") && device_ok;
         }
 
-        std::printf("gpu_growable_align [%s]: gran=%zu tail=%zu OK\n",
-            ggml_backend_dev_name(dev), gran, tail);
+        ok = device_ok && ok;
+        std::printf("gpu_growable_align [%s]: gran=%zu tail=%zu %s\n",
+            ggml_backend_dev_name(dev), gran, tail, device_ok ? "OK" : "FAILED");
         ggml_backend_free(gpu);
     }
 

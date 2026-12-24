@@ -3736,33 +3736,17 @@ static vk_buffer ggml_vk_create_buffer_growable(vk_device& device, size_t size) 
         return ((n + align - 1) / align) * align;
     };
 
-    size_t reserved = round_up_block(size, block);
+    const size_t reserved = round_up_block(size, block);
     if (reserved == 0 || reserved > device->max_buffer_size) {
         device->device.destroyBuffer(buf->buffer);
         throw vk::OutOfDeviceMemoryError("Aligned sparse buffer size exceeds device buffer size limit");
     }
-    while (bci.size != reserved) {
+    // Changing only the size preserves alignment and memoryTypeBits (Vulkan Resource Memory Association).
+    if (bci.size != reserved) {
         device->device.destroyBuffer(buf->buffer);
         buf->buffer = VK_NULL_HANDLE;
         bci.size = reserved;
         buf->buffer = device->device.createBuffer(bci);
-        mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
-        size_t next_block = std::max<size_t>(mem_req.alignment, 1);
-        if (host_backed && device->min_imported_host_pointer_alignment > next_block) {
-            next_block = device->min_imported_host_pointer_alignment;
-        }
-        if (next_block > block) {
-            block = next_block;
-            reserved = round_up_block(size, block);
-            if (reserved == 0 || reserved > device->max_buffer_size) {
-                device->device.destroyBuffer(buf->buffer);
-                throw vk::OutOfDeviceMemoryError("Aligned sparse buffer size exceeds device buffer size limit");
-            }
-        }
-    }
-    if ((mem_req.memoryTypeBits & (1u << chosen_memory_type)) == 0) {
-        device->device.destroyBuffer(buf->buffer);
-        throw vk::OutOfDeviceMemoryError("No memory type for aligned sparse buffer");
     }
 
     void * host_base = nullptr;
