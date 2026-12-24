@@ -1078,7 +1078,7 @@ if (TARGET ggml-cpu)
     target_link_libraries(test-ssd-q8k-quant PRIVATE ggml-cpu ggml-base)
     add_test(NAME ssd_q8k_quant COMMAND test-ssd-q8k-quant)
     set_tests_properties(ssd_q8k_quant PROPERTIES LABELS unit)
-    inferssd_ci_test(test-ssd-q8k-quant)
+    inferssd_ci_test(test-ssd-q8k-quant ssd_q8k_quant)
     # A manual x86 kernel benchmark; not on Windows, where ggml-cpu.dll does not export the kernels it calls.
     if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
         add_executable(test-ssd-mxfp4-gemm ssd/test-ssd-mxfp4-gemm.cpp)

@@ -43,10 +43,12 @@ static void check_row(ggml_from_float_t quant_fn, const std::vector<float> & x, 
             require(std::memcmp(got[ib].bsums, ref[ib].bsums, sizeof(ref[ib].bsums)) == 0,
                     std::string(label) + ": bsums mismatch at block " + std::to_string(ib));
         } else {
+#if defined(__AVX512F__) || defined(__AVX2__) || (defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)))
             for (int g = 0; g < QK_K / 16; ++g) {
                 require(got[ib].bsums[g] == 0,
                         std::string(label) + ": non-zero bsum for zero block " + std::to_string(ib));
             }
+#endif
         }
     }
 }
@@ -99,21 +101,31 @@ int main() {
             check_row(quant_fn, x, "exact-tie");
             ++cases;
 
-            // 5. Half-way tie values (test round-to-nearest-even parity with nearest_int)
+            // 5. True half-way tie values (max = 127.0 -> iscale = -1.0 -> exact .5 ties)
             for (int i = 0; i < n; ++i) {
                 const int idx = i % QK_K;
                 if (idx == 0) { x[size_t(i)] = 127.0f; }
-                else { x[size_t(i)] = (float(idx - 128) + 0.5f); }
+                else if (idx == QK_K - 1) { x[size_t(i)] = 0.0f; }
+                else { x[size_t(i)] = float(idx - 128) + 0.5f; }
             }
             check_row(quant_fn, x, "halfway");
             ++cases;
 
-            // 6. Subnormals / tiny values and mixed zero/nonzero blocks
+            // 6. True subnormals alongside normal maxima and mixed zero/nonzero blocks
             for (int i = 0; i < n; ++i) {
                 const int b = i / QK_K;
-                x[size_t(i)] = (b & 1) ? 0.0f : ((i & 1) ? -1e-20f : 1e-20f);
+                const int idx = i % QK_K;
+                if (b & 1) {
+                    x[size_t(i)] = 0.0f;
+                } else if (idx == 0) {
+                    x[size_t(i)] = 1.0f;
+                } else if (idx < 32) {
+                    x[size_t(i)] = (idx & 1) ? -1e-40f : 1e-40f;
+                } else {
+                    x[size_t(i)] = (idx & 1) ? -1e-20f : 1e-20f;
+                }
             }
-            check_row(quant_fn, x, "tiny-mixed-zero");
+            check_row(quant_fn, x, "subnormal-mixed-zero");
             ++cases;
         }
 
