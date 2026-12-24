@@ -153,10 +153,10 @@ static mmq_plan_input mmq_build_plan_input(
     return {
         src0->ne[0],
         src0->ne[1],
-        ids ? ids->ne[0] : src1->ne[1],
+        ids ? ids->ne[0] * src1->ne[2] : src1->ne[1],
         ids ? src1->ne[2] : src1->ne[1],
         src0->ne[2],
-        ids ? 1 : src1->ne[2],
+        ids ? src0->ne[2] : src1->ne[2],
         src0->ne[3],
         ids ? 1 : src1->ne[3],
         (int64_t) src0->nb[1],

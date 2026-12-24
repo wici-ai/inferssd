@@ -1805,6 +1805,9 @@ llama_build_and_test(test-recurrent-rollback-replay.cpp)
 target_include_directories(test-recurrent-rollback-replay PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 inferssd_ci_test(test-recurrent-rollback-replay test-recurrent-rollback-replay)
 
+llama_build_and_test(test-mmq-moe-fast.cpp)
+inferssd_ci_test(test-mmq-moe-fast test-mmq-moe-fast)
+
 llama_build(export-graph-ops.cpp)
 target_include_directories(export-graph-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 if (TARGET gguf-model-data)
