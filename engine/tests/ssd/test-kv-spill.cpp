@@ -5785,8 +5785,12 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         bool fail_empty_stream_use = true;
         std::atomic<int> stream_use_calls{ 0 };
         std::atomic<int> stream_use_empty_failures{ 0 };
+        std::atomic<int> stream_plan_nonempty_calls{ 0 };
         std::function<void(size_t & free_bytes)> on_memory_query;
         std::function<bool(const ggml_tensor * op)> on_supports_op;
+        std::function<bool(const ggml_tensor * op)> on_offload_op;
+        std::function<bool(size_t size)> on_alloc_buffer;
+        std::function<bool(size_t bytes)> on_set_committed;
         ggml_backend_buffer_type pin_buft{};
 
         struct async_compute_ctrl {
@@ -5914,6 +5918,9 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         static bool transport_stream_plan(
                 void * ptr, const ssd::gpu::stream_item * items, size_t n, uint64_t, uint64_t, void *) noexcept {
             auto * st = static_cast<dummy_transport_state *>(ptr);
+            if (n > 0 && st->owner) {
+                st->owner->stream_plan_nonempty_calls.fetch_add(1, std::memory_order_relaxed);
+            }
             st->items.assign(items, items + n);
             return true;
         }
@@ -5998,12 +6005,24 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         static bool dev_shares_host_memory(ggml_backend_dev_t dev) {
             return dev && dev->context && static_cast<gov_streaming_gpu *>(dev->context)->unified_flag;
         }
+        static bool gov_set_committed(ggml_backend_buffer_t buf, size_t bytes) {
+            if (buf && buf->buft && buf->buft->device && buf->buft->device->context) {
+                auto * self = static_cast<gov_streaming_gpu *>(buf->buft->device->context);
+                if (self->on_set_committed && !self->on_set_committed(bytes)) {
+                    return false;
+                }
+            }
+            return fake_fit_gpu::set_committed(buf, bytes);
+        }
         static void * gov_proc_address(ggml_backend_reg_t reg, const char * proc) {
             if (std::strcmp(proc, "ggml_backend_ssd_provider_v1") == 0) {
                 return reinterpret_cast<void *>(&get_provider);
             }
             if (std::strcmp(proc, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
                 return reinterpret_cast<void *>(&dev_shares_host_memory);
+            }
+            if (std::strcmp(proc, "ggml_backend_buffer_set_committed") == 0) {
+                return reinterpret_cast<void *>(&gov_set_committed);
             }
             return fake_fit_gpu::reg_get_proc_address(reg, proc);
         }
@@ -6014,6 +6033,20 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             }
             return fake_fit_gpu::dev_supports_op(dev, op);
         }
+        static bool dev_offload_op_hook(ggml_backend_dev_t dev, const ggml_tensor * op) {
+            auto * self = static_cast<gov_streaming_gpu *>(dev->context);
+            if (self->on_offload_op) {
+                return self->on_offload_op(op);
+            }
+            return fake_fit_gpu::dev_offload_op(dev, op);
+        }
+        static ggml_backend_buffer_t buft_alloc_hook(ggml_backend_buffer_type_t b, size_t size) {
+            auto * self = static_cast<gov_streaming_gpu *>(b->device->context);
+            if (self && self->on_alloc_buffer && !self->on_alloc_buffer(size)) {
+                return nullptr;
+            }
+            return ggml_backend_cpu_buffer_type()->iface.alloc_buffer(b, size);
+        }
         std::string growable_name;
         gov_streaming_gpu(std::string dev_name_in, bool is_unified, size_t free_bytes, size_t total_bytes, bool has_host_buft = false)
             : fake_fit_gpu(std::move(dev_name_in), GGML_BACKEND_DEVICE_TYPE_GPU, free_bytes, total_bytes),
@@ -6021,11 +6054,13 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
               has_host_buft_flag(has_host_buft),
               growable_name(name + "_Growable") {
             buft.iface.get_name             = buft_name;
+            buft.iface.alloc_buffer         = buft_alloc_hook;
             growable_buft.iface.get_name    = growable_buft_name;
             pin_buft                        = *ggml_backend_cpu_buffer_type();
             reg.iface.get_proc_address      = gov_proc_address;
             device.iface.get_memory         = dev_memory_hook;
             device.iface.supports_op        = dev_supports_op_hook;
+            device.iface.offload_op         = dev_offload_op_hook;
             device.iface.init_backend       = dev_init_backend_hook;
             device.iface.get_host_buffer_type = dev_get_host_buft_hook;
             active_owner() = this;
@@ -6984,6 +7019,933 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
                     gpu.on_supports_op = nullptr;
                     ok = require(rc_fallback != 0,
                                  "gov-h: non-splittable GPU-layer fallback to CPU/ACCEL during prompt is still refused") && ok;
+                }
+            }
+        }
+    }
+
+    // --- gov-i: Resident Dense startup (zero throwaway ring), zero-ring full-residency + dynamic KV budget,
+    //            partial-offload ring accounting (F2), peer invalidation barrier (F3), KV growth limit
+    //            re-planning (F4), and fragmentation rollback guard ---
+    if (opts) {
+        // gov-i-1: Resident Dense startup holds layers before initial sched_reserve() so no throwaway
+        // stream ring is ever planned or allocated.
+        {
+            gov_streaming_gpu sgpu("FakeGovStreamI1", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+            sgpu.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+            auto gguf = make_dense_gguf();
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+            ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                         "gov-i-1: dense model loaded for zero-throwaway-ring test") && ok;
+            if (model) {
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx           = 256;
+                cp.n_batch         = 64;
+                cp.n_ubatch        = 64;
+                cp.n_threads       = 1;
+                cp.n_threads_batch = 1;
+                cp.ssd_options     = opts.get();
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                ok = require(ctx != nullptr &&
+                             model->dense_homes()->held_bytes() > 0 &&
+                             model->dense_homes()->streamed_bytes() == 0 &&
+                             sgpu.stream_plan_nonempty_calls.load(std::memory_order_acquire) == 0,
+                             "gov-i-1: resident Dense startup held all layers before sched_reserve() with zero stream ring plans") && ok;
+                if (ctx) {
+                    llama_token toks[4] = { 1, 2, 3, 4 };
+                    ok = require(llama_decode(ctx.get(), llama_batch_get_one(toks, 4)) == 0 &&
+                                 sgpu.stream_plan_nonempty_calls.load(std::memory_order_acquire) == 0 &&
+                                 sgpu.stream_use_calls.load(std::memory_order_acquire) == 0,
+                                 "gov-i-1: resident Dense decode ran with zero stream plans or copies") && ok;
+                }
+            }
+        }
+
+        // gov-i-2: Near-fit Dense model promotes 100% resident without holding back ring_bytes_for(largest),
+        // keeps full ring_bytes in kv_spill_budget->device_limit while resident, deducts ring_bytes on
+        // transition to streaming, and symmetrically restores device_limit upon re-promotion.
+        {
+            gov_streaming_gpu sgpu("FakeGovStreamI2", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+            sgpu.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+            gguf_context_ptr gguf(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(16384));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(4));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+            ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                         "gov-i-2: 16K-context dense model loaded for zero-ring KV budget test") && ok;
+            if (model) {
+                const size_t rem_all   = model->dense_homes()->plan_hold(SIZE_MAX);
+                const size_t ring_sz   = size_t(ssd::stream::runtime::ring_bytes_for(model->dense_homes()->largest()));
+                const size_t f16_sz    = model->dense_homes()->largest_f16();
+                // est_comp for n_ubatch=64, n_embd=128, n_ff=192 is 128 KiB, actual compute is ~210 KiB,
+                // and ring_sz is 384 KiB. free_vram = rem_all + f16_sz + 300 KiB fits all 4 layers under
+                // keep_resident (both pre- and post-reserve), yet is strictly < rem_all + keep_streaming!
+                sgpu.free_vram = rem_all + f16_sz + 300 * 1024;
+
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx           = 256;
+                cp.n_batch         = 64;
+                cp.n_ubatch        = 64;
+                cp.n_threads       = 1;
+                cp.n_threads_batch = 1;
+                cp.ssd_options     = opts.get();
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                const size_t limit_resident = ctx ? ctx->kv_device_limit_for_test(&sgpu.device) : SIZE_MAX;
+                ok = require(ctx != nullptr &&
+                             model->dense_homes()->streamed_bytes() == 0 &&
+                             sgpu.stream_plan_nonempty_calls.load(std::memory_order_acquire) == 0 &&
+                             ctx->kv_dense_ring_deducted_for_test() == 0 &&
+                             limit_resident != SIZE_MAX && limit_resident > ring_sz,
+                             "gov-i-2: near-fit Dense model achieved 100% residency without ring holdback and preserved full KV device_limit") && ok;
+                if (ctx && limit_resident != SIZE_MAX && limit_resident > ring_sz) {
+                    // Evict layers so model transitions 0 -> >0 streamed_bytes, then decode to sync KV budget.
+                    {
+                        llama_dense_homes::scoped_mutate guard(model->dense_homes(), 0);
+                        (void) model->dense_homes()->give_back(SIZE_MAX);
+                    }
+                    llama_token t1[4] = { 1, 2, 3, 4 };
+                    ok = require(llama_decode(ctx.get(), llama_batch_get_one(t1, 4)) == 0 &&
+                                 model->dense_homes()->streamed_bytes() > 0 &&
+                                 ctx->kv_dense_ring_deducted_for_test() == ring_sz &&
+                                 ctx->kv_device_limit_for_test(&sgpu.device) == limit_resident - ring_sz,
+                                 "gov-i-2: transition to streaming deducted ring_bytes from KV device_limit") && ok;
+
+                    // Re-promote via prefill phase with the exact same near-fit VRAM (< rem_all + keep_streaming):
+                    // must return to 100% residency and restore KV device_limit symmetrically.
+                    llama_memory_clear(llama_get_memory(ctx.get()), true);
+                    ok = require(llama_ssd_prefill_phase(ctx.get(), true, 1, 1) &&
+                                 model->dense_homes()->streamed_bytes() == 0 &&
+                                 ctx->kv_dense_ring_deducted_for_test() == 0 &&
+                                 ctx->kv_device_limit_for_test(&sgpu.device) == limit_resident,
+                                 "gov-i-2: re-promotion under near-fit VRAM returned to 100% residency and restored KV device_limit") && ok;
+                }
+            }
+
+            // gov-i-2b (F2): Partial offload (n_gpu_layers = 4 on a 4-layer model leaves layer 0 host-assigned
+            // outside homed_matrices). Even with all tracked homed layers held (streamed_bytes() == 0), layer 0
+            // still streams through a live ring, so both KV device_limit and hold_dense_layers() must charge it.
+            {
+                gov_streaming_gpu sgpu_p("FakeGovStreamI2Partial", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+                sgpu_p.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+                llama_model_params mp_p = llama_model_default_params();
+                ggml_backend_dev_t devs_p[2] = { &sgpu_p.device, nullptr };
+                mp_p.devices      = devs_p;
+                mp_p.split_mode   = LLAMA_SPLIT_MODE_NONE;
+                mp_p.n_gpu_layers = 4; // output + layers 1..3 on GPU; layer 0 stays host-assigned
+                mp_p.ssd_homes    = true;
+
+                std::unique_ptr<llama_model, decltype(&llama_model_free)> model_p(
+                    llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp_p), llama_model_free);
+                ok = require(model_p != nullptr && model_p->dense_homes() != nullptr &&
+                             !model_p->dense_homes()->empty() &&
+                             model_p->dense_homes()->unhomed_stream_largest() > 0,
+                             "gov-i-2b (F2): partial-offload model recorded unhomed host MUL_MAT stream demand") && ok;
+                if (model_p) {
+                    const size_t ring_unhomed = size_t(ssd::stream::runtime::ring_bytes_for(
+                        model_p->dense_homes()->unhomed_stream_largest()));
+                    const size_t rem_all_p = model_p->dense_homes()->plan_hold(SIZE_MAX);
+                    const size_t f16_p     = std::max(model_p->dense_homes()->largest_f16(),
+                                                      model_p->dense_homes()->unhomed_stream_largest_f16());
+
+                    // 1) Ample VRAM: all tracked layers held (streamed_bytes() == 0), yet layer 0 streams
+                    //    via a nonempty plan and ring_unhomed remains deducted from KV device_limit.
+                    llama_context_params cp_p = llama_context_default_params();
+                    cp_p.n_ctx = 256; cp_p.n_batch = 64; cp_p.n_ubatch = 64;
+                    cp_p.n_threads = 1; cp_p.n_threads_batch = 1; cp_p.ssd_options = opts.get();
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_p(
+                        llama_init_from_model(model_p.get(), cp_p), llama_free);
+                    ok = require(ctx_p != nullptr &&
+                                 model_p->dense_homes()->streamed_bytes() == 0 &&
+                                 sgpu_p.stream_plan_nonempty_calls.load(std::memory_order_acquire) > 0 &&
+                                 ctx_p->kv_dense_ring_deducted_for_test() == ring_unhomed,
+                                 "gov-i-2b (F2): partial offload charged live stream ring in KV hard limit even when homed streamed_bytes() == 0") && ok;
+                    ctx_p.reset();
+
+                    // 2) Tight VRAM (< rem_all_p + f16_p + ring_unhomed + compute): hold_dense_layers() must
+                    //    NOT spend layer 0's live ring bytes on promoting all tracked layers.
+                    {
+                        llama_dense_homes::scoped_mutate guard(model_p->dense_homes(), 0);
+                        (void) model_p->dense_homes()->give_back(SIZE_MAX);
+                    }
+                    const size_t tight_free_p = rem_all_p + f16_p + 300 * 1024;
+                    sgpu_p.on_memory_query = [&](size_t & free_out) {
+                        const size_t used = model_p->dense_homes()->held_bytes();
+                        free_out = tight_free_p > used ? (tight_free_p - used) : 0;
+                    };
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_pt(
+                        llama_init_from_model(model_p.get(), cp_p), llama_free);
+                    sgpu_p.on_memory_query = nullptr;
+                    ok = require(ctx_pt != nullptr &&
+                                 model_p->dense_homes()->held_bytes() < rem_all_p &&
+                                 ctx_pt->kv_dense_ring_deducted_for_test() >= ring_unhomed,
+                                 "gov-i-2b (F2): partial-offload promotion preserved live ring headroom instead of zero-ring over-promotion") && ok;
+                }
+            }
+        }
+
+        // gov-i-5 (F3): Two-context peer invalidation with a barrier between before_mutate notification
+        // and give_back(): peer decoding an already-allocated batch must wait for the writer's mutation
+        // under the homes reader protocol and reconcile its KV device_limit before continuing, and
+        // fit_prefill_cells() must likewise reconcile before KV admission.
+        {
+            gov_streaming_gpu sgpu("FakeGovStreamI5Peer", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+            sgpu.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+            gguf_context_ptr gguf(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(16384));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(4));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices = devs; mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999; mp.ssd_homes = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+            ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                         "gov-i-5: model loaded for peer invalidation barrier test") && ok;
+            if (model) {
+                const size_t ring_sz = size_t(ssd::stream::runtime::ring_bytes_for(model->dense_homes()->largest()));
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 256; cp.n_batch = 64; cp.n_ubatch = 64;
+                cp.n_threads = 1; cp.n_threads_batch = 1; cp.ssd_options = opts.get();
+
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx_a(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx_b(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                const size_t limit_b_res = ctx_b ? ctx_b->kv_device_limit_for_test(&sgpu.device) : SIZE_MAX;
+                ok = require(ctx_a != nullptr && ctx_b != nullptr &&
+                             model->dense_homes()->streamed_bytes() == 0 &&
+                             ctx_b->kv_dense_ring_deducted_for_test() == 0 &&
+                             limit_b_res != SIZE_MAX && limit_b_res > ring_sz,
+                             "gov-i-5: both contexts initialized 100% resident with zero KV ring deduction") && ok;
+                if (ctx_a && ctx_b && limit_b_res != SIZE_MAX) {
+                    // Warm up ctx_b so it has an already-allocated cached graph.
+                    llama_token warm[4] = { 1, 2, 3, 4 };
+                    ok = require(llama_decode(ctx_b.get(), llama_batch_get_one(warm, 4)) == 0,
+                                 "gov-i-5: peer B initial warmup decode succeeded") && ok;
+
+                    // Pause writer AFTER acquiring scoped_mutate (which fires peer B's before_mutate)
+                    // and BEFORE calling give_back(SIZE_MAX).
+                    std::mutex bmtx;
+                    std::condition_variable bcv;
+                    bool writer_notified = false;
+                    bool release_writer  = false;
+                    std::atomic<bool> peer_b_done{ false };
+                    std::atomic<int>  peer_b_rc{ -1 };
+
+                    std::thread t_writer([&]() {
+                        llama_dense_homes::scoped_mutate guard(model->dense_homes(), 0);
+                        {
+                            std::lock_guard<std::mutex> lk(bmtx);
+                            writer_notified = true;
+                            bcv.notify_all();
+                        }
+                        {
+                            std::unique_lock<std::mutex> lk(bmtx);
+                            bcv.wait(lk, [&]() { return release_writer; });
+                        }
+                        (void) model->dense_homes()->give_back(SIZE_MAX);
+                    });
+                    {
+                        std::unique_lock<std::mutex> lk(bmtx);
+                        bcv.wait(lk, [&]() { return writer_notified; });
+                    }
+
+                    std::thread t_peer_b([&]() {
+                        llama_token toks[4] = { 5, 6, 7, 8 };
+                        peer_b_rc.store(llama_decode(ctx_b.get(), llama_batch_get_one(toks, 4)),
+                                        std::memory_order_release);
+                        peer_b_done.store(true, std::memory_order_release);
+                    });
+
+                    // Peer B must stay blocked under the reader protocol until writer finishes give_back().
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    ok = require(!peer_b_done.load(std::memory_order_acquire) &&
+                                 model->dense_homes()->streamed_bytes() == 0,
+                                 "gov-i-5 (F3): peer B blocked between before_mutate notification and give_back()") && ok;
+                    {
+                        std::lock_guard<std::mutex> lk(bmtx);
+                        release_writer = true;
+                        bcv.notify_all();
+                    }
+                    t_writer.join();
+                    t_peer_b.join();
+
+                    ok = require(peer_b_rc.load(std::memory_order_acquire) == 0 &&
+                                 model->dense_homes()->streamed_bytes() > 0 &&
+                                 ctx_b->kv_dense_ring_deducted_for_test() == ring_sz &&
+                                 ctx_b->kv_device_limit_for_test(&sgpu.device) == limit_b_res - ring_sz,
+                                 "gov-i-5 (F3): peer B reconciled post-give_back KV device_limit and streamed cleanly") && ok;
+
+                    // Also verify fit_prefill_cells() reconciles before KV admission when peer A re-promotes.
+                    llama_memory_clear(llama_get_memory(ctx_a.get()), true);
+                    ok = require(llama_ssd_prefill_phase(ctx_a.get(), true, 1, 1) &&
+                                 model->dense_homes()->streamed_bytes() == 0,
+                                 "gov-i-5: peer A re-promoted model to 100% resident") && ok;
+                    llama_memory_clear(llama_get_memory(ctx_b.get()), true);
+                    ok = require(llama_ssd_prefill_phase(ctx_b.get(), true, 128, 1) &&
+                                 ctx_b->kv_dense_ring_deducted_for_test() == 0 &&
+                                 ctx_b->kv_device_limit_for_test(&sgpu.device) == limit_b_res,
+                                 "gov-i-5 (F3): fit_prefill_cells() reconciled peer B KV device_limit before admission") && ok;
+                }
+            }
+        }
+
+        // gov-i-6 (F4): KV growth across the device_limit reduction boundary with dynamic Q8 disabled
+        // and the stream ring initially absent: when growth triggers the first dense-layer eviction,
+        // lowering device_limit below the pending allocation, grow_cells() must invalidate the stale
+        // plan, re-plan spills/staging against the lowered limit, and never commit over budget.
+        {
+            gov_streaming_gpu sgpu("FakeGovStreamI6Limit", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+            sgpu.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+            gguf_context_ptr gguf(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(32768));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(4));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(2048));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices = devs; mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999; mp.ssd_homes = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+            ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                         "gov-i-6: 4-layer model loaded for KV limit-reduction re-plan test") && ok;
+            if (model) {
+                // n_grow_default is 8192 cells; with 4 layers * Q8_0 (128 dim), 8192 cells = 8.50 MiB
+                // and 16384 cells = 17.00 MiB. largest matrix is 128*2048*4 = 1 MiB -> ring_sz = 4 MiB.
+                // Choose free_vram so the measured resident limit_res brackets 17.00 MiB across the
+                // ring deduction boundary: limit_res - ring_sz < 17.00 MiB <= limit_res.
+                const size_t ring_sz = size_t(ssd::stream::runtime::ring_bytes_for(model->dense_homes()->largest()));
+                const size_t f16_sz  = model->dense_homes()->largest_f16();
+                const size_t rem_all = model->dense_homes()->plan_hold(SIZE_MAX);
+                sgpu.free_vram = rem_all + f16_sz + 7 * MiB;
+
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx           = 32768;
+                cp.n_batch         = 256;
+                cp.n_ubatch        = 64;
+                cp.type_k          = GGML_TYPE_Q8_0; // disables dynamic F16->Q8_0 while keeping growable KV
+                cp.type_v          = GGML_TYPE_Q8_0;
+                cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                cp.n_threads       = 1;
+                cp.n_threads_batch = 1;
+                cp.ssd_options     = opts.get();
+
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                const size_t limit_res = ctx ? ctx->kv_device_limit_for_test(&sgpu.device) : SIZE_MAX;
+                const uint32_t target_cells = 2 * llama_kv_cache::n_grow_default; // 16384 cells
+                const size_t bytes_per_cell = 4 * 2 * ggml_row_size(GGML_TYPE_Q8_0, 128);
+                const size_t full_kv_bytes  = size_t(target_cells) * bytes_per_cell; // 17.00 MiB
+                const size_t initial_tensor_bytes = size_t(llama_kv_cache::n_grow_default) * ggml_row_size(GGML_TYPE_Q8_0, 128);
+                ok = require(ctx != nullptr &&
+                             model->dense_homes()->streamed_bytes() == 0 &&
+                             ctx->kv_dense_ring_deducted_for_test() == 0 &&
+                             limit_res != SIZE_MAX && limit_res > ring_sz &&
+                             full_kv_bytes <= limit_res &&
+                             full_kv_bytes > limit_res - ring_sz,
+                             "gov-i-6: initial resident KV limit brackets target growth across ring deduction boundary") && ok;
+                if (ctx && limit_res != SIZE_MAX && full_kv_bytes <= limit_res && full_kv_bytes > limit_res - ring_sz) {
+                    // Fail the first 16384-cell KV commit while dense_homes has 0 streamed bytes so
+                    // commit() invokes give_dense_layers(), turning on the ring and lowering device_limit.
+                    // Track live held weights + resident KV in free_vram so post-growth hold_dense_layers()
+                    // sees true remaining VRAM and does not over-promote all layers back on top of KV.
+                    const size_t base_free = sgpu.free_vram;
+                    sgpu.on_memory_query = [&](size_t & free_out) {
+                        const size_t used = model->dense_homes()->held_bytes() +
+                            ctx->kv_device_used_for_test(&sgpu.device);
+                        free_out = base_free > used ? (base_free - used) : 0;
+                    };
+                    sgpu.on_set_committed = [&](size_t bytes) -> bool {
+                        if (model->dense_homes()->streamed_bytes() == 0 && bytes > initial_tensor_bytes) {
+                            return false;
+                        }
+                        return true;
+                    };
+                    const bool prefill_ok = llama_ssd_prefill_phase(ctx.get(), true, target_cells, target_cells);
+                    sgpu.on_set_committed = nullptr;
+                    sgpu.on_memory_query  = nullptr;
+
+                    const size_t limit_after   = ctx->kv_device_limit_for_test(&sgpu.device);
+                    const size_t used_after    = ctx->kv_device_used_for_test(&sgpu.device);
+                    const size_t stage_after   = ctx->kv_device_stage_reserve_for_test(&sgpu.device, target_cells);
+                    const uint32_t spilled_cnt = ctx->kv_device_spilled_layers_for_test(&sgpu.device);
+                    llama_token toks[4] = { 1, 2, 3, 4 };
+                    const int rc = llama_decode(ctx.get(), llama_batch_get_one(toks, 4));
+                    ok = require(prefill_ok && rc == 0 &&
+                                 model->dense_homes()->streamed_bytes() > 0 &&
+                                 ctx->kv_dense_ring_deducted_for_test() == ring_sz &&
+                                 limit_after == limit_res - ring_sz &&
+                                 spilled_cnt > 0 &&
+                                 stage_after > 0 &&
+                                 used_after + stage_after <= limit_after,
+                                 "gov-i-6 (F4): KV growth invalidated stale plan after ring reduced device_limit, spilled, and kept resident + staging+mask within lowered hard limit") && ok;
+                }
+            }
+
+            // gov-i-6b (F4 partial spill + cross-call retry + recovery): Same dimensions with host
+            // spill only (no SSD spill) and host room for only 1 of the 2 required layer moves.
+            // After 1 layer moves to host, 3 resident layers (12.75 MiB) + staging+mask (4.3125 MiB)
+            // = 17.0625 MiB still exceeds limit_res - ring_sz. Both the initial admission and an
+            // immediate retry while the host cap persists must refuse safely and preserve 8192 cells;
+            // once host capacity returns, retrying the same target_cells must spill the 2nd layer and
+            // commit within budget.
+            {
+                char err_no_ssd[256] = {};
+                std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts_no_ssd(
+                    llama_ssd_options_create(nullptr, nullptr, 0, nullptr, err_no_ssd, sizeof(err_no_ssd)),
+                    llama_ssd_options_free);
+                gov_streaming_gpu sgpu_p("FakeGovStreamI6Partial", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+                sgpu_p.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+                llama_model_params mp_p = llama_model_default_params();
+                ggml_backend_dev_t devs_p[2] = { &sgpu_p.device, nullptr };
+                mp_p.devices = devs_p; mp_p.split_mode = LLAMA_SPLIT_MODE_NONE;
+                mp_p.n_gpu_layers = 999; mp_p.ssd_homes = true;
+
+                std::unique_ptr<llama_model, decltype(&llama_model_free)> model_p(
+                    opts_no_ssd ? llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp_p) : nullptr,
+                    llama_model_free);
+                ok = require(opts_no_ssd != nullptr && model_p != nullptr && model_p->dense_homes() != nullptr,
+                             "gov-i-6b: model loaded for partial-spill refusal test") && ok;
+                if (model_p) {
+                    const size_t ring_sz = size_t(ssd::stream::runtime::ring_bytes_for(model_p->dense_homes()->largest()));
+                    const size_t f16_sz  = model_p->dense_homes()->largest_f16();
+                    const size_t rem_all = model_p->dense_homes()->plan_hold(SIZE_MAX);
+                    sgpu_p.free_vram = rem_all + f16_sz + 7 * MiB;
+
+                    llama_context_params cp_p = llama_context_default_params();
+                    cp_p.n_ctx           = 32768;
+                    cp_p.n_batch         = 256;
+                    cp_p.n_ubatch        = 64;
+                    cp_p.type_k          = GGML_TYPE_Q8_0;
+                    cp_p.type_v          = GGML_TYPE_Q8_0;
+                    cp_p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                    cp_p.n_threads       = 1;
+                    cp_p.n_threads_batch = 1;
+                    cp_p.ssd_options     = opts_no_ssd.get();
+
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_p(
+                        llama_init_from_model(model_p.get(), cp_p), llama_free);
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_peer(
+                        llama_init_from_model(model_p.get(), cp_p), llama_free);
+                    const size_t limit_res = ctx_p ? ctx_p->kv_device_limit_for_test(&sgpu_p.device) : SIZE_MAX;
+                    const size_t peer_limit_res = ctx_peer ? ctx_peer->kv_device_limit_for_test(&sgpu_p.device) : SIZE_MAX;
+                    const uint32_t target_cells = 2 * llama_kv_cache::n_grow_default; // 16384
+                    const size_t bytes_per_cell = 4 * 2 * ggml_row_size(GGML_TYPE_Q8_0, 128);
+                    const size_t full_kv_bytes  = size_t(target_cells) * bytes_per_cell; // 17.00 MiB
+                    const size_t initial_tensor_bytes = size_t(llama_kv_cache::n_grow_default) * ggml_row_size(GGML_TYPE_Q8_0, 128);
+                    ok = require(ctx_p != nullptr && ctx_peer != nullptr &&
+                                 limit_res != SIZE_MAX && limit_res > ring_sz &&
+                                 peer_limit_res == limit_res &&
+                                 full_kv_bytes <= limit_res &&
+                                 full_kv_bytes > limit_res - ring_sz,
+                                 "gov-i-6b: host-only context limit brackets target growth across ring deduction boundary") && ok;
+                    if (ctx_p && ctx_peer && limit_res != SIZE_MAX && full_kv_bytes <= limit_res && full_kv_bytes > limit_res - ring_sz) {
+                        // Wrap spill_budget->host_buft so plan_and_apply_spills() requests 2 host layer
+                        // moves, but apply_layer_moves() only succeeds on 1 (2 buffers: K + V) and fails
+                        // the 2nd (leaving 3 resident layers 12.75 MiB + staging+mask 4.3125 MiB = 17.0625 MiB
+                        // above the measured limit_res - ring_sz).
+                        struct capped_host_buft_state {
+                            ggml_backend_buffer_type_t inner = nullptr;
+                            int remaining_allocs = 2; // 1 layer (K + V)
+                        };
+                        capped_host_buft_state cap_state;
+                        ggml_backend_buffer_type orig_buft = {};
+                        ggml_backend_buffer_type_t prev_host_buft = ctx_p->kv_swap_host_buft_for_test(nullptr);
+                        ok = require(prev_host_buft != nullptr, "gov-i-6b: context armed host spill buft") && ok;
+                        if (prev_host_buft) {
+                            cap_state.inner = prev_host_buft;
+                            orig_buft = *prev_host_buft;
+                            orig_buft.context = &cap_state;
+                            orig_buft.iface.alloc_buffer = [](ggml_backend_buffer_type_t bt, size_t sz) -> ggml_backend_buffer_t {
+                                auto * st = static_cast<capped_host_buft_state *>(bt->context);
+                                if (st->remaining_allocs <= 0) {
+                                    return nullptr;
+                                }
+                                --st->remaining_allocs;
+                                return st->inner->iface.alloc_buffer(st->inner, sz);
+                            };
+                            ctx_p->kv_swap_host_buft_for_test(&orig_buft);
+                        }
+                        const size_t base_free = sgpu_p.free_vram;
+                        sgpu_p.on_memory_query = [&](size_t & free_out) {
+                            const size_t used = model_p->dense_homes()->held_bytes() +
+                                ctx_p->kv_device_used_for_test(&sgpu_p.device);
+                            free_out = base_free > used ? (base_free - used) : 0;
+                        };
+                        sgpu_p.on_set_committed = [&](size_t bytes) -> bool {
+                            if (model_p->dense_homes()->streamed_bytes() == 0 && bytes > initial_tensor_bytes) {
+                                return false;
+                            }
+                            return true;
+                        };
+                        const bool prefill_ok = llama_ssd_prefill_phase(ctx_p.get(), true, target_cells, target_cells);
+                        auto * kv_p = dynamic_cast<llama_kv_cache *>(ctx_p->get_memory());
+                        // Immediate retry while the host cap still blocks the 2nd host move must
+                        // still keep the ring-adjusted limit binding and refuse safely.
+                        const bool retry_capped_ok = kv_p ? kv_p->reserve_cells(target_cells) : true;
+                        const uint32_t spilled_after_retry = ctx_p->kv_device_spilled_layers_for_test(&sgpu_p.device);
+                        const bool retry_prefill_capped_ok = llama_ssd_prefill_phase(ctx_p.get(), true, target_cells, target_cells);
+                        const uint32_t size_while_capped = kv_p ? kv_p->get_size() : 0;
+                        const size_t limit_after = ctx_p->kv_device_limit_for_test(&sgpu_p.device);
+                        const size_t used_capped = ctx_p->kv_device_used_for_test(&sgpu_p.device);
+                        const size_t stage_at_old = ctx_p->kv_device_stage_reserve_for_test(&sgpu_p.device, llama_kv_cache::n_grow_default);
+
+                        ok = require(!prefill_ok && !retry_capped_ok && !retry_prefill_capped_ok &&
+                                     kv_p != nullptr && size_while_capped == llama_kv_cache::n_grow_default &&
+                                     model_p->dense_homes()->streamed_bytes() > 0 &&
+                                     limit_after == limit_res - ring_sz &&
+                                     spilled_after_retry == 1 &&
+                                     used_capped + stage_at_old <= limit_after,
+                                     "gov-i-6b (F4): partial host spill kept ring-adjusted limit binding across retries and preserved 8192 cells") && ok;
+
+                        // Peer context whose ring deduction arrives via peer reconciliation BEFORE its
+                        // own grow_cells() call must also keep the ring-adjusted limit binding when
+                        // host capacity can only move 1 layer, and succeed once capacity returns.
+                        capped_host_buft_state peer_cap_state;
+                        ggml_backend_buffer_type peer_orig_buft = {};
+                        ggml_backend_buffer_type_t peer_prev_host_buft = ctx_peer->kv_swap_host_buft_for_test(nullptr);
+                        if (peer_prev_host_buft) {
+                            peer_cap_state.inner = peer_prev_host_buft;
+                            peer_orig_buft = *peer_prev_host_buft;
+                            peer_orig_buft.context = &peer_cap_state;
+                            peer_orig_buft.iface.alloc_buffer = [](ggml_backend_buffer_type_t bt, size_t sz) -> ggml_backend_buffer_t {
+                                auto * st = static_cast<capped_host_buft_state *>(bt->context);
+                                if (st->remaining_allocs <= 0) {
+                                    return nullptr;
+                                }
+                                --st->remaining_allocs;
+                                return st->inner->iface.alloc_buffer(st->inner, sz);
+                            };
+                            ctx_peer->kv_swap_host_buft_for_test(&peer_orig_buft);
+                        }
+                        auto * kv_peer = dynamic_cast<llama_kv_cache *>(ctx_peer->get_memory());
+                        const bool peer_first_capped_ok = llama_ssd_prefill_phase(ctx_peer.get(), true, target_cells, target_cells);
+                        const bool peer_retry_capped_ok = kv_peer ? kv_peer->reserve_cells(target_cells) : true;
+                        const size_t peer_limit_after   = ctx_peer->kv_device_limit_for_test(&sgpu_p.device);
+                        const size_t peer_used_capped   = ctx_peer->kv_device_used_for_test(&sgpu_p.device);
+                        const size_t peer_stage_old     = ctx_peer->kv_device_stage_reserve_for_test(&sgpu_p.device, llama_kv_cache::n_grow_default);
+                        const uint32_t peer_spilled_cap = ctx_peer->kv_device_spilled_layers_for_test(&sgpu_p.device);
+                        ok = require(!peer_first_capped_ok && !peer_retry_capped_ok &&
+                                     kv_peer != nullptr && kv_peer->get_size() == llama_kv_cache::n_grow_default &&
+                                     peer_limit_after == peer_limit_res - ring_sz &&
+                                     peer_spilled_cap == 1 &&
+                                     peer_used_capped + peer_stage_old <= peer_limit_after,
+                                     "gov-i-6b (F4 peer): peer-triggered ring deduction remained binding on initial growth and retry") && ok;
+                        if (peer_prev_host_buft) {
+                            ctx_peer->kv_swap_host_buft_for_test(peer_prev_host_buft);
+                        }
+                        const bool peer_recovered_ok   = llama_ssd_prefill_phase(ctx_peer.get(), true, target_cells, target_cells);
+                        const size_t peer_used_rec     = ctx_peer->kv_device_used_for_test(&sgpu_p.device);
+                        const size_t peer_stage_rec    = ctx_peer->kv_device_stage_reserve_for_test(&sgpu_p.device, target_cells);
+                        const uint32_t peer_spilled_rec = ctx_peer->kv_device_spilled_layers_for_test(&sgpu_p.device);
+                        ok = require(peer_recovered_ok &&
+                                     kv_peer != nullptr && kv_peer->get_size() == target_cells &&
+                                     peer_spilled_rec >= 2 &&
+                                     peer_used_rec + peer_stage_rec <= peer_limit_after,
+                                     "gov-i-6b (F4 peer): peer growth succeeded within budget once host capacity returned") && ok;
+
+                        // Restore host capacity on ctx_p: retrying the same target_cells request must now
+                        // spill the 2nd layer and grow cleanly within the ring-adjusted limit.
+                        if (prev_host_buft) {
+                            ctx_p->kv_swap_host_buft_for_test(prev_host_buft);
+                        }
+                        const bool recovered_ok = llama_ssd_prefill_phase(ctx_p.get(), true, target_cells, target_cells);
+                        sgpu_p.on_set_committed = nullptr;
+                        sgpu_p.on_memory_query  = nullptr;
+
+                        const size_t used_recovered  = ctx_p->kv_device_used_for_test(&sgpu_p.device);
+                        const size_t stage_recovered = ctx_p->kv_device_stage_reserve_for_test(&sgpu_p.device, target_cells);
+                        const uint32_t spilled_rec   = ctx_p->kv_device_spilled_layers_for_test(&sgpu_p.device);
+                        llama_token toks[4] = { 1, 2, 3, 4 };
+                        const int rc = llama_decode(ctx_p.get(), llama_batch_get_one(toks, 4));
+                        ok = require(recovered_ok && rc == 0 &&
+                                     kv_p != nullptr && kv_p->get_size() == target_cells &&
+                                     spilled_rec >= 2 &&
+                                     used_recovered + stage_recovered <= limit_after,
+                                     "gov-i-6b (F4): once host capacity returns, the same request spills and commits within the ring-adjusted limit") && ok;
+                    }
+                }
+            }
+
+            // gov-i-5b (F3): Writer arriving AFTER peer B enters KV admission blocks until B finishes
+            // admission (preventing mid-admission eviction), and a writer already holding scoped_mutate
+            // before B enters KV growth forces B to reconcile and spill against the lowered limit.
+            {
+                gov_streaming_gpu sgpu_w("FakeGovStreamI5Race", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+                sgpu_w.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+                llama_model_params mp_w = llama_model_default_params();
+                ggml_backend_dev_t devs_w[2] = { &sgpu_w.device, nullptr };
+                mp_w.devices = devs_w; mp_w.split_mode = LLAMA_SPLIT_MODE_NONE;
+                mp_w.n_gpu_layers = 999; mp_w.ssd_homes = true;
+
+                std::unique_ptr<llama_model, decltype(&llama_model_free)> model_w(
+                    llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp_w), llama_model_free);
+                ok = require(model_w != nullptr && model_w->dense_homes() != nullptr,
+                             "gov-i-5b: model loaded for mid-admission peer race test") && ok;
+                if (model_w) {
+                    const size_t ring_sz = size_t(ssd::stream::runtime::ring_bytes_for(model_w->dense_homes()->largest()));
+                    const size_t f16_sz  = model_w->dense_homes()->largest_f16();
+                    const size_t rem_all = model_w->dense_homes()->plan_hold(SIZE_MAX);
+                    sgpu_w.free_vram = rem_all + f16_sz + 7 * MiB;
+
+                    llama_context_params cp_w = llama_context_default_params();
+                    cp_w.n_ctx = 32768; cp_w.n_batch = 256; cp_w.n_ubatch = 64;
+                    cp_w.type_k = GGML_TYPE_Q8_0; cp_w.type_v = GGML_TYPE_Q8_0;
+                    cp_w.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                    cp_w.n_threads = 1; cp_w.n_threads_batch = 1; cp_w.ssd_options = opts.get();
+
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_a(
+                        llama_init_from_model(model_w.get(), cp_w), llama_free);
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_b(
+                        llama_init_from_model(model_w.get(), cp_w), llama_free);
+                    const uint32_t target_cells = 2 * llama_kv_cache::n_grow_default;
+                    const size_t initial_tensor_bytes = size_t(llama_kv_cache::n_grow_default) * ggml_row_size(GGML_TYPE_Q8_0, 128);
+                    const size_t limit_b_res = ctx_b ? ctx_b->kv_device_limit_for_test(&sgpu_w.device) : SIZE_MAX;
+                    ok = require(ctx_a != nullptr && ctx_b != nullptr && limit_b_res != SIZE_MAX,
+                                 "gov-i-5b: both contexts initialized 100% resident") && ok;
+                    if (ctx_a && ctx_b && limit_b_res != SIZE_MAX) {
+                        // Part 1: Writer A arrives AFTER peer B passed reconciliation and is committing
+                        // 16384-cell growth. Because B holds scoped_use across fit_cells(), writer A must
+                        // block until B finishes admission instead of evicting weights underneath B.
+                        std::atomic<bool> writer_started{ false };
+                        std::atomic<bool> writer_entered_mutate{ false };
+                        std::atomic<bool> writer_blocked_during_commit{ false };
+                        std::thread t_writer;
+                        sgpu_w.on_set_committed = [&](size_t bytes) -> bool {
+                            if (!writer_started.load(std::memory_order_acquire) && bytes > initial_tensor_bytes) {
+                                writer_started.store(true, std::memory_order_release);
+                                t_writer = std::thread([&]() {
+                                    llama_dense_homes::scoped_mutate guard(model_w->dense_homes(), 0);
+                                    writer_entered_mutate.store(true, std::memory_order_release);
+                                    (void) model_w->dense_homes()->give_back(SIZE_MAX);
+                                });
+                                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                                writer_blocked_during_commit.store(
+                                    !writer_entered_mutate.load(std::memory_order_acquire) &&
+                                    model_w->dense_homes()->streamed_bytes() == 0,
+                                    std::memory_order_release);
+                            }
+                            return true;
+                        };
+                        const bool prefill_b = llama_ssd_prefill_phase(ctx_b.get(), true, target_cells, target_cells);
+                        sgpu_w.on_set_committed = nullptr;
+                        if (t_writer.joinable()) { t_writer.join(); }
+                        ok = require(prefill_b &&
+                                     writer_started.load(std::memory_order_acquire) &&
+                                     writer_blocked_during_commit.load(std::memory_order_acquire) &&
+                                     writer_entered_mutate.load(std::memory_order_acquire),
+                                     "gov-i-5b (F3): writer arriving after B's check blocked until B finished KV admission") && ok;
+
+                        // Part 2: Writer A already evicted weights (after B released scoped_use); create
+                        // a fresh resident peer C? Wait: model_w is now streamed after t_writer gave back.
+                        // Re-promote via ctx_a, create fresh ctx_c (100% resident), then pause writer A
+                        // inside scoped_mutate before ctx_c enters fit_prefill_cells(16384): ctx_c must
+                        // wait for give_back(), lower device_limit before planning, and spill cleanly!
+                        llama_memory_clear(llama_get_memory(ctx_a.get()), true);
+                        ok = require(llama_ssd_prefill_phase(ctx_a.get(), true, 1, 1) &&
+                                     model_w->dense_homes()->streamed_bytes() == 0,
+                                     "gov-i-5b: re-promoted model_w to 100% resident") && ok;
+                        std::unique_ptr<llama_context, decltype(&llama_free)> ctx_c(
+                            llama_init_from_model(model_w.get(), cp_w), llama_free);
+                        const size_t limit_c_res = ctx_c ? ctx_c->kv_device_limit_for_test(&sgpu_w.device) : SIZE_MAX;
+                        if (ctx_c && limit_c_res != SIZE_MAX) {
+                            const size_t base_free = sgpu_w.free_vram;
+                            sgpu_w.on_memory_query = [&](size_t & free_out) {
+                                const size_t used = model_w->dense_homes()->held_bytes() +
+                                    ctx_c->kv_device_used_for_test(&sgpu_w.device);
+                                free_out = base_free > used ? (base_free - used) : 0;
+                            };
+                            std::mutex bmtx;
+                            std::condition_variable bcv;
+                            bool w_ready = false, w_go = false;
+                            std::atomic<bool> c_done{ false };
+                            std::atomic<bool> c_ok{ false };
+                            std::thread t_w2([&]() {
+                                llama_dense_homes::scoped_mutate guard(model_w->dense_homes(), 0);
+                                { std::lock_guard<std::mutex> lk(bmtx); w_ready = true; bcv.notify_all(); }
+                                { std::unique_lock<std::mutex> lk(bmtx); bcv.wait(lk, [&]() { return w_go; }); }
+                                (void) model_w->dense_homes()->give_back(SIZE_MAX);
+                            });
+                            { std::unique_lock<std::mutex> lk(bmtx); bcv.wait(lk, [&]() { return w_ready; }); }
+                            std::thread t_c([&]() {
+                                c_ok.store(llama_ssd_prefill_phase(ctx_c.get(), true, target_cells, target_cells),
+                                           std::memory_order_release);
+                                c_done.store(true, std::memory_order_release);
+                            });
+                            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            ok = require(!c_done.load(std::memory_order_acquire),
+                                         "gov-i-5b (F3): peer C KV growth blocked until writer completed give_back()") && ok;
+                            { std::lock_guard<std::mutex> lk(bmtx); w_go = true; bcv.notify_all(); }
+                            t_w2.join();
+                            t_c.join();
+                            sgpu_w.on_memory_query = nullptr;
+
+                            const size_t limit_c_after = ctx_c->kv_device_limit_for_test(&sgpu_w.device);
+                            const size_t used_c_after  = ctx_c->kv_device_used_for_test(&sgpu_w.device);
+                            const size_t stage_c_after = ctx_c->kv_device_stage_reserve_for_test(&sgpu_w.device, target_cells);
+                            const uint32_t spilled_c   = ctx_c->kv_device_spilled_layers_for_test(&sgpu_w.device);
+                            ok = require(c_ok.load(std::memory_order_acquire) &&
+                                         limit_c_after == limit_c_res - ring_sz &&
+                                         spilled_c > 0 &&
+                                         used_c_after + stage_c_after <= limit_c_after,
+                                         "gov-i-5b (F3): peer C reconciled lowered device_limit before planning KV growth and spilled within budget") && ok;
+                        }
+                    }
+                }
+            }
+        }
+
+        // gov-i-5c (F3 sequential restore): Immediately after peer A evicts dense weights, restoring a
+        // saved state into peer B (via both llama_state_set_data and llama_state_seq_set_data) without
+        // any intervening decode must reconcile the lowered device_limit before grow_cells() plans.
+        {
+            gguf_context_ptr gguf_r(gguf_init_empty());
+            llama_model_saver ms(LLM_ARCH_LLAMA, gguf_r.get());
+            ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+            ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+            ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(32768));
+            ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(64));
+            ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(4));
+            ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(1536));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(1));
+            ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(1));
+            ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+            ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+            // Capture valid full-state and sequence-state snapshots with 8193 cells (> n_grow_default=8192)
+            // so restoring triggers grow_cells(16384, /*restoring=*/true).
+            std::vector<uint8_t> saved_full;
+            std::vector<uint8_t> saved_seq;
+            {
+                gov_streaming_gpu sgpu_src("FakeGovStreamI5Src", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+                sgpu_src.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+                llama_model_params mp_s = llama_model_default_params();
+                ggml_backend_dev_t devs_s[2] = { &sgpu_src.device, nullptr };
+                mp_s.devices = devs_s; mp_s.split_mode = LLAMA_SPLIT_MODE_NONE;
+                mp_s.n_gpu_layers = 999; mp_s.ssd_homes = true;
+                std::unique_ptr<llama_model, decltype(&llama_model_free)> model_s(
+                    llama_model_init_from_user(gguf_r.get(), zero_init_tensor, nullptr, mp_s), llama_model_free);
+                llama_context_params cp_s = llama_context_default_params();
+                cp_s.n_ctx = 32768; cp_s.n_batch = 512; cp_s.n_ubatch = 512;
+                cp_s.type_k = GGML_TYPE_Q8_0; cp_s.type_v = GGML_TYPE_Q8_0;
+                cp_s.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                cp_s.n_threads = 4; cp_s.n_threads_batch = 4; cp_s.ssd_options = opts.get();
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx_s(
+                    model_s ? llama_init_from_model(model_s.get(), cp_s) : nullptr, llama_free);
+                bool seeded = (ctx_s != nullptr);
+                if (ctx_s) {
+                    const uint32_t n_seed = llama_kv_cache::n_grow_default + 1; // 8193 tokens
+                    std::vector<llama_token> chunk(512, 1);
+                    for (uint32_t done = 0; done < n_seed && seeded; ) {
+                        const uint32_t take = std::min<uint32_t>(512, n_seed - done);
+                        seeded = (llama_decode(ctx_s.get(), llama_batch_get_one(chunk.data(), int32_t(take))) == 0);
+                        done += take;
+                    }
+                    if (seeded) {
+                        saved_full.resize(llama_state_get_size(ctx_s.get()));
+                        const size_t nf = llama_state_get_data(ctx_s.get(), saved_full.data(), saved_full.size());
+                        saved_full.resize(nf);
+                        saved_seq.resize(llama_state_seq_get_size(ctx_s.get(), 0));
+                        const size_t ns = llama_state_seq_get_data(ctx_s.get(), saved_seq.data(), saved_seq.size(), 0);
+                        saved_seq.resize(ns);
+                    }
+                }
+                ok = require(seeded && !saved_full.empty() && !saved_seq.empty(),
+                             "gov-i-5c: captured 8193-cell full and sequence states") && ok;
+            }
+
+            if (!saved_full.empty() && !saved_seq.empty()) {
+                gov_streaming_gpu sgpu_r("FakeGovStreamI5Restore", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+                sgpu_r.on_offload_op = [](const ggml_tensor * op) { return op && op->op != GGML_OP_GET_ROWS; };
+                llama_model_params mp_r = llama_model_default_params();
+                ggml_backend_dev_t devs_r[2] = { &sgpu_r.device, nullptr };
+                mp_r.devices = devs_r; mp_r.split_mode = LLAMA_SPLIT_MODE_NONE;
+                mp_r.n_gpu_layers = 999; mp_r.ssd_homes = true;
+
+                std::unique_ptr<llama_model, decltype(&llama_model_free)> model_r(
+                    llama_model_init_from_user(gguf_r.get(), zero_init_tensor, nullptr, mp_r), llama_model_free);
+                ok = require(model_r != nullptr && model_r->dense_homes() != nullptr,
+                             "gov-i-5c: target model loaded for post-eviction restore test") && ok;
+                if (model_r) {
+                    const size_t ring_sz = size_t(ssd::stream::runtime::ring_bytes_for(model_r->dense_homes()->largest()));
+                    const size_t f16_sz  = model_r->dense_homes()->largest_f16();
+                    const size_t rem_all = model_r->dense_homes()->plan_hold(SIZE_MAX);
+                    // 16384 cells of 4 layers * Q8_0 (64 dim) = 8.50 MiB; ring_sz = 1.50 MiB.
+                    // Choose free_vram so limit_res (~9.1 MiB) >= 8.50 MiB while limit_res - ring_sz (~7.6 MiB) < 8.50 MiB.
+                    sgpu_r.free_vram = rem_all + f16_sz + 5 * MiB + 512 * 1024;
+
+                    llama_context_params cp_r = llama_context_default_params();
+                    cp_r.n_ctx = 32768; cp_r.n_batch = 256; cp_r.n_ubatch = 64;
+                    cp_r.type_k = GGML_TYPE_Q8_0; cp_r.type_v = GGML_TYPE_Q8_0;
+                    cp_r.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                    cp_r.n_threads = 1; cp_r.n_threads_batch = 1; cp_r.ssd_options = opts.get();
+
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_a(
+                        llama_init_from_model(model_r.get(), cp_r), llama_free);
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_full(
+                        llama_init_from_model(model_r.get(), cp_r), llama_free);
+                    std::unique_ptr<llama_context, decltype(&llama_free)> ctx_seq(
+                        llama_init_from_model(model_r.get(), cp_r), llama_free);
+                    const uint32_t target_cells = 2 * llama_kv_cache::n_grow_default;
+                    const size_t full_kv_bytes = size_t(target_cells) * 4 * 2 * ggml_row_size(GGML_TYPE_Q8_0, 64);
+                    const size_t limit_res = ctx_full ? ctx_full->kv_device_limit_for_test(&sgpu_r.device) : SIZE_MAX;
+                    ok = require(ctx_a != nullptr && ctx_full != nullptr && ctx_seq != nullptr &&
+                                 model_r->dense_homes()->streamed_bytes() == 0 &&
+                                 limit_res != SIZE_MAX && limit_res > ring_sz &&
+                                 full_kv_bytes <= limit_res &&
+                                 full_kv_bytes > limit_res - ring_sz,
+                                 "gov-i-5c: peer restore limits bracket 16384-cell restore across ring deduction") && ok;
+                    if (ctx_a && ctx_full && ctx_seq && limit_res != SIZE_MAX &&
+                            full_kv_bytes <= limit_res && full_kv_bytes > limit_res - ring_sz) {
+                        // Peer A evicts dense weights; immediately restore into ctx_full and ctx_seq
+                        // WITHOUT any intervening decode or prefill_phase call.
+                        {
+                            llama_dense_homes::scoped_mutate guard(model_r->dense_homes(), 0);
+                            (void) model_r->dense_homes()->give_back(SIZE_MAX);
+                        }
+                        const size_t rf = llama_state_set_data(ctx_full.get(), saved_full.data(), saved_full.size());
+                        const size_t lim_f   = ctx_full->kv_device_limit_for_test(&sgpu_r.device);
+                        const size_t used_f  = ctx_full->kv_device_used_for_test(&sgpu_r.device);
+                        const size_t stage_f = ctx_full->kv_device_stage_reserve_for_test(&sgpu_r.device, target_cells);
+                        const uint32_t sp_f  = ctx_full->kv_device_spilled_layers_for_test(&sgpu_r.device);
+                        ok = require(rf > 0 &&
+                                     ctx_full->kv_dense_ring_deducted_for_test() == ring_sz &&
+                                     lim_f == limit_res - ring_sz &&
+                                     sp_f > 0 &&
+                                     used_f + stage_f <= lim_f,
+                                     "gov-i-5c (F3): llama_state_set_data immediately after peer eviction reconciled lowered limit and spilled within budget") && ok;
+
+                        const size_t rs = llama_state_seq_set_data(ctx_seq.get(), saved_seq.data(), saved_seq.size(), 0);
+                        const size_t lim_s   = ctx_seq->kv_device_limit_for_test(&sgpu_r.device);
+                        const size_t used_s  = ctx_seq->kv_device_used_for_test(&sgpu_r.device);
+                        const size_t stage_s = ctx_seq->kv_device_stage_reserve_for_test(&sgpu_r.device, target_cells);
+                        const uint32_t sp_s  = ctx_seq->kv_device_spilled_layers_for_test(&sgpu_r.device);
+                        ok = require(rs > 0 &&
+                                     ctx_seq->kv_dense_ring_deducted_for_test() == ring_sz &&
+                                     lim_s == limit_res - ring_sz &&
+                                     sp_s > 0 &&
+                                     used_s + stage_s <= lim_s,
+                                     "gov-i-5c (F3): llama_state_seq_set_data immediately after peer eviction reconciled lowered limit and spilled within budget") && ok;
+                    }
+                }
+            }
+        }
+
+        // gov-i-4: Fragmentation rollback guard when zero-ring full-residency stops mid-hold:
+        // gives back newly-held layers so keep_streaming remains free for the stream ring.
+        {
+            gov_streaming_gpu sgpu("FakeGovStreamI4Frag", /*is_unified=*/false, 64 * MiB, 256 * MiB);
+            auto gguf = make_dense_gguf();
+            llama_model_params mp = llama_model_default_params();
+            ggml_backend_dev_t devs[2] = { &sgpu.device, nullptr };
+            mp.devices      = devs;
+            mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp.n_gpu_layers = 999;
+            mp.ssd_homes    = true;
+
+            std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+                llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+            ok = require(model != nullptr && model->dense_homes() != nullptr && !model->dense_homes()->empty(),
+                         "gov-i-4: dense model loaded for fragmentation rollback test") && ok;
+            if (model) {
+                const size_t rem_all   = model->dense_homes()->plan_hold(SIZE_MAX);
+                const size_t one_layer = model->dense_homes()->next_bytes();
+                const size_t ring_sz   = size_t(ssd::stream::runtime::ring_bytes_for(model->dense_homes()->largest()));
+                const size_t f16_sz    = model->dense_homes()->largest_f16();
+                // Model live free VRAM decreasing by held_bytes(), plus a 300 KiB fragmentation penalty
+                // when the 4th layer fails so free_after drops below keep_streaming and triggers rollback.
+                const size_t start_free = rem_all + f16_sz + 200 * 1024;
+                int layer_allocs = 0;
+                bool post_hold_frag = false;
+                sgpu.on_memory_query = [&](size_t & free_out) {
+                    const size_t used = model->dense_homes()->held_bytes();
+                    const size_t extra = (post_hold_frag && used > 0) ? (300 * 1024) : 0;
+                    free_out = start_free > (used + extra) ? (start_free - used - extra) : 0;
+                };
+                sgpu.on_alloc_buffer = [&](size_t size) -> bool {
+                    if (size >= one_layer) {
+                        ++layer_allocs;
+                        if (layer_allocs >= 4) {
+                            post_hold_frag = true;
+                            return false; // 4th layer fails -> 3 layers held, streamed_bytes() > 0!
+                        }
+                    }
+                    return true;
+                };
+
+                llama_context_params cp = llama_context_default_params();
+                cp.n_ctx = 256; cp.n_batch = 64; cp.n_ubatch = 64;
+                cp.n_threads = 1; cp.n_threads_batch = 1; cp.ssd_options = opts.get();
+                std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                    llama_init_from_model(model.get(), cp), llama_free);
+                size_t final_free = 0, final_total = 0;
+                sgpu.dev_memory_hook(&sgpu.device, &final_free, &final_total);
+                sgpu.on_alloc_buffer = nullptr;
+                sgpu.on_memory_query = nullptr;
+
+                // Rollback guard must have popped at least 1 of the 3 held layers (< 3 * one_layer)
+                // so free VRAM stayed >= f16_sz + ring_sz for the stream ring, and decode streams cleanly!
+                ok = require(ctx != nullptr &&
+                             layer_allocs >= 4 &&
+                             model->dense_homes()->streamed_bytes() > 0 &&
+                             model->dense_homes()->held_bytes() < 3 * one_layer &&
+                             final_free >= f16_sz + ring_sz,
+                             "gov-i-4: fragmentation mid-full-residency rolled back held layers to preserve stream ring headroom") && ok;
+                if (ctx) {
+                    llama_token toks[4] = { 1, 2, 3, 4 };
+                    ok = require(llama_decode(ctx.get(), llama_batch_get_one(toks, 4)) == 0 &&
+                                 sgpu.stream_use_calls.load(std::memory_order_acquire) > 0 &&
+                                 sgpu.stream_use_empty_failures.load(std::memory_order_acquire) == 0,
+                                 "gov-i-4: streaming decode succeeded cleanly after fragmentation rollback") && ok;
                 }
             }
         }

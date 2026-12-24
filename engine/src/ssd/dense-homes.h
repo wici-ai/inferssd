@@ -39,6 +39,11 @@ public:
 
     // a matrix of layer il in host memory, whose layer runs on dev
     void add(int il, ggml_backend_dev_t dev, ggml_tensor * matrix);
+    // records a host-resident 1D/2D MUL_MAT weight outside homed_matrices (e.g. partial offload)
+    // that the scheduler can still stream to the GPU even when all homed layers are resident
+    void note_unhomed_stream_matrix(const ggml_tensor * matrix);
+    size_t unhomed_stream_largest() const;
+    size_t unhomed_stream_largest_f16() const;
     // a model file and where the model maps it: a streamed layer without a pinned copy is read from it, around the
     // page cache
     struct file {
@@ -212,6 +217,8 @@ private:
     std::vector<layer> layers;     // by layer index
     std::vector<size_t> order;     // indices into layers, the order they are held in
     size_t n_held = 0;             // a prefix of order
+    size_t unhomed_stream_largest_ = 0;
+    size_t unhomed_stream_largest_f16_ = 0;
     std::atomic<uint64_t> generation_{ 0 };
     std::function<void(const void *, size_t)> drop_pages;
     std::vector<file> files_;

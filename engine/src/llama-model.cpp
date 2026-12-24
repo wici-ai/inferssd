@@ -13660,10 +13660,26 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     if (!ml.homed_matrices.empty() && !ml.no_alloc) {
         auto homes = std::make_unique<llama_dense_homes>();
         size_t bytes = 0;
+        std::unordered_set<const ggml_tensor *> homed_set;
+        homed_set.reserve(ml.homed_matrices.size());
         for (const auto & [il, matrix] : ml.homed_matrices) {
             homes->add(il, dev_layer(il), matrix);
+            homed_set.insert(matrix);
             bytes += ggml_nbytes(matrix);
         }
+        auto note_if_unhomed_stream = [&](const ggml_tensor * w) {
+            if (!w || homed_set.count(w) || !w->buffer || ggml_n_dims(w) > 2) {
+                return;
+            }
+            if (ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                    ggml_backend_buffer_is_host(w->buffer)) {
+                homes->note_unhomed_stream_matrix(w);
+            }
+        };
+        for (const ggml_tensor * w : ml.mul_mat_weights) {
+            note_if_unhomed_stream(w);
+        }
+        note_if_unhomed_stream(output);
         homes->finish();
         for (size_t i = 0; i < pimpl->mappings.size() && i < ml.paths.size(); ++i) {
             if (pimpl->mappings[i]) {

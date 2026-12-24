@@ -3554,20 +3554,20 @@ static int test_dense_ssd(const size_t seed, const ggml_log_level log_level) {
         };
         check("SSD context", run(model.get(), options.get()));
         if (!on_cpu) {
-            // the second layer's matrices in host memory, plain and pinned: the GPU runs their products, their
-            // bytes streamed in for each graph, and gives the logits it gives with them in its memory
-            const char * layer = "blk\\.1\\.(attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_down|ffn_up)\\.weight";
-            check("matrices streamed from host memory",
-                    run(load(ggml_backend_cpu_buffer_type(), layer).get(), options.get()));
-            ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(device);
-            if (pinned) {
-                check("matrices streamed from pinned memory", run(load(pinned, layer).get(), options.get()));
-            }
             // the layers' matrices homed for the SSD context: the GPU holds every layer its memory has room for (all
             // of them here), and streams the ones it gives back
             llama_model_ptr homed = load(nullptr, nullptr, true);
             llama_dense_homes * homes = homed->dense_homes();
             if (llama_ssd_device_streams(device)) {
+                // the second layer's matrices in host memory, plain and pinned: the GPU runs their products, their
+                // bytes streamed in for each graph, and gives the logits it gives with them in its memory
+                const char * layer = "blk\\.1\\.(attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_down|ffn_up)\\.weight";
+                check("matrices streamed from host memory",
+                        run(load(ggml_backend_cpu_buffer_type(), layer).get(), options.get()));
+                ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(device);
+                if (pinned) {
+                    check("matrices streamed from pinned memory", run(load(pinned, layer).get(), options.get()));
+                }
                 if (!homes || homes->held_bytes() != 0 || homes->streamed_bytes() == 0) {
                     throw std::runtime_error("the layers' matrices were not homed in host memory");
                 }
@@ -4280,7 +4280,7 @@ static std::vector<llm_arch> get_audit_archs(const llm_arch target_arch) {
 
 // Explicit per-architecture bounds when all layers are offloaded to a single GPU.
 // By default tok_embd stays in host memory (1 leading CPU split + 1 GPU split = 2).
-// Gemma 3n / Gemma 4 also keep per_layer_tok_embd in host memory, hoisted into the same leading CPU split (2 splits).
+// Gemma 3n / Gemma 4 / HY-V4 Flash also keep per_layer_tok_embd in host memory, hoisted into the same leading CPU split (2 splits).
 // DeepSeek-V4.1 adds 2 mid-graph host-pinned Engram lookups (DSV41_ENGRAM_LAYERS = {1, 3}),
 // each adding a GPU -> CPU -> GPU transition (2 + 2 * 2 = 6 splits).
 static int max_expected_gpu_splits(const llm_arch arch) {
@@ -4294,7 +4294,7 @@ static size_t max_expected_cpu_nodes(const llm_arch arch) {
     if (arch == LLM_ARCH_DEEPSEEK41) {
         return 1 + DSV41_ENGRAM_LAYERS.size();
     }
-    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {
+    if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_HY_V4_FLASH) {
         return 2; // tok_embd + per_layer_tok_embd
     }
     return 1; // tok_embd
@@ -5320,9 +5320,22 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
         }
 
         // Unsupported target architecture (Llama) must still be rejected.
+        // Match layer count, embedding size, and GPT-2 vocabulary so geometry,
+        // vocabulary, and tap-range checks pass and only the architecture guard rejects it.
         {
+            gguf_context_ptr llama_4l_kv = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+            gguf_set_val_u32(llama_4l_kv.get(), "llama.block_count", (uint32_t) n_layer);
+            set_shared_gpt2_vocab(llama_4l_kv.get(), n_vocab, false);
+            auto llama_4l = get_model_and_ctx(llama_4l_kv.get(), nullptr, seed, {});
+            GGML_ASSERT(llama_model_n_layer(llama_4l.first.get()) == n_layer);
+            GGML_ASSERT(llama_model_n_embd(llama_4l.first.get()) == llama_model_n_embd(dft_ok.get()));
+            const llama_vocab * tgt_vocab = llama_model_get_vocab(llama_4l.first.get());
+            const llama_vocab * dft_vocab = llama_model_get_vocab(dft_ok.get());
+            GGML_ASSERT(llama_vocab_type(tgt_vocab) == llama_vocab_type(dft_vocab));
+            GGML_ASSERT(llama_vocab_n_tokens(tgt_vocab) == llama_vocab_n_tokens(dft_vocab));
+
             auto cp_llama = cp_tgt;
-            llama_context_ptr ctx_llama(llama_init_from_model(llama_base.first.get(), cp_llama));
+            llama_context_ptr ctx_llama(llama_init_from_model(llama_4l.first.get(), cp_llama));
             GGML_ASSERT(ctx_llama != nullptr);
             GGML_ASSERT(common_speculative_init(sp, ctx_llama.get()) == nullptr);
         }

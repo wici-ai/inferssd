@@ -1488,6 +1488,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_context * ctx = ctx_for_buft(buft);
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
+        if (weight_op == GGML_OP_MUL_MAT) {
+            mul_mat_weights.insert(ret);
+        }
         if (homed) {
             homed_matrices.emplace_back(tn.bid, ret);
         }

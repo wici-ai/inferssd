@@ -333,6 +333,12 @@ struct llama_context {
     // Active dense prompt pass size: equals cparams.n_ubatch unless a splittable dense prompt
     // shrank dense_text_ubatch under memory pressure (cparams.n_ubatch stays the configured capacity).
     uint32_t dense_active_ubatch() const;
+    size_t kv_device_limit_for_test(ggml_backend_dev_t dev) const;
+    size_t kv_device_used_for_test(ggml_backend_dev_t dev) const;
+    uint32_t kv_device_spilled_layers_for_test(ggml_backend_dev_t dev) const;
+    size_t kv_device_stage_reserve_for_test(ggml_backend_dev_t dev, uint32_t cells) const;
+    ggml_backend_buffer_type_t kv_swap_host_buft_for_test(ggml_backend_buffer_type_t buft);
+    size_t kv_dense_ring_deducted_for_test() const { return kv_dense_ring_deducted; }
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
     size_t state_set_data(const uint8_t * src, size_t size);
@@ -473,8 +479,17 @@ private:
                          bool fit_requested, bool * backend_limit_checked = nullptr) const;
     std::shared_ptr<llama_kv_spill_budget> kv_spill_budget;
     std::map<ggml_backend_dev_t, size_t> kv_base_compute_bytes;
+    size_t kv_dense_ring_deducted = 0;
+    bool   kv_budget_calibrated   = false;
     uint32_t kv_spilled_layers = 0;
     bool kv_default_pipeline = false;
+    // Keep kv_spill_budget->device_limit synchronized with whether dense streaming currently needs
+    // a GPU stream ring (homed streamed layers, unhomed host weights, or a live ring) so fully
+    // resident dense models reclaim ring bytes while partial offload keeps ring headroom reserved.
+    size_t required_dense_ring_bytes() const;
+    void sync_kv_dense_ring_reserve();
+    // Estimate baseline GPU compute scratch before initial sched_reserve() has populated kv_base_compute_bytes.
+    size_t estimate_dense_compute_bytes(ggml_backend_dev_t dev) const;
     // Update proactive F16 -> Q8_0 soft ceilings on kv_spill_budget so growing KV compresses
     // in-place before cannibalizing hot expert caches or GPU-homed layer weights.
     void update_kv_q8_limits(bool log_quota = false);
@@ -493,9 +508,9 @@ private:
     void finish_ssd_kv_pass(bool allow_defer);
 
     // The layers' matrices the model homes in host memory (llama_dense_homes) with an SSD context on a GPU that
-    // streams: the GPU holds those its memory has room for once the graph is reserved, ahead of the expert caches, and
+    // streams: the GPU holds those its memory has room for ahead of the expert caches, and
     // gives layers back when the KV cache grows past what the expert caches can give (they stream from then on).
-    void hold_dense_layers();
+    void hold_dense_layers(bool reserve_after = true);
     bool give_dense_layers(size_t bytes, bool unified_only = false, bool allow_pin = true);
     // the streamed layers' pinned host copies, as far as the context's host budget has room
     void pin_dense_layers();
@@ -505,6 +520,7 @@ private:
     void publish_homes_device_held() noexcept;
     void publish_homes_device_held_dense(uint64_t dense_unified_bytes) noexcept;
     void sync_dense_homes_peer_invalidation();
+    void sync_dense_homes_peer_invalidation_under_use();
     void teardown_dense_homes_and_reclaimers() noexcept;
     // Shared host memory governance for both MoE (via cpu_sink_runtime) and Dense (via ssd_runtime->host).
     bool has_ssd_host() const noexcept;
@@ -531,6 +547,7 @@ private:
     uint64_t expert_homes_generation() const;
     void sync_cpu_sink_layer_priority();
     uint64_t dense_homes_consumer_id = 0;
+    uint64_t dense_homes_synced_gen = 0;
     std::atomic<bool> dense_homes_peer_invalidated { false };
     mutable std::mutex homes_publish_mtx_;
     uint64_t published_dense_unified_bytes = 0;

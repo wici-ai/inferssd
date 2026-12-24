@@ -5194,6 +5194,17 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
     n = std::min<uint32_t>(size_max, GGML_PAD(n, n_grow));
 
     const uint32_t n_old = get_size();
+    const uint32_t prev_active_cells = spill_budget ? spill_budget->active_cells : 0;
+    struct active_cells_rollback {
+        llama_kv_spill_budget * budget = nullptr;
+        uint32_t prev = 0;
+        bool committed = false;
+        ~active_cells_rollback() {
+            if (budget && !committed) {
+                budget->active_cells = prev;
+            }
+        }
+    } active_cells_guard { spill_budget.get(), prev_active_cells, false };
     if (spill_budget) {
         reclaim_working_sets();
         const uint32_t logical_n = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(n) * uint64_t(cell_ratio)));
@@ -5217,6 +5228,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         size_t steady_device      = 0;
         size_t peak_host          = 0;
         size_t peak_device        = 0;
+        std::map<ggml_backend_dev_t, size_t> steady_device_by_dev;
         for (const auto & layer : layers) {
             if (layer.tier == kv_tier::SSD || layer.n_committed >= n) {
                 continue;
@@ -5228,6 +5240,9 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             const size_t   d_host_phys = (layer.tier == kv_tier::HOST || layer.home_is_host)
                 ? layer.row_bytes * delta : 0;
             const size_t   d_device = layer_device_bytes(layer, layer.tier, delta);
+            if (d_device > 0 && !layer.home_is_host && layer.home_dev) {
+                steady_device_by_dev[layer.home_dev] += d_device;
+            }
             // Reallocation allocates both replacement K/V stores before freeing the old ones;
             // include the overlapping old bytes in the peak admission request while keeping
             // steady-state accounting (final_host/final_device and budget_account) separate.
@@ -5248,6 +5263,62 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         }
         final_host   = steady_host;
         final_device = steady_device;
+
+        // Whenever a device carries an active dense stream ring deduction (whether activated
+        // during this call, a prior refused admission, or peer reconciliation), keep the
+        // ring-adjusted device_limit binding across retries and subsequent calls so partial or
+        // failed spills cannot commit resident + pending + staging+mask over budget.
+        const auto exceeds_binding_device_limit = [&]() -> bool {
+            if (!spill_budget) {
+                return false;
+            }
+            for (const auto & [dev, lim] : spill_budget->device_limit) {
+                if (lim == SIZE_MAX) {
+                    continue;
+                }
+                const auto ring_it = spill_budget->device_dense_ring_reserve.find(dev);
+                if (ring_it == spill_budget->device_dense_ring_reserve.end() || ring_it->second == 0) {
+                    continue;
+                }
+                const auto used_it = spill_budget->device_used.find(dev);
+                const size_t used_dev = used_it != spill_budget->device_used.end() ? used_it->second : 0;
+                const auto add_it = steady_device_by_dev.find(dev);
+                const size_t add_bytes = add_it != steady_device_by_dev.end() ? add_it->second : 0;
+                const auto sp_it = spill_budget->device_spilled_layers.find(dev);
+                const size_t stage_res = (sp_it != spill_budget->device_spilled_layers.end() && sp_it->second > 0)
+                    ? device_stage_reserve(dev, n)
+                    : 0;
+                if (used_dev + add_bytes + stage_res > lim) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (exceeds_binding_device_limit()) {
+            std::vector<std::pair<kv_tier, bool>> before_tiers;
+            before_tiers.reserve(layers.size());
+            for (const auto & l : layers) {
+                before_tiers.emplace_back(l.tier, l.quantized);
+            }
+            plan_and_apply_spills(n_old, n, restoring);
+            bool changed = false;
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (layers[i].tier != before_tiers[i].first || layers[i].quantized != before_tiers[i].second) {
+                    changed = true;
+                    break;
+                }
+            }
+            if (changed) {
+                continue;
+            }
+            if (any_rebound) {
+                ++generation;
+            }
+            LLAMA_LOG_ERROR("%s: no feasible placement within ring-adjusted device limit for %u cells of %u\n",
+                    __func__, n, size_max);
+            return false;
+        }
 
         if (peak_host == 0 && peak_device == 0) {
             break;
@@ -5270,9 +5341,16 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         // rolls back to each layer's prior committed size before canceling the commit ticket.
         std::vector<std::pair<size_t, uint32_t>> grown;
         size_t failed_idx = SIZE_MAX;
+        if (spill_budget) {
+            spill_budget->device_limit_exceeded = false;
+        }
         const auto allocate = [&] {
             grown.clear();
             failed_idx = SIZE_MAX;
+            if (exceeds_binding_device_limit()) {
+                spill_budget->device_limit_exceeded = true;
+                return false;
+            }
             for (size_t i = 0; i < layers.size(); ++i) {
                 kv_layer & layer = layers[i];
                 if (layer.tier == kv_tier::SSD || layer.n_committed >= n) {
@@ -5443,6 +5521,11 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             break;
         }
 
+        if (spill_budget && spill_budget->device_limit_exceeded) {
+            spill_budget->device_limit_exceeded = false;
+            continue;
+        }
+
         const bool prefer_device = peak_device > 0 &&
             (failed_idx == SIZE_MAX || (layers[failed_idx].tier == kv_tier::RESIDENT && !layers[failed_idx].home_is_host));
         if (spill_budget && spill_one_reactive(n_old, n, restoring, prefer_device)) {
@@ -5473,6 +5556,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
                 n_old, n, size_max, final_host/1024.0/1024.0, final_device/1024.0/1024.0);
     }
 
+    active_cells_guard.committed = true;
     for (auto & cells : v_cells) {
         cells.grow(n);
     }

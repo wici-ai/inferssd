@@ -54,6 +54,25 @@ void llama_dense_homes::add(int il, ggml_backend_dev_t layer_dev, ggml_tensor * 
     l.host_bytes += ggml_nbytes(t);
 }
 
+void llama_dense_homes::note_unhomed_stream_matrix(const ggml_tensor * matrix) {
+    if (!matrix) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    unhomed_stream_largest_ = std::max(unhomed_stream_largest_, ggml_nbytes(matrix));
+    unhomed_stream_largest_f16_ = std::max(unhomed_stream_largest_f16_, size_t(ggml_nelements(matrix)) * 2);
+}
+
+size_t llama_dense_homes::unhomed_stream_largest() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return unhomed_stream_largest_;
+}
+
+size_t llama_dense_homes::unhomed_stream_largest_f16() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return unhomed_stream_largest_f16_;
+}
+
 void llama_dense_homes::finish() {
     // the layers in bit-reversed index order: every prefix of it spreads over the model
     std::vector<size_t> present;

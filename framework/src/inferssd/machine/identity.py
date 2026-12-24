@@ -167,8 +167,10 @@ class NativeHost:
                         count = os.write(handle, block)
                         block, written = block[count:], written + count
                 os.fsync(handle)
-                if hasattr(os, "posix_fadvise"):
-                    os.posix_fadvise(handle, 0, 0, os.POSIX_FADV_DONTNEED)
+                fadvise = getattr(os, "posix_fadvise", None)
+                dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+                if fadvise is not None and dontneed is not None:
+                    fadvise(handle, 0, 0, dontneed)
             finally:
                 os.close(handle)
             yield path

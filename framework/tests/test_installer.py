@@ -3,6 +3,7 @@
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,10 +16,33 @@ posix_installer = pytest.mark.skipif(
 )
 
 
-@pytest.fixture
-def installation(tmp_path):
+_SYSTEM_UTILS = (
+    "sh",
+    "mktemp",
+    "mkdir",
+    "rm",
+    "mv",
+    "chmod",
+    "ln",
+    "readlink",
+    "cat",
+    "awk",
+    "curl",
+    "tar",
+    "gzip",
+    "dirname",
+)
+
+
+def _make_installation(tmp_path):
     tools = tmp_path / "tools"
-    tools.mkdir()
+    tools.mkdir(parents=True)
+    sysbin = tmp_path / "sysbin"
+    sysbin.mkdir(parents=True)
+    for name in _SYSTEM_UTILS:
+        resolved = shutil.which(name)
+        if resolved:
+            (sysbin / name).symlink_to(Path(resolved).absolute())
     helper = tools / "helper"
     helper.write_text(
         f"#!{sys.executable}\n"
@@ -93,15 +117,22 @@ elif name in ("python3", "python"):
         (tools / tool).symlink_to(helper)
     home = tmp_path / "install with spaces"
     bindir = tmp_path / "bin with spaces"
-    env = dict(
-        os.environ,
-        PATH=str(tools) + os.pathsep + os.environ["PATH"],
+    env = dict(os.environ)
+    env.pop("CUDACXX", None)
+    env.pop("HIPCXX", None)
+    env.update(
+        PATH=str(tools) + os.pathsep + str(sysbin),
         INFERSSD_HOME=str(home),
         INFERSSD_BIN_DIR=str(bindir),
         CMAKE_LOG=str(tmp_path / "cmake.log"),
         CALL_LOG=str(tmp_path / "calls.log"),
     )
     return home, bindir, env
+
+
+@pytest.fixture
+def installation(tmp_path):
+    return _make_installation(tmp_path)
 
 
 @posix_installer
@@ -160,6 +191,35 @@ def test_linux_builds_for_the_machines_gpus(installation, backend, glslc, preset
     log = Path(env["CMAKE_LOG"]).read_text()
     assert preset in log and "inferssd-memprobe" not in log
     assert ("install the Vulkan SDK" in result.stderr) == warned
+
+
+@posix_installer
+def test_linux_vulkan_without_glslc_ignores_host_path(tmp_path, monkeypatch):
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    host_glslc = host_bin / "glslc"
+    host_glslc.write_text("#!/bin/sh\nexit 0\n")
+    host_glslc.chmod(0o755)
+    # A utility found via a relative PATH entry must still work from sysbin.
+    (host_bin / "sh").symlink_to("/bin/sh")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", host_bin.name, prepend=os.pathsep)
+    monkeypatch.setenv("CUDACXX", "/host/nvcc")
+    monkeypatch.setenv("HIPCXX", "/host/hipcc")
+
+    _, _, env = _make_installation(tmp_path / "isolated")
+    assert "CUDACXX" not in env
+    assert "HIPCXX" not in env
+    tools = Path(env["PATH"].split(os.pathsep)[0])
+    (tools / "nvcc").unlink()
+    env.update(TEST_SYSTEM="Linux", TEST_GPU_BACKEND="Vulkan")
+    result = subprocess.run(
+        ["sh"], input=INSTALLER.read_text(), text=True, env=env, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+    log = Path(env["CMAKE_LOG"]).read_text()
+    assert "--preset linux-cpu\n" in log and "-DGGML_VULKAN=ON" not in log
+    assert "install the Vulkan SDK" in result.stderr
 
 
 @posix_installer

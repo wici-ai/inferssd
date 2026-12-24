@@ -15,7 +15,7 @@
   <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
   <a href="docs/README.zh-CN.md">简体中文</a>
 </p>
-<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan · ROCm in progress) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan) &nbsp;·&nbsp; FreeBSD (Vulkan)</p>
+<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan · ROCm in progress) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan) &nbsp;·&nbsp; FreeBSD (Vulkan, direct server)</p>
 
 **Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API. It runs **DeepSeek-V4.1-Flash-1017** and **Qwen3.8 Flash Next** in many quantizations, as well as **Muse-Spark-Open**, **Qwen3.6-35B-A3B**, **Qwen4-35B-A3B** and **Gemma4 E4B**.
 

@@ -802,9 +802,11 @@ llama_context::llama_context(
                     if (device_bytes) {
                         while (give_expert_layers(nullptr, device_bytes)) {
                             if (allocate()) { return true; }
+                            if (kv_spill_budget && kv_spill_budget->device_limit_exceeded) { return false; }
                         }
                         while (give_dense_layers(device_bytes, /*unified_only=*/false, /*allow_pin=*/false)) {
                             if (allocate()) { return true; }
+                            if (kv_spill_budget && kv_spill_budget->device_limit_exceeded) { return false; }
                         }
                     }
                     return false;
@@ -951,51 +953,6 @@ llama_context::llama_context(
             }
         }
 
-        sched_reserve();
-
-        // Calibrate per-device and host KV spill budgets against the baseline compute buffers and dense-stream ring
-        // now that the initial graph has been reserved, so resident KV layers never starve future graph reserves.
-        if (kv_spill_budget) {
-            if (!cparams.flash_attn) {
-                kv_spill_budget->dynamic_q8 = false;
-            }
-            llama_dense_homes * homes = model.dense_homes();
-            const size_t dense_ring = homes && !homes->empty() && ssd_runtime && ssd_runtime->services.gpu_transport
-                ? ssd::stream::runtime::ring_bytes_for(homes->largest()) + homes->largest_f16()
-                : 0;
-            size_t host_comp_overhead = 0;
-            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
-                const size_t comp = backend_buf_exp_size[i];
-                const bool is_host = ggml_backend_buft_is_host(backend_buft[i]);
-                const bool is_shared = !is_host && dev && ssd::gpu::shares_host_memory(dev);
-                if (is_host || is_shared) {
-                    host_comp_overhead += comp;
-                }
-                if (is_host) {
-                    continue;
-                }
-                if (comp > 0) {
-                    kv_base_compute_bytes[dev] = std::max(kv_base_compute_bytes[dev], comp);
-                }
-                auto it = kv_spill_budget->device_limit.find(dev);
-                if (it != kv_spill_budget->device_limit.end() && it->second != SIZE_MAX) {
-                    size_t overhead = comp;
-                    if (homes && homes->device() == dev) {
-                        overhead += dense_ring;
-                    }
-                    it->second = it->second > overhead ? it->second - overhead : 0;
-                }
-            }
-            if (kv_spill_budget->host_limit != SIZE_MAX && host_comp_overhead > 0) {
-                kv_spill_budget->host_limit = kv_spill_budget->host_limit > host_comp_overhead
-                    ? kv_spill_budget->host_limit - host_comp_overhead
-                    : 0;
-            }
-            kv_host_limit_initial  = kv_spill_budget->host_limit;
-            kv_host_limit_init_set = true;
-        }
-
         // Register the unified-memory reclaimer before holding dense or expert layers so host-arbiter
         // admissions (KV growth, prompt compute graphs) can reclaim idle retained compute buffers
         // first, then tail homed expert or dense layers on demand.
@@ -1052,8 +1009,73 @@ llama_context::llama_context(
             });
         }
 
-        // the layers the GPU holds, once the graph is reserved and before the expert caches take their storage
-        hold_dense_layers();
+        // Promote homed dense layers onto the GPU before initial sched_reserve() so resident Dense
+        // models avoid allocating a throwaway stream ring and running sched_reserve() twice at startup.
+        hold_dense_layers(/*reserve_after=*/false);
+
+        sched_reserve();
+
+        // Calibrate per-device and host KV spill budgets against the baseline compute buffers and dense-stream
+        // scratch now that the initial graph has been reserved, so resident KV layers never starve future graph reserves.
+        if (kv_spill_budget) {
+            if (!cparams.flash_attn) {
+                kv_spill_budget->dynamic_q8 = false;
+            }
+            llama_dense_homes * homes = model.dense_homes();
+            const size_t dense_f16 = homes && !homes->empty() && ssd_runtime && ssd_runtime->services.gpu_transport
+                ? std::max(homes->largest_f16(), homes->unhomed_stream_largest_f16())
+                : 0;
+            size_t host_comp_overhead = 0;
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+                const size_t comp = backend_buf_exp_size[i];
+                const bool is_host = ggml_backend_buft_is_host(backend_buft[i]);
+                const bool is_shared = !is_host && dev && ssd::gpu::shares_host_memory(dev);
+                if (is_host || is_shared) {
+                    host_comp_overhead += comp;
+                }
+                if (is_host) {
+                    continue;
+                }
+                if (comp > 0) {
+                    kv_base_compute_bytes[dev] = std::max(kv_base_compute_bytes[dev], comp);
+                }
+                auto it = kv_spill_budget->device_limit.find(dev);
+                if (it != kv_spill_budget->device_limit.end() && it->second != SIZE_MAX) {
+                    size_t overhead = comp;
+                    if (homes && homes->device() == dev) {
+                        overhead += dense_f16;
+                    }
+                    it->second = it->second > overhead ? it->second - overhead : 0;
+                }
+            }
+            if (kv_spill_budget->host_limit != SIZE_MAX && host_comp_overhead > 0) {
+                kv_spill_budget->host_limit = kv_spill_budget->host_limit > host_comp_overhead
+                    ? kv_spill_budget->host_limit - host_comp_overhead
+                    : 0;
+            }
+            kv_host_limit_initial  = kv_spill_budget->host_limit;
+            kv_host_limit_init_set = true;
+            kv_budget_calibrated   = true;
+            sync_kv_dense_ring_reserve();
+            if (homes && !homes->empty()) {
+                dense_homes_synced_gen = homes->generation();
+            }
+        }
+
+        // If any dense layers remain streamed after initial sched_reserve() (tight or >VRAM GPU),
+        // promote any extra layers that fit against the exact compute buffer and pin streamed layers
+        // (including any tail layers evicted during initial sched_reserve() recovery).
+        if (llama_dense_homes * dhomes = model.dense_homes(); dhomes && !dhomes->empty()) {
+            if (dhomes->next_bytes() > 0) {
+                hold_dense_layers(/*reserve_after=*/true);
+            }
+            if (dhomes->streamed_bytes() > 0 && !ssd::gpu::shares_host_memory(dhomes->device())) {
+                pin_dense_layers();
+            }
+        }
+
+        // the expert layers the GPU holds, once the graph is reserved and before the expert caches take their storage
         hold_expert_layers(/*reserve_after=*/true);
         update_kv_q8_limits(/*log_quota=*/true);
 
@@ -1229,15 +1251,44 @@ void llama_context::teardown_dense_homes_and_reclaimers() noexcept {
     }
 }
 
-void llama_context::sync_dense_homes_peer_invalidation() {
-    if (dense_homes_peer_invalidated.exchange(false, std::memory_order_acq_rel)) {
+void llama_context::sync_dense_homes_peer_invalidation_under_use() {
+    llama_dense_homes * homes = model.dense_homes();
+    if (!homes || homes->empty()) {
+        return;
+    }
+    const bool flagged = dense_homes_peer_invalidated.exchange(false, std::memory_order_acq_rel);
+    const uint64_t settled_gen = homes->generation();
+    if (flagged || settled_gen != dense_homes_synced_gen) {
         if (sched) { ggml_backend_sched_synchronize(sched.get()); }
         if (ssd_runtime) { ssd_runtime->stream.release_ring(); }
         if (gf_res_prev) { gf_res_prev->reset(); }
         clear_gf_cache();
         clear_decode_gpu_nodes();
         sched_need_reserve = true;
+        const size_t prev_deducted = kv_dense_ring_deducted;
+        sync_kv_dense_ring_reserve();
+        if (kv_dense_ring_deducted != prev_deducted) {
+            update_kv_q8_limits(false);
+        }
+        dense_homes_synced_gen = settled_gen;
     }
+}
+
+void llama_context::sync_dense_homes_peer_invalidation() {
+    llama_dense_homes * homes = model.dense_homes();
+    if (!homes || homes->empty()) {
+        return;
+    }
+    const bool flagged = dense_homes_peer_invalidated.load(std::memory_order_acquire);
+    const uint64_t cur_gen = homes->generation();
+    if (!flagged && cur_gen == dense_homes_synced_gen) {
+        return;
+    }
+    // Reconcile under the homes reader protocol so any in-flight peer scoped_mutate finishes
+    // writing weight bindings and bumping generation before we clear invalidation state or
+    // observe streamed_bytes() for KV ring accounting (F3).
+    llama_dense_homes::scoped_use use_guard(homes);
+    sync_dense_homes_peer_invalidation_under_use();
 }
 
 llama_context::~llama_context() {
@@ -2043,16 +2094,143 @@ void llama_context::update_kv_q8_limits(bool log_quota) {
     }
 }
 
-void llama_context::hold_dense_layers() {
+size_t llama_context::kv_device_limit_for_test(ggml_backend_dev_t dev) const {
+    if (!kv_spill_budget || !dev) {
+        return SIZE_MAX;
+    }
+    const auto it = kv_spill_budget->device_limit.find(dev);
+    return it != kv_spill_budget->device_limit.end() ? it->second : SIZE_MAX;
+}
+
+size_t llama_context::kv_device_used_for_test(ggml_backend_dev_t dev) const {
+    if (!kv_spill_budget || !dev) {
+        return 0;
+    }
+    const auto it = kv_spill_budget->device_used.find(dev);
+    return it != kv_spill_budget->device_used.end() ? it->second : 0;
+}
+
+uint32_t llama_context::kv_device_spilled_layers_for_test(ggml_backend_dev_t dev) const {
+    if (!kv_spill_budget || !dev) {
+        return 0;
+    }
+    const auto it = kv_spill_budget->device_spilled_layers.find(dev);
+    return it != kv_spill_budget->device_spilled_layers.end() ? it->second : 0;
+}
+
+size_t llama_context::kv_device_stage_reserve_for_test(ggml_backend_dev_t dev, uint32_t cells) const {
+    if (!kv_spill_budget || !dev) {
+        return 0;
+    }
+    const auto sp_it = kv_spill_budget->device_spilled_layers.find(dev);
+    if (sp_it == kv_spill_budget->device_spilled_layers.end() || sp_it->second == 0) {
+        return 0;
+    }
+    const auto row_it = kv_spill_budget->stage_row_bytes.find(dev);
+    const size_t row = row_it != kv_spill_budget->stage_row_bytes.end() ? row_it->second : 0;
+    return row * size_t(cells) + sizeof(float) * size_t(cells);
+}
+
+ggml_backend_buffer_type_t llama_context::kv_swap_host_buft_for_test(ggml_backend_buffer_type_t buft) {
+    if (!kv_spill_budget) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t prev = kv_spill_budget->host_buft;
+    kv_spill_budget->host_buft = buft;
+    return prev;
+}
+
+size_t llama_context::required_dense_ring_bytes() const {
+    if (!ssd_runtime || !ssd_runtime->services.gpu_transport) {
+        return 0;
+    }
+    const size_t live_ring = size_t(ssd_runtime->stream.ring_bytes());
+    llama_dense_homes * homes = model.dense_homes();
+    if (!homes || homes->empty()) {
+        return live_ring;
+    }
+    size_t largest = homes->unhomed_stream_largest();
+    if (homes->streamed_bytes() > 0) {
+        largest = std::max(largest, homes->largest());
+    }
+    const size_t needed = largest > 0
+        ? size_t(ssd::stream::runtime::ring_bytes_for(largest))
+        : 0;
+    return std::max(live_ring, needed);
+}
+
+void llama_context::sync_kv_dense_ring_reserve() {
+    if (!kv_budget_calibrated || !kv_spill_budget || !ssd_runtime || !ssd_runtime->services.gpu_transport) {
+        return;
+    }
+    llama_dense_homes * homes = model.dense_homes();
+    if (!homes || homes->empty()) {
+        return;
+    }
+    auto it = kv_spill_budget->device_limit.find(homes->device());
+    if (it == kv_spill_budget->device_limit.end() || it->second == SIZE_MAX) {
+        kv_dense_ring_deducted = 0;
+        kv_spill_budget->device_dense_ring_reserve.erase(homes->device());
+        return;
+    }
+    const size_t want = required_dense_ring_bytes();
+    if (want > kv_dense_ring_deducted) {
+        const size_t delta = want - kv_dense_ring_deducted;
+        const size_t taken = std::min(it->second, delta);
+        it->second -= taken;
+        kv_dense_ring_deducted += taken;
+    } else if (want < kv_dense_ring_deducted) {
+        const size_t give_back = kv_dense_ring_deducted - want;
+        it->second = it->second > SIZE_MAX - give_back ? SIZE_MAX : it->second + give_back;
+        kv_dense_ring_deducted = want;
+    }
+    if (want > 0) {
+        kv_spill_budget->device_dense_ring_reserve[homes->device()] = want;
+    } else {
+        kv_spill_budget->device_dense_ring_reserve.erase(homes->device());
+    }
+}
+
+size_t llama_context::estimate_dense_compute_bytes(ggml_backend_dev_t dev) const {
+    if (!dev) {
+        return 0;
+    }
+    const uint64_t ub = std::max<uint64_t>(1, std::min<uint64_t>(cparams.n_ctx, cparams.n_ubatch));
+    const uint64_t n_embd = model.hparams.n_embd;
+    uint64_t max_ffn_elems  = 0;
+    uint64_t max_attn_elems = 0;
+    for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+        if (model.dev_layer(il) != dev) {
+            continue;
+        }
+        const uint64_t n_ff_il = model.hparams.n_ff(il);
+        max_ffn_elems = std::max<uint64_t>(max_ffn_elems, uint64_t(2) * n_ff_il + n_embd);
+        const uint64_t attn_il =
+            uint64_t(model.hparams.n_head(il)) * uint64_t(model.hparams.n_embd_head_k(il)) +
+            uint64_t(model.hparams.n_embd_k_gqa(il)) +
+            uint64_t(model.hparams.n_embd_v_gqa(il));
+        max_attn_elems = std::max<uint64_t>(max_attn_elems, attn_il);
+    }
+    const uint64_t max_elems = std::max(max_ffn_elems, max_attn_elems);
+    if (max_elems == 0) {
+        return 0;
+    }
+    const uint64_t bytes = ub > (UINT64_MAX / sizeof(float)) / max_elems
+        ? UINT64_MAX
+        : ub * max_elems * sizeof(float);
+    return size_t(std::min<uint64_t>(bytes, SIZE_MAX));
+}
+
+void llama_context::hold_dense_layers(bool reserve_after) {
     llama_dense_homes * homes = model.dense_homes();
     if (!homes || homes->empty() || !homes->next_bytes() || !ssd_runtime || !ssd_runtime->services.gpu_transport) {
         return;
     }
     const bool unified = ssd::gpu::shares_host_memory(homes->device());
-    // what the GPU keeps free beside them: the settings' reserve, the ring the streamed matrices land in, the
-    // backend's work memory for a product of the largest matrix (a copy of it at 16 bits where it runs through BLAS),
-    // and any pending compute/KV-staging headroom when spilled KV layers will be staged on this GPU;
-    // the ring now is part of what is free for them
+    // what the GPU keeps free beside them: the settings' reserve, the backend's work memory for a product of the
+    // largest matrix (a copy of it at 16 bits where it runs through BLAS), any pending compute/KV-staging headroom,
+    // and (only while any layer will still stream) the ring the streamed matrices land in;
+    // the ring now is part of what is free for them.
     size_t kv_keep = 0;
     if (kv_spilled_layers > 0 && kv_spill_budget) {
         const auto it = kv_spill_budget->stage_row_bytes.find(homes->device());
@@ -2064,28 +2242,56 @@ void llama_context::hold_dense_layers() {
         const auto it = kv_base_compute_bytes.find(homes->device());
         if (it != kv_base_compute_bytes.end()) {
             kv_keep += it->second;
+        } else {
+            kv_keep += estimate_dense_compute_bytes(homes->device());
         }
     }
     if (in_graph_compute) {
         return;
     }
-    const size_t keep = ssd_runtime->services.gpu_reserve_bytes +
-        ssd::stream::runtime::ring_bytes_for(homes->largest()) + homes->largest_f16() + kv_keep;
-    size_t free = 0, total = 0;
-    ggml_backend_dev_memory(homes->device(), &free, &total);
-    free += ssd_runtime->stream.ring_bytes();
-    if (free < keep || free - keep < homes->next_bytes()) {
+    const size_t unhomed_largest = homes->unhomed_stream_largest();
+    const size_t unhomed_ring_bytes = unhomed_largest > 0
+        ? size_t(ssd::stream::runtime::ring_bytes_for(unhomed_largest))
+        : 0;
+    const size_t ring_bytes = size_t(ssd::stream::runtime::ring_bytes_for(std::max(homes->largest(), unhomed_largest)));
+    const size_t scratch_f16 = std::max(homes->largest_f16(), homes->unhomed_stream_largest_f16());
+    const size_t base_keep = ssd_runtime->services.gpu_reserve_bytes + scratch_f16 + kv_keep;
+    const size_t keep_resident = base_keep > SIZE_MAX - unhomed_ring_bytes ? SIZE_MAX : base_keep + unhomed_ring_bytes;
+    const size_t keep_streaming = base_keep > SIZE_MAX - ring_bytes ? SIZE_MAX : base_keep + ring_bytes;
+    const size_t remaining_dev_bytes = homes->plan_hold(SIZE_MAX);
+    const size_t next_layer_bytes = homes->next_bytes();
+    if (remaining_dev_bytes == 0 || next_layer_bytes == 0) {
         return;
     }
-    size_t budget = free - keep;
+
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(homes->device(), &free, &total);
+    const size_t cur_ring = size_t(ssd_runtime->stream.ring_bytes());
+    free = free > SIZE_MAX - cur_ring ? SIZE_MAX : free + cur_ring;
+
+    size_t host_surplus = SIZE_MAX;
     if (unified && ssd_runtime->host) {
         const auto measured = ssd_runtime->host->measure(0);
         if (!measured) {
             return;
         }
-        const size_t host_surplus = size_t(std::min<uint64_t>(measured.value.surplus(), SIZE_MAX));
-        budget = std::min(budget, host_surplus);
-        if (budget < homes->next_bytes() || homes->plan_hold(budget) == 0) {
+        host_surplus = size_t(std::min<uint64_t>(measured.value.surplus(), SIZE_MAX));
+    }
+
+    // When every remaining unheld layer fits alongside keep_resident (and host_surplus on UMA),
+    // no stream ring will exist after promotion (streamed_bytes() == 0), so do not hold back
+    // ring_bytes_for(largest).
+    const bool precheck_full_resident =
+        free >= keep_resident &&
+        (free - keep_resident) >= remaining_dev_bytes &&
+        (!unified || host_surplus >= remaining_dev_bytes);
+    const size_t precheck_keep = precheck_full_resident ? keep_resident : keep_streaming;
+    if (free < precheck_keep || free - precheck_keep < next_layer_bytes) {
+        return;
+    }
+    if (unified && ssd_runtime->host) {
+        const size_t precheck_budget = std::min(free - precheck_keep, host_surplus);
+        if (precheck_budget < next_layer_bytes || homes->plan_hold(precheck_budget) == 0) {
             return;
         }
     }
@@ -2112,14 +2318,27 @@ void llama_context::hold_dense_layers() {
         ring_released = true;
     }
     ggml_backend_dev_memory(homes->device(), &free, &total);
-    budget = free > keep ? free - keep : 0;
-    ssd::host::allocation_ticket host_ticket;
+    const size_t rem_now = homes->plan_hold(SIZE_MAX);
+    if (rem_now == 0) {
+        return;
+    }
+    size_t host_surplus_now = SIZE_MAX;
     if (unified && ssd_runtime->host) {
         const auto measured = ssd_runtime->host->measure(0);
         if (!measured) {
             return;
         }
-        budget = std::min(budget, size_t(std::min<uint64_t>(measured.value.surplus(), SIZE_MAX)));
+        host_surplus_now = size_t(std::min<uint64_t>(measured.value.surplus(), SIZE_MAX));
+    }
+    const bool try_full_resident =
+        free >= keep_resident &&
+        (free - keep_resident) >= rem_now &&
+        (!unified || host_surplus_now >= rem_now);
+    const size_t keep = try_full_resident ? keep_resident : keep_streaming;
+    size_t budget = free > keep ? free - keep : 0;
+    ssd::host::allocation_ticket host_ticket;
+    if (unified && ssd_runtime->host) {
+        budget = std::min(budget, host_surplus_now);
         const size_t planned = homes->plan_hold(budget);
         if (planned == 0) {
             return;
@@ -2144,6 +2363,18 @@ void llama_context::hold_dense_layers() {
         }
         pinned_before = homes->pinned_bytes();
         held = homes->hold(budget);
+        // If zero-ring full-residency was attempted but device allocation stopped early (e.g. VRAM
+        // fragmentation), layers still stream and require ring_bytes_for(largest): give back just
+        // enough of the newly-held layers so keep_streaming stays free for the stream ring.
+        if (try_full_resident && held > 0 && homes->streamed_bytes() > 0) {
+            size_t free_after = 0, total_after = 0;
+            ggml_backend_dev_memory(homes->device(), &free_after, &total_after);
+            if (free_after < keep_streaming) {
+                const size_t deficit = keep_streaming - free_after;
+                const size_t given = homes->give_back(std::min(deficit, held));
+                held = held > given ? held - given : 0;
+            }
+        }
         if (held > 0) {
             // Publish actual held bytes BEFORE committing the pending ticket so peer clients never
             // observe a window with neither pending debit nor held bytes (including partial holds
@@ -2172,7 +2403,14 @@ void llama_context::hold_dense_layers() {
         pin_dense_layers();
     }
     if (held > 0) {
-        update_kv_q8_limits(false);
+        sync_kv_dense_ring_reserve();
+        dense_homes_synced_gen = homes->generation();
+        if (kv_budget_calibrated) {
+            update_kv_q8_limits(false);
+        }
+    }
+    if (held == 0 && !ring_released) {
+        return;
     }
     LLAMA_LOG_INFO("%s: %s holds %.2f GiB of the layers' matrices, %.2f GiB stream (%.2f GiB of them pinned; "
             "%.2f GiB free, %.2f GiB kept)\n", __func__, ggml_backend_dev_name(homes->device()),
@@ -2184,7 +2422,9 @@ void llama_context::hold_dense_layers() {
     clear_gf_cache();
     clear_decode_gpu_nodes();
     sched_need_reserve = true;
-    sched_reserve();
+    if (reserve_after) {
+        sched_reserve();
+    }
 }
 
 bool llama_context::give_dense_layers(size_t bytes, bool unified_only, bool allow_pin) {
@@ -2207,7 +2447,8 @@ bool llama_context::give_dense_layers(size_t bytes, bool unified_only, bool allo
         if (!mutate_guard.try_acquire(homes, dense_homes_consumer_id)) {
             return false;
         }
-        const uint64_t ring = ssd::stream::runtime::ring_bytes_for(homes->largest());
+        const uint64_t ring = ssd::stream::runtime::ring_bytes_for(
+            std::max(homes->largest(), homes->unhomed_stream_largest()));
         const uint64_t ring_now = ssd_runtime->stream.ring_bytes();
         const size_t ring_delta = size_t(ring > ring_now ? ring - ring_now : 0);
         const size_t want = bytes > SIZE_MAX - ring_delta ? SIZE_MAX : bytes + ring_delta;
@@ -2225,6 +2466,8 @@ bool llama_context::give_dense_layers(size_t bytes, bool unified_only, bool allo
     if (allow_pin && !unified_only && !unified) {
         pin_dense_layers();
     }
+    sync_kv_dense_ring_reserve();
+    dense_homes_synced_gen = homes->generation();
     update_kv_q8_limits(false);
     LLAMA_LOG_INFO("%s: %s gave back %.2f GiB of the layers' matrices for %.2f MiB: %.2f GiB held, %.2f GiB stream "
             "(%.2f GiB of them pinned)\n", __func__, ggml_backend_dev_name(homes->device()), given / 1073741824.0,
@@ -2280,6 +2523,7 @@ void llama_context::pin_dense_layers() {
     mutate_guard.reset();
     // the graphs split before stream the matrices from where they were
     if (pinned) {
+        dense_homes_synced_gen = homes->generation();
         if (gf_res_prev) {
             gf_res_prev->reset();
         }
@@ -2323,6 +2567,7 @@ bool llama_context::unpin_dense_layers(size_t bytes) {
         }
         return false;
     }
+    dense_homes_synced_gen = homes->generation();
     host_note_memory_change();
     LLAMA_LOG_INFO("[ssd_dense_homes] event=unpin freed_mib=%.1f pinned_mib=%.1f\n",
             freed / 1048576.0, homes->pinned_bytes() / 1048576.0);
@@ -3941,9 +4186,16 @@ void llama_context::finish_ssd_kv_pass(bool allow_defer) {
 
 bool llama_context::fit_prefill_cells(uint32_t count) {
     if (sched) { synchronize(); }
-    refresh_kv_host_limit();
     const uint32_t generation = memory->get_generation();
-    const bool fitted = memory->fit_cells(count);
+    bool fitted = false;
+    {
+        // Hold the homes reader lock across peer reconciliation and KV admission so a peer
+        // context cannot evict resident dense weights out from under our planned KV device_limit.
+        llama_dense_homes::scoped_use homes_guard(model.dense_homes());
+        sync_dense_homes_peer_invalidation_under_use();
+        refresh_kv_host_limit();
+        fitted = memory->fit_cells(count);
+    }
     if (memory->get_generation() != generation) {
         host_note_memory_change();
         update_ssd_kv_page_cache_policy(/*force=*/true);
@@ -6249,8 +6501,14 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             if (sched) { synchronize(); }
             cpu_sink_runtime->begin(nullptr, 0, false);
         }
-        if (n_cells && !memory->reserve_cells(n_cells)) {
-            cells_refused = true;
+        if (n_cells) {
+            llama_dense_homes::scoped_use homes_guard(model.dense_homes());
+            sync_dense_homes_peer_invalidation_under_use();
+            if (!memory->reserve_cells(n_cells)) {
+                cells_refused = true;
+            }
+        } else {
+            sync_dense_homes_peer_invalidation();
         }
         // A prompt's own graph is reserved here when something asked for a reserve before its first ubatch (the
         // request's sampler, the draft head's next-token embeddings): one that does not fit takes a smaller ubatch,
@@ -8517,8 +8775,9 @@ ggml_cgraph * llama_context::graph_reserve(
             if (sizes) {
                 if (has_ssd_host()) { host_note_memory_change(); }
                 ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
-            } else {
-                ggml_backend_sched_split_graph(sched.get(), gf);
+            } else if (!ggml_backend_sched_try_split_graph(sched.get(), gf)) {
+                last_reserve_failure.kind = reserve_failure_kind::placement;
+                return nullptr;
             }
             break;
         }
@@ -9933,7 +10192,9 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
-
+        if (sched) { synchronize(); }
+        llama_dense_homes::scoped_use homes_guard(model.dense_homes());
+        sync_dense_homes_peer_invalidation_under_use();
         memory->state_read(io);
     }
 
@@ -9958,6 +10219,9 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     GGML_UNUSED(seq_id);
 
     if (memory) {
+        if (sched) { synchronize(); }
+        llama_dense_homes::scoped_use homes_guard(model.dense_homes());
+        sync_dense_homes_peer_invalidation_under_use();
         const auto refusals = n_state_resource_refusals;
         try {
             memory->state_read(io, seq_id, flags);
