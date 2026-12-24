@@ -116,6 +116,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
     res->dev = dev;
     res->lib = ggml_metal_device_get_library(dev);
+    bool own_lib = false;
     if (res->lib == NULL) {
         GGML_LOG_WARN("%s: the device does not have a precompiled Metal library - this is unexpected\n", __func__);
         GGML_LOG_WARN("%s: will try to compile it on the fly\n", __func__);
@@ -128,9 +129,18 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
             return NULL;
         }
+        own_lib = true;
     }
 
     res->ev_cpy = ggml_metal_device_event_init(dev);
+    if (res->ev_cpy == NULL) {
+        GGML_LOG_ERROR("%s: error: failed to initialize Metal copy event\n", __func__);
+        if (own_lib) {
+            ggml_metal_library_free(res->lib);
+        }
+        free(res);
+        return NULL;
+    }
 
     const struct ggml_metal_device_props * props_dev = ggml_metal_device_get_props(dev);
 

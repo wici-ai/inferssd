@@ -47,10 +47,11 @@ bool metal_record_release_impl(metal_transport_ctx & ctx, void * compute_stream,
         return false;
     }
     std::lock_guard<std::mutex> lock(ctx.release_mtx);
-    const uint64_t tok = ++ctx.release_val;
+    const uint64_t tok = ctx.release_val + 1;
     if (!ggml_metal_event_signal_value(mctx, ctx.release_ev, tok)) {
         return false;
     }
+    ctx.release_val = tok;
     if (out_token) {
         *out_token = tok;
     }
