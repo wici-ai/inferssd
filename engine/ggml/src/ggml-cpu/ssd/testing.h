@@ -24,7 +24,7 @@ struct execution_policy {
     // read-ahead completion fails.
     bool prefill_lookahead = false;
     uint64_t lookahead_fail_every = 0;
-    std::vector<double> lookahead_windows_us; // explicit test windows fed to the lookahead planner (empty: measured clock)
+    std::vector<double> lookahead_windows_us; // When empty, only live_costs collects measured windows.
     std::string cache_policy = "window", cache_allocation = "priority";
     bool cache_keep = false, cache_prefill_read = false, cache_prefill_admit = false, cache_elastic = false, cache_partial_reclaim = false;
     bool cache_reclaimable_file = false;
@@ -39,9 +39,8 @@ struct execution_policy {
     uint64_t decode_import_window_bytes = 0, decode_import_cap_bytes = 0, decode_import_probe_min_bytes = 0;
     ssd::gpu::testing::tier_options tier;
     std::map<std::string, double> place_costs;
-    // Whether the placement learns its costs from the clock, as a configured server's does. Off, each sample is the time
-    // the start values (place_costs) give the same work and no idle window is measured (lookahead_windows_us gives them):
-    // what a case places then follows from its inputs alone, and a stall of the machine it runs on cannot change it.
+    // Use measured placement costs as a configured server does. By default the sink derives CPU and drive samples
+    // from place_costs, assumes zero layer overhead and uses only explicit lookahead windows.
     bool live_costs = false;
 };
 
