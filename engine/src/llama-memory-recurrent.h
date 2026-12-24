@@ -144,6 +144,10 @@ public:
 
         // tokens the state can still roll back by: the planes the last ubatch wrote, less the rollbacks since
         uint32_t  rs_max = 0;
+        // replay_mode history anchored to this physical row: total tokens cached in the last short ubatch
+        // and cumulative steps already materialized from its end
+        uint32_t  rs_last_ntok = 0;
+        uint32_t  rs_cum_back  = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -172,7 +176,6 @@ public:
         int32_t  rs_z = -1;
         std::vector<mem_cell> cells;
         std::vector<uint32_t> rs_idx;
-        std::vector<uint32_t> rs_last_ntok;
         keep_request keep;
     };
 
@@ -185,9 +188,8 @@ public:
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
 
-    // O(1)-VRAM strict-F32 GDN speculative rollback: pre-step snapshots + lightweight per-token replay caches
+    // Constant-plane strict-F32 GDN speculative rollback: 1 full state snapshot per row + per-token replay caches
     bool replay_mode = false;
-    std::vector<uint32_t> rs_last_ntok;
     std::vector<ggml_tensor *> s_prev_l;
     std::vector<ggml_tensor *> s_replay_kv_l;
     std::vector<ggml_tensor *> s_replay_gb_l;
@@ -198,7 +200,7 @@ public:
     ggml_backend_t replay_backend = nullptr;
     ggml_gdn_replay_fn replay_fn = nullptr;
 
-    void apply_pending_replay(bool sync = true);
+    void apply_pending_replay(bool sync = true, llama_seq_id target_seq_id = -1);
 
 private:
     const llm_arch        arch;

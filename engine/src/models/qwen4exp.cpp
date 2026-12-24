@@ -1234,7 +1234,7 @@ ggml_tensor * llm_build_qwen4exp::build_layer_attn_linear(
     if (inp->keep >= 0) {
         attn_out = build_delta_net_keep(inp, q_conv, k_conv, v_conv, gate, beta, state, il);
     } else if (keeps_planes() && mctx_cur->is_replay_mode()) {
-        // O(1)-VRAM strict-F32 speculative rollback: save pre-step state + lightweight per-token
+        // Constant-plane (1 full snapshot) strict-F32 speculative rollback: save pre-step state + lightweight per-token
         // replay inputs, then fall through to build_delta_net (single final state to Plane 0).
         const uint32_t kv_head      = mctx_cur->get_head();
         const int64_t  n_keep_steps = n_seq_tokens - 1;
@@ -1517,7 +1517,7 @@ ggml_tensor * llm_build_qwen4exp::build_conv_state_at(
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
     // a requested state inside the ubatch: the conv history there (llama_state_seq_keep_at)
     build_conv_keep_at(inp, conv_keep, conv_input, state_cols, channels);
-    // a draft's verification leaves its earlier tokens' histories as rollback planes (or O(1) replay cache)
+    // a draft's verification leaves its earlier tokens' histories as rollback planes (or 1-plane replay cache)
     if (mctx_cur->is_replay_mode() && conv_states_all == mctx_cur->get_r_l(il)) {
         if (keeps_planes() && inp->keep < 0) {
             const int64_t n_keep_steps = ubatch.n_seq_tokens - 1;

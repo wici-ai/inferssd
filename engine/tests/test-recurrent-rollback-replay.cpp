@@ -131,10 +131,15 @@ bool write_qwen4exp_replay_gguf(const std::filesystem::path & path) {
     std::vector<std::string> tok_storage;
     std::vector<const char *> tok_ptrs;
     std::vector<int32_t> tok_types;
+    tok_storage.reserve(kVocab);
+    tok_ptrs.reserve(kVocab);
+    tok_types.reserve(kVocab);
     for (int i = 0; i < kVocab; ++i) {
         tok_storage.push_back(i == kEosToken ? "<|im_end|>" : ("tok" + std::to_string(i)));
         tok_types.push_back(i == kEosToken ? 3 : 1);
-        tok_ptrs.push_back(tok_storage.back().c_str());
+    }
+    for (const auto & s : tok_storage) {
+        tok_ptrs.push_back(s.c_str());
     }
     const char * merges[] = { "t o" };
     gguf_set_val_str(b.ctx, "tokenizer.ggml.model", "gpt2");
@@ -293,6 +298,9 @@ float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
     GGML_ASSERT(a.size() == b.size());
     float m = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         m = std::max(m, std::fabs(a[i] - b[i]));
     }
     return m;
@@ -313,20 +321,24 @@ void assert_logits_match(const char * tag, const std::vector<float> & got, const
     std::printf("PASS [%s]: max_abs_diff=%.3e, argmax=%d\n", tag, diff, ag);
 }
 
-bool has_replay_gpu_backend() {
+ggml_backend_dev_t find_replay_gpu_dev() {
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         if (reg && ggml_backend_reg_get_proc_address(reg, GGML_GDN_REPLAY_PROC) != nullptr) {
-            return true;
+            return dev;
         }
     }
-    return false;
+    return nullptr;
 }
 
-void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, bool expect_replay_mode, const char * label) {
+void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, ggml_backend_dev_t pinned_dev, bool expect_replay_mode, const char * label) {
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = ngl;
+    ggml_backend_dev_t pinned_devs[2] = { pinned_dev, nullptr };
+    if (pinned_dev != nullptr) {
+        mparams.devices = pinned_devs;
+    }
     llama_model * model = llama_model_load_from_file(model_path.string().c_str(), mparams);
     GGML_ASSERT(model != nullptr);
 
@@ -335,9 +347,10 @@ void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, b
     cp_replay.n_ctx           = 256;
     cp_replay.n_batch         = 64;
     cp_replay.n_ubatch        = 64;
-    cp_replay.n_seq_max       = 2;
+    cp_replay.n_seq_max       = 3;
     cp_replay.n_rs_seq        = 8;
     cp_replay.offload_kqv     = (ngl > 0);
+    cp_replay.kv_unified      = true;
     cp_replay.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cp_replay.cb_eval         = probe_cb;
     cp_replay.cb_eval_user_data = &probe;
@@ -357,21 +370,24 @@ void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, b
     decode_two_seqs_equal(ctx_replay, p0_init, 0, p1_init, 0);
     decode_two_seqs_equal(ctx_ref,    p0_init, 0, p1_init, 0);
 
-    // Verify 1-plane O(1) allocation and strict-F32 replay buffers when expect_replay_mode is true.
+    // Verify constant-plane (1 full snapshot plane) allocation and strict-F32 replay buffers when expect_replay_mode is true.
+    const int64_t exp_rows_1p = (int64_t) cp_replay.n_seq_max;
+    const int64_t exp_rows_mp = (int64_t) ((1 + cp_replay.n_rs_seq) * cp_replay.n_seq_max);
     if (expect_replay_mode) {
-        if (probe.s_l0_rows != 2 || probe.s_prev_rows != 2 ||
+        if (probe.s_l0_rows != exp_rows_1p || probe.s_prev_rows != exp_rows_1p ||
                 probe.s_prev_type != GGML_TYPE_F32 ||
                 probe.rkv_type != GGML_TYPE_F32 ||
                 probe.rx_type != GGML_TYPE_F32) {
-            std::fprintf(stderr, "FAIL [%s O(1)-layout]: s_l0_rows=%lld s_prev_rows=%lld s_prev_type=%d rkv_type=%d rx_type=%d\n",
+            std::fprintf(stderr, "FAIL [%s 1-plane-layout]: s_l0_rows=%lld s_prev_rows=%lld s_prev_type=%d rkv_type=%d rx_type=%d\n",
                     label, (long long) probe.s_l0_rows, (long long) probe.s_prev_rows,
                     (int) probe.s_prev_type, (int) probe.rkv_type, (int) probe.rx_type);
             std::exit(1);
         }
-        std::printf("PASS [%s O(1)-layout]: cache_s_l0 rows=2 (1 plane vs 9), strict F32 replay caches active\n", label);
+        std::printf("PASS [%s 1-plane-layout]: cache_s_l0 rows=%lld (1 plane vs %lld), strict F32 replay caches active\n",
+                label, (long long) exp_rows_1p, (long long) (1 + cp_replay.n_rs_seq));
     } else {
-        // Multi-plane fallback: (1 + n_rs_seq) * n_seq_max = 9 * 2 = 18 rows.
-        GGML_ASSERT(probe.s_l0_rows == 18 && probe.s_prev_rows == -1);
+        // Multi-plane fallback: (1 + n_rs_seq) * n_seq_max rows.
+        GGML_ASSERT(probe.s_l0_rows == exp_rows_mp && probe.s_prev_rows == -1);
     }
 
     llama_memory_t mem_replay = llama_get_memory(ctx_replay);
@@ -405,23 +421,25 @@ void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, b
     const auto c2_f = decode_one_seq(ctx_ref,    0, { 45 }, 10);
     assert_logits_match((std::string(label) + " cumulative-double-seq-rm").c_str(), c2_r, c2_f, tol);
 
-    // Case 3: Pending rollback on seq 0 flushed by seq 1-only decode; verify stale rs_max cleared to 0 in replay_mode.
+    // Case 3 (F2): Remaining rollback depth survives BOTH a sibling decode and a sibling state query.
+    // Seq 0 decodes 4 tokens (pos 11..14), trims back 1 (pos 13), then sibling seq 1 decodes and
+    // is queried via llama_state_seq_get_size; a second trim on seq 0 (to pos 12) must still succeed
+    // and continue identically to the accepted prefix.
     decode_one_seq(ctx_replay, 0, { 4, 8, 12, 16 }, 11);
-    GGML_ASSERT(llama_memory_seq_rm(mem_replay, 0, 13, -1)); // keep pos 11..12 (k=2)
-    decode_one_seq(ctx_ref, 0, { 4, 8 }, 11);
-
+    GGML_ASSERT(llama_memory_seq_rm(mem_replay, 0, 14, -1)); // keep pos 11..13 (k=3)
     const auto c3_s1_r = decode_one_seq(ctx_replay, 1, { 46 }, 6);
     const auto c3_s1_f = decode_one_seq(ctx_ref,    1, { 46 }, 6);
     assert_logits_match((std::string(label) + " cross-seq-flush-seq1").c_str(), c3_s1_r, c3_s1_f, tol);
-    if (expect_replay_mode) {
-        // After apply_pending_replay materialized seq 0, rs_max must be 0 so a stale rollback is rejected.
-        GGML_ASSERT(!llama_memory_seq_rm(mem_replay, 0, 12, -1));
-    }
+    GGML_ASSERT(llama_state_seq_get_size(ctx_replay, 1) > 0);
+    GGML_ASSERT(llama_state_seq_get_size(ctx_replay, 0) > 0);
+    // Second trim after sibling decode + state queries must still succeed and match prefix {4, 8}.
+    GGML_ASSERT(llama_memory_seq_rm(mem_replay, 0, 13, -1)); // keep pos 11..12 (k=2)
+    decode_one_seq(ctx_ref, 0, { 4, 8 }, 11);
     const auto c3_s0_r = decode_one_seq(ctx_replay, 0, { 47 }, 13);
     const auto c3_s0_f = decode_one_seq(ctx_ref,    0, { 47 }, 13);
-    assert_logits_match((std::string(label) + " cross-seq-flush-seq0").c_str(), c3_s0_r, c3_s0_f, tol);
+    assert_logits_match((std::string(label) + " cross-seq-second-trim-seq0").c_str(), c3_s0_r, c3_s0_f, tol);
 
-    // Case 4: seq_cp after pending rollback (must flush replay before sharing cell).
+    // Case 4a: seq_cp after pending rollback (must flush replay before sharing cell).
     decode_one_seq(ctx_replay, 0, { 5, 10, 15, 20 }, 14);
     GGML_ASSERT(llama_memory_seq_rm(mem_replay, 0, 16, -1)); // keep pos 14..15 (k=2)
     decode_one_seq(ctx_ref, 0, { 5, 10 }, 14);
@@ -432,13 +450,28 @@ void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, b
     const auto c4_f = decode_one_seq(ctx_ref,    1, { 48 }, 16);
     assert_logits_match((std::string(label) + " seq-cp-after-rollback").c_str(), c4_r, c4_f, tol);
 
-    // Case 5: state_seq_get_data / state_seq_set_data after pending rollback.
-    // Re-establish solo seq 0 cell first (clear seq 1).
+    // Case 4b (F1): seq_cp BEFORE rollback -> seq_keep(dst) -> seq_rm(dst) -> continue from dst.
     GGML_ASSERT(llama_memory_seq_rm(mem_replay, 1, -1, -1));
     GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_ref), 1, -1, -1));
-    decode_one_seq(ctx_replay, 0, { 6, 12, 18, 24 }, 16);
-    GGML_ASSERT(llama_memory_seq_rm(mem_replay, 0, 17, -1)); // keep pos 16 (k=1)
-    decode_one_seq(ctx_ref, 0, { 6 }, 16);
+    decode_one_seq(ctx_replay, 0, { 7, 14, 21, 28 }, 16);
+    llama_memory_seq_cp(mem_replay, 0, 1, -1, -1);
+    llama_memory_seq_keep(mem_replay, 1);
+    GGML_ASSERT(llama_memory_seq_rm(mem_replay, 1, 19, -1)); // keep pos 16..18 (k=3) on copied seq 1
+    decode_one_seq(ctx_ref, 0, { 7, 14, 21 }, 16);
+    llama_memory_seq_cp(llama_get_memory(ctx_ref), 0, 1, -1, -1);
+    llama_memory_seq_keep(llama_get_memory(ctx_ref), 1);
+    const auto c4b_r = decode_one_seq(ctx_replay, 1, { 50 }, 19);
+    const auto c4b_f = decode_one_seq(ctx_ref,    1, { 50 }, 19);
+    assert_logits_match((std::string(label) + " seq-cp-keep-then-rollback").c_str(), c4b_r, c4b_f, tol);
+
+    // Case 5: state_seq_get_data / state_seq_set_data after pending rollback.
+    llama_memory_seq_cp(mem_replay, 1, 0, -1, -1);
+    llama_memory_seq_keep(mem_replay, 0);
+    llama_memory_seq_cp(llama_get_memory(ctx_ref), 1, 0, -1, -1);
+    llama_memory_seq_keep(llama_get_memory(ctx_ref), 0);
+    decode_one_seq(ctx_replay, 0, { 6, 12, 18, 24 }, 20);
+    GGML_ASSERT(llama_memory_seq_rm(mem_replay, 0, 21, -1)); // keep pos 20 (k=1)
+    decode_one_seq(ctx_ref, 0, { 6 }, 20);
 
     const size_t state_sz = llama_state_seq_get_size(ctx_replay, 0);
     GGML_ASSERT(state_sz > 0);
@@ -450,18 +483,49 @@ void run_rollback_suite(const std::filesystem::path & model_path, int32_t ngl, b
     const size_t read_n = llama_state_seq_set_data(ctx_replay, state_buf.data(), written, 0);
     GGML_ASSERT(read_n == written);
 
-    const auto c5_r = decode_one_seq(ctx_replay, 0, { 49 }, 17);
-    const auto c5_f = decode_one_seq(ctx_ref,    0, { 49 }, 17);
+    const auto c5_r = decode_one_seq(ctx_replay, 0, { 49 }, 21);
+    const auto c5_f = decode_one_seq(ctx_ref,    0, { 49 }, 21);
     assert_logits_match((std::string(label) + " state-save-restore-after-rollback").c_str(), c5_r, c5_f, tol);
 
     // Case 6: state_seq_keep_at inside a multi-token ubatch in replay mode (must not write OOB planes).
     if (expect_replay_mode) {
-        GGML_ASSERT(llama_state_seq_keep_at(ctx_replay, 0, 20)); // keep state after pos 19 (20th token)
-        const auto c6_r = decode_one_seq(ctx_replay, 0, { 2, 4, 6, 8 }, 18);
-        const auto c6_f = decode_one_seq(ctx_ref,    0, { 2, 4, 6, 8 }, 18);
+        GGML_ASSERT(llama_state_seq_keep_at(ctx_replay, 0, 24)); // keep state after pos 23 (24th token)
+        const auto c6_r = decode_one_seq(ctx_replay, 0, { 2, 4, 6, 8 }, 22);
+        const auto c6_f = decode_one_seq(ctx_ref,    0, { 2, 4, 6, 8 }, 22);
         assert_logits_match((std::string(label) + " keep-at-in-replay-mode").c_str(), c6_r, c6_f, tol);
+        GGML_ASSERT(llama_state_seq_can_save_at(ctx_replay, 0, 24));
         const size_t partial_sz = llama_state_seq_get_size_ext(ctx_replay, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         GGML_ASSERT(partial_sz > 0);
+    }
+
+    // Case 7: Displaced idle cell in find_slot gather (rows 0 and 2 active, idle row 1 moved to row 2)
+    // must clear displaced row's replay history so it cannot replay from another row's snapshot,
+    // while continuing forward matches reference.
+    {
+        llama_memory_clear(mem_replay, true);
+        llama_memory_clear(llama_get_memory(ctx_ref), true);
+        decode_one_seq(ctx_replay, 0, { 1, 2, 3, 4 }, 0);
+        decode_one_seq(ctx_replay, 1, { 5, 6, 7, 8 }, 0);
+        decode_one_seq(ctx_replay, 2, { 9, 10, 11, 12 }, 0);
+        decode_one_seq(ctx_ref, 0, { 1, 2, 3, 4 }, 0);
+        decode_one_seq(ctx_ref, 1, { 5, 6, 7, 8 }, 0);
+        decode_one_seq(ctx_ref, 2, { 9, 10, 11, 12 }, 0);
+
+        // Decode seq 0 and seq 2 together -> gathers {0, 2} into rows {0, 1}, displacing idle seq 1 to row 2.
+        llama_batch b02 = llama_batch_init(2, 0, 1);
+        b02.n_tokens = 2;
+        b02.token[0] = 20; b02.pos[0] = 4; b02.n_seq_id[0] = 1; b02.seq_id[0][0] = 0; b02.logits[0] = 1;
+        b02.token[1] = 21; b02.pos[1] = 4; b02.n_seq_id[1] = 1; b02.seq_id[1][0] = 2; b02.logits[1] = 1;
+        GGML_ASSERT(llama_decode(ctx_replay, b02) == 0);
+        GGML_ASSERT(llama_decode(ctx_ref,    b02) == 0);
+        llama_batch_free(b02);
+
+        if (expect_replay_mode) {
+            GGML_ASSERT(!llama_memory_seq_rm(mem_replay, 1, 3, -1));
+        }
+        const auto c7_r = decode_one_seq(ctx_replay, 1, { 33 }, 4);
+        const auto c7_f = decode_one_seq(ctx_ref,    1, { 33 }, 4);
+        assert_logits_match((std::string(label) + " displaced-idle-cell-swap").c_str(), c7_r, c7_f, tol);
     }
 
     llama_free(ctx_ref);
@@ -480,10 +544,10 @@ int main() {
     GGML_ASSERT(write_qwen4exp_replay_gguf(model_path));
 
     // Always verify CPU path remains on multi-plane fallback and passes all rollback cases.
-    run_rollback_suite(model_path, /*ngl=*/0, /*expect_replay_mode=*/false, "cpu-fallback");
+    run_rollback_suite(model_path, /*ngl=*/0, /*pinned_dev=*/nullptr, /*expect_replay_mode=*/false, "cpu-fallback");
 
-    if (has_replay_gpu_backend()) {
-        run_rollback_suite(model_path, /*ngl=*/99, /*expect_replay_mode=*/true, "gpu-replay");
+    if (ggml_backend_dev_t replay_dev = find_replay_gpu_dev()) {
+        run_rollback_suite(model_path, /*ngl=*/99, replay_dev, /*expect_replay_mode=*/true, "gpu-replay");
     } else {
         std::printf("[gpu-replay] SKIP (no backend exposing %s)\n", GGML_GDN_REPLAY_PROC);
     }

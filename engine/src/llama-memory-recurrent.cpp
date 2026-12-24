@@ -42,7 +42,6 @@ llama_memory_recurrent::llama_memory_recurrent(
     used = 0;
     this->n_rs_seq = n_rs_seq;
     rs_idx.assign(mem_size, 0);
-    rs_last_ntok.assign(mem_size, 0);
 
     // Check if O(1)-VRAM strict-F32 GDN snapshot + replay rollback can replace allocating
     // (1 + n_rs_seq) full recurrent state planes.
@@ -232,7 +231,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs, %u rollback %s), R (%s): %7.2f MiB, S (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_r + memory_size_s) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq,
-                replay_mode ? "O(1)-replay-f32" : "planes",
+                replay_mode ? "1-plane-replay-f32" : "planes",
                 ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
                 ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f));
     }
@@ -251,9 +250,10 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].src = -1;
         cells[i].tail = -1;
         cells[i].rs_max = 0;
+        cells[i].rs_last_ntok = 0;
+        cells[i].rs_cum_back = 0;
     }
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
-    std::fill(rs_last_ntok.begin(), rs_last_ntok.end(), 0);
     keep_changed(-1, 0, std::numeric_limits<llama_pos>::max(), 0);
 
     head = 0;
@@ -360,11 +360,14 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     for (uint32_t s = 0; s < size; ++s) {
         if ((seq_id < 0 || (llama_seq_id) s == seq_id) && cells[s].tail < 0) {
             rs_idx[s] = 0;
-            rs_last_ntok[s] = 0;
         }
     }
     for (auto & cell : cells) {
-        if (cell.is_empty()) { cell.rs_max = 0; }
+        if (cell.is_empty()) {
+            cell.rs_max = 0;
+            cell.rs_last_ntok = 0;
+            cell.rs_cum_back = 0;
+        }
     }
 
     return true;
@@ -375,7 +378,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         return;
     }
     if (replay_mode) {
-        apply_pending_replay(/*sync=*/true);
+        apply_pending_replay(/*sync=*/true, seq_id_src);
     }
     // the destination's state becomes the source's
     keep_changed(seq_id_dst, 0, std::numeric_limits<llama_pos>::max(), 0);
@@ -400,6 +403,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
             if (cell_dst.seq_id.empty()) {
                 cell_dst.pos = -1;
                 cell_dst.src = -1;
+                cell_dst.rs_max = 0;
+                cell_dst.rs_last_ntok = 0;
+                cell_dst.rs_cum_back = 0;
                 used -= 1;
             }
         }
@@ -409,9 +415,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
         }
-        // the copy reads the state the source does, a pending rollback's plane too
+        // the copy reads the state the source does, a pending rollback's plane too;
+        // replay history lives on the shared cell so dropping the source later still allows rollback
         rs_idx[seq_id_dst] = tail_src.tail >= 0 ? rs_idx[seq_id_src] : 0;
-        rs_last_ntok[seq_id_dst] = 0;
     }
 }
 
@@ -426,7 +432,6 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
         if ((llama_seq_id) i != seq_id) {
             cells[i].tail = -1;
             rs_idx[i] = 0;
-            rs_last_ntok[i] = 0;
         }
 
         if (!cells[i].has_seq_id(seq_id)) {
@@ -436,6 +441,9 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
 
             cells[i].pos = -1;
             cells[i].src = -1;
+            cells[i].rs_max = 0;
+            cells[i].rs_last_ntok = 0;
+            cells[i].rs_cum_back = 0;
             cells[i].seq_id.clear();
 
             if (new_head == size){
@@ -621,7 +629,6 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_used = used;
     auto org_head = head;
     auto org_rs_idx = rs_idx; // find_slot consumes a pending rollback
-    auto org_rs_last_ntok = rs_last_ntok;
 
     bool success = true;
 
@@ -637,7 +644,6 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     used = org_used;
     head = org_head;
     rs_idx = std::move(org_rs_idx);
-    rs_last_ntok = std::move(org_rs_last_ntok);
 
     return success;
 }
@@ -748,7 +754,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 auto & orig_cell = cells[seq_meta.tail];
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
-                empty_cell.rs_max = orig_cell.rs_max;
+                empty_cell.rs_max = replay_mode ? 0 : orig_cell.rs_max;
+                empty_cell.rs_last_ntok = 0;
+                empty_cell.rs_cum_back = 0;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -780,7 +788,17 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.rs_max, src_cell.rs_max);
+            std::swap(dst_cell.rs_last_ntok, src_cell.rs_last_ntok);
+            std::swap(dst_cell.rs_cum_back, src_cell.rs_cum_back);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
+            if (replay_mode) {
+                // build_rs moves live plane 0 for the displaced cell at src_id, but replay snapshots
+                // stay anchored to their original physical row; drop stale rollback history on the
+                // displaced cell so it can never replay from another row's snapshot.
+                src_cell.rs_max = 0;
+                src_cell.rs_last_ntok = 0;
+                src_cell.rs_cum_back = 0;
+            }
 
             // swap tails
             for (uint32_t j = 0; j < size; ++j) {
@@ -810,14 +828,13 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         cell.pos = last_pos;
         // the graph writes the planes of a short ubatch (a draft's verification) unless it keeps an in-batch state
         cell.rs_max = (keeps_planes(n_seq_tokens) && !keep_in_ubatch) ? n_seq_tokens - 1 : 0;
+        cell.rs_last_ntok = cell.rs_max > 0 ? n_seq_tokens : 0;
+        cell.rs_cum_back  = 0;
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
             cell.seq_id.insert(seq_id);
             cells[seq_id].tail = cell_id;
-            if (seq_id >= 0 && (uint32_t) seq_id < rs_last_ntok.size()) {
-                rs_last_ntok[seq_id] = cell.rs_max > 0 ? n_seq_tokens : 0;
-            }
         }
     }
 
@@ -879,7 +896,6 @@ std::unique_ptr<llama_memory_recurrent::metadata_undo> llama_memory_recurrent::s
     saved->rs_z  = rs_z;
     saved->cells = cells;
     saved->rs_idx = rs_idx;
-    saved->rs_last_ntok = rs_last_ntok;
     saved->keep  = keep;
     return saved;
 }
@@ -892,7 +908,6 @@ void llama_memory_recurrent::restore_metadata(metadata_undo & saved) noexcept {
     // the cell count never changes, so the copy always has as many cells
     cells.swap(saved.cells);
     rs_idx.swap(saved.rs_idx);
-    rs_last_ntok.swap(saved.rs_last_ntok);
     keep = saved.keep;
 }
 
@@ -1041,7 +1056,7 @@ void llama_memory_recurrent::state_check(llama_state_format_reader & io, llama_s
     state_check_data(io, count);
 }
 
-void llama_memory_recurrent::apply_pending_replay(bool sync) {
+void llama_memory_recurrent::apply_pending_replay(bool sync, llama_seq_id target_seq_id) {
     if (!replay_mode || !replay_fn || hparams.no_alloc || replay_gdn_layers.empty()) {
         return;
     }
@@ -1052,25 +1067,28 @@ void llama_memory_recurrent::apply_pending_replay(bool sync) {
     std::vector<std::pair<int32_t, uint32_t>> plane_rollbacks;
 
     for (uint32_t s = 0; s < size; ++s) {
+        if (target_seq_id >= 0 && (llama_seq_id) s != target_seq_id) {
+            continue;
+        }
         if (rs_idx[s] == 0) {
             continue;
         }
         const int32_t cell_id = cells[s].tail;
         if (cell_id < 0) {
             rs_idx[s] = 0;
-            rs_last_ntok[s] = 0;
             continue;
         }
-        const uint32_t ntok = rs_last_ntok[s];
-        GGML_ASSERT(ntok > rs_idx[s]);
-        const int32_t k_step = int32_t(ntok - rs_idx[s]);
+        auto & cell = cells[cell_id];
+        const uint32_t ntok = cell.rs_last_ntok;
+        const uint32_t total_back = cell.rs_cum_back + rs_idx[s];
+        GGML_ASSERT(ntok > total_back);
+        const int32_t k_step = int32_t(ntok - total_back);
         cell_ids.push_back(cell_id);
         k_steps.push_back(k_step);
-        tiny_planes.push_back(rs_idx[s]);
-        plane_rollbacks.emplace_back(cell_id, rs_idx[s]);
+        tiny_planes.push_back(total_back);
+        plane_rollbacks.emplace_back(cell_id, total_back);
+        cell.rs_cum_back = total_back;
         rs_idx[s] = 0;
-        rs_last_ntok[s] = 0;
-        cells[cell_id].rs_max = 0;
     }
 
     if (cell_ids.empty()) {
@@ -1149,7 +1167,7 @@ void llama_memory_recurrent::apply_pending_replay(bool sync) {
     rp.sync              = sync ? 1 : 0;
 
     if (!replay_fn(replay_backend, &rp)) {
-        GGML_ABORT("GDN O(1) speculative replay failed");
+        GGML_ABORT("GDN 1-plane speculative replay failed");
     }
 
     for (ggml_tensor * t : fallback_tiny) {
@@ -1166,7 +1184,7 @@ void llama_memory_recurrent::apply_pending_replay(bool sync) {
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     if (replay_mode) {
-        const_cast<llama_memory_recurrent *>(this)->apply_pending_replay(/*sync=*/true);
+        const_cast<llama_memory_recurrent *>(this)->apply_pending_replay(/*sync=*/true, seq_id);
     }
     GGML_UNUSED(flags);
 
@@ -1293,7 +1311,11 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         }
     }
     for (auto & cell : cells) {
-        if (seq_id == -1 || cell.has_seq_id(seq_id)) { cell.rs_max = 0; }
+        if (seq_id == -1 || cell.has_seq_id(seq_id)) {
+            cell.rs_max = 0;
+            cell.rs_last_ntok = 0;
+            cell.rs_cum_back = 0;
+        }
     }
 }
 
