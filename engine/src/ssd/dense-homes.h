@@ -8,12 +8,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+struct llama_file;
 
 // Whether a GPU's backend streams the weights a context keeps in host memory to it (the SSD provider's transport):
 // a discrete GPU of such a backend can run every layer while its memory holds only some of them.
@@ -51,7 +54,10 @@ public:
         const void * base;
         size_t bytes;
     };
-    void add_file(std::string path, const void * base, size_t bytes) { files_.push_back({std::move(path), base, bytes}); }
+    // Registers a mapped model file span and retains an identity-verified direct I/O handle
+    // (matching `mapped_file` when provided) so later hold()/pin_next() reads stay bound to the
+    // original mapped file even if `path` is atomically replaced on disk.
+    void add_file(std::string path, const void * base, size_t bytes, const llama_file * mapped_file = nullptr);
     const std::vector<file> & files() const { return files_; }
     // drops the file pages behind host bytes of the model's mapping (nothing for other memory): a layer's mapped pages
     // go once a device or pinned copy holds its matrices, read from the file again if it streams from them later
@@ -224,6 +230,7 @@ private:
     std::atomic<uint64_t> generation_{ 0 };
     std::function<void(const void *, size_t)> drop_pages;
     std::vector<file> files_;
+    std::vector<std::unique_ptr<llama_file>> direct_files_;
 
     struct consumer_entry {
         uint64_t id = 0;

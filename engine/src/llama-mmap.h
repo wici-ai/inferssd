@@ -40,6 +40,9 @@ struct llama_file {
     size_t read_alignment() const;
     bool has_direct_io() const;
     bool supports_concurrent_read() const;
+    // Returns true iff both open handles refer to the same underlying OS file object
+    // (same device/inode on POSIX; same volume serial and file index on Windows).
+    bool same_file(const llama_file & other) const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

@@ -873,12 +873,48 @@ size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
 bool llama_file::supports_concurrent_read() const { return pimpl->supports_concurrent_read(); }
 
+bool llama_file::same_file(const llama_file & other) const {
+#if defined(_WIN32)
+    HANDLE ha = pimpl->h_direct != INVALID_HANDLE_VALUE ? pimpl->h_direct : pimpl->fp_win32;
+    HANDLE hb = other.pimpl->h_direct != INVALID_HANDLE_VALUE ? other.pimpl->h_direct : other.pimpl->fp_win32;
+    if (ha == INVALID_HANDLE_VALUE || ha == NULL || hb == INVALID_HANDLE_VALUE || hb == NULL) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION ia{};
+    BY_HANDLE_FILE_INFORMATION ib{};
+    if (!GetFileInformationByHandle(ha, &ia) || !GetFileInformationByHandle(hb, &ib)) {
+        return false;
+    }
+    return ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+           ia.nFileIndexHigh == ib.nFileIndexHigh &&
+           ia.nFileIndexLow == ib.nFileIndexLow;
+#elif defined(__has_include) && __has_include(<unistd.h>)
+    const int fda = file_id();
+    const int fdb = other.file_id();
+    if (fda < 0 || fdb < 0) {
+        return false;
+    }
+    struct stat sa{};
+    struct stat sb{};
+    if (fstat(fda, &sa) != 0 || fstat(fdb, &sb) != 0) {
+        return false;
+    }
+    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+#else
+    (void) other;
+    return false;
+#endif
+}
+
 int llama_file::file_id() const {
 #ifdef _WIN32
     return pimpl->fp ? _fileno(pimpl->fp) : -1;
 #else
     if (pimpl->fd != -1) {
         return pimpl->fd;
+    }
+    if (!pimpl->fp) {
+        return -1;
     }
 #if defined(fileno)
     return fileno(pimpl->fp);

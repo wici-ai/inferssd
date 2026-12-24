@@ -13683,7 +13683,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         homes->finish();
         for (size_t i = 0; i < pimpl->mappings.size() && i < ml.paths.size(); ++i) {
             if (pimpl->mappings[i]) {
-                homes->add_file(ml.paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size());
+                const llama_file * mapped_file = i < ml.files.size() ? ml.files[i].get() : nullptr;
+                homes->add_file(ml.paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size(), mapped_file);
             }
         }
         homes->set_drop_pages([this](const void * data, size_t bytes) {

@@ -1479,6 +1479,167 @@ void test_direct_io_hold_async_uma_and_rollback() {
             fs::remove(short_path);
         }
 
+        // Case 3b: Same-size file replacement must never mix replacement bytes into a live context
+        // during pin_next() or hold() re-promotion.
+        {
+            std::vector<uint8_t> repl_bytes(file_bytes.size());
+            for (size_t i = 0; i < file_bytes.size(); ++i) {
+                repl_bytes[i] = static_cast<uint8_t>(file_bytes[i] ^ 0x5A);
+            }
+            const fs::path repl_path = tmp_dir / "replacement_same_size.bin";
+            {
+                std::ofstream ofs(repl_path, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char *>(repl_bytes.data()), std::streamsize(repl_bytes.size()));
+                require(ofs.good(), "direct_hold[identity]: failed to write same-size replacement file");
+            }
+
+            // 3b-1 (all OSes): Pre-registration identity mismatch (same-size distinct file passed
+            // alongside backing_file) must be rejected so pin_next() and hold() read original bytes.
+            {
+                mock_gpu_state gpu;
+                init_mock_gpu(gpu, "MOCK_ID_MISMATCH", /*unified=*/false, /*has_host_buft=*/true);
+                gpu.support_async = true;
+                ggml_backend_t caller_backend = mock_dev_init_backend(&gpu.dev, nullptr);
+
+                ggml_context * ctx = nullptr;
+                ggml_backend_buffer_t host_buf = nullptr;
+                std::vector<ggml_tensor *> tensors;
+                make_mapped_tensors(ctx, host_buf, tensors);
+                {
+                    llama_dense_homes homes;
+                    for (int il = 0; il < kLayers; ++il) {
+                        homes.add(il, &gpu.dev, tensors[il * 2]);
+                        homes.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                    }
+                    homes.add_file(repl_path.string(), backing_map.addr(), backing_map.size(), &backing_file);
+                    homes.finish();
+
+                    for (int il = 0; il < kLayers; ++il) {
+                        require(homes.pin_next(), "direct_hold[id-mismatch]: pin_next failed");
+                    }
+                    verify_all(tensors, "direct_hold[id-mismatch-pin]");
+
+                    require(homes.unpin(SIZE_MAX) > 0, "direct_hold[id-mismatch]: unpin failed");
+                    const size_t all_bytes = homes.plan_hold(SIZE_MAX);
+                    require(homes.hold(SIZE_MAX, caller_backend) == all_bytes,
+                            "direct_hold[id-mismatch]: hold failed");
+                    require(gpu.async_set_calls.load() == 0,
+                            "direct_hold[id-mismatch]: mismatched file must not use direct async upload");
+                    verify_all(tensors, "direct_hold[id-mismatch-hold]");
+                }
+                ggml_backend_free(caller_backend);
+                ggml_backend_buffer_free(host_buf);
+                ggml_free(ctx);
+            }
+
+#if !defined(_WIN32)
+            // 3b-2 (POSIX): Atomic rename replacement after initialization + eviction -> pin_next()
+            // and re-promotion hold() must continue reading original mapped file bytes, never
+            // replacement bytes.
+            {
+                const fs::path live_path = tmp_dir / "live_atomic.bin";
+                const fs::path live_new  = tmp_dir / "live_atomic.new";
+                {
+                    std::ofstream ofs(live_path, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char *>(file_bytes.data()), std::streamsize(file_bytes.size()));
+                    require(ofs.good(), "direct_hold[atomic-rename]: failed to write live_path");
+                }
+                {
+                    std::ofstream ofs(live_new, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char *>(repl_bytes.data()), std::streamsize(repl_bytes.size()));
+                    require(ofs.good(), "direct_hold[atomic-rename]: failed to write live_new");
+                }
+
+                llama_file live_file(live_path.string().c_str(), "rb", /*use_direct_io=*/false);
+                llama_mmap live_map(&live_file, /*prefetch=*/0);
+
+                mock_gpu_state gpu;
+                init_mock_gpu(gpu, "MOCK_ATOMIC_RENAME", /*unified=*/false, /*has_host_buft=*/true);
+                gpu.support_async = true;
+                ggml_backend_t caller_backend = mock_dev_init_backend(&gpu.dev, nullptr);
+
+                ggml_init_params p{ ggml_tensor_overhead() * (n_mats + 4), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                require(ctx != nullptr, "direct_hold[atomic-rename]: ggml_init failed");
+                ggml_backend_buffer_t host_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64);
+                require(host_buf != nullptr, "direct_hold[atomic-rename]: host buf failed");
+                std::vector<ggml_tensor *> tensors;
+                for (size_t i = 0; i < n_mats; ++i) {
+                    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kNe0, kNe1);
+                    t->buffer = host_buf;
+                    t->data = static_cast<uint8_t *>(live_map.addr()) + mat_offs[i];
+                    tensors.push_back(t);
+                }
+
+                {
+                    llama_dense_homes homes;
+                    for (int il = 0; il < kLayers; ++il) {
+                        homes.add(il, &gpu.dev, tensors[il * 2]);
+                        homes.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                    }
+                    homes.add_file(live_path.string(), live_map.addr(), live_map.size(), &live_file);
+                    homes.finish();
+
+                    const size_t one_layer = homes.next_bytes();
+                    require(homes.hold(one_layer * 2, caller_backend) == one_layer * 2,
+                            "direct_hold[atomic-rename]: initial hold failed");
+                    verify_all(tensors, "direct_hold[atomic-rename-init]");
+
+                    // Atomically replace pathname on disk with same-size different bytes, then
+                    // evict all held layers (as KV growth does) and test both pin_next and re-hold.
+                    fs::rename(live_new, live_path);
+                    require(homes.give_back(SIZE_MAX) == one_layer * 2,
+                            "direct_hold[atomic-rename]: give_back failed");
+
+                    for (int il = 0; il < kLayers; ++il) {
+                        require(homes.pin_next(), "direct_hold[atomic-rename]: pin_next after rename failed");
+                    }
+                    verify_all(tensors, "direct_hold[atomic-rename-pin]");
+
+                    require(homes.unpin(SIZE_MAX) > 0, "direct_hold[atomic-rename]: unpin after rename failed");
+                    const int async_before = gpu.async_set_calls.load();
+                    require(homes.hold(SIZE_MAX, caller_backend) == one_layer * kLayers,
+                            "direct_hold[atomic-rename]: re-hold after rename failed");
+                    if (direct_supported) {
+                        require(gpu.async_set_calls.load() > async_before,
+                                "direct_hold[atomic-rename]: retained handle should still stream direct from original inode");
+                    }
+                    verify_all(tensors, "direct_hold[atomic-rename-rehold]");
+                }
+
+                // Also verify a fresh add_file() after atomic rename detects the identity mismatch
+                // and refuses to read replacement bytes.
+                for (size_t i = 0; i < n_mats; ++i) {
+                    tensors[i]->buffer = host_buf;
+                    tensors[i]->data = static_cast<uint8_t *>(live_map.addr()) + mat_offs[i];
+                }
+                {
+                    llama_dense_homes homes_after;
+                    for (int il = 0; il < kLayers; ++il) {
+                        homes_after.add(il, &gpu.dev, tensors[il * 2]);
+                        homes_after.add(il, &gpu.dev, tensors[il * 2 + 1]);
+                    }
+                    homes_after.add_file(live_path.string(), live_map.addr(), live_map.size(), &live_file);
+                    homes_after.finish();
+                    const int async_before = gpu.async_set_calls.load();
+                    require(homes_after.pin_next(), "direct_hold[post-rename-add]: pin_next failed");
+                    verify_all(tensors, "direct_hold[post-rename-add-pin]");
+                    require(homes_after.unpin(SIZE_MAX) > 0, "direct_hold[post-rename-add]: unpin failed");
+                    const size_t all_bytes = homes_after.plan_hold(SIZE_MAX);
+                    require(homes_after.hold(SIZE_MAX, caller_backend) == all_bytes,
+                            "direct_hold[post-rename-add]: hold failed");
+                    require(gpu.async_set_calls.load() == async_before,
+                            "direct_hold[post-rename-add]: replaced path must fall back to original mapping");
+                    verify_all(tensors, "direct_hold[post-rename-add-hold]");
+                }
+
+                ggml_backend_free(caller_backend);
+                ggml_backend_buffer_free(host_buf);
+                ggml_free(ctx);
+            }
+#endif
+        }
+
         // Case 4: Shared direct transfer progress reporting and cancellation (both host-read and
         // device-upload paths) leave zero leaked resources or unrecorded event synchronizations.
         if (direct_supported) {

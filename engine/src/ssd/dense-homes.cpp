@@ -44,33 +44,26 @@ bool find_mapped_file_span(
     return false;
 }
 
-bool open_direct_handles(
-        const std::vector<llama_dense_homes::file> & files,
+bool check_direct_handles(
+        const std::vector<std::unique_ptr<llama_file>> & handles,
         const std::vector<bool> & used,
-        std::vector<std::unique_ptr<llama_file>> & handles,
         size_t & max_alignment) {
-    handles.clear();
-    handles.resize(files.size());
     max_alignment = 1;
     bool any = false;
-    try {
-        for (size_t i = 0; i < files.size(); ++i) {
-            if (!used[i]) {
-                continue;
-            }
-            auto f = std::make_unique<llama_file>(files[i].path.c_str(), "rb", /*use_direct_io=*/true);
-            const size_t align = f->read_alignment();
-            if (!f->has_direct_io() || !f->supports_concurrent_read() || align == 0 || (align & (align - 1)) != 0) {
-                handles.clear();
-                return false;
-            }
-            max_alignment = std::max(max_alignment, align);
-            handles[i] = std::move(f);
-            any = true;
+    for (size_t i = 0; i < used.size(); ++i) {
+        if (!used[i]) {
+            continue;
         }
-    } catch (...) {
-        handles.clear();
-        return false;
+        if (i >= handles.size() || !handles[i]) {
+            return false;
+        }
+        const size_t align = handles[i]->read_alignment();
+        if (!handles[i]->has_direct_io() || !handles[i]->supports_concurrent_read() ||
+                align == 0 || (align & (align - 1)) != 0) {
+            return false;
+        }
+        max_alignment = std::max(max_alignment, align);
+        any = true;
     }
     return any;
 }
@@ -182,6 +175,32 @@ void llama_dense_homes::add(int il, ggml_backend_dev_t layer_dev, ggml_tensor * 
     l.il = il;
     l.matrices.push_back({t, t->buffer, t->data});
     l.host_bytes += ggml_nbytes(t);
+}
+
+void llama_dense_homes::add_file(
+        std::string path,
+        const void * base,
+        size_t bytes,
+        const llama_file * mapped_file) {
+    std::unique_ptr<llama_file> direct;
+    if (!path.empty()) {
+        try {
+            auto f = std::make_unique<llama_file>(path.c_str(), "rb", /*use_direct_io=*/true);
+            const size_t align = f->read_alignment();
+            const bool align_ok = align >= 1 && (align & (align - 1)) == 0;
+            const bool id_ok = !mapped_file || f->same_file(*mapped_file);
+            if (f->has_direct_io() && f->supports_concurrent_read() && align_ok && id_ok) {
+                direct = std::move(f);
+            } else if (!id_ok) {
+                LLAMA_LOG_WARN("%s: direct I/O handle for '%s' does not match mapped file identity; using mapping fallback\n",
+                    __func__, path.c_str());
+            }
+        } catch (...) {
+            direct.reset();
+        }
+    }
+    files_.push_back({ std::move(path), base, bytes });
+    direct_files_.push_back(std::move(direct));
 }
 
 void llama_dense_homes::note_unhomed_stream_matrix(const ggml_tensor * matrix) {
@@ -388,11 +407,10 @@ bool llama_dense_homes::pin_next() {
 
     bool file_loaded_direct = false;
     if (!file_spans.empty()) {
-        std::vector<std::unique_ptr<llama_file>> direct_files;
         size_t max_align = 1;
-        if (open_direct_handles(files_, used_files, direct_files, max_align)) {
+        if (check_direct_handles(direct_files_, used_files, max_align)) {
             const direct_io_status st = read_direct_spans_to_host(
-                direct_files, file_spans, max_align, "llama_dense_homes::pin_next");
+                direct_files_, file_spans, max_align, "llama_dense_homes::pin_next");
             if (st == direct_io_status::io_error) {
                 ggml_backend_buffer_free(pinned);
                 return false;
@@ -642,16 +660,15 @@ size_t llama_dense_homes::hold(size_t budget, ggml_backend_t caller_backend) {
     // on host-accessible UMA buffers, or multi-slot pinned async H2D on discrete GPUs), falling
     // back to synchronous ggml_backend_tensor_set when Direct I/O or async upload is unavailable.
     if (!file_dev_spans.empty()) {
-        std::vector<std::unique_ptr<llama_file>> direct_files;
         size_t max_align = 1;
         direct_io_status st = direct_io_status::unsupported;
-        if (open_direct_handles(files_, used_files, direct_files, max_align)) {
+        if (check_direct_handles(direct_files_, used_files, max_align)) {
             if (all_host_accessible_ptrs && !file_host_spans.empty()) {
                 st = read_direct_spans_to_host(
-                    direct_files, file_host_spans, max_align, "llama_dense_homes::hold");
+                    direct_files_, file_host_spans, max_align, "llama_dense_homes::hold");
             } else {
                 st = upload_direct_spans_to_device(
-                    target_dev, caller_backend, direct_files, file_dev_spans, max_align);
+                    target_dev, caller_backend, direct_files_, file_dev_spans, max_align);
             }
         }
         if (st == direct_io_status::io_error) {

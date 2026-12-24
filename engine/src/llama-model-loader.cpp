@@ -1770,9 +1770,10 @@ bool llama_model_loader::load_all_data(
     // own; the tensors mapped in place stay mapped.
     llama_files direct_files;
     if (use_mmap && !check_tensors) {
-        for (const auto & path : paths) {
-            direct_files.emplace_back(new llama_file(path.c_str(), "rb", true));
-            if (!direct_files.back()->has_direct_io()) {
+        for (size_t i = 0; i < paths.size(); ++i) {
+            direct_files.emplace_back(new llama_file(paths[i].c_str(), "rb", true));
+            const bool id_ok = i >= files.size() || !files[i] || direct_files.back()->same_file(*files[i]);
+            if (!direct_files.back()->has_direct_io() || !id_ok) {
                 direct_files.clear(); // read through the page cache as the mapping is, they would gain nothing
                 break;
             }
