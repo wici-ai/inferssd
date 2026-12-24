@@ -3,6 +3,8 @@
 #include "parser.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -457,11 +459,30 @@ private:
         return operand;
     }
 
+    int64_t parse_int64_literal(const std::string & text, size_t start_pos) const {
+        int64_t val = 0;
+        const char * begin = text.data();
+        const char * end   = begin + text.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, val);
+        if (ec != std::errc{} || ptr != end) {
+            throw parser_exception("Integer literal out of range: " + text, source, tokens[start_pos].pos);
+        }
+        return val;
+    }
+
     statement_ptr parse_unary_expression() {
         // A sign where an operand is expected is unary: -x, 1 + -x, x if c else -1
         if (is(token::additive_binary_operator) && peek().value != "~") {
             size_t start_pos = current;
             auto op = next();
+            if (op.value == "-" && is(token::numeric_literal) &&
+                peek().value.find('.') == std::string::npos &&
+                peek(1).t != token::dot &&
+                peek(1).t != token::open_square_bracket &&
+                peek(1).t != token::open_paren) {
+                auto lit = next();
+                return mk_stmt<integer_literal>(start_pos, parse_int64_literal("-" + lit.value, start_pos));
+            }
             return mk_stmt<unary_expression>(start_pos, op, parse_unary_expression());
         }
         return parse_call_member_expression();
@@ -577,7 +598,7 @@ private:
                 if (t.value.find('.') != std::string::npos) {
                     return mk_stmt<float_literal>(start_pos, std::stod(t.value));
                 } else {
-                    return mk_stmt<integer_literal>(start_pos, std::stoll(t.value));
+                    return mk_stmt<integer_literal>(start_pos, parse_int64_literal(t.value, start_pos));
                 }
             case token::string_literal: {
                 std::string val = t.value;

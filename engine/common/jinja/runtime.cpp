@@ -8,6 +8,7 @@
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #define FILENAME "jinja-runtime"
 
@@ -513,7 +514,11 @@ value unary_expression::execute_impl(context & ctx) {
         return mk_val<value_bool>(!operand_val->as_bool());
     } else if (op.value == "-") {
         if (is_val<value_int>(operand_val)) {
-            return mk_val<value_int>(-operand_val->as_int());
+            const int64_t val = operand_val->as_int();
+            if (val == std::numeric_limits<int64_t>::min()) {
+                throw std::runtime_error("Unary - operator integer overflow");
+            }
+            return mk_val<value_int>(-val);
         } else if (is_val<value_float>(operand_val)) {
             return mk_val<value_float>(-operand_val->as_float());
         } else {
