@@ -81,6 +81,9 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // borrowed SSD runtime services for quiescing attached dense transport before backend teardown
+    const void * ssd_services;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -177,6 +180,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     }
 
     res->has_error = false;
+    res->ssd_services = NULL;
 
     res->gf = nil;
     res->encode_async = nil;
@@ -688,6 +692,36 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
 
         [cmd_buf retain];
     }
+}
+
+bool ggml_metal_event_signal_value(ggml_metal_t ctx, ggml_metal_event_t ev, uint64_t value) {
+    if (!ctx || !ev) {
+        return false;
+    }
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+        if (!cmd_buf) {
+            return false;
+        }
+        ggml_metal_event_encode_signal_value(ev, cmd_buf, value);
+        [cmd_buf commit];
+
+        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ctx->cmd_buf_last = cmd_buf;
+        [cmd_buf retain];
+        return true;
+    }
+}
+
+void ggml_metal_set_ssd_services(ggml_metal_t ctx, const void * services) {
+    if (ctx) {
+        ctx->ssd_services = services;
+    }
+}
+
+const void * ggml_metal_get_ssd_services(ggml_metal_t ctx) {
+    return ctx ? ctx->ssd_services : NULL;
 }
 
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
