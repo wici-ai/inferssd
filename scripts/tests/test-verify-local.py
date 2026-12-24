@@ -1647,12 +1647,28 @@ class VerifyLocalTests(unittest.TestCase):
                 r"failed to open `<local-path>` \| permission denied",
             ),
             (
+                "failed to open /mnt/llama.cpp for Windows/fixture/m.gguf | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "failed to open /tmp/file permission errors.log | permission denied",
+                r"failed to open `<local-path>` \| permission denied",
+            ),
+            (
+                "loading /tmp/models failed to find weights.bin",
+                "loading `<local-path>` failed to find weights.bin",
+            ),
+            (
                 "/props responded HTTP/1.1 500",
                 "/props responded HTTP/1.1 500",
             ),
             (
                 "/props gave text/html instead of application/json",
                 "/props gave text/html instead of application/json",
+            ),
+            (
+                "/props gave application/problem+json instead of application/json",
+                "/props gave application/problem+json instead of application/json",
             ),
             (
                 "failed to open /tmp/a.json with an I/O error",
@@ -1668,6 +1684,10 @@ class VerifyLocalTests(unittest.TestCase):
             ),
             (
                 "failed to open /tmp/a.json with a header/data mismatch in weights.bin",
+                "failed to open `<local-path>` with a header/data mismatch in weights.bin",
+            ),
+            (
+                "failed to open /tmp/my data.json with a header/data mismatch in weights.bin",
                 "failed to open `<local-path>` with a header/data mismatch in weights.bin",
             ),
         ):

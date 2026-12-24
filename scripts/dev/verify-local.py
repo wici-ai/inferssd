@@ -492,15 +492,9 @@ _STRUCTURED_LEAD_PATH_RE = re.compile(
     rf"^({_DIAG_LEAD})(.+?)(:\s+the model has no layer tensors.*)$"
 )
 _MIME_TYPE_RE = re.compile(
-    r"^(?:"
-    r"text/(?:plain|html|xml|css|csv|javascript|event-stream|markdown)|"
-    r"application/(?:json|octet-stream|xml|pdf|javascript|x-[a-z0-9.+-]+|vnd\.[a-z0-9.+-]+)|"
-    r"image/(?:png|jpeg|jpg|gif|webp|bmp|tiff|svg\+xml|x-icon)|"
-    r"audio/(?:mpeg|wav|ogg|flac|aac|webm|mp4)|"
-    r"video/(?:mp4|webm|ogg|quicktime)|"
-    r"multipart/(?:form-data|mixed|alternative|related)|"
-    r"font/(?:woff|woff2|ttf|otf)"
-    r")(?=$|[\s\"'`<>|;,)\]}:])"
+    r"^(?:text|application|image|audio|video|multipart|font)/"
+    r"(?:(?:vnd|prs|x)\.[a-z0-9.+-]+|[a-z0-9][a-z0-9!#$&^_+-]*)"
+    r"(?=$|[\s\"'`<>|;,)\]}:])"
 )
 _PROSE_SLASH_RE = re.compile(
     r"^(?:"
@@ -521,13 +515,13 @@ _COMMON_FILE_EXT_RE = re.compile(
 _HARD_PATH_DELIMS = frozenset("\"'`<>|;,{}[]:")
 _PATH_PREFIX_BOUNDARY = frozenset(" \t\r\n\"'`=(:[{")
 _DIAG_PROSE_STOP = frozenset({
-    "after", "are", "because", "before", "denied", "during", "error", "errored", "exception",
-    "exited", "failed", "failure", "fault", "from", "got", "invalid", "is", "missing", "not",
-    "permission", "responded", "returned", "sent", "timed", "timeout", "via", "vs", "was",
-    "when", "while", "with", "without", "->", "=>",
+    "after", "are", "because", "before", "cannot", "denied", "during", "error", "errored",
+    "exception", "exited", "failed", "failure", "fault", "from", "got", "invalid", "is",
+    "missing", "not", "permission", "responded", "returned", "sent", "timed", "timeout",
+    "unable", "via", "vs", "was", "when", "while", "with", "without", "->", "=>",
 })
-_CLAUSE_AFTER_FILE = _DIAG_PROSE_STOP | frozenset({"and", "caused", "due", "for", "gave", "hit", "or", "triggered"})
-_EXT_LEAF_STOP = frozenset({"because", "denied", "exited", "permission", "->", "=>"})
+_CLAUSE_AFTER_FILE = _DIAG_PROSE_STOP | frozenset({"and", "caused", "due", "gave", "hit", "or", "triggered"})
+_EXT_LEAF_STOP = frozenset({"because", "cannot", "exited", "failed", "timed", "unable", "->", "=>"})
 _BRIDGE_PREPOSITIONS = _DIAG_PROSE_STOP | frozenset({"at", "by", "for", "in", "on", "to"})
 
 
@@ -582,18 +576,23 @@ def _starts_next_path_or_url(text, idx):
     return False
 
 
-def _after_sep_has_path_continuation(text, idx, seps):
-    """Return True if `text[idx:]` continues into another path separator or a file name."""
+def _immediate_token_has_sep_or_ext(text, idx, seps):
+    """Return True if the immediate non-whitespace token at `idx` has another separator or a file extension."""
     n = len(text)
-    # First inspect the immediate non-whitespace token right after the separator.
     j = idx
     while j < n and not text[j].isspace() and text[j] not in _HARD_PATH_DELIMS and text[j] != ")":
         if text[j] in seps:
             return j > idx
         j += 1
-    if j > idx and _FILE_EXT_RE.search(text[idx:j]):
+    return j > idx and bool(_FILE_EXT_RE.search(text[idx:j]))
+
+
+def _after_sep_has_path_continuation(text, idx, seps):
+    """Return True if `text[idx:]` continues into another path separator or a file name."""
+    if _immediate_token_has_sep_or_ext(text, idx, seps):
         return True
-    if j == idx:
+    n = len(text)
+    if idx >= n or text[idx].isspace() or text[idx] in _HARD_PATH_DELIMS or text[idx] == ")":
         return False
 
     # Otherwise allow a spaced filename (such as `My Model.gguf` or `resources for testing.json`),
@@ -647,11 +646,12 @@ def _find_next_dir_sep(text, pos, seps):
                 if _is_prose_slash_token(text[word_start:]):
                     return -1
                 prev_words = text[pos:word_start].split()
-                if (
-                    len(prev_words) >= 2
-                    and _COMMON_FILE_EXT_RE.search(prev_words[0])
-                    and prev_words[1].lower() in _CLAUSE_AFTER_FILE
-                ):
+                has_completed_file_then_clause = any(
+                    _COMMON_FILE_EXT_RE.search(prev_words[k])
+                    and prev_words[k + 1].lower() in _CLAUSE_AFTER_FILE
+                    for k in range(len(prev_words) - 1)
+                )
+                if has_completed_file_then_clause and not _immediate_token_has_sep_or_ext(text, i + 1, seps):
                     return -1
                 has_bridge = any(w.lower() in _BRIDGE_PREPOSITIONS for w in prev_words)
                 has_ext = any(_FILE_EXT_RE.search(w) for w in prev_words)
