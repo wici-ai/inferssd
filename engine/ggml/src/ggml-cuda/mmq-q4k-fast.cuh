@@ -72,13 +72,11 @@ void q4_k_gemm_fast_splitk(
     const int lane_c  = (lane & 3) * 2;
     const int bm_base = m_tile * BM;
 
-    extern __shared__ char smem[];
-    block_q4_K * sW[2];
-    sW[0] = reinterpret_cast<block_q4_K *>(smem);
-    sW[1] = sW[0] + BM;
-    block_q8_1_mmq * sY[2];
-    sY[0] = reinterpret_cast<block_q8_1_mmq *>(sW[1] + BM);
-    sY[1] = sY[0] + BN;
+    extern __shared__ uint8_t smem[];
+    // Use base pointers + stage offsets instead of pointer arrays so ptxas does not spill a
+    // 16-byte stack frame into local memory for dynamic stage indexing.
+    block_q4_K * const sW_base     = reinterpret_cast<block_q4_K *>(smem);
+    block_q8_1_mmq * const sY_base = reinterpret_cast<block_q8_1_mmq *>(sW_base + 2 * BM);
 
     float acc[NTILES_N][4];
 #pragma unroll
@@ -87,7 +85,7 @@ void q4_k_gemm_fast_splitk(
     }
 
     auto issue_W = [&](int stage, int kb) {
-        uint8_t * dst = reinterpret_cast<uint8_t *>(sW[stage]);
+        uint8_t * dst = reinterpret_cast<uint8_t *>(sW_base + stage * BM);
 #pragma unroll
         for (int c = tid; c < W_CHUNKS; c += NTHREADS) {
             const int r   = c / 9;
@@ -98,7 +96,7 @@ void q4_k_gemm_fast_splitk(
         }
     };
     auto issue_Y = [&](int stage, int ky128) {
-        uint8_t * dst = reinterpret_cast<uint8_t *>(sY[stage]);
+        uint8_t * dst = reinterpret_cast<uint8_t *>(sY_base + stage * BN);
         const block_q8_1_mmq * src_row = Y + (int64_t) ky128 * N;
 #pragma unroll
         for (int c = tid; c < Y_CHUNKS; c += NTHREADS) {
@@ -110,12 +108,12 @@ void q4_k_gemm_fast_splitk(
         }
     };
 
+    const int r0_local = warp_id * 16 + lane_r0;
+    const int r1_local = r0_local + 8;
+
     issue_W(0, kb_beg);
     issue_Y(0, kb_beg * 2);
     ggml_cuda_q8_fast::cp_async_commit();
-
-    const int r0_local = warp_id * 16 + lane_r0;
-    const int r1_local = r0_local + 8;
 
     for (int kb = kb_beg; kb < kb_end; ++kb) {
         const int cur = (kb - kb_beg) & 1;
@@ -131,8 +129,8 @@ void q4_k_gemm_fast_splitk(
         }
         ggml_cuda_q8_fast::cp_async_commit();
 
-        const block_q4_K * b0 = &sW[cur][r0_local];
-        const block_q4_K * b1 = &sW[cur][r1_local];
+        const block_q4_K * b0 = sW_base + cur * BM + r0_local;
+        const block_q4_K * b1 = sW_base + cur * BM + r1_local;
         const float2 dm_r0 = __half22float2(b0->dm);
         const float2 dm_r1 = __half22float2(b1->dm);
         const uint32_t * p0 = reinterpret_cast<const uint32_t *>(b0->scales);
@@ -150,7 +148,7 @@ void q4_k_gemm_fast_splitk(
                 }
                 ggml_cuda_q8_fast::cp_async_commit();
             }
-            const block_q8_1_mmq * ycur = sY[half_idx];
+            const block_q8_1_mmq * ycur = sY_base + half_idx * BN;
 
 #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
@@ -265,9 +263,7 @@ static inline void launch_q4_k_fast_split_k(
         dst, split_k > 1 ? tmp_splitk : nullptr, M, N, K, x_row_stride_bytes, d_col_stride, split_k);
     if (split_k > 1) {
         CUDA_CHECK(cudaGetLastError());
-        const int64_t total = (int64_t) M * (int64_t) N;
-        const int rgrid = (int) ((total + 255) / 256);
-        ggml_cuda_q8_fast::q8_0_splitk_reduce_kernel<<<rgrid, 256, 0, stream>>>(tmp_splitk, dst, M, N, d_col_stride, split_k);
+        ggml_cuda_q8_fast::launch_splitk_reduce(tmp_splitk, dst, M, N, d_col_stride, split_k, stream);
     }
 }
 
