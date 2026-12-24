@@ -25,7 +25,7 @@ Tested GGUF files, by provider:
 
 <table>
 <thead>
-<tr><th width="270" align="left">Model</th><th width="130" align="right">Total params</th><th width="130" align="right">Active params</th><th width="308" align="left">GGUF providers</th></tr>
+<tr><th width="290" align="left">Model</th><th width="105" align="right">Params</th><th width="105" align="right">Active</th><th width="338" align="left">GGUF providers</th></tr>
 </thead>
 <tbody>
 <tr><td><b>Gemma 4 E4B</b></td><td align="right">7.5B</td><td align="right">–</td><td><a href="https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf">Google</a></td></tr>

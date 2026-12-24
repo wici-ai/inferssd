@@ -28,7 +28,7 @@
 
 <table>
 <thead>
-<tr><th width="270" align="left">模型</th><th width="130" align="right">总参数量</th><th width="130" align="right">激活参数量</th><th width="308" align="left">GGUF 提供方</th></tr>
+<tr><th width="290" align="left">模型</th><th width="105" align="right">总参数</th><th width="105" align="right">激活参数</th><th width="338" align="left">GGUF 提供方</th></tr>
 </thead>
 <tbody>
 <tr><td><b>Gemma 4 E4B</b></td><td align="right">7.5B</td><td align="right">–</td><td><a href="https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf">Google</a></td></tr>
