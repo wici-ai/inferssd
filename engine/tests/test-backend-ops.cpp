@@ -33,6 +33,7 @@
 #include <ctime>
 #include <future>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <regex>
@@ -1376,7 +1377,7 @@ struct test_case {
             const char * bn2 = ggml_backend_name(ud->backend2);
 
             if (t1->op == GGML_OP_NONE) {
-                // sentinels must be unchanged
+                // Both sentinels and parameter nodes must be byte-identical.
                 std::vector<uint8_t> t1_data(ggml_nbytes(t1));
                 std::vector<uint8_t> t2_data(ggml_nbytes(t2));
                 ggml_backend_tensor_get(t1, t1_data.data(), 0, ggml_nbytes(t1));
@@ -1385,8 +1386,12 @@ struct test_case {
                 if (memcmp(t1_data.data(), t2_data.data(), ggml_nbytes(t1)) != 0) {
                     printf("sentinel mismatch: %s ", t1->name);
                     ud->ok = false;
+                    return true;
                 }
-                return true;
+                // Only parameters carry numeric values to validate.
+                if (!(t1->flags & GGML_TENSOR_FLAG_PARAM)) {
+                    return true;
+                }
             }
 
             std::vector<float> f1 = tensor_to_float(t1);
@@ -6135,7 +6140,6 @@ struct test_top_k : public test_case {
     }
 
     // When there are ties, only validate the final result.
-    // The logic in err can't handle the sentinel tensors.
     bool run_whole_graph() override { return ties; }
 
     // Order-sensitive consumers (such as direct sparse-attention index tensors)
@@ -6146,8 +6150,7 @@ struct test_top_k : public test_case {
         // When there are no ties, we expect the exact same set of indices,
         // but possibly in a different order. When there are ties, the indices
         // can be different but the input values they correspond to should be
-        // the same. The logic for ties could work for non-ties, but only for
-        // the output tensor, not for the sentinel tensors.
+        // the same. This comparison needs the final output shape.
         if (ties) {
             std::vector<float> src(ggml_nelements(input));
 
@@ -7340,7 +7343,7 @@ struct test_top_k_mask : public test_case {
             } else if (strcmp(t->name, "blocks") == 0 || strcmp(t->name, "extra") == 0) {
                 init_cells(t);
             } else {
-                // the harness sentinels and the output, the callback checks the sentinels for NaN
+                // Initialize the harness sentinels and the output.
                 init_tensor_uniform(t);
             }
         }
@@ -8936,6 +8939,30 @@ struct test_generic_op : public test_case {
 };
 
 
+struct test_generic_sentinels : public test_generic_op {
+    test_generic_sentinels()
+        : test_generic_op(GGML_OP_DUP, GGML_TYPE_F32, {16, 1, 1, 1}, {},
+                          {{GGML_TYPE_F32, {16, 1, 1, 1}, {}}}, "generic_sentinels") {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // Simulate allocator contents independently of the host or sanitizer.
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        GGML_ASSERT(!sentinels.empty());
+        for (ggml_tensor * sentinel : sentinels) {
+            ggml_backend_tensor_set(sentinel, &nan, 0, sizeof(nan));
+        }
+        test_generic_op::initialize_tensors(ctx);
+        for (ggml_tensor * sentinel : sentinels) {
+            float value;
+            ggml_backend_tensor_get(sentinel, &value, 0, sizeof(value));
+            GGML_ASSERT(std::isfinite(value));
+        }
+
+        // The graph copy preserves these bytes, so comparison must accept them.
+        ggml_backend_tensor_set(sentinels.front(), &nan, 0, sizeof(nan));
+    }
+};
+
 enum llm_norm_type {
     LLM_NORM,
     LLM_NORM_RMS,
@@ -9380,6 +9407,8 @@ static const ggml_type other_types[] = {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    test_cases.emplace_back(new test_generic_sentinels());
 
     // unary ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
