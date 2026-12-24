@@ -79,9 +79,9 @@ static void fill_mxfp4_random(uint8_t * dst, int n_rows, size_t row_stride, int 
                 blk[0] = uint8_t(exp_dist(rng));
                 for (int j = 0; j < 16; ++j) { blk[1 + j] = uint8_t(byte_dist(rng)); }
             } else if (mode == 1) {
-                // Edge E8M0 exponents including denormals (0, 1) and alternating max/zero nibbles.
+                // Edge E8M0 exponents including denormals (0, 1) and asymmetric non-cancelling nibbles.
                 blk[0] = edge_exps[(r * 7 + ib) % (sizeof(edge_exps) / sizeof(edge_exps[0]))];
-                const uint8_t pat = ((r + ib) & 1) ? 0x7fu : 0xf7u;
+                const uint8_t pat = ((r + ib) & 1) ? 0x76u : 0xe5u;
                 for (int j = 0; j < 16; ++j) { blk[1 + j] = (j == 0 && (ib & 2)) ? 0x00u : pat; }
             } else {
                 // All-zero weights.
@@ -112,7 +112,8 @@ static void fill_q8_0(ggml_from_float_t quant_q8, uint8_t * dst, int n_cols, siz
                 std::memcpy(blk, &d, sizeof(d));
                 int8_t * qs = reinterpret_cast<int8_t *>(blk + 2);
                 for (int j = 0; j < 32; ++j) {
-                    qs[j] = ((j + c + ib) & 1) ? int8_t(127) : int8_t(-127);
+                    const int8_t mag = (j < 16) ? int8_t(127) : int8_t(63);
+                    qs[j] = ((j + c + ib) & 3) ? mag : int8_t(-mag);
                 }
             }
         } else {
@@ -216,6 +217,33 @@ int main() {
             const void * vy[1] = { nullptr };
             float * out[1] = { nullptr };
             mx_traits->vec_dot_rows(64, 0, nullptr, 0, vy, out, 1);
+        }
+
+        // Targeted nonzero check for every edge E8M0 exponent (including denormals 0, 1).
+        {
+            const uint8_t edge_exps[] = { 0, 1, 2, 120, 127, 128, 132 };
+            uint8_t wblk[k_mxfp4_block_bytes] = {};
+            uint8_t xblk[k_q8_0_block_bytes]  = {};
+            const ggml_fp16_t d_one = ggml_fp32_to_fp16(1.0f);
+            std::memcpy(xblk, &d_one, sizeof(d_one));
+            std::memset(xblk + 2, 10, 32); // all q8 = +10
+            std::memset(wblk + 1, 0x76u, 16); // lo nibble = +8 (idx 6), hi nibble = +12 (idx 7) -> sumi = 16*10*(8+12) = 3200
+            for (uint8_t e : edge_exps) {
+                wblk[0] = e;
+                float val1 = NAN;
+                mx_traits->vec_dot(k_qk_mxfp4, &val1, 0, wblk, 0, xblk, 0, 1);
+                const double expected = e8m0_half_to_f64(e) * 3200.0;
+                require(expected > 0.0 && val1 > 0.0f, "edge E8M0 test expected strictly positive result");
+                require(std::abs(double(val1) - expected) <= 1e-6 * expected,
+                        "edge E8M0 scale mismatch for e=" + std::to_string(int(e)));
+                if (mx_traits->vec_dot_rows) {
+                    float valr = NAN;
+                    const void * vy[1] = { xblk };
+                    float * out[1] = { &valr };
+                    mx_traits->vec_dot_rows(k_qk_mxfp4, 1, wblk, k_mxfp4_block_bytes, vy, out, 1);
+                    require(same_bits(valr, val1), "edge E8M0 rows vs 1x mismatch");
+                }
+            }
         }
 
         std::printf("MXFP4_DOT_UNIT_TEST_OK cases=%d vec_dot_rows=%d\n",

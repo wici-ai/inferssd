@@ -53,7 +53,7 @@ void ggml_vec_dot_q8_0_q8_0_rows(int n, int n_rows, const void * GGML_RESTRICT v
 void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 #if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 // Multi-column Q8_0 against one unmodified MXFP4 weight row. Each output keeps
-// ggml_vec_dot_mxfp4_q8_0's pairwise block accumulation and final reduction.
+// bit-exact parity with its architecture's single-column ggml_vec_dot_mxfp4_q8_0.
 void ggml_vec_dot_mxfp4_q8_0_2x(int n, float * s, const void * vx, const void * vy0, const void * vy1);
 void ggml_vec_dot_mxfp4_q8_0_4x(int n, float * s, const void * vx,
         const void * vy0, const void * vy1, const void * vy2, const void * vy3);
