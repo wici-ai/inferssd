@@ -4,6 +4,7 @@
 // unified-memory behavior (no duplicate pinned copies, held_unified_bytes, unified_only
 // give_back via arbiter homes_reclaimer), generation tracking, and destructor restoration.
 #include "ssd/dense-homes.h"
+#include "llama-direct-transfer.h"
 #include "llama-mmap.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml.h"
@@ -1476,6 +1477,106 @@ void test_direct_io_hold_async_uma_and_rollback() {
             ggml_backend_buffer_free(host_buf);
             ggml_free(ctx);
             fs::remove(short_path);
+        }
+
+        // Case 4: Shared direct transfer progress reporting and cancellation (both host-read and
+        // device-upload paths) leave zero leaked resources or unrecorded event synchronizations.
+        if (direct_supported) {
+            std::vector<std::unique_ptr<llama_file>> direct_files;
+            direct_files.push_back(std::make_unique<llama_file>(backing_path.string().c_str(), "rb", /*use_direct_io=*/true));
+            const size_t align = direct_files[0]->read_alignment();
+
+            // 4a: Host read progress reaches exact total_bytes, and cancellation stops cleanly.
+            {
+                std::vector<uint8_t> dst_full(n_mats * kMatBytes, 0);
+                std::vector<llama_direct_host_span> spans;
+                for (size_t i = 0; i < n_mats; ++i) {
+                    spans.push_back({ 0, mat_offs[i], dst_full.data() + i * kMatBytes, kMatBytes });
+                }
+                size_t done = 0;
+                int ticks = 0;
+                float last_frac = 0.0f;
+                auto on_prog = [](float frac, void * ud) -> bool {
+                    auto * st = static_cast<std::pair<int *, float *> *>(ud);
+                    ++(*st->first);
+                    *st->second = frac;
+                    return true;
+                };
+                std::pair<int *, float *> ud{ &ticks, &last_frac };
+                const llama_direct_progress prog{ on_prog, &ud, &done, n_mats * kMatBytes };
+                require(llama_direct_read_to_host(direct_files, spans, align, "test_direct_prog_host", &prog),
+                        "direct_transfer[prog-host]: expected completion");
+                require(done == n_mats * kMatBytes && ticks >= 1 && last_frac >= 0.999f,
+                        "direct_transfer[prog-host]: expected full progress accounting");
+                for (size_t i = 0; i < n_mats; ++i) {
+                    require(std::memcmp(dst_full.data() + i * kMatBytes, expected[i].data(), kMatBytes) == 0,
+                            "direct_transfer[prog-host]: payload mismatch at " + std::to_string(i));
+                }
+
+                size_t cancel_done = 0;
+                auto on_cancel = [](float, void *) -> bool { return false; };
+                const llama_direct_progress cancel_prog{ on_cancel, nullptr, &cancel_done, n_mats * kMatBytes };
+                require(!llama_direct_read_to_host(direct_files, spans, align, "test_direct_cancel_host", &cancel_prog),
+                        "direct_transfer[cancel-host]: expected cancellation to return false");
+            }
+
+            // 4b: Device upload progress reaches exact total_bytes and cancellation drains cleanly.
+            {
+                mock_gpu_state gpu;
+                init_mock_gpu(gpu, "MOCK_DIRECT_PROG", /*unified=*/false, /*has_host_buft=*/true);
+                gpu.support_async = true;
+
+                ggml_context * ctx = nullptr;
+                ggml_backend_buffer_t host_buf = nullptr;
+                std::vector<ggml_tensor *> tensors;
+                make_mapped_tensors(ctx, host_buf, tensors);
+                ggml_backend_buffer_t dev_buf = ggml_backend_buft_alloc_buffer(&gpu.dev_buft, n_mats * kMatBytes);
+                require(dev_buf != nullptr, "direct_transfer[prog-dev]: failed to alloc mock dev buf");
+                uint8_t * dev_base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(dev_buf));
+                std::vector<llama_direct_device_span> dev_spans;
+                for (size_t i = 0; i < n_mats; ++i) {
+                    tensors[i]->buffer = dev_buf;
+                    tensors[i]->data = dev_base + i * kMatBytes;
+                    dev_spans.push_back({ 0, mat_offs[i], tensors[i], 0, kMatBytes });
+                }
+
+                const size_t usable = llama_direct_upload_slot_usable_bytes(kMatBytes, align);
+                {
+                    llama_direct_upload_ring ring;
+                    require(ring.init(&gpu.dev, 4, 2, usable + align, nullptr, "test_direct_prog_dev"),
+                            "direct_transfer[prog-dev]: ring.init failed");
+                    size_t done = 0;
+                    int ticks = 0;
+                    auto on_prog = [](float, void * ud) -> bool {
+                        ++(*static_cast<int *>(ud));
+                        return true;
+                    };
+                    const llama_direct_progress prog{ on_prog, &ticks, &done, n_mats * kMatBytes };
+                    require(llama_direct_upload_to_device(ring, direct_files, dev_spans, align, usable,
+                                "test_direct_prog_dev", &prog),
+                            "direct_transfer[prog-dev]: expected completion");
+                    require(done == n_mats * kMatBytes && ticks >= 1,
+                            "direct_transfer[prog-dev]: expected full progress accounting");
+                    verify_all(tensors, "direct_transfer[prog-dev]");
+
+                    size_t cancel_done = 0;
+                    int cancel_ticks = 0;
+                    auto on_cancel = [](float, void * ud) -> bool {
+                        // Allow initial 0% tick so workers start, cancel on first batch completion.
+                        return (++(*static_cast<int *>(ud))) == 1;
+                    };
+                    const llama_direct_progress cancel_prog{ on_cancel, &cancel_ticks, &cancel_done, n_mats * kMatBytes };
+                    require(!llama_direct_upload_to_device(ring, direct_files, dev_spans, align, usable,
+                                "test_direct_cancel_dev", &cancel_prog),
+                            "direct_transfer[cancel-dev]: expected cancellation to return false");
+                }
+                require(gpu.live_pin_buffers.load() == 0 && gpu.live_events.load() == 0 &&
+                        gpu.backend_free_calls.load() == 1,
+                        "direct_transfer[prog-dev]: ring destructor leaked staging/events or owned backend");
+                ggml_backend_buffer_free(dev_buf);
+                ggml_backend_buffer_free(host_buf);
+                ggml_free(ctx);
+            }
         }
     }
 }
