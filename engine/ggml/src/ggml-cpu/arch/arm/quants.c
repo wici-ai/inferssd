@@ -130,9 +130,90 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    block_q8_K * GGML_RESTRICT y = vy;
+
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    for (int64_t i = 0; i < nb; ++i) {
+        float32x4_t vmin0 = vld1q_f32(x +  0);
+        float32x4_t vmin1 = vld1q_f32(x +  4);
+        float32x4_t vmin2 = vld1q_f32(x +  8);
+        float32x4_t vmin3 = vld1q_f32(x + 12);
+        float32x4_t vmax0 = vmin0;
+        float32x4_t vmax1 = vmin1;
+        float32x4_t vmax2 = vmin2;
+        float32x4_t vmax3 = vmin3;
+
+        for (int j = 16; j < QK_K; j += 16) {
+            const float32x4_t v0 = vld1q_f32(x + j +  0);
+            const float32x4_t v1 = vld1q_f32(x + j +  4);
+            const float32x4_t v2 = vld1q_f32(x + j +  8);
+            const float32x4_t v3 = vld1q_f32(x + j + 12);
+            vmin0 = vminq_f32(vmin0, v0);
+            vmin1 = vminq_f32(vmin1, v1);
+            vmin2 = vminq_f32(vmin2, v2);
+            vmin3 = vminq_f32(vmin3, v3);
+            vmax0 = vmaxq_f32(vmax0, v0);
+            vmax1 = vmaxq_f32(vmax1, v1);
+            vmax2 = vmaxq_f32(vmax2, v2);
+            vmax3 = vmaxq_f32(vmax3, v3);
+        }
+
+        const float min_v = vminvq_f32(vminq_f32(vminq_f32(vmin0, vmin1), vminq_f32(vmin2, vmin3)));
+        const float max_v = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3)));
+        const float neg_min = -min_v;
+        float max = 0.0f;
+        float amax = 0.0f;
+        if (max_v > neg_min) {
+            max = max_v;
+            amax = max_v;
+        } else if (neg_min > max_v) {
+            max = min_v;
+            amax = neg_min;
+        } else if (max_v > 0.0f) {
+            amax = max_v;
+            for (int j = 0; j < QK_K; ++j) {
+                if (fabsf(x[j]) == amax) {
+                    max = x[j];
+                    break;
+                }
+            }
+        }
+
+        if (!amax) {
+            y[i].d = 0.0f;
+            memset(y[i].qs, 0, QK_K);
+            memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            x += QK_K;
+            continue;
+        }
+
+        const float iscale = -127.0f / max;
+        const int32x4_t v127 = vdupq_n_s32(127);
+
+        for (int j = 0; j < QK_K; j += 16) {
+            const int32x4_t vi0 = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + j +  0), iscale)), v127);
+            const int32x4_t vi1 = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + j +  4), iscale)), v127);
+            const int32x4_t vi2 = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + j +  8), iscale)), v127);
+            const int32x4_t vi3 = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + j + 12), iscale)), v127);
+
+            const int16x8_t v01 = vcombine_s16(vqmovn_s32(vi0), vqmovn_s32(vi1));
+            const int16x8_t v23 = vcombine_s16(vqmovn_s32(vi2), vqmovn_s32(vi3));
+            const int8x16_t q8  = vcombine_s8(vqmovn_s16(v01), vqmovn_s16(v23));
+            vst1q_s8(y[i].qs + j, q8);
+            y[i].bsums[j / 16] = vaddlvq_s8(q8);
+        }
+
+        y[i].d = 1.0f / iscale;
+        x += QK_K;
+    }
+#else
+    GGML_UNUSED(nb);
     quantize_row_q8_K_ref(x, y, k);
+#endif
 }
 
 //===================================== Dot products =================================
