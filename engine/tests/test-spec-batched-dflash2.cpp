@@ -251,6 +251,7 @@ void run_for_device(const std::filesystem::path & tgt_path, const std::filesyste
         common_params_speculative sp;
         sp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
         sp.draft.model = dft_model;
+        sp.draft.cparams = cp;
         sp.draft.n_max = 3;
         sp.draft.n_min = 0;
         sp.draft.p_min = 0.0f;
@@ -376,6 +377,103 @@ void run_for_device(const std::filesystem::path & tgt_path, const std::filesyste
 
     common_speculative_free(spec);
     llama_free(tgt_ctx);
+    // F8: Verify paired draft rebuild flag is captured independently of curr_impl and isolated
+    // from subsequent drafts / ingests across deferred steps (both true->false and false->true).
+    {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 256; cp.n_batch = 64; cp.n_ubatch = 64; cp.n_seq_max = 2;
+        cp.kv_unified = true;
+        cp.n_threads = 2; cp.n_threads_batch = 2;
+        llama_context * ctx = llama_init_from_model(tgt_model, cp);
+        GGML_ASSERT(ctx != nullptr);
+
+        common_params_speculative sp;
+        sp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        sp.draft.model = dft_model;
+        sp.draft.n_max = 3;
+        sp.draft.n_min = 0;
+        sp.draft.p_min = 0.0f;
+        common_speculative * owner = common_speculative_init(sp, ctx);
+        GGML_ASSERT(owner != nullptr);
+
+        for (int32_t s = 0; s < 2; ++s) {
+            const auto & pr = prompts[(size_t) s];
+            llama_batch b = llama_batch_init((int32_t) pr.size(), 0, 1);
+            for (size_t i = 0; i < pr.size(); ++i) {
+                b.token[i] = pr[i]; b.pos[i] = (llama_pos) i;
+                b.n_seq_id[i] = 1; b.seq_id[i][0] = s; b.logits[i] = (i + 1 == pr.size());
+            }
+            b.n_tokens = (int32_t) pr.size();
+            GGML_ASSERT(llama_decode(ctx, b) == 0);
+            GGML_ASSERT(common_speculative_process_batch(owner, b));
+            llama_batch_free(b);
+        }
+        // Repeat a 1-token ingest on seq 0 four times so both ggml graph reuse and CUDA graph capture settle.
+        for (int r = 0; r < 4; ++r) {
+            llama_batch b = llama_batch_init(1, 0, 1);
+            b.n_tokens = 1;
+            b.token[0] = (llama_token) (10 + r);
+            b.pos[0] = (llama_pos) (prompts[0].size() + r);
+            b.n_seq_id[0] = 1; b.seq_id[0][0] = 0; b.logits[0] = 1;
+            GGML_ASSERT(llama_decode(ctx, b) == 0);
+            GGML_ASSERT(common_speculative_process_batch(owner, b));
+            llama_batch_free(b);
+        }
+        GGML_ASSERT(!common_speculative_last_process_graph_rebuilt(owner));
+
+        // 1-slot draft (fresh shape, owner->curr_impl still null!) rebuilds -> true,
+        // repeated 1-slot draft reuses -> false, then 2-slot draft (new shape) rebuilds -> true,
+        // and repeated 2-slot draft reuses -> false.
+        std::vector<common_speculative_batch_req> req1(1);
+        req1[0] = { 0, last_toks[0], (llama_pos) (prompts[0].size() + 4), 3, 0, 0.0f, true, true };
+        std::vector<common_speculative_batch_req> req2(2);
+        req2[0] = { 0, last_toks[0], (llama_pos) (prompts[0].size() + 4), 2, 0, 0.0f, true, true };
+        req2[1] = { 1, last_toks[1], (llama_pos) prompts[1].size(),       2, 0, 0.0f, true, true };
+
+        auto d1_first = common_speculative_draft_batch(owner, sp, req1);
+        GGML_ASSERT(d1_first.size() == 1);
+        GGML_ASSERT(common_speculative_last_paired_draft_graph_rebuilt(owner));
+        GGML_ASSERT(!common_speculative_last_process_graph_rebuilt(owner));
+
+        bool saved_false = true;
+        for (int r = 0; r < 3; ++r) {
+            auto d1_reuse = common_speculative_draft_batch(owner, sp, req1);
+            GGML_ASSERT(d1_reuse.size() == 1);
+            saved_false = common_speculative_last_paired_draft_graph_rebuilt(owner);
+            if (!saved_false) { break; }
+        }
+        GGML_ASSERT(!saved_false);
+
+        auto d2_first = common_speculative_draft_batch(owner, sp, req2);
+        GGML_ASSERT(d2_first.size() == 2);
+        const bool saved_true = common_speculative_last_paired_draft_graph_rebuilt(owner);
+        GGML_ASSERT(saved_true);
+
+        bool d2_settled = true;
+        for (int r = 0; r < 3; ++r) {
+            auto d2_reuse = common_speculative_draft_batch(owner, sp, req2);
+            GGML_ASSERT(d2_reuse.size() == 2);
+            d2_settled = common_speculative_last_paired_draft_graph_rebuilt(owner);
+            if (!d2_settled) { break; }
+        }
+        GGML_ASSERT(!d2_settled);
+
+        // Verify adaptive timing filter respects each deferred slot's saved flag regardless of live flag flips.
+        common_speculative_adapt a_saved_true, a_saved_false;
+        a_saved_true.warm_high_first = false;
+        a_saved_false.warm_high_first = false;
+        a_saved_true.on_block(1, 1, 2.0, /*graph_rebuilt=*/false, 1.0);
+        a_saved_false.on_block(1, 1, 2.0, /*graph_rebuilt=*/false, 1.0);
+        a_saved_true.on_block(1, 1, 2.0, saved_true, 1.0);
+        a_saved_false.on_block(1, 1, 2.0, saved_false, 1.0);
+        GGML_ASSERT(a_saved_true.cn_len[1] == 2 && a_saved_true.c_len[1] == 0);
+        GGML_ASSERT(a_saved_false.cn_len[1] == 2 && a_saved_false.c_len[1] == 1);
+        std::printf("[PASS] %s F8 paired draft rebuild-flag isolation\n", label);
+
+        common_speculative_free(owner);
+        llama_free(ctx);
+    }
+
     llama_model_free(dft_model);
     llama_model_free(tgt_model);
 

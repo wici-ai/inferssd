@@ -2381,6 +2381,25 @@ bool common_speculative_last_graph_rebuilt(const common_speculative * spec) {
     if (spec->curr_impl && spec->curr_impl->last_draft_graph_rebuilt) {
         return true;
     }
+    return common_speculative_last_process_graph_rebuilt(spec);
+}
+
+bool common_speculative_last_paired_draft_graph_rebuilt(const common_speculative * spec) {
+    if (!spec) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (common_speculative_is_paired(impl->type)) {
+            return impl->last_draft_graph_rebuilt;
+        }
+    }
+    return false;
+}
+
+bool common_speculative_last_process_graph_rebuilt(const common_speculative * spec) {
+    if (!spec) {
+        return false;
+    }
     for (const auto & impl : spec->impls) {
         if (common_speculative_type_is_adaptive(impl->type) && impl->last_process_graph_rebuilt) {
             return true;

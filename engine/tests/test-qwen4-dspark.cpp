@@ -1142,6 +1142,7 @@ struct concurrent_stream_res {
     std::vector<int64_t> emit_seq;
     int32_t              draft_n = 0;
     int32_t              draft_n_accepted = 0;
+    bool                 truncated = false;
 };
 
 // Posts all requests through one server_response_reader so partial/final responses are observed
@@ -1201,6 +1202,7 @@ std::vector<concurrent_stream_res> run_concurrent_streamed_tasks(
             }
             out[idx].draft_n          = done->timings.draft_n;
             out[idx].draft_n_accepted = done->timings.draft_n_accepted;
+            out[idx].truncated        = done->truncated;
             out[idx].ok               = true;
             ++finished;
         }
@@ -1656,7 +1658,7 @@ bool test_server_shared_paired_scheduling(
     // measures every warm-up length (1, 2, 3) rather than re-calling choose() on deferred ticks.
     {
         const llama_tokens prompt_c = { 3, 9, 15, 21, 27, 33 };
-        const int n_pred_f8 = 24;
+        const int n_pred_f8 = 36;
         const auto ref_a8 = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_a, n_pred_f8 } }).front();
         const auto ref_b8 = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_b, n_pred_f8 } }).front();
         const auto ref_c8 = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_c, n_pred_f8 } }).front();
@@ -1715,9 +1717,12 @@ bool test_server_shared_paired_scheduling(
         const int cn1 = (adapt2 && adapt2->cn_len.size() > 1) ? adapt2->cn_len[1] : 0;
         const int cn2 = (adapt2 && adapt2->cn_len.size() > 2) ? adapt2->cn_len[2] : 0;
         const int cn3 = (adapt2 && adapt2->cn_len.size() > 3) ? adapt2->cn_len[3] : 0;
-        if (cn1 <= 0 || cn2 <= 0 || cn3 <= 0) {
-            std::fprintf(stderr, "[%s] F8 deferred adaptive slot skipped warm-up length: cn_len[1..3]=%d/%d/%d\n",
-                    label, cn1, cn2, cn3);
+        const int c1  = (adapt2 && adapt2->c_len.size()  > 1) ? adapt2->c_len[1]  : 0;
+        const int c2  = (adapt2 && adapt2->c_len.size()  > 2) ? adapt2->c_len[2]  : 0;
+        const int c3  = (adapt2 && adapt2->c_len.size()  > 3) ? adapt2->c_len[3]  : 0;
+        if (cn1 <= 0 || cn2 <= 0 || cn3 <= 0 || c1 <= 0 || c2 <= 0 || c3 <= 0) {
+            std::fprintf(stderr, "[%s] F8 deferred adaptive slot missed warm-up measurement: cn_len[1..3]=%d/%d/%d c_len[1..3]=%d/%d/%d\n",
+                    label, cn1, cn2, cn3, c1, c2, c3);
             return false;
         }
     }
@@ -1848,9 +1853,9 @@ bool test_server_shared_paired_scheduling(
 
         common_params sp = make_server_params(mg_tgt_path, ngl);
         sp.n_parallel = 2;
-        sp.n_ctx      = 128; // 64 per slot with kv_unified=false
-        sp.n_batch    = 64;
-        sp.n_ubatch   = 64;
+        sp.n_ctx      = 512; // 256 per slot with kv_unified=false (matches minimum per-seq padding)
+        sp.n_batch    = 512; // fit both prompts (250 + 8) in tick 1 so both slots stay in lockstep
+        sp.n_ubatch   = 512;
         sp.n_keep     = 4;
         sp.kv_unified = false;
         sp.swa_full   = true;
@@ -1869,8 +1874,8 @@ bool test_server_shared_paired_scheduling(
         }
 
         llama_tokens prompt_shift;
-        prompt_shift.reserve(58);
-        for (int i = 0; i < 58; ++i) {
+        prompt_shift.reserve(255);
+        for (int i = 0; i < 255; ++i) {
             prompt_shift.push_back((i * 5 + 1) % 60);
         }
         const llama_tokens prompt_peer = { 2, 7, 13, 19, 25, 31, 37, 43 };
@@ -1879,32 +1884,45 @@ bool test_server_shared_paired_scheduling(
         auto spec_plain = sp.speculative;
         spec_plain.draft.n_max = 0;
 
-        auto spec_fixed2 = sp.speculative;
-        spec_fixed2.draft.n_max          = 2;
-        spec_fixed2.draft.n_min          = 2;
-        spec_fixed2.draft.p_min          = 0.0f;
-        spec_fixed2.draft.p_min_explicit = true;
+        auto spec_fixed1 = sp.speculative;
+        spec_fixed1.draft.n_max          = 1;
+        spec_fixed1.draft.n_min          = 1;
+        spec_fixed1.draft.p_min          = 0.0f;
+        spec_fixed1.draft.p_min_explicit = true;
 
-        const auto solo_peer = run_concurrent_streamed_tasks(srv.server, {
-            { spec_fixed2, prompt_peer, n_pred_f9, /*id_slot=*/1 },
+        // Run solo baseline in a separate server instance so slot 1 in srv starts with a cold prompt cache
+        // and prefills in tick 1 in lockstep with slot 0 (no out-of-phase cached predraft masking shift).
+        server_runner srv_solo(sp);
+        if (!srv_solo.loaded) {
+            std::fprintf(stderr, "[%s] F9 failed to load solo server\n", label);
+            return false;
+        }
+        const auto solo_peer = run_concurrent_streamed_tasks(srv_solo.server, {
+            { spec_fixed1, prompt_peer, n_pred_f9, /*id_slot=*/1 },
         }).front();
-        if (!solo_peer.ok || (int) solo_peer.tokens.size() != n_pred_f9 || solo_peer.draft_n < 24) {
+        if (!solo_peer.ok || (int) solo_peer.tokens.size() != n_pred_f9 || solo_peer.draft_n < 16) {
             std::fprintf(stderr, "[%s] F9 solo peer baseline failed (ok=%d tok=%zu draft_n=%d)\n",
                     label, solo_peer.ok ? 1 : 0, solo_peer.tokens.size(), solo_peer.draft_n);
             return false;
         }
 
-        // Slot 0 starts at 58 tokens in a 64-token per-slot context and generates 24 tokens,
-        // guaranteeing context shift while slot 1 is concurrently drafting on the shared DFlash2.
+        // Slot 0 starts at 253 tokens in a 256-token per-slot context with fixed n_min=n_max=1 alongside
+        // slot 1 (also n_min=n_max=1): tick 1 prefills both, tick 2 runs defer_first plain for both
+        // (slot 0 -> 254), tick 3 drafts 1 token for both (ctx_avail=1, slot 0 -> 255), and tick 4 triggers
+        // slot 0 context shift right when slot 1 has no cached predraft and needs a fresh draft.
         const auto res = run_concurrent_streamed_tasks(srv.server, {
-            { spec_plain,  prompt_shift, n_pred_f9, /*id_slot=*/0 },
-            { spec_fixed2, prompt_peer,  n_pred_f9, /*id_slot=*/1 },
+            { spec_fixed1, prompt_shift, n_pred_f9, /*id_slot=*/0 },
+            { spec_fixed1, prompt_peer,  n_pred_f9, /*id_slot=*/1 },
         });
         if (res.size() != 2 || !res[0].ok || !res[1].ok ||
                 (int) res[0].tokens.size() != n_pred_f9 ||
                 res[1].tokens != solo_peer.tokens) {
             std::fprintf(stderr, "[%s] F9 parity mismatch across peer shift (s0=%d/%zu s1=%d/%zu)\n",
                     label, res[0].ok ? 1 : 0, res[0].tokens.size(), res[1].ok ? 1 : 0, res[1].tokens.size());
+            return false;
+        }
+        if (!res[0].truncated) {
+            std::fprintf(stderr, "[%s] F9 slot 0 did not trigger context shift (truncated=0)\n", label);
             return false;
         }
         if (res[1].draft_n != solo_peer.draft_n) {

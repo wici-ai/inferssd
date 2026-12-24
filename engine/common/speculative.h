@@ -46,6 +46,13 @@ bool common_speculative_curr_is_adaptive(const common_speculative * spec);
 // True if SPEC's most recent draft or target-batch ingest incurred a compute graph rebuild.
 bool common_speculative_last_graph_rebuilt(const common_speculative * spec);
 
+// True if SPEC's paired draft implementation incurred a compute graph rebuild in its most recent draft call
+// (independent of curr_impl selection or prior target-batch ingest).
+bool common_speculative_last_paired_draft_graph_rebuilt(const common_speculative * spec);
+
+// True if any adaptive implementation in SPEC incurred a compute graph rebuild in its most recent target-batch ingest.
+bool common_speculative_last_process_graph_rebuilt(const common_speculative * spec);
+
 // Context parameters for a paired draft model (DFlash / DFlash2 / DSpark) tied to target.
 llama_context_params common_speculative_paired_context(
         llama_context_params cparams,

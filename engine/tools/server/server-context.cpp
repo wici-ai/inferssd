@@ -4306,7 +4306,7 @@ private:
                     auto drafts = common_speculative_draft_batch(
                             shared_paired_owner, gen_slots[paired_idx[0]]->task->params.speculative, paired_reqs);
                     const double draft_ms = (ggml_time_us() - t_draft_start) / 1e3;
-                    const bool draft_rebuilt = common_speculative_last_graph_rebuilt(shared_paired_owner);
+                    const bool draft_rebuilt = common_speculative_last_paired_draft_graph_rebuilt(shared_paired_owner);
 
                     for (size_t k = 0; k < paired_idx.size(); ++k) {
                         const size_t gi = paired_idx[k];
@@ -5423,8 +5423,12 @@ private:
                     throw std::runtime_error("failed to process target-conditioned speculative batch");
                 }
             }
-            if (shared_paired_owner && !common_speculative_process_batch(shared_paired_owner, batch_view)) {
-                throw std::runtime_error("failed to process batched target-conditioned speculative batch");
+            bool shared_process_graph_rebuilt = false;
+            if (shared_paired_owner) {
+                if (!common_speculative_process_batch(shared_paired_owner, batch_view)) {
+                    throw std::runtime_error("failed to process batched target-conditioned speculative batch");
+                }
+                shared_process_graph_rebuilt = common_speculative_last_process_graph_rebuilt(shared_paired_owner);
             }
             if (monitor_slot) {
                 if (monitor_slot->is_processing() && monitor_slot->state == SLOT_STATE_PROCESSING_PROMPT &&
@@ -5573,7 +5577,9 @@ private:
 
                 if (slot.t_plain_start_us > 0) {
                     const bool graph_rebuilt = decode_graph_rebuilt ||
-                            common_speculative_last_graph_rebuilt(slot.spec.get());
+                            (slot.spec_shared_paired
+                                ? shared_process_graph_rebuilt
+                                : common_speculative_last_graph_rebuilt(slot.spec.get()));
                     slot.spec_adapt.on_plain((t_current - slot.t_plain_start_us) / 1e3, graph_rebuilt);
                     slot.t_plain_start_us = 0;
                 }
@@ -5752,7 +5758,9 @@ private:
                     (t_current - slot.t_spec_step_start_us) / 1e3 : 0.0;
                 if (slot.spec_adaptive && common_speculative_curr_is_adaptive(slot.spec.get())) {
                     const bool graph_rebuilt = decode_graph_rebuilt || slot.spec_draft_rebuilt ||
-                            common_speculative_last_graph_rebuilt(slot.spec.get());
+                            (slot.spec_shared_paired
+                                ? shared_process_graph_rebuilt
+                                : common_speculative_last_graph_rebuilt(slot.spec.get()));
                     const double block_ms = spec_step_ms - spec_recompute_ms;
                     // An early-stopped draft verified fewer rows than its requested width.
                     slot.spec_adapt.on_block(slot.spec_draft_len, (int) ids.size() - 1, block_ms, graph_rebuilt,
