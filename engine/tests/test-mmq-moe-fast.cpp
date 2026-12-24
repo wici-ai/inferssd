@@ -44,14 +44,14 @@ static bool test_moe_case(
     fill_deterministic(w_f32, 1001u + (uint32_t) wtype + (uint32_t) K, 0.35f);
     fill_deterministic(x_f32, 2002u + (uint32_t) N + (uint32_t) n_tok, 0.8f);
 
-    // Build routing IDs: either sparse across experts (leaving many empty) or skewed so expert 0 gets >16 cols (multi-tile jt > 0).
+    // Route to even experts, sending the first route of every other token to expert 3 in skewed cases.
     for (int64_t t = 0; t < n_tok; ++t) {
         for (int64_t e = 0; e < n_used; ++e) {
             int32_t eid;
             if (skewed_hot_expert && e == 0 && (t % 2 == 0)) {
-                eid = 3; // hot expert with >8 columns (tests jt=0,1,2... tiling)
+                eid = 3;
             } else {
-                eid = (int32_t) (((t * 7 + e * 13) % (n_exp / 2)) * 2); // odd experts empty
+                eid = (int32_t) (((t * 7 + e * 13) % (n_exp / 2)) * 2);
             }
             ids_h[(size_t) (t * n_used + e)] = eid;
         }
@@ -101,7 +101,8 @@ static bool test_moe_case(
     // Determinism check: second GPU run must be bitwise identical.
     std::vector<float> gpu_out2;
     run_on(gpu, gpu_out2);
-    if (gpu_out != gpu_out2) {
+    if (gpu_out.size() != gpu_out2.size() ||
+        std::memcmp(gpu_out.data(), gpu_out2.data(), gpu_out.size() * sizeof(float)) != 0) {
         std::fprintf(stderr, "FAIL [%s]: non-deterministic GPU output across repeated runs\n", label);
         return false;
     }
@@ -144,7 +145,7 @@ int main() {
     bool ok = true;
     // Q4_K sparse (avg_cols=1..2 -> mmq_x=8 -> MMQ_LAUNCH_MOE_FAST_CPASYNC) + empty experts
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512, 128, 32, 4, 16, false, "Q4_K-K512-N128-E32-sparse");
-    // Q4_K multi-tile hot expert (expert 3 gets >12 cols -> tests jt=0,1) + K=2048 (Qwen4 gate/up shape)
+    // Q4_K multi-tile hot expert (expert 3 gets 12 columns across two tiles) + K=2048 (Qwen4 gate/up shape)
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K, 2048, 256, 32, 4, 24, true,  "Q4_K-K2048-N256-E32-hottile");
     // Q5_K K=512 (Qwen4 down_exps shape) + empty experts + multi-tile hot expert
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 256, 32, 4, 24, true,  "Q5_K-K512-N256-E32-hottile");
@@ -154,6 +155,8 @@ int main() {
     //   - E=8, avg_cols=4 <= BN=8: exercises small-E fast path
     //   - N=96 (not multiple of BM=64) and E=4, avg_cols=12 > BN=8: must fall back cleanly to standard MMQ
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 128,  8, 2, 16, false, "Q5_K-K512-N128-E8-avg4");
+    // One row tile, exactly BN columns per expert on average, and two tiles per active expert.
+    ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512,  64,  8, 2, 32, false, "Q4_K-K512-N64-E8-avg8");
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q4_K,  512,  96, 32, 4, 16, false, "Q4_K-fallback-N96");
     ok &= test_moe_case(gpu, cpu, GGML_TYPE_Q5_K,  512, 128,  4, 2, 24, false, "Q5_K-fallback-dense-avg12");
 
