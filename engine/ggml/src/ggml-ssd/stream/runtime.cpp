@@ -83,7 +83,9 @@ bool runtime::stream_place(ggml_backend_t backend, const ggml_tensor * const * w
             if (!gpu->transport->stream_plan(services_.gpu_transport, nullptr, 0, 0, 0, stream)) { return false; }
             items_.clear();
             if (ring_) { ggml_backend_buffer_free(ring_); }
-            ring_ = ggml_backend_buft_alloc_buffer(buft, size_t(ring));
+            ring_ = gpu->transport->stream_alloc_ring
+                ? static_cast<ggml_backend_buffer_t>(gpu->transport->stream_alloc_ring(stream, size_t(ring)))
+                : ggml_backend_buft_alloc_buffer(buft, size_t(ring));
             if (!ring_) { return false; }
             // a place is shared by the weights copied there in turn: placing a copy must not write it (a weights
             // buffer zeroes a quantized tensor's pad when it is placed); the backend clears the pad of a quantized

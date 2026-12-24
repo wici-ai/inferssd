@@ -84,7 +84,8 @@ struct temp_file {
 #endif
 
 std::vector<float> run_graph(ggml_backend_sched_t sched, const std::vector<ggml_tensor *> & w, ggml_tensor * r,
-                             int n_tokens, const std::vector<float> & x_data, ggml_status * status = nullptr) {
+                             int n_tokens, const std::vector<float> & x_data, ggml_status * status = nullptr,
+                             bool reuse_first_late = false) {
     ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(params);
     ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
@@ -92,6 +93,10 @@ std::vector<float> run_graph(ggml_backend_sched_t sched, const std::vector<ggml_
     ggml_tensor * out = ggml_mul_mat(ctx, r, x);
     for (size_t i = 0; i + 1 < w.size(); ++i) {
         out = ggml_add(ctx, out, ggml_mul_mat(ctx, w[i], x));
+    }
+    if (reuse_first_late && w.size() > 1) {
+        // Reuse w[0] after w[1..n-2] (spanning past the 4-slot ring) and before the reshaped w.back().
+        out = ggml_add(ctx, out, ggml_mul_mat(ctx, w[0], x));
     }
     ggml_tensor * x3 = ggml_cont(ctx, ggml_repeat(ctx, ggml_reshape_3d(ctx, x, K, n_tokens, 1),
                                                   ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n_tokens, 2)));
@@ -139,11 +144,11 @@ ggml_backend_dev_t find_discrete_vk_device() {
     return nullptr;
 }
 
-void run() {
+int run() {
     ggml_backend_dev_t vk_dev = find_discrete_vk_device();
     if (!vk_dev) {
         std::printf("SSD_VULKAN_DENSE_STREAM_SKIPPED (no discrete Vulkan GPU)\n");
-        return;
+        return 77;
     }
 
     const size_t nbytes = ggml_row_size(GGML_TYPE_Q8_0, K) * M;
@@ -278,6 +283,30 @@ void run() {
         const std::vector<float> all_got = run_graph(sched, mixed, r, 64, x);
         require(std::memcmp(all_got.data(), all_ref.data(), sizeof(float) * all_got.size()) == 0,
                 "Vulkan streamed product differs after plan changed back");
+
+        // Reused-weight lifetime test: w[0] is read at split 0 and again after w[4] before reshaped w[5].
+        // Shared ring placement must respect last-use lifetime (excluding w[0] from the ring rather than
+        // stalling the staging worker or clobbering slot 0 while w[1..5] still stream through the ring).
+        for (int n_tokens : { 1, 64 }) {
+            std::vector<float> xr(size_t(K) * n_tokens);
+            for (float & v : xr) {
+                v = normal(rng);
+            }
+            const std::vector<float> ref_reuse = run_graph(sched, ref_w, r, n_tokens, xr, nullptr, /*reuse_first_late=*/true);
+            for (int pass = 0; pass < 2; ++pass) {
+                ggml_backend_sched_ssd_copy_stats before = {};
+                ggml_backend_sched_ssd_copy_stats_get(sched, &before);
+                const std::vector<float> got_reuse = run_graph(sched, mixed, r, n_tokens, xr, nullptr, /*reuse_first_late=*/true);
+                const copy_delta d = copies_since(sched, before);
+                require(std::memcmp(got_reuse.data(), ref_reuse.data(), sizeof(float) * got_reuse.size()) == 0,
+                        "reused-weight Vulkan streamed product differs at " + std::to_string(n_tokens) +
+                        " tokens, graph " + std::to_string(pass));
+                require(d.tensors == n_host - 1 && d.bytes == (n_host - 1) * nbytes,
+                        "reused-weight copies " + std::to_string(d.tensors));
+                std::printf("reuse tokens=%d graph=%d copies=%llu ahead=%llu\n", n_tokens, pass,
+                            (unsigned long long) d.tensors, (unsigned long long) d.ahead);
+            }
+        }
     }
 
     // 3. Direct I/O mapped file (32-byte aligned non-page-boundary offsets) and truncated failure.
@@ -376,11 +405,12 @@ void run() {
         auto run_with_budget = [&](uint64_t room_bytes, bool expect_stream) {
             auto rt = std::make_unique<llama_ssd_context>(options);
             ssd::host::client_config cfg;
+            const uint64_t envelope_bytes = cfg.reserve_bytes + room_bytes;
 #if defined(__linux__)
             auto test_owner = std::make_shared<ssd::host::process_arbiter>(
-                [room_bytes](const std::string & path, std::string & out) -> bool {
+                [envelope_bytes](const std::string & path, std::string & out) -> bool {
                     if (path == "/proc/self/cgroup") { out = "0::/test\n"; return true; }
-                    if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(room_bytes) + "\n"; return true; }
+                    if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(envelope_bytes) + "\n"; return true; }
                     if (path == "/sys/fs/cgroup/test/memory.current") { out = "0\n"; return true; }
                     if (path == "/sys/fs/cgroup/test/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
                     if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
@@ -421,11 +451,24 @@ void run() {
                 require(bool(m) && m.value.cgroup != ssd::host::room_unreadable, "bounce budget probe measure failed");
                 const uint64_t avail_plus_res = m.value.cgroup_surplus + pcfg.reserve_bytes;
                 const uint64_t measured_used = pcfg.budget_bytes > avail_plus_res ? pcfg.budget_bytes - avail_plus_res : 0;
-                cfg.budget_bytes = measured_used + room_bytes;
+                cfg.budget_bytes = measured_used + envelope_bytes;
             }
 #endif
             cfg.unified = rt->services.gpu->device_is_unified(rt->services.gpu_device);
             require(bool(rt->host->configure(cfg)), "bounce budget host configure failed");
+
+            // Register a pinned-dense-cache reclaimer that calls release_ring() (mirroring llama_context's
+            // unpin_dense_layers -> release_ring -> stream_plan path) to verify non-reclaiming staging admission
+            // never deadlocks or invalidates the plan under construction.
+            int reclaim_calls = 0;
+            ssd::host::actions reclaimer{};
+            reclaimer.reclaim_cache = [&](uint64_t) -> bool {
+                ++reclaim_calls;
+                rt->stream.release_ring();
+                return true;
+            };
+            require(bool(rt->host->set_reclaimer(reclaimer)), "bounce budget set_reclaimer failed");
+
             ggml_backend_t bs[2] = { g_own.get(), c_own.get() };
             sched_owner sc(ggml_backend_sched_new(bs, nullptr, 2, 2048, false, true), ggml_backend_sched_free);
             require(sc != nullptr, "bounce budget scheduler creation failed");
@@ -435,6 +478,8 @@ void run() {
             ggml_backend_sched_ssd_copy_stats_get(sc.get(), &before);
             const std::vector<float> got = run_graph(sc.get(), mixed, r, 16, x_bounce);
             const copy_delta d = copies_since(sc.get(), before);
+            require(reclaim_calls == 0,
+                    "staging admission invoked cache reclaimer synchronously under transport lock");
             require(std::memcmp(got.data(), ref_bounce.data(), sizeof(float) * got.size()) == 0,
                     "bounce-staged Vulkan product differs from resident reference");
             if (expect_stream) {
@@ -445,6 +490,7 @@ void run() {
                         "2-block bounce staging was not refused under 1-block host budget (copies=" +
                         std::to_string(d.tensors) + ")");
             }
+            rt->host->clear_reclaimer();
             sc.reset();
             c_own.reset();
             g_own.reset();
@@ -467,14 +513,14 @@ void run() {
     ggml_free(pinned_ctx);
     ggml_free(dev_ctx);
     std::printf("SSD_VULKAN_DENSE_STREAM_OK\n");
+    return 0;
 }
 
 } // namespace
 
 int main() {
     try {
-        run();
-        return 0;
+        return run();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "SSD_VULKAN_DENSE_STREAM_FAILED: %s\n", e.what());
         return 1;

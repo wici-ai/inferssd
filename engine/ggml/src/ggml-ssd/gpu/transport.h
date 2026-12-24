@@ -47,5 +47,10 @@ struct transport_v2 {
     bool (*stream_use)(void *, size_t, void * stream, bool * ahead) noexcept;
     bool (*stream_release)(void *, size_t, void * stream) noexcept;
     bool (*stream_files)(void *, const stream_file *, size_t) noexcept;
+    // Optional backend-owned allocation for the dense stream ring buffer (returns ggml_backend_buffer_t).
+    // Backends whose async copy queue lives in a distinct queue family from compute (e.g. Vulkan) use
+    // this so only the ring buffer opts into cross-queue-family concurrent sharing while regular VRAM
+    // buffers keep exclusive sharing. Null falls back to ggml_backend_buft_alloc_buffer(default_buft, bytes).
+    void * (*stream_alloc_ring)(void * stream, size_t bytes) noexcept = nullptr;
 };
 }} // namespace ssd::gpu

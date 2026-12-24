@@ -52,12 +52,17 @@ bool              vk_dense_stream_copy_pinned_async(vk_dense_stream * s,
 // Allocates `n_slots` staging slots of at least `slot_bytes` each, aligned to `align` (suitable
 // for Direct I/O) and backed by a zero-copy imported host vk_buffer when VK_EXT_external_memory_host
 // is available (or a host-visible coherent Vulkan bounce buffer otherwise). Admits the full actual
-// aligned host footprint (including the bounce buffer when needed) via `host->take()` before
-// allocation, keeps each ticket alive through first touch, and commits only on success.
+// aligned host footprint (including the bounce buffer when needed) via non-reclaiming
+// `host->try_take_free()` before allocation, keeps each ticket alive through first touch, and
+// commits only on success.
 bool              vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client * host,
                                               size_t n_slots, size_t slot_bytes,
                                               size_t align, void ** out_slot_ptrs) noexcept;
 void              vk_dense_stream_stage_free(vk_dense_stream * s) noexcept;
+
+// Allocates the dense stream device ring buffer with cross-queue-family concurrent sharing
+// (when compute and transfer queue families differ) so regular VRAM buffers stay exclusive.
+ggml_backend_buffer_t vk_dense_stream_alloc_ring_buffer(ggml_backend_t compute_backend, size_t bytes) noexcept;
 
 // Submits an async H2D copy from staging slot `slot_idx` + `slot_offset` into a Vulkan device
 // buffer at dst_offset, waiting on release_sem >= wait_release_val (when non-zero) and signaling

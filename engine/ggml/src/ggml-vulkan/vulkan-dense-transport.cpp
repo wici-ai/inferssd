@@ -159,6 +159,10 @@ void * create(const runtime_services * services, int device, char * error, size_
     return stream_transport_create(services, &vk_ops, vk_stream, error, size);
 }
 
+void * alloc_ring(void * compute_stream, size_t bytes) noexcept {
+    return vk_dense_stream_alloc_ring_buffer(static_cast<ggml_backend_t>(compute_stream), bytes);
+}
+
 } // namespace
 
 const transport_v2 * vulkan_dense_transport_v2() {
@@ -171,6 +175,7 @@ const transport_v2 * vulkan_dense_transport_v2() {
         stream_transport_use,
         stream_transport_release,
         stream_transport_files,
+        alloc_ring,
     };
     return &api;
 }

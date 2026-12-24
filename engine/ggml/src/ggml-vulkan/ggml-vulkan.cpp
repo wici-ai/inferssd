@@ -1243,6 +1243,7 @@ struct vk_buffer_struct {
     // the prefix it holds memory for (ggml_vk_buffer_set_committed)
     bool sparse = false;
     bool sparse_host_backed = false;
+    bool concurrent_transfer = false;
     uint32_t sparse_memory_type = 0;
     uint32_t sparse_memory_heap = 0;
     size_t sparse_block = 0;
@@ -3355,7 +3356,7 @@ static bool ggml_vk_admit_device_local_alloc(
 }
 
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::vector<vk::MemoryPropertyFlags> & req_flags_list,
-                                       void *import_ptr = nullptr, bool strict_budget = false) {
+                                       void *import_ptr = nullptr, bool strict_budget = false, bool concurrent_transfer = false) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -3375,14 +3376,26 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         mem_flags |= vk::MemoryAllocateFlagBits::eDeviceAddress;
     }
 
+    const uint32_t concurrent_families[2] = {
+        device->compute_queue.queue_family_index,
+        device->transfer_queue.queue_family_index,
+    };
+    const bool use_concurrent =
+        concurrent_transfer &&
+        !import_ptr &&
+        static_cast<bool>(device->compute_queue.queue) &&
+        static_cast<bool>(device->transfer_queue.queue) &&
+        device->compute_queue.queue_family_index != device->transfer_queue.queue_family_index;
+
     vk::BufferCreateInfo buffer_create_info{
         vk::BufferCreateFlags(),
         size,
         usage_flags,
-        vk::SharingMode::eExclusive,
-        0,
-        nullptr,
+        use_concurrent ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+        use_concurrent ? 2u : 0u,
+        use_concurrent ? concurrent_families : nullptr,
     };
+    buf->concurrent_transfer = use_concurrent;
 
     vk::ExternalMemoryBufferCreateInfo external_memory_bci;
     if (import_ptr) {
@@ -3609,10 +3622,10 @@ static std::vector<vk::MemoryPropertyFlags> ggml_vk_device_memory_flags(const vk
              vk::MemoryPropertyFlagBits::eDeviceLocal };
 }
 
-static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool strict_budget = false) {
+static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool strict_budget = false, bool concurrent_transfer = false) {
     vk_buffer buf;
     try {
-        buf = ggml_vk_create_buffer(device, size, ggml_vk_device_memory_flags(device), nullptr, strict_budget);
+        buf = ggml_vk_create_buffer(device, size, ggml_vk_device_memory_flags(device), nullptr, strict_budget, concurrent_transfer);
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: Device memory allocation of size " << size << " failed." << std::endl;
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
@@ -7924,7 +7937,7 @@ static void * ggml_vk_host_malloc(vk_device& device, size_t size) {
     if (device->uma) {
         host_flags.push_back(vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
     }
-    vk_buffer buf = ggml_vk_create_buffer(device, size, host_flags);
+    vk_buffer buf = ggml_vk_create_buffer(device, size, host_flags, nullptr, false, /*concurrent_transfer=*/true);
 
     if(!(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
         fprintf(stderr, "WARNING: failed to allocate %.2f MB of pinned memory\n",
@@ -16476,7 +16489,7 @@ static bool ggml_backend_vk_buft_get_last_alloc_failure(
     return true;
 }
 
-static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+static ggml_backend_buffer_t ggml_backend_vk_alloc_buffer_impl(ggml_backend_buffer_type_t buft, size_t size, bool concurrent_transfer) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
     g_vk_last_alloc_fail_buft = nullptr;
     g_vk_last_alloc_fail_info = {};
@@ -16492,7 +16505,7 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
 
     vk_buffer dev_buffer = nullptr;
     try {
-        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size, /*strict_budget=*/true);
+        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size, /*strict_budget=*/true, concurrent_transfer);
     } catch (const vk::SystemError& e) {
         const int code = e.code().value();
         if (g_vk_admit_has_deficit && g_vk_admit_deficit_bytes > 0) {
@@ -16512,6 +16525,10 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
 
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+}
+
+static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    return ggml_backend_vk_alloc_buffer_impl(buft, size, /*concurrent_transfer=*/false);
 }
 
 static size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -20135,7 +20152,7 @@ static uint64_t ggml_vk_async_transfer_record_release(ggml_vk_async_transfer & t
     }
     try {
         ggml_vk_submit_transfer_ctx(ctx);
-        const uint64_t tok = ++t.release_val;
+        const uint64_t tok = t.release_val + 1;
         if (!ctx->compute_ctx.expired()) {
             vk_context compute_ctx = ctx->compute_ctx.lock();
             bool updated = false;
@@ -20151,6 +20168,7 @@ static uint64_t ggml_vk_async_transfer_record_release(ggml_vk_async_transfer & t
             }
             ggml_vk_ctx_end(compute_ctx);
             ggml_vk_submit(compute_ctx, {});
+            t.release_val = tok;
             ctx->submit_pending = true;
             ctx->compute_ctx.reset();
         } else {
@@ -20161,6 +20179,7 @@ static uint64_t ggml_vk_async_transfer_record_release(ggml_vk_async_transfer & t
                 std::lock_guard<std::mutex> guard(queue_mutex);
                 t.device->compute_queue.queue.submit({ si }, nullptr);
             }
+            t.release_val = tok;
             ctx->submit_pending = true;
         }
         return tok;
@@ -20213,7 +20232,7 @@ static bool ggml_vk_async_transfer_submit_copy(ggml_vk_async_transfer & t,
         return true;
     }
     try {
-        const uint32_t cidx = t.copy_cmd_cursor++ % ggml_vk_async_transfer::kCopyCmdBufs;
+        const uint32_t cidx = t.copy_cmd_cursor % ggml_vk_async_transfer::kCopyCmdBufs;
         if (t.copy_cmd_val[cidx] != 0) {
             if (!ggml_vk_async_wait_sem(t.device, t.ready_sem, t.copy_cmd_val[cidx])) {
                 return false;
@@ -20229,7 +20248,7 @@ static bool ggml_vk_async_transfer_submit_copy(ggml_vk_async_transfer & t,
 
         const uint64_t prev_sig = chain_prev_ready ? t.ready_val : 0;
         const uint64_t wait_ready_val = std::max(wait_prev_ready_val, prev_sig);
-        const uint64_t sig_val = ++t.ready_val;
+        const uint64_t sig_val = t.ready_val + 1;
         vk::Semaphore wait_sems[2];
         uint64_t wait_vals[2];
         vk::PipelineStageFlags wait_stages[2];
@@ -20259,7 +20278,9 @@ static bool ggml_vk_async_transfer_submit_copy(ggml_vk_async_transfer & t,
             std::lock_guard<std::mutex> guard(queue_mutex);
             t.copy_queue->queue.submit({ si }, nullptr);
         }
+        t.ready_val = sig_val;
         t.copy_cmd_val[cidx] = sig_val;
+        ++t.copy_cmd_cursor;
         out_sig_val = sig_val;
         return true;
     } catch (const vk::SystemError &) {
@@ -21006,6 +21027,10 @@ bool vk_dense_stream_copy_pinned_async(vk_dense_stream * s,
     if (!buf_ctx || !buf_ctx->dev_buffer || dst_offset + bytes > buf_ctx->dev_buffer->size) {
         return false;
     }
+    if (s->xfer.device->compute_queue.queue_family_index != s->xfer.copy_queue->queue_family_index &&
+            !buf_ctx->dev_buffer->concurrent_transfer) {
+        return false;
+    }
     vk_buffer src_vk;
     size_t src_off = 0;
     if (!ggml_vk_kv_find_pinned_host(s->xfer.device, src_host, bytes, src_vk, src_off)) {
@@ -21045,8 +21070,11 @@ bool vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client 
 
     // When host import is unavailable, both the aligned raw block and the coherent Vulkan bounce
     // buffer live in host-backed memory; admit both up front before touching either.
+    // Use non-reclaiming admission because stream_plan holds transport_owner::mutex and a
+    // synchronous cache reclaimer can call unpin_dense_layers -> release_ring -> stream_plan.
     const size_t initial_admit = try_import ? total : total * 2;
-    auto primary_ticket = host->take(initial_admit);
+    auto primary_ticket = host->try_take_free(
+        initial_admit, 0, ssd::host::requester::outside, false, ssd::host::allocation_class::external);
     if (!primary_ticket) {
         return false;
     }
@@ -21089,7 +21117,8 @@ bool vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client 
                 // so the arbiter does not double-count raw in both pending bytes and measured RSS.
                 primary_ticket.value.commit();
                 primary_committed = true;
-                bounce_ticket = host->take(total);
+                bounce_ticket = host->try_take_free(
+                    total, 0, ssd::host::requester::outside, false, ssd::host::allocation_class::external);
                 if (!bounce_ticket) {
                     free_raw();
                     (void) host->note_known_memory_change();
@@ -21103,7 +21132,7 @@ bool vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client 
                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
             };
-            buf = ggml_vk_create_buffer(s->xfer.device, total, host_flags);
+            buf = ggml_vk_create_buffer(s->xfer.device, total, host_flags, nullptr, false, /*concurrent_transfer=*/true);
             if (!buf || !buf->ptr) {
                 if (buf) {
                     ggml_vk_destroy_buffer(buf);
@@ -21167,6 +21196,10 @@ bool vk_dense_stream_copy_stage_async(vk_dense_stream * s,
     if (!buf_ctx || !buf_ctx->dev_buffer || dst_offset + bytes > buf_ctx->dev_buffer->size) {
         return false;
     }
+    if (s->xfer.device->compute_queue.queue_family_index != s->xfer.copy_queue->queue_family_index &&
+            !buf_ctx->dev_buffer->concurrent_transfer) {
+        return false;
+    }
     const size_t src_off = slot_idx * s->stage_stride + slot_offset;
     if (!s->stage_zero_copy && bytes > 0) {
         std::memcpy(static_cast<char *>(s->stage_buf->ptr) + src_off,
@@ -21178,6 +21211,17 @@ bool vk_dense_stream_copy_stage_async(vk_dense_stream * s,
     return vk_dense_submit_copy_locked(s, s->stage_buf->buffer, src_off,
         buf_ctx->dev_buffer->buffer, static_cast<size_t>(dst_offset), bytes,
         wait_release_val, prev_ready, out_ready_val);
+}
+
+ggml_backend_buffer_t vk_dense_stream_alloc_ring_buffer(ggml_backend_t compute_backend, size_t bytes) noexcept {
+    if (!compute_backend || !ggml_backend_is_vk(compute_backend) || bytes == 0) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(compute_backend);
+    if (!buft || buft->iface.alloc_buffer != ggml_backend_vk_buffer_type_alloc_buffer) {
+        return nullptr;
+    }
+    return ggml_backend_vk_alloc_buffer_impl(buft, bytes, /*concurrent_transfer=*/true);
 }
 
 }} // namespace ssd::gpu
