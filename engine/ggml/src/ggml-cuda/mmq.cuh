@@ -4481,6 +4481,21 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
             while (sk > 1 && ((n_kb + sk - 1) / sk) == ((n_kb + (sk - 1) - 1) / (sk - 1))) {
                 --sk;
             }
+            // Do not split beyond 1 block/SM when each CTA drops to <= 2 128-K activation tiles
+            // without reducing worst-case K-tiles per SM (doubled activation reads and reduction
+            // slices regress narrow Q8_0 projections).
+            const int n_k128   = (int) (in.ncols_x >> 7);
+            const int sk_wave1 = std::max(1, nsm / nty64);
+            if (sk > sk_wave1 && (n_k128 + sk - 1) / sk <= 2) {
+                const int w_cur = ((nty64 * sk + nsm - 1) / nsm) * ((n_kb + sk - 1) / sk);
+                const int w_1   = ((nty64 * sk_wave1 + nsm - 1) / nsm) * ((n_kb + sk_wave1 - 1) / sk_wave1);
+                if (w_cur >= w_1) {
+                    sk = sk_wave1;
+                    while (sk > 1 && ((n_kb + sk - 1) / sk) == ((n_kb + (sk - 1) - 1) / (sk - 1))) {
+                        --sk;
+                    }
+                }
+            }
         }
         plan.mode          = mode;
         plan.grid_x        = nty64;
@@ -4492,7 +4507,7 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
 
     // Use BM=64 split-K when standard 128-row tiles fill at most a quarter of an SM wave
     // (4 * plan.nty <= nsm, so BM=64 fills at most half an SM wave and split-K adds parallelism
-    // with <= 2 blocks/SM target occupancy and coalesced float4 2D reduction).
+    // with <= 2 blocks/SM target occupancy and coalesced split-K reduction).
     if constexpr (type == GGML_TYPE_Q4_K && ggml_cuda_q4_k_fast::q4_k_fast_bn_supported(mmq_x)) {
         const bool q4k_fast_eligible =
             GGML_CUDA_CC_IS_NVIDIA(cc) &&

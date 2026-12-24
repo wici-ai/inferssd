@@ -254,33 +254,49 @@ void q8_0_gemm_fast_splitk(
 #endif
 }
 
-// Coalesced float4 2D-grid split-K reduction (no 64-bit integer division).
-static __global__ void q8_0_splitk_reduce_vec4_kernel(
+// Coalesced float4 1D split-K reduction for contiguous destinations (d_col_stride == M).
+static __global__ void q8_0_splitk_reduce_1d_vec4_kernel(
         const float * __restrict__ tmp_splitk,
         float * __restrict__ D,
-        int M, int N, int64_t d_col_stride, int split_k) {
-    const int c  = (int) blockIdx.y;
-    const int r4 = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    const int M4 = M >> 2;
-    if (r4 >= M4) {
+        int total4, int split_k) {
+    const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total4) {
         return;
     }
-    const size_t slice4 = ((size_t) M * (size_t) N) >> 2;
-    const size_t base4  = (size_t) c * (size_t) M4 + (size_t) r4;
+    const size_t slice4 = (size_t) total4;
     const float4 * tmp4 = reinterpret_cast<const float4 *>(tmp_splitk);
-    float4 sum = tmp4[base4];
+    float4 sum = tmp4[idx];
 #pragma unroll 4
     for (int s = 1; s < split_k; ++s) {
-        const float4 v = tmp4[(size_t) s * slice4 + base4];
+        const float4 v = tmp4[(size_t) s * slice4 + idx];
         sum.x += v.x;
         sum.y += v.y;
         sum.z += v.z;
         sum.w += v.w;
     }
-    reinterpret_cast<float4 *>(D + (int64_t) c * d_col_stride)[r4] = sum;
+    reinterpret_cast<float4 *>(D)[idx] = sum;
 }
 
-// Scalar 2D-grid split-K reduction fallback for odd M or unaligned destination stride/pointer.
+// Coalesced scalar 1D split-K reduction for contiguous destinations (d_col_stride == M).
+// Avoids 64-bit division and 2D per-column tail padding when vectorization would under-fill SMs.
+static __global__ void q8_0_splitk_reduce_1d_kernel(
+        const float * __restrict__ tmp_splitk,
+        float * __restrict__ D,
+        int total, int split_k) {
+    const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const size_t slice = (size_t) total;
+    float sum = tmp_splitk[idx];
+#pragma unroll 4
+    for (int s = 1; s < split_k; ++s) {
+        sum += tmp_splitk[(size_t) s * slice + idx];
+    }
+    D[idx] = sum;
+}
+
+// Scalar 2D-grid split-K reduction fallback for strided destinations (d_col_stride != M).
 static __global__ void q8_0_splitk_reduce_2d_kernel(
         const float * __restrict__ tmp_splitk,
         float * __restrict__ D,
@@ -300,12 +316,11 @@ static __global__ void q8_0_splitk_reduce_2d_kernel(
     D[(int64_t) c * d_col_stride + r] = sum;
 }
 
-static inline int choose_splitk_reduce_bdim(int rows, int N, int nsm) {
+static inline int choose_splitk_reduce_bdim(int64_t rows, int64_t cols, int nsm) {
     // Start from 256 threads (matching standard MMQ / 1D reduce) and halve down to 1 warp
-    // (32 threads: 512 B coalesced for float4, 128 B for scalar) while the 2D grid has
-    // fewer blocks than device SMs, avoiding idle SMs on narrow or small-M shapes.
+    // (32 threads) while the grid has fewer blocks than device SMs.
     int bdim = 256;
-    while (bdim > 32 && ((int64_t) ((rows + bdim - 1) / bdim)) * (int64_t) N < (int64_t) nsm) {
+    while (bdim > 32 && ((rows + bdim - 1) / bdim) * cols < (int64_t) nsm) {
         bdim >>= 1;
     }
     return bdim;
@@ -314,21 +329,33 @@ static inline int choose_splitk_reduce_bdim(int rows, int N, int nsm) {
 static inline void launch_splitk_reduce(
         const float * tmp_splitk, float * dst,
         int M, int N, int64_t d_col_stride, int split_k, int nsm, cudaStream_t stream) {
-    const bool vec4_ok =
-        ((M & 3) == 0) &&
-        ((d_col_stride & 3) == 0) &&
-        ((((uintptr_t) dst) & 15u) == 0u) &&
-        ((((uintptr_t) tmp_splitk) & 15u) == 0u);
-    if (vec4_ok) {
-        const int M4   = M >> 2;
-        const int bdim = choose_splitk_reduce_bdim(M4, N, nsm);
-        const dim3 rgrid((M4 + bdim - 1) / bdim, N, 1);
-        q8_0_splitk_reduce_vec4_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, M, N, d_col_stride, split_k);
-    } else {
-        const int bdim = choose_splitk_reduce_bdim(M, N, nsm);
-        const dim3 rgrid((M + bdim - 1) / bdim, N, 1);
-        q8_0_splitk_reduce_2d_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, M, N, d_col_stride, split_k);
+    if (M <= 0 || N <= 0) {
+        return;
     }
+    const int64_t total = (int64_t) M * (int64_t) N;
+    if (d_col_stride == M && total <= INT32_MAX) {
+        // Use float4 vectorization only once each SM receives at least one full 256-thread block
+        // of float4 vectors; below that, scalar 1D keeps 4x more warps in flight to hide latency.
+        const bool vec4_ok =
+            ((total & 3) == 0) &&
+            ((((uintptr_t) dst) & 15u) == 0u) &&
+            ((((uintptr_t) tmp_splitk) & 15u) == 0u) &&
+            ((total >> 2) >= (int64_t) nsm * 256);
+        if (vec4_ok) {
+            const int total4 = (int) (total >> 2);
+            const int bdim   = 256;
+            const int rgrid  = (total4 + bdim - 1) / bdim;
+            q8_0_splitk_reduce_1d_vec4_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, total4, split_k);
+        } else {
+            const int bdim  = choose_splitk_reduce_bdim(total, 1, nsm);
+            const int rgrid = (int) ((total + bdim - 1) / bdim);
+            q8_0_splitk_reduce_1d_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, (int) total, split_k);
+        }
+        return;
+    }
+    const int bdim = choose_splitk_reduce_bdim(M, N, nsm);
+    const dim3 rgrid((M + bdim - 1) / bdim, N, 1);
+    q8_0_splitk_reduce_2d_kernel<<<rgrid, bdim, 0, stream>>>(tmp_splitk, dst, M, N, d_col_stride, split_k);
 }
 
 static inline constexpr bool q8_0_fast_bn_supported(int bn) {
