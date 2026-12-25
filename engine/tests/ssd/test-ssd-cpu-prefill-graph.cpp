@@ -1532,6 +1532,7 @@ static void expert_parallel_participants_and_timing_cases(ggml_backend_t cpu) {
         int joined = 0;
         int expected_workers = 0;
         int sleep_ms = 0;
+        int64_t begin_us = 0, end_us = 0;
         std::atomic<int> * overlap_barrier = nullptr;
         int overlap_target = 0;
         std::mutex mu;
@@ -1570,7 +1571,7 @@ static void expert_parallel_participants_and_timing_cases(ggml_backend_t cpu) {
     };
 
     auto run_case = [&](int shards, int nth, int fixed_participants, int sleep_ms, bool sync_overlap,
-            const std::vector<int> & expected_rank_nth) -> std::pair<double, std::vector<double>> {
+            const std::vector<int> & expected_rank_nth) {
         const auto cfg = ssd::settings::parse(
             "inferssd-settings 1\ncpu.decode_participants = " + std::to_string(fixed_participants) + "\n",
             "ep-part.ssd");
@@ -1594,6 +1595,7 @@ static void expert_parallel_participants_and_timing_cases(ggml_backend_t cpu) {
             exec.run_activation = [](ssd_cpu_sink * p, int32_t, const float *, const int32_t *, const float *, int,
                     const ssd_cpu_sink_activation *, float * output, ssd_cpu_sink_stats * stats, char *, size_t) -> bool {
                 auto & st = *reinterpret_cast<timing_sink *>(p);
+                st.begin_us = ggml_time_us();
                 if (st.overlap_barrier) {
                     st.overlap_barrier->fetch_add(1, std::memory_order_acq_rel);
                     while (st.overlap_barrier->load(std::memory_order_acquire) < st.overlap_target) {
@@ -1606,8 +1608,10 @@ static void expert_parallel_participants_and_timing_cases(ggml_backend_t cpu) {
                 std::fill(output, output + latent, float(st.rank + 1));
                 if (stats) {
                     *stats = {};
-                    stats->total_us = double(st.sleep_ms) * 1000.0;
+                    // Distinct synthetic counters whose sum cannot cover the timed callbacks.
+                    stats->total_us = double(st.rank + 1);
                 }
+                st.end_us = ggml_time_us();
                 return true;
             };
             exec.cache_get_stats = [](ssd_cpu_sink *, ssd_cpu_sink_cache_stats * out) { if (out) { *out = {}; } };
@@ -1635,30 +1639,40 @@ static void expert_parallel_participants_and_timing_cases(ggml_backend_t cpu) {
         ssd_reserve_failure ws_fail = {};
         require(group.reserve_workspace(0, 1, false, nodes, &ws_fail), "EP participants reserve failed");
 
+        const int64_t outer_start = ggml_time_us();
         std::vector<std::thread> workers;
         for (int ith = 1; ith < nth; ++ith) {
             workers.emplace_back([&, ith] { llama_ssd_cpu_sink_compute(dst, ith, nth, nodes[0].get()); });
         }
         llama_ssd_cpu_sink_compute(dst, 0, nth, nodes[0].get());
         for (auto & t : workers) { t.join(); }
+        const int64_t outer_us = ggml_time_us() - outer_start;
 
+        int64_t first = states.front()->begin_us, last = states.front()->end_us;
         for (int r = 0; r < shards; ++r) {
             require(states[size_t(r)]->last_nth == expected_rank_nth[size_t(r)],
                 "unexpected EP rank team thread count under cpu.decode_participants");
+            first = std::min(first, states[size_t(r)]->begin_us);
+            last = std::max(last, states[size_t(r)]->end_us);
         }
-        std::vector<double> rank_us;
-        for (const auto & exec : group.executors) { rank_us.push_back(exec->total_us); }
+        // The node encloses all activations and is itself enclosed by worker launch and join.
+        // A busy scheduler can extend either interval beyond the requested sleep duration.
         const double wall_us = group.total_us();
+        require(wall_us >= double(last - first) && wall_us <= double(outer_us),
+            "EP group.total_us() must cover all rank callbacks within one node's elapsed time");
+        for (int r = 0; r < shards; ++r) {
+            require(group.executors[size_t(r)]->total_us == double(r + 1),
+                "EP must retain separate per-rank total_us");
+        }
         group.release_workspace();
-        return { wall_us, rank_us };
     };
 
     // F6: even teams (ep=2, nth=4, fixed=4 -> 2+2), uneven subset (ep=2, nth=5, fixed=3 -> 2+1),
     // sequential peer (ep=2, nth=4, fixed=1 -> 1+1), mixed parallel+sequential (ep=3, nth=2, fixed=2 -> 1+1+1).
-    (void) run_case(2, 4, 4, 0, false, { 2, 2 });
-    (void) run_case(2, 5, 3, 0, false, { 2, 1 });
-    (void) run_case(2, 4, 1, 0, false, { 1, 1 });
-    (void) run_case(3, 2, 2, 0, false, { 1, 1, 1 });
+    run_case(2, 4, 4, 0, false, { 2, 2 });
+    run_case(2, 5, 3, 0, false, { 2, 1 });
+    run_case(2, 4, 1, 0, false, { 1, 1 });
+    run_case(3, 2, 2, 0, false, { 1, 1, 1 });
 
     // F6 attached undersized ggml_threadpool regression: requested n_threads=4 with cpu.decode_participants=4
     // and ep=2, but an attached 2-thread ggml_threadpool reduces effective CPU threads to 2.
@@ -1749,23 +1763,9 @@ static void expert_parallel_participants_and_timing_cases(ggml_backend_t cpu) {
         group.release_workspace();
     }
 
-    // F8 concurrent: two overlapping 25 ms ranks must report ~25 ms elapsed (not 50 ms), while each rank keeps 25 ms.
-    const auto t_par_start = ggml_time_us();
-    const auto [par_us, par_ranks] = run_case(2, 4, 0, 25, true, { 2, 2 });
-    const double par_outer_us = double(ggml_time_us() - t_par_start);
-    require(par_ranks.size() == 2 && par_ranks[0] == 25000.0 && par_ranks[1] == 25000.0,
-        "concurrent EP must retain separate per-rank total_us");
-    require(par_us >= 20000.0 && par_us < 45000.0 && par_us <= par_outer_us + 2000.0,
-        "concurrent EP group.total_us() must account overlapping wall time once per node");
-
-    // F8 sequential: two 15 ms ranks running sequentially on nth=1 must report ~30 ms elapsed (both ranks).
-    const auto t_seq_start = ggml_time_us();
-    const auto [seq_us, seq_ranks] = run_case(2, 1, 0, 15, false, { 1, 1 });
-    const double seq_outer_us = double(ggml_time_us() - t_seq_start);
-    require(seq_ranks.size() == 2 && seq_ranks[0] == 15000.0 && seq_ranks[1] == 15000.0,
-        "sequential EP must retain separate per-rank total_us");
-    require(seq_us >= 27000.0 && seq_us <= seq_outer_us + 2000.0,
-        "sequential EP group.total_us() must cover all sequential ranks through combination");
+    // F8: measure overlapping and sequential callbacks against the same elapsed-time contract.
+    run_case(2, 4, 0, 25, true, { 2, 2 });
+    run_case(2, 1, 0, 15, false, { 1, 1 });
 
     std::printf("case=expert_parallel_participants_and_timing status=PASS\n");
 }
