@@ -1009,10 +1009,11 @@ def test_a_dense_model_keeps_no_io_cpu_and_prices_no_expert(tmp_path):
     facts = facts_of(*dense("gemma4", kind=Q8_0), path=str(tmp_path / "dense.gguf"))
     gpu = GPUState(X86_GPU, 30 << 30, 0)
     s = derive(c, facts, runtime(range(61), [gpu]), "linux", model_drive_key=drive(c))
-    # No sink reads routed experts: prefill takes every CPU and MoE-only sink settings stay unset.
+    # No sink reads routed experts: prefill takes every CPU and no CPU stays with I/O threads.
     assert s.threads.batch == 61
-    assert "cpu.io_cpus" not in s.settings
-    assert "cpu.decode_participants" not in s.settings
+    assert s.settings["cpu.io_cpus"].value_text == '""'
+    assert "no routed experts to read" in s.settings["cpu.io_cpus"].reason
+    assert s.settings["cpu.decode_participants"].value_text == "0"
     assert "place.costs" not in s.settings
     merged = apply(s, parse(None, "", platform="linux"))
     assert merged.settings.at("cpu.io_cpus").value == ()
@@ -1027,8 +1028,9 @@ def test_a_dense_model_keeps_no_io_cpu_and_prices_no_expert(tmp_path):
 
 def test_dense_strategy_reuses_shared_vram_unified_host_budget_and_cluster_pinning(tmp_path):
     facts = facts_of(*dense("muse-glimmer", kind=Q8_0), path=str(tmp_path / "dense.gguf"))
+    base_keys = {"cpu.io_cpus", "cpu.decode_participants"}
 
-    # Busy discrete GPU still gets vram.reserve_mib without emitting MoE sink settings.
+    # Busy discrete GPU still gets vram.reserve_mib without pricing routed experts.
     c_x86 = machine(X86)
     busy = derive(
         c_x86,
@@ -1037,12 +1039,12 @@ def test_dense_strategy_reuses_shared_vram_unified_host_budget_and_cluster_pinni
         "linux",
         model_drive_key=drive(c_x86),
     )
-    assert set(busy.settings) == {"vram.reserve_mib"}
+    assert set(busy.settings) == base_keys | {"vram.reserve_mib"}
     assert busy.settings["vram.reserve_mib"].value_text == "1024"
 
     # Unusable tier GPU gets vram.budget = 0.
     no_gpu = derive(c_x86, facts, runtime(range(61), []), "linux", model_drive_key=drive(c_x86))
-    assert set(no_gpu.settings) == {"vram.budget"}
+    assert set(no_gpu.settings) == base_keys | {"vram.budget"}
     assert no_gpu.settings["vram.budget"].value_text == "0"
 
     # Linux unified GPU (GB10) still gets unified host.headroom_mib.
@@ -1054,7 +1056,7 @@ def test_dense_strategy_reuses_shared_vram_unified_host_budget_and_cluster_pinni
         "linux",
         model_drive_key=drive(c_arm),
     )
-    assert set(arm_s.settings) == {"host.headroom_mib"}
+    assert set(arm_s.settings) == base_keys | {"host.headroom_mib"}
     assert arm_s.settings["host.headroom_mib"].value_text == "4096"
 
     # Windows dense launch still carries host.budget_mib from the memory budget.
@@ -1064,11 +1066,12 @@ def test_dense_strategy_reuses_shared_vram_unified_host_budget_and_cluster_pinni
         memory_budget_bytes=16 << 30,
     )
     win_s = derive(c_win, facts, win_rt, "windows", model_drive_key=drive(c_win))
-    assert set(win_s.settings) == {"host.budget_mib"}
+    assert set(win_s.settings) == base_keys | {"host.budget_mib"}
     assert win_s.settings["host.budget_mib"].value_text == str(16 << 10)
 
     # Hybrid CPU where pinned performance cluster streams the dense format faster pins decode
-    # there while still keeping all CPUs eligible for prefill (no I/O CPU reserved).
+    # there while still keeping all CPUs eligible for prefill (no I/O CPU reserved), and logs
+    # the cluster summary before any pinned-subset note.
     fast, slow = [0, 1, 2, 3], [4, 5, 6, 7]
     c_hyb = two_clusters(fast, slow)
     pin(c_hyb, fast, 120e9, fmt="Q8_0")
@@ -1081,7 +1084,12 @@ def test_dense_strategy_reuses_shared_vram_unified_host_budget_and_cluster_pinni
         model_drive_key=drive(c_hyb),
     )
     assert hyb_s.threads == Threads(4, 8, (), tuple(fast))
-    assert hyb_s.settings == {}
+    assert set(hyb_s.settings) == base_keys
+    cluster_idx = next(
+        i for i, n in enumerate(hyb_s.notes) if n.startswith("threads: decode on the performance")
+    )
+    subset_idx = next(i for i, n in enumerate(hyb_s.notes) if " of them, " in n)
+    assert cluster_idx < subset_idx
 
 
 def test_dense_model_selects_multi_gpu_cuda_placement(tmp_path):

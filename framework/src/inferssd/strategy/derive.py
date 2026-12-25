@@ -5,8 +5,8 @@ facts, the runtime facts and the platform. Models with routed experts (MoE)
 and dense models derive through dedicated branches while sharing GPU memory,
 VRAM tier, and multi-GPU placement helpers: MoE launches reserve an I/O CPU,
 price expert placement costs, and prefill each prompt in one pass; dense
-launches keep chunked prefill batch sizes and omit MoE-only CPU-sink settings.
-Everything outside pass shape keeps output bit-exact.
+launches keep chunked prefill batch sizes and omit routed-expert placement
+costs. Everything outside pass shape keeps output bit-exact.
 
 Which settings apply on a platform comes from the settings registry's scopes, so
 every platform runs this one derivation.
@@ -316,7 +316,7 @@ def _cpu_threads_and_cluster(
     spare: str,
     notes: list[str],
     can_pin: bool,
-) -> tuple[int, int, tuple[int, ...], str, str]:
+) -> tuple[int, int, tuple[int, ...], str, str, Optional[str]]:
     """Shared CPU thread-count and performance-cluster selection for decode and prefill."""
     unpinned = _unpinned(characteristics)
     batch, batch_why = prefill_threads(unpinned, name, most) or (
@@ -330,7 +330,7 @@ def _cpu_threads_and_cluster(
     notes.append(f"threads: decode {decode}, {decode_why}")
     notes.append(f"threads: prefill {batch}, {batch_why}")
     if not can_pin:
-        return decode, batch, (), "", ""
+        return decode, batch, (), "", "", None
     performance = _performance(characteristics)
     fast = [cpu for cpu in allowed if cpu in performance]
     slow = [cpu for cpu in allowed if cpu not in performance]
@@ -367,20 +367,19 @@ def _cpu_threads_and_cluster(
                 if row.get("cpus") == fast[: row["threads"]]
             ]
             pinned, chosen = decode_threads(prefixes, name, len(fast)) or (len(fast), "")
-            if chosen:
-                notes.append(f"threads: decode {pinned} of them, {chosen}")
+            subset_note = f"threads: decode {pinned} of them, {chosen}" if chosen else None
             pin_why = (
                 f"decode on the performance cluster {span(fast)}: pinned, one token streams "
                 f"{name} at {on_fast / GB:.1f} GB/s there against {on_pool / GB:.1f} GB/s on "
                 f"{decode} unpinned threads; prefill on {batch} unpinned threads"
             )
-            return pinned, batch, tuple(fast[:pinned]), shape, pin_why
-    return decode, batch, (), shape, why
+            return pinned, batch, tuple(fast[:pinned]), shape, pin_why, subset_note
+    return decode, batch, (), shape, why, None
 
 
 def dense_placement(
     characteristics: Characteristics, model: ModelFacts, runtime: RuntimeFacts, notes: list[str]
-) -> Threads:
+) -> tuple[Threads, str]:
     """Thread pools for a dense model: every allowed CPU is eligible and no I/O CPU is reserved."""
     available, can_pin = cpu_affinity(characteristics, runtime)
     allowed = sorted(available)
@@ -388,20 +387,28 @@ def dense_placement(
         raise ValueError("none of the CPUs this process may use is in the machine characteristics")
     name = model.cpu_format.upper()
     most = min(MAX_THREADS, len(allowed))
-    decode, batch, decode_cpus, shape, why = _cpu_threads_and_cluster(
+    decode, batch, decode_cpus, shape, why, subset_note = _cpu_threads_and_cluster(
         characteristics, name, allowed, most, "every allowed CPU", notes, can_pin
     )
     if not can_pin:
-        return Threads(decode, batch, ())
+        return Threads(decode, batch, ()), "no I/O CPU: threads cannot be pinned on this platform"
+    no_io = "no I/O CPU: the model has no routed experts to read"
     if decode_cpus:
-        notes.append(f"threads: {why}")
-        return Threads(decode, batch, (), decode_cpus)
+        reason = f"{why}; {no_io}"
+        notes.append("threads: " + reason)
+        if subset_note is not None:
+            notes.append(subset_note)
+        return Threads(decode, batch, (), decode_cpus), reason
     notes.append(
         f"threads: all placement, decode {decode} and prefill {batch} unpinned threads for the "
         f"{len(allowed)} allowed CPUs {span(allowed)} ({shape}); decode not on a cluster alone: "
         f"{why}"
     )
-    return Threads(decode, batch, ())
+    return (
+        Threads(decode, batch, ()),
+        f"all placement: {no_io}, decode {decode} and prefill {batch} unpinned threads for the "
+        f"{len(allowed)} allowed CPUs {span(allowed)}; decode not on a cluster alone: {why}",
+    )
 
 
 def placement(
@@ -416,11 +423,8 @@ def placement(
     or pinned to the performance cluster when measured faster there.
     """
     if model.experts is None:
-        return (
-            dense_placement(characteristics, model, runtime, notes),
-            (),
-            "no I/O CPU: dense model has no routed experts to read",
-        )
+        threads, why = dense_placement(characteristics, model, runtime, notes)
+        return threads, (), why
     available, can_pin = cpu_affinity(characteristics, runtime)
     allowed = sorted(available)
     if not allowed:
@@ -428,7 +432,7 @@ def placement(
     name = model.cpu_format.upper()
     most = min(MAX_THREADS, max(1, len(allowed) - 1))
     spare = "every allowed CPU but one, which stays with the I/O threads"
-    decode, batch, decode_cpus, shape, why = _cpu_threads_and_cluster(
+    decode, batch, decode_cpus, shape, why, subset_note = _cpu_threads_and_cluster(
         characteristics, name, allowed, most, spare, notes, can_pin
     )
     if not can_pin:
@@ -441,11 +445,9 @@ def placement(
     if decode_cpus:
         io = io_cpu(allowed, decode_cpus, performance)
         reason = f"{why}; " + _io_reason(io)
-        # Keep the summary note ahead of any pinned subset count note appended by helper.
-        if notes and notes[-1].startswith("threads: decode ") and " of them, " in notes[-1]:
-            notes.insert(-1, "threads: " + reason)
-        else:
-            notes.append("threads: " + reason)
+        notes.append("threads: " + reason)
+        if subset_note is not None:
+            notes.append(subset_note)
         return Threads(decode, batch, (), decode_cpus), io, reason
     io = io_cpu(allowed, (), performance)
     notes.append(
@@ -855,7 +857,7 @@ def _apply_vram_and_memory_choices(
     notes: list[str],
     vram_reserve_mib: Optional[int],
 ) -> tuple[Optional[int], bool]:
-    """Shared VRAM tier budget/reserve, unified headroom, and host budget choices."""
+    """Shared VRAM tier budget/reserve and unified headroom choices."""
     tier = tier_backends(runtime.gpu_backends, characteristics)
     if tier:
         listed = {
@@ -933,7 +935,9 @@ def _derive_dense(
     notes: list[str],
 ) -> tuple[Threads, tuple[str, ...]]:
     """Dedicated strategy branch for dense models (no routed experts or SSD expert sink)."""
-    threads = dense_placement(characteristics, model, runtime, notes)
+    threads, why = dense_placement(characteristics, model, runtime, notes)
+    choices["cpu.io_cpus"] = ("", why)
+    choices["cpu.decode_participants"] = ("0", "decode computes on every thread of its pool")
     conflicts = launch_conflicts(threads, (), 0, platform)
     if conflicts or threads.batch is None:
         raise AssertionError("derived thread pools the launcher refuses: " + "; ".join(conflicts))
