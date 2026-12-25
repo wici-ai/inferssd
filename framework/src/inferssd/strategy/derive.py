@@ -1,12 +1,12 @@
 """Derive one launch's native settings, thread pools and server arguments.
 
 ``derive`` is a pure function of the machine characteristics, the model's
-facts, the runtime facts and the platform. It chooses thread counts and
-CPU placement, placement cost priors, and the host memory budget and margin; a
-launch with a strategy prefills each prompt in one pass.
-The pass shape changes the computation, for speed; everything else keeps it
-bit-exact. Every prompt pass takes the engine's own route, the SSD sink, and the
-VRAM budget's behaviour stays as the engine has it.
+facts, the runtime facts and the platform. Models with routed experts (MoE)
+and dense models derive through dedicated branches while sharing GPU memory,
+VRAM tier, and multi-GPU placement helpers: MoE launches reserve an I/O CPU,
+price expert placement costs, and prefill each prompt in one pass; dense
+launches keep chunked prefill batch sizes and omit MoE-only CPU-sink settings.
+Everything outside pass shape keeps output bit-exact.
 
 Which settings apply on a platform comes from the settings registry's scopes, so
 every platform runs this one derivation.
@@ -308,36 +308,17 @@ def cpu_affinity(characteristics: Characteristics, runtime: RuntimeFacts) -> tup
     return available, characteristics["cpu"]["affinity_supported"]
 
 
-def placement(
-    characteristics: Characteristics, model: ModelFacts, runtime: RuntimeFacts, notes: list[str]
-) -> tuple[Threads, tuple[int, ...], str]:
-    """The thread pools, the I/O CPUs and the reason for both, by one rule on every platform.
-
-    The CPU computes the type of the model's cpu_format: its routed experts' dominant type, or a
-    model without routed experts' layers'. A prompt pass computes: it runs unpinned on the
-    measured count that computes that type fastest (prefill_threads), at most every allowed CPU,
-    but one where the sink's I/O threads read routed experts and threads can be pinned: those
-    keep it (io_cpu). Decode streams the CPU's weights once a token, so it runs where one token
-    streams them fastest: on the fewest unpinned threads at the best measured rate
-    (decode_threads), or, where threads can be pinned and the profile measured it faster than
-    those threads, on the performance cluster alone, one thread a CPU, its first CPUs as the
-    pinned measurement placed them. The engine runs decode on fewer of them while the machine's
-    other work needs their CPUs.
-    """
-    available, can_pin = cpu_affinity(characteristics, runtime)
-    allowed = sorted(available)
-    if not allowed:
-        raise ValueError("none of the CPUs this process may use is in the machine characteristics")
-    name = model.cpu_format.upper()
+def _cpu_threads_and_cluster(
+    characteristics: Characteristics,
+    name: str,
+    allowed: Sequence[int],
+    most: int,
+    spare: str,
+    notes: list[str],
+    can_pin: bool,
+) -> tuple[int, int, tuple[int, ...], str, str]:
+    """Shared CPU thread-count and performance-cluster selection for decode and prefill."""
     unpinned = _unpinned(characteristics)
-    # The sink's I/O threads read the routed experts; a model without them reads nothing so.
-    reads = model.experts is not None
-    most = min(MAX_THREADS, max(1, len(allowed) - 1) if reads else len(allowed))
-    spare = (
-        "every allowed CPU but one, which stays with the I/O threads"
-        if reads
-        else ("every allowed CPU")
-    )
     batch, batch_why = prefill_threads(unpinned, name, most) or (
         most,
         f"{spare} ({name} not measured at a prompt)",
@@ -349,11 +330,7 @@ def placement(
     notes.append(f"threads: decode {decode}, {decode_why}")
     notes.append(f"threads: prefill {batch}, {batch_why}")
     if not can_pin:
-        return (
-            Threads(decode, batch, ()),
-            (),
-            "no I/O CPU: threads cannot be pinned on this platform",
-        )
+        return decode, batch, (), "", ""
     performance = _performance(characteristics)
     fast = [cpu for cpu in allowed if cpu in performance]
     slow = [cpu for cpu in allowed if cpu not in performance]
@@ -390,18 +367,87 @@ def placement(
                 if row.get("cpus") == fast[: row["threads"]]
             ]
             pinned, chosen = decode_threads(prefixes, name, len(fast)) or (len(fast), "")
-            io = io_cpu(allowed, fast[:pinned], performance) if reads else ()
-            reason = (
-                f"decode on the performance cluster {span(fast)}: pinned, one token streams "
-                f"{name} at {on_fast / GB:.1f} GB/s there against {on_pool / GB:.1f} GB/s on "
-                f"{decode} unpinned threads; prefill on {batch} unpinned threads; "
-                + _io_reason(io, reads)
-            )
-            notes.append("threads: " + reason)
             if chosen:
                 notes.append(f"threads: decode {pinned} of them, {chosen}")
-            return Threads(pinned, batch, (), tuple(fast[:pinned])), io, reason
-    io = io_cpu(allowed, (), performance) if reads else ()
+            pin_why = (
+                f"decode on the performance cluster {span(fast)}: pinned, one token streams "
+                f"{name} at {on_fast / GB:.1f} GB/s there against {on_pool / GB:.1f} GB/s on "
+                f"{decode} unpinned threads; prefill on {batch} unpinned threads"
+            )
+            return pinned, batch, tuple(fast[:pinned]), shape, pin_why
+    return decode, batch, (), shape, why
+
+
+def dense_placement(
+    characteristics: Characteristics, model: ModelFacts, runtime: RuntimeFacts, notes: list[str]
+) -> Threads:
+    """Thread pools for a dense model: every allowed CPU is eligible and no I/O CPU is reserved."""
+    available, can_pin = cpu_affinity(characteristics, runtime)
+    allowed = sorted(available)
+    if not allowed:
+        raise ValueError("none of the CPUs this process may use is in the machine characteristics")
+    name = model.cpu_format.upper()
+    most = min(MAX_THREADS, len(allowed))
+    decode, batch, decode_cpus, shape, why = _cpu_threads_and_cluster(
+        characteristics, name, allowed, most, "every allowed CPU", notes, can_pin
+    )
+    if not can_pin:
+        return Threads(decode, batch, ())
+    if decode_cpus:
+        notes.append(f"threads: {why}")
+        return Threads(decode, batch, (), decode_cpus)
+    notes.append(
+        f"threads: all placement, decode {decode} and prefill {batch} unpinned threads for the "
+        f"{len(allowed)} allowed CPUs {span(allowed)} ({shape}); decode not on a cluster alone: "
+        f"{why}"
+    )
+    return Threads(decode, batch, ())
+
+
+def placement(
+    characteristics: Characteristics, model: ModelFacts, runtime: RuntimeFacts, notes: list[str]
+) -> tuple[Threads, tuple[int, ...], str]:
+    """The thread pools, the I/O CPUs and the reason for both, by one rule on every platform.
+
+    For dense models (no routed experts), delegates to ``dense_placement`` and reserves no I/O CPU.
+    For MoE models, the CPU computes the routed experts' dominant type: prefill runs unpinned on
+    the fastest measured count leaving one CPU to the sink's I/O threads where threads can be
+    pinned (``io_cpu``), and decode runs on the fewest unpinned threads at the best one-token rate
+    or pinned to the performance cluster when measured faster there.
+    """
+    if model.experts is None:
+        return (
+            dense_placement(characteristics, model, runtime, notes),
+            (),
+            "no I/O CPU: dense model has no routed experts to read",
+        )
+    available, can_pin = cpu_affinity(characteristics, runtime)
+    allowed = sorted(available)
+    if not allowed:
+        raise ValueError("none of the CPUs this process may use is in the machine characteristics")
+    name = model.cpu_format.upper()
+    most = min(MAX_THREADS, max(1, len(allowed) - 1))
+    spare = "every allowed CPU but one, which stays with the I/O threads"
+    decode, batch, decode_cpus, shape, why = _cpu_threads_and_cluster(
+        characteristics, name, allowed, most, spare, notes, can_pin
+    )
+    if not can_pin:
+        return (
+            Threads(decode, batch, ()),
+            (),
+            "no I/O CPU: threads cannot be pinned on this platform",
+        )
+    performance = _performance(characteristics)
+    if decode_cpus:
+        io = io_cpu(allowed, decode_cpus, performance)
+        reason = f"{why}; " + _io_reason(io)
+        # Keep the summary note ahead of any pinned subset count note appended by helper.
+        if notes and notes[-1].startswith("threads: decode ") and " of them, " in notes[-1]:
+            notes.insert(-1, "threads: " + reason)
+        else:
+            notes.append("threads: " + reason)
+        return Threads(decode, batch, (), decode_cpus), io, reason
+    io = io_cpu(allowed, (), performance)
     notes.append(
         f"threads: all placement, decode {decode} and prefill {batch} unpinned threads for the "
         f"{len(allowed)} allowed CPUs {span(allowed)} ({shape}); decode not on a cluster alone: "
@@ -410,15 +456,13 @@ def placement(
     return (
         Threads(decode, batch, ()),
         io,
-        f"all placement: {_io_reason(io, reads)}, decode {decode} and prefill {batch} unpinned "
+        f"all placement: {_io_reason(io)}, decode {decode} and prefill {batch} unpinned "
         f"threads for the {len(allowed)} allowed CPUs {span(allowed)}; decode not on a "
         f"cluster alone: {why}",
     )
 
 
-def _io_reason(io: Sequence[int], reads: bool = True) -> str:
-    if not reads:
-        return "no I/O CPU: the model has no routed experts to read"
+def _io_reason(io: Sequence[int]) -> str:
     return f"I/O on CPU {span(io)}" if io else "no I/O CPU: no CPU to spare"
 
 
@@ -803,69 +847,15 @@ def cuda_placement(
     return ("--split-mode", "none", "--main-gpu", str(best))
 
 
-def derive(
+def _apply_vram_and_memory_choices(
     characteristics: Characteristics,
-    model: ModelFacts,
     runtime: RuntimeFacts,
     platform: str,
-    *,
-    model_drive_key: Optional[str],
-    vram_reserve_mib: Optional[int] = None,
-    force_unified: bool = False,
-    fit_layers: bool = False,
-) -> Strategy:
-    """The strategy for one launch of MODEL on this machine; see the module docstring."""
-    if platform not in PLATFORMS:
-        raise ValueError("unknown platform " + platform)
-    text = dumps(characteristics)
-    if characteristics["identity"]["hard"]["platform"] != platform:
-        raise ValueError("the machine characteristics describe another platform")
-    notes: list[str] = []
-    choices: dict[str, tuple[str, str]] = {}
-    threads, io, why = placement(characteristics, model, runtime, notes)
-    choices["cpu.io_cpus"] = (span(io) if io else "", why)
-    choices["cpu.decode_participants"] = ("0", "decode computes on every thread of its pool")
-    conflicts = launch_conflicts(threads, io, 0, platform)
-    if conflicts or threads.batch is None:
-        raise AssertionError("derived thread pools the launcher refuses: " + "; ".join(conflicts))
-
-    # The cost priors price where each routed expert computes; a model without them has none.
-    experts = model.experts
-    if experts is None:
-        notes.append("place.costs: omitted, the model has no routed experts to place")
-    else:
-        terms: dict[str, float] = {}
-        reasons: list[str] = []
-        line, why = cpu_line(characteristics, experts, threads.batch)
-        if line is not None:
-            terms["cpu_fixed_us"], terms["cpu_route_us"] = line
-            reasons.append(f"cpu {line[0]:.1f} + {line[1]:.2f} us a route for {why}")
-        notes.append(
-            "place.costs: cpu "
-            + (f"{line[0]:.1f} + {line[1]:.2f} us a route for " if line else "omitted, ")
-            + why
-        )
-        link, why = link_rates(characteristics, runtime)
-        terms.update(link)
-        if link:
-            reasons.append(why)
-        notes.append("place.costs: link " + ("" if link else "omitted, ") + why)
-        drive, why = drive_rate(characteristics, experts, model_drive_key)
-        if drive is not None:
-            terms["drive_gbps"] = drive
-            reasons.append(why)
-        notes.append("place.costs: drive " + ("" if drive is not None else "omitted, ") + why)
-        dram, why = dram_rate(characteristics, threads.decode or threads.batch)
-        if dram is not None:
-            terms["dram_gbps"] = dram
-            reasons.append(why)
-        notes.append("place.costs: dram " + ("" if dram is not None else "omitted, ") + why)
-        costs = _costs(terms, reasons)
-        if costs is not None:
-            choices["place.costs"] = costs
-
-    # The VRAM tier's budget, where the engine has the tier (CUDA, ROCm). A GPU lane (Vulkan,
-    # Metal) takes the default.
+    choices: dict[str, tuple[str, str]],
+    notes: list[str],
+    vram_reserve_mib: Optional[int],
+) -> tuple[Optional[int], bool]:
+    """Shared VRAM tier budget/reserve, unified headroom, and host budget choices."""
     tier = tier_backends(runtime.gpu_backends, characteristics)
     if tier:
         listed = {
@@ -911,28 +901,15 @@ def derive(
                 "stress with the automatic VRAM tier",
             )
             notes.append(f"host.headroom_mib: {UNIFIED_HEADROOM_MIB}, the GPU shares host memory")
-        # Every pass takes the SSD sink. It reads each expert a pass routes to once, from the VRAM
-        # tier, the RAM cache or the drive, places it on the CPU or the GPU by place.costs, and
-        # seeds the VRAM tier for decode.
-        if experts is not None:
-            notes.append(
-                "prefill: the SSD sink for every pass; it reads only what the VRAM tier and the "
-                "RAM cache do not hold"
-            )
-    # A prompt in one pass, on every platform: a pass reads every expert it routes to once, whatever
-    # computes it. The engine reserves each prompt's own graph, a smaller one where that does not
-    # fit, and the expert caches give back what it needs. A model without routed experts reads
-    # none of its weights a pass, and keeps the launch's batch sizes.
-    if experts is not None:
-        notes.append(
-            "prefill: one pass a prompt, -b and -ub as large as the context; a pass reads every "
-            "expert it routes to once"
-        )
-    else:
-        notes.append(
-            "prefill: the launch's batch sizes; a pass reads none of the model's weights, which "
-            "has no routed experts"
-        )
+    return vram_reserve_mib, bool(tier)
+
+
+def _apply_host_budget_choice(
+    runtime: RuntimeFacts,
+    platform: str,
+    choices: dict[str, tuple[str, str]],
+    notes: list[str],
+) -> None:
     if offered("host.budget_mib", platform) and runtime.memory_budget_bytes:
         mib = runtime.memory_budget_bytes >> 20
         if mib:
@@ -941,10 +918,161 @@ def derive(
                 f"the memory budget of {runtime.memory_budget_bytes} bytes",
             )
             notes.append(f"host.budget_mib: {mib} from the memory budget")
+
+
+def _derive_dense(
+    characteristics: Characteristics,
+    model: ModelFacts,
+    runtime: RuntimeFacts,
+    platform: str,
+    *,
+    vram_reserve_mib: Optional[int],
+    force_unified: bool,
+    fit_layers: bool,
+    choices: dict[str, tuple[str, str]],
+    notes: list[str],
+) -> tuple[Threads, tuple[str, ...]]:
+    """Dedicated strategy branch for dense models (no routed experts or SSD expert sink)."""
+    threads = dense_placement(characteristics, model, runtime, notes)
+    conflicts = launch_conflicts(threads, (), 0, platform)
+    if conflicts or threads.batch is None:
+        raise AssertionError("derived thread pools the launcher refuses: " + "; ".join(conflicts))
+    notes.append("place.costs: omitted, dense model has no routed experts")
+    vram_reserve_mib, _ = _apply_vram_and_memory_choices(
+        characteristics, runtime, platform, choices, notes, vram_reserve_mib
+    )
+    notes.append("prefill: chunked batch sizes; dense passes visit every layer")
+    _apply_host_budget_choice(runtime, platform, choices, notes)
     arguments = SERVER_ARGS + cuda_placement(
         characteristics, model, runtime, vram_reserve_mib or 0, force_unified, fit_layers
     )
     notes.append("server: " + " ".join(arguments))
+    return threads, arguments
+
+
+def _derive_moe(
+    characteristics: Characteristics,
+    model: ModelFacts,
+    experts: Experts,
+    runtime: RuntimeFacts,
+    platform: str,
+    *,
+    model_drive_key: Optional[str],
+    vram_reserve_mib: Optional[int],
+    force_unified: bool,
+    fit_layers: bool,
+    choices: dict[str, tuple[str, str]],
+    notes: list[str],
+) -> tuple[Threads, tuple[str, ...]]:
+    """Strategy branch for MoE models with routed experts on the SSD sink."""
+    threads, io, why = placement(characteristics, model, runtime, notes)
+    choices["cpu.io_cpus"] = (span(io) if io else "", why)
+    choices["cpu.decode_participants"] = ("0", "decode computes on every thread of its pool")
+    conflicts = launch_conflicts(threads, io, 0, platform)
+    if conflicts or threads.batch is None:
+        raise AssertionError("derived thread pools the launcher refuses: " + "; ".join(conflicts))
+
+    terms: dict[str, float] = {}
+    reasons: list[str] = []
+    line, why = cpu_line(characteristics, experts, threads.batch)
+    if line is not None:
+        terms["cpu_fixed_us"], terms["cpu_route_us"] = line
+        reasons.append(f"cpu {line[0]:.1f} + {line[1]:.2f} us a route for {why}")
+    notes.append(
+        "place.costs: cpu "
+        + (f"{line[0]:.1f} + {line[1]:.2f} us a route for " if line else "omitted, ")
+        + why
+    )
+    link, why = link_rates(characteristics, runtime)
+    terms.update(link)
+    if link:
+        reasons.append(why)
+    notes.append("place.costs: link " + ("" if link else "omitted, ") + why)
+    drive, why = drive_rate(characteristics, experts, model_drive_key)
+    if drive is not None:
+        terms["drive_gbps"] = drive
+        reasons.append(why)
+    notes.append("place.costs: drive " + ("" if drive is not None else "omitted, ") + why)
+    dram, why = dram_rate(characteristics, threads.decode or threads.batch)
+    if dram is not None:
+        terms["dram_gbps"] = dram
+        reasons.append(why)
+    notes.append("place.costs: dram " + ("" if dram is not None else "omitted, ") + why)
+    costs = _costs(terms, reasons)
+    if costs is not None:
+        choices["place.costs"] = costs
+
+    vram_reserve_mib, has_tier = _apply_vram_and_memory_choices(
+        characteristics, runtime, platform, choices, notes, vram_reserve_mib
+    )
+    if has_tier:
+        # Every pass takes the SSD sink. It reads each expert a pass routes to once, from the VRAM
+        # tier, the RAM cache or the drive, places it on the CPU or the GPU by place.costs, and
+        # seeds the VRAM tier for decode.
+        notes.append(
+            "prefill: the SSD sink for every pass; it reads only what the VRAM tier and the "
+            "RAM cache do not hold"
+        )
+    # A prompt in one pass, on every platform: a pass reads every expert it routes to once, whatever
+    # computes it. The engine reserves each prompt's own graph, a smaller one where that does not
+    # fit, and the expert caches give back what it needs.
+    notes.append(
+        "prefill: one pass a prompt, -b and -ub as large as the context; a pass reads every "
+        "expert it routes to once"
+    )
+    _apply_host_budget_choice(runtime, platform, choices, notes)
+    arguments = SERVER_ARGS + cuda_placement(
+        characteristics, model, runtime, vram_reserve_mib or 0, force_unified, fit_layers
+    )
+    notes.append("server: " + " ".join(arguments))
+    return threads, arguments
+
+
+def derive(
+    characteristics: Characteristics,
+    model: ModelFacts,
+    runtime: RuntimeFacts,
+    platform: str,
+    *,
+    model_drive_key: Optional[str],
+    vram_reserve_mib: Optional[int] = None,
+    force_unified: bool = False,
+    fit_layers: bool = False,
+) -> Strategy:
+    """The strategy for one launch of MODEL on this machine; see the module docstring."""
+    if platform not in PLATFORMS:
+        raise ValueError("unknown platform " + platform)
+    text = dumps(characteristics)
+    if characteristics["identity"]["hard"]["platform"] != platform:
+        raise ValueError("the machine characteristics describe another platform")
+    notes: list[str] = []
+    choices: dict[str, tuple[str, str]] = {}
+    if model.experts is None:
+        threads, arguments = _derive_dense(
+            characteristics,
+            model,
+            runtime,
+            platform,
+            vram_reserve_mib=vram_reserve_mib,
+            force_unified=force_unified,
+            fit_layers=fit_layers,
+            choices=choices,
+            notes=notes,
+        )
+    else:
+        threads, arguments = _derive_moe(
+            characteristics,
+            model,
+            model.experts,
+            runtime,
+            platform,
+            model_drive_key=model_drive_key,
+            vram_reserve_mib=vram_reserve_mib,
+            force_unified=force_unified,
+            fit_layers=fit_layers,
+            choices=choices,
+            notes=notes,
+        )
     return Strategy(
         settings=_validated(choices, platform),
         threads=threads,

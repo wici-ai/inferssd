@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,7 @@ from inferssd.strategy.derive import (
 )
 from inferssd.strategy.estimate import dense_decode_estimate
 from inferssd.strategy.inputs import GPUState, RuntimeFacts
+from inferssd.strategy.merge import apply
 
 MACHINES = Path(__file__).parent / "fixtures" / "machine"
 X86 = "linux-x86-rtx5090.json"  # 61 uniform vCPUs, RTX 5090, virtual disk
@@ -1007,17 +1009,79 @@ def test_a_dense_model_keeps_no_io_cpu_and_prices_no_expert(tmp_path):
     facts = facts_of(*dense("gemma4", kind=Q8_0), path=str(tmp_path / "dense.gguf"))
     gpu = GPUState(X86_GPU, 30 << 30, 0)
     s = derive(c, facts, runtime(range(61), [gpu]), "linux", model_drive_key=drive(c))
-    # No sink reads routed experts: prefill takes every CPU, and no CPU stays with I/O threads.
+    # No sink reads routed experts: prefill takes every CPU and MoE-only sink settings stay unset.
     assert s.threads.batch == 61
-    assert s.settings["cpu.io_cpus"].value_text == '""'
-    assert "no routed experts to read" in s.settings["cpu.io_cpus"].reason
+    assert "cpu.io_cpus" not in s.settings
+    assert "cpu.decode_participants" not in s.settings
     assert "place.costs" not in s.settings
-    assert "place.costs: omitted, the model has no routed experts to place" in s.notes
+    merged = apply(s, parse(None, "", platform="linux"))
+    assert merged.settings.at("cpu.io_cpus").value == ()
+    assert merged.settings.at("cpu.decode_participants").value == 0
+    assert "place.costs: omitted, dense model has no routed experts" in s.notes
     assert not any(note.startswith("prefill: the SSD sink") for note in s.notes)
-    # A pass reads none of its weights: the launch keeps its batch sizes.
-    assert any(note.startswith("prefill: the launch's batch sizes") for note in s.notes)
+    # Dense passes visit every layer: keep chunked batch sizes instead of one-pass prefill.
+    assert any(note.startswith("prefill: chunked batch sizes") for note in s.notes)
     # Decode threads come from the layers' type, as an expert model's come from its experts'.
     assert any("Q8_0" in note for note in s.notes if note.startswith("threads: decode"))
+
+
+def test_dense_strategy_reuses_shared_vram_unified_host_budget_and_cluster_pinning(tmp_path):
+    facts = facts_of(*dense("muse-glimmer", kind=Q8_0), path=str(tmp_path / "dense.gguf"))
+
+    # Busy discrete GPU still gets vram.reserve_mib without emitting MoE sink settings.
+    c_x86 = machine(X86)
+    busy = derive(
+        c_x86,
+        facts,
+        runtime(range(61), [GPUState(X86_GPU, 30 << 30, 1)]),
+        "linux",
+        model_drive_key=drive(c_x86),
+    )
+    assert set(busy.settings) == {"vram.reserve_mib"}
+    assert busy.settings["vram.reserve_mib"].value_text == "1024"
+
+    # Unusable tier GPU gets vram.budget = 0.
+    no_gpu = derive(c_x86, facts, runtime(range(61), []), "linux", model_drive_key=drive(c_x86))
+    assert set(no_gpu.settings) == {"vram.budget"}
+    assert no_gpu.settings["vram.budget"].value_text == "0"
+
+    # Linux unified GPU (GB10) still gets unified host.headroom_mib.
+    c_arm = machine(ARM)
+    arm_s = derive(
+        c_arm,
+        facts,
+        runtime(range(20), [GPUState(ARM_GPU, None, 0)]),
+        "linux",
+        model_drive_key=drive(c_arm),
+    )
+    assert set(arm_s.settings) == {"host.headroom_mib"}
+    assert arm_s.settings["host.headroom_mib"].value_text == "4096"
+
+    # Windows dense launch still carries host.budget_mib from the memory budget.
+    c_win = machine(WINDOWS)
+    win_rt = replace(
+        runtime(range(8), backends=("Vulkan",)),
+        memory_budget_bytes=16 << 30,
+    )
+    win_s = derive(c_win, facts, win_rt, "windows", model_drive_key=drive(c_win))
+    assert set(win_s.settings) == {"host.budget_mib"}
+    assert win_s.settings["host.budget_mib"].value_text == str(16 << 10)
+
+    # Hybrid CPU where pinned performance cluster streams the dense format faster pins decode
+    # there while still keeping all CPUs eligible for prefill (no I/O CPU reserved).
+    fast, slow = [0, 1, 2, 3], [4, 5, 6, 7]
+    c_hyb = two_clusters(fast, slow)
+    pin(c_hyb, fast, 120e9, fmt="Q8_0")
+    every_cpu_rate(c_hyb, 80e9, fmt="Q8_0")
+    hyb_s = derive(
+        c_hyb,
+        facts,
+        runtime(range(8), [GPUState(X86_GPU, 30 << 30, 0)]),
+        "linux",
+        model_drive_key=drive(c_hyb),
+    )
+    assert hyb_s.threads == Threads(4, 8, (), tuple(fast))
+    assert hyb_s.settings == {}
 
 
 def test_dense_model_selects_multi_gpu_cuda_placement(tmp_path):
