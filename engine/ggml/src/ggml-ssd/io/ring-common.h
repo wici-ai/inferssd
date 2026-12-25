@@ -55,7 +55,8 @@ struct win_io_error_info {
     bool     has_proc_mem = false;
 };
 
-inline std::string format_win_io_error(const win_io_error_info & e) {
+inline size_t format_win_io_error(const win_io_error_info & e, char * buf, size_t cap) noexcept {
+    if (!buf || cap == 0) { return 0; }
     constexpr uint32_t kFacilityNtBit = 0x10000000u;
     constexpr uint32_t kFacilityWin32 = 7u;
     const bool has_nt = (e.hresult & kFacilityNtBit) != 0;
@@ -63,8 +64,13 @@ inline std::string format_win_io_error(const win_io_error_info & e) {
     const uint32_t facility = (e.hresult >> 16) & 0x1FFFu;
     const uint32_t win32 = e.win32_error ? e.win32_error
         : (!has_nt && facility == kFacilityWin32 ? (e.hresult & 0xFFFFu) : 0u);
-    char head[320];
-    std::snprintf(head, sizeof(head),
+    size_t pos = 0;
+    const auto append = [&](int n) noexcept {
+        if (n <= 0) { return; }
+        const size_t avail = pos < cap ? cap - 1 - pos : 0;
+        pos += static_cast<size_t>(n) < avail ? static_cast<size_t>(n) : avail;
+    };
+    append(std::snprintf(buf + pos, cap - pos,
         "[ssd_cpu_sink_io] win_ring read error backend=%s op=%s hr=0x%08x ntstatus=0x%08x win32=%u "
         "mapped_errno=%d tag=%llu info=%llu inflight=%u reg_bufs=%zu reg_files=%zu",
         e.backend ? e.backend : "",
@@ -77,27 +83,23 @@ inline std::string format_win_io_error(const win_io_error_info & e) {
         static_cast<unsigned long long>(e.information),
         static_cast<unsigned>(e.inflight),
         e.registered_buffers,
-        e.registered_files);
-    std::string out(head);
-    if (e.has_sys_mem) {
-        char sys[160];
-        std::snprintf(sys, sizeof(sys),
+        e.registered_files));
+    if (e.has_sys_mem && pos + 1 < cap) {
+        append(std::snprintf(buf + pos, cap - pos,
             " avail_phys_mib=%.1f total_phys_mib=%.1f avail_commit_mib=%.1f total_commit_mib=%.1f",
             e.avail_phys_bytes / 1048576.0,
             e.total_phys_bytes / 1048576.0,
             e.avail_page_bytes / 1048576.0,
-            e.total_page_bytes / 1048576.0);
-        out += sys;
+            e.total_page_bytes / 1048576.0));
     }
-    if (e.has_proc_mem) {
-        char proc[96];
-        std::snprintf(proc, sizeof(proc),
+    if (e.has_proc_mem && pos + 1 < cap) {
+        append(std::snprintf(buf + pos, cap - pos,
             " proc_commit_mib=%.1f proc_ws_mib=%.1f",
             e.proc_commit_bytes / 1048576.0,
-            e.proc_ws_bytes / 1048576.0);
-        out += proc;
+            e.proc_ws_bytes / 1048576.0));
     }
-    return out;
+    buf[pos] = '\0';
+    return pos;
 }
 
 // One platform read mechanism. Every read handed to start() yields exactly one

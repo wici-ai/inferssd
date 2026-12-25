@@ -72,8 +72,9 @@ void log_win_io_error(detail::win_io_error_info info) noexcept {
             info.proc_ws_bytes = pmc.WorkingSetSize;
         }
     }
-    const std::string line = detail::format_win_io_error(info);
-    std::fprintf(stderr, "%s\n", line.c_str());
+    char line[512];
+    detail::format_win_io_error(info, line, sizeof(line));
+    std::fprintf(stderr, "%s\n", line);
 }
 
 std::runtime_error win_error(const char * operation, DWORD code) {
