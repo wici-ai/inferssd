@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from inferssd.engine.core import NativeEffects
 from inferssd.machine.identity import NativeHost, drive_info, live_identity
 from inferssd.platform.policy import lock_held
 
@@ -113,6 +114,20 @@ def test_this_process_owns_its_listener():
         listener.listen(1)
         port = listener.getsockname()[1]
         assert ("127.0.0.1", port, os.getpid()) in win32.tcp_listeners()
+
+
+@pytest.mark.skipif(not socket.has_ipv6, reason="needs IPv6")
+def test_ipv6_only_wildcard_and_unrelated_ipv4_listener_leave_loopback_free():
+    with socket.socket(socket.AF_INET6) as ipv6, socket.socket() as ipv4:
+        ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        ipv6.bind(("::", 0))
+        ipv6.listen(1)
+        port = ipv6.getsockname()[1]
+        ipv4.bind(("127.0.0.2", port))
+        ipv4.listen(1)
+        assert ("::", port, os.getpid()) in win32.tcp6_listeners()
+        assert not NativeEffects("127.0.0.1").port_busy(port)
+        assert NativeEffects("0.0.0.0").port_busy(port)
 
 
 def test_system_memory_and_paging_file_counters():

@@ -802,12 +802,9 @@ def port_bind_blocked(bind_address: str, port: int, *, check_dual_stack: bool = 
     """Whether binding IPv4 BIND_ADDRESS:PORT is rejected on Windows.
 
     When CHECK_DUAL_STACK is set (a wildcard or IPv4-mapped IPv6 listener exists on PORT),
-    probe the target IPv4 address(es) exclusively (SO_EXCLUSIVEADDRUSE on Windows, or
-    without SO_REUSEADDR elsewhere) so a dual-stack (IPV6_V6ONLY=0) listener fails with
-    WSAEACCES/WSAEADDRINUSE while an IPv6-only (IPV6_V6ONLY=1) listener and listeners on
-    other IPv4 interfaces stay free. Always follow with a SO_REUSEADDR probe on the target
-    IPv4 address(es) to catch Hyper-V/WinNAT excluded port ranges and SO_EXCLUSIVEADDRUSE
-    conflicts while letting TIME_WAIT pass.
+    check both the target IPv4 address and the IPv4 wildcard for overlap. Use SO_REUSEADDR
+    for the ordinary bind check so TIME_WAIT can pass while excluded ports and exclusive
+    binds still report a conflict.
     """
 
     def _probe(address: str, *, reuse_addr: bool, exclusive: bool = False) -> bool:
@@ -835,6 +832,11 @@ def port_bind_blocked(bind_address: str, port: int, *, check_dual_stack: bool = 
         for address in addresses:
             if _probe(address, reuse_addr=False, exclusive=True):
                 return True
+        # Winsock permits a specific bind, even an exclusive one, beside a same-user
+        # wildcard listener. A default wildcard bind conflicts with another wildcard
+        # but, unlike an exclusive wildcard bind, permits an unrelated specific listener.
+        if bind_address != "0.0.0.0" and _probe("0.0.0.0", reuse_addr=False):
+            return True
     for address in addresses:
         if _probe(address, reuse_addr=True):
             return True
