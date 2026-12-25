@@ -3489,9 +3489,8 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
     if (hold > 0 && held >= 0) {
         const int clamped = std::clamp(held, n_min, n_max);
         if (in_burst && burst_is_bracket && clamped != held) {
-            // A transient cap (e.g. tail of turn) prevents running this warm-up anchor.
-            // Account for the aborted attempt without stamping probe_gen so a single short
-            // turn retries on the next long turn while repeated short turns cannot loop.
+            // A tighter cap ends the burst early. Keep any valid timing already collected
+            // at the original width, or count an untimed attempt before returning the clamped width.
             finish_bracket_burst(/*aborted_by_cap=*/true);
             in_burst         = false;
             burst_is_bracket = false;
@@ -3583,10 +3582,9 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
             //   2. mid = n_min + (n_max - n_min) / 2
             //   3. n_min
             //   4. midpoint of the half containing best(n_min, n_max)
-            // Anchor selection checks t_len/warm_tries rather than raw n_warm indices so tail-of-turn
-            // n_draft_cap shrinkage or later n_max growth cannot skip an unmeasured anchor. Stamping
-            // probe_gen only once an anchor records valid timing lets steady-state re-probes refine
-            // unwarmed widths outward from best() before revisiting measured anchors.
+            // Track timing and attempts by width so anchors can resume when the cap changes.
+            // After two untimed attempts, leave that width for steady-state re-probing.
+            // Only timed anchors get a probe_gen stamp during warm-up.
             const int mid = n_min + (n_max - n_min) / 2;
             const auto is_seen = [&](int n) {
                 return (size_t(n) < t_len.size() && t_len[n] > 0.0) ||
