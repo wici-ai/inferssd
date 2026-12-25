@@ -1,9 +1,11 @@
-"""A launch drafts with the MTP head published with its model, where the engine drafts with one
-and drafting can be faster on the machine."""
+"""A launch measures every MTP head of its model (an embedded NextN block and each head file
+published with it) and drafts with the cheapest, where the engine drafts with one and drafting can
+be faster on the machine."""
 
 import hashlib
 import json
 import os
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -22,7 +24,7 @@ from inferssd.app import catalog, hub
 from inferssd.engine import decode_steps
 from inferssd.launch.live import LiveArtifacts
 from inferssd.launch.recorded import RecordedArtifacts
-from inferssd.launch.typed import draft_head, head_model
+from inferssd.launch.typed import draft_heads, head_model
 from inferssd.launch.types import Fact, LaunchInput
 from inferssd.machine.characteristics import dumps
 from inferssd.machine.identity import Command
@@ -62,23 +64,28 @@ def test_a_head_names_its_model():
 
 
 def test_heads_beside_above_and_in_an_mtp_directory(tmp_path):
+    # Every head naming the model is found, in path order, whatever its name or size says.
     # bartowski: the heads at the repository's root, a quantization in a directory of its own
     model = touch(tmp_path / "bart" / "Qwen3.8-Flash-Next-IQ4_XS" / FLASH)
-    small = touch(tmp_path / "bart" / "mtp-Qwen3.8-Flash-Next-Q4_0.gguf", 4)
-    touch(tmp_path / "bart" / "mtp-Qwen3.8-Flash-Next-Q8_0.gguf", 8)
-    assert draft_head(Files(), model, os.path) == small
-    # unsloth: the heads in an MTP directory; a head borrowing the model's matrices comes first
+    q8 = touch(tmp_path / "bart" / "mtp-Qwen3.8-Flash-Next-Q8_0.gguf", 8)
+    q4 = touch(tmp_path / "bart" / "mtp-Qwen3.8-Flash-Next-Q4_0.gguf", 4)
+    assert draft_heads(Files(), model, os.path) == [q4, q8]
+    # unsloth: the heads in an MTP directory, one borrowing the model's matrices (shared-)
     model = touch(
         tmp_path / "uns" / "UD-Q4_K_XL" / "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
     )
-    touch(tmp_path / "uns" / "MTP" / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", 4)
+    beside = touch(tmp_path / "uns" / "UD-Q4_K_XL" / "mtp-Qwen3.8-Flash-Next-BF16.gguf", 16)
+    above = touch(tmp_path / "uns" / "mtp-Qwen3.8-Flash-Next-Q6_K.gguf", 6)
+    q4_k = touch(tmp_path / "uns" / "MTP" / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", 4)
     shared = touch(tmp_path / "uns" / "MTP" / "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", 8)
-    assert draft_head(Files(), model, os.path) == shared
+    inner = touch(tmp_path / "uns" / "UD-Q4_K_XL" / "MTP" / "mtp-Qwen3.8-Flash-Next-Q5_K.gguf", 5)
+    touch(tmp_path / "uns" / "UD-Q4_K_XL" / "MTP" / "mtp-Muse-Spark-Q4_0.gguf")
+    assert draft_heads(Files(), model, os.path) == sorted([beside, inner, above, q4_k, shared])
     # a head of another model, or none
     model = touch(tmp_path / "other" / "Muse-Spark-Q4_0.gguf")
     touch(tmp_path / "other" / "mtp-Qwen3.8-Flash-Next-Q4_0.gguf")
-    assert draft_head(Files(), model, os.path) is None
-    assert draft_head(Files(), touch(tmp_path / "alone" / FLASH), os.path) is None
+    assert draft_heads(Files(), model, os.path) == []
+    assert draft_heads(Files(), touch(tmp_path / "alone" / FLASH), os.path) == []
 
 
 def probe(dense, draft=0.5):
@@ -538,25 +545,120 @@ def test_the_estimates_take_a_kept_measurement_of_the_model(tmp_path):
     assert dense_ms() == priced
 
 
-@linux_launch
-def test_an_embedded_head_drafts_without_a_separate_head_file(tmp_path):
-    inputs, spec, adapter, out, _ = flash_launch(tmp_path, head=False)
-    adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
-    # Even if an external head file sits beside the model, the embedded head takes precedence.
-    unused = touch(tmp_path / "models" / "MTP" / "mtp-Qwen3.8-Flash-Next-Q8_0.gguf")
+def head_launch(tmp_path, heads, draft_ms, embedded=False):
+    """A launch of the Flash model with the head files HEADS (name: bytes) in the repository's MTP
+    directory, and with its own NextN block when EMBEDDED. DRAFT_MS gives each candidate's
+    measured draft step by its name ("" for the embedded block); its steps of rows are PAYS'."""
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path, head=False, measured=None)
+    if embedded:
+        adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
+    paths = {name: touch(tmp_path / "models" / "MTP" / name, size) for name, size in heads.items()}
+    loaded = adapter.host["draft_model_facts"]
+    adapter.host["draft_model_facts"] = {paths.get(name, ""): loaded for name in draft_ms}
+    dense = [row["dense_ms"] for row in PAYS["rows"]]
+    adapter.host["decode_probe"] = {
+        paths.get(name, ""): probe(dense, ms) for name, ms in draft_ms.items()
+    }
     result, line, _ = resolved(inputs, spec, adapter, out)
     assert result.code == 0
+    return result, line["strategy"]["notes"], spec, out, paths
+
+
+def measured_heads(result):
+    """The heads the launch read the engine's facts with, and those it measured, in order; each
+    probe's command drafts with its own head."""
+    facts = [fact.arguments[2] for fact in asked(result, "draft_model_facts")]
+    probes = []
+    for fact in asked(result, "decode_probe"):
+        request = decode_steps.Request.parse(fact.arguments)
+        argv = list(request.argv)
+        named = argv.index("--spec-draft-model") + 1 if "--spec-draft-model" in argv else None
+        assert (argv[named] if named else "") == request.head
+        probes.append(request.head)
+    return facts, probes
+
+
+def left_out_for(notes, chosen):
+    """Each candidate's cost a token as the notes leave it out against the CHOSEN one's."""
+    found = {}
+    for note in notes:
+        match = re.fullmatch(
+            r"draft head: (.+) left out; ([0-9.]+) ms a token against ([0-9.]+) ms for (.+)", note
+        )
+        if match and match.group(4) == chosen:
+            found[match.group(1)] = (float(match.group(2)), float(match.group(3)))
+    return found
+
+
+@linux_launch
+def test_the_embedded_block_and_every_head_file_are_measured(tmp_path):
+    # unsloth's layout: a NextN block in every quantization's files, head files in an MTP
+    # directory. Each is a candidate, the embedded block first, then the files in path order; the
+    # cheapest drafts, and a head file that drafts replaces the embedded block.
+    heads = {"mtp-Qwen3.8-Flash-Next-Q8_0.gguf": 8, "mtp-Qwen3.8-Flash-Next-Q4_K.gguf": 4}
+    q8, q4 = heads
+    result, notes, spec, out, paths = head_launch(
+        tmp_path / "file", heads, {"": 0.5, q4: 0.4, q8: 0.3}, embedded=True
+    )
+    order = ["", paths[q4], paths[q8]]
+    assert measured_heads(result) == (order, order)
+    argv = list(result.argv)
+    start = argv.index("--spec-type")
+    assert argv[start : start + 6] == [
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-model",
+        paths[q8],
+        "--spec-draft-n-max",
+        "3",
+    ]
+    assert paths[q4] not in argv
+    assert native(out, spec).at("expert.source").value == (spec.model, paths[q8])
+    assert f"draft head: {paths[q8]}, drafts of up to 3 tokens" in notes
+    others = left_out_for(notes, paths[q8])
+    assert sorted(others) == sorted(["embedded", paths[q4]])
+    assert all(cost > chosen for cost, chosen in others.values())
+    assert notes[-1].startswith("draft head: loaded; drafting 3 a step, all accepted, costs ")
+
+    # The embedded block drafts without a head file when it is the cheapest.
+    result, notes, spec, out, paths = head_launch(
+        tmp_path / "embedded", heads, {"": 0.3, q4: 0.4, q8: 0.5}, embedded=True
+    )
+    order = ["", paths[q4], paths[q8]]
+    assert measured_heads(result) == (order, order)
     argv = list(result.argv)
     start = argv.index("--spec-type")
     assert argv[start : start + 4] == ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
-    assert "--spec-draft-model" not in argv and unused not in argv
+    assert "--spec-draft-model" not in argv and not set(paths.values()) & set(argv)
     assert native(out, spec).at("expert.source").value == (spec.model,)
-    notes = line["strategy"]["notes"]
     assert "draft head: embedded, drafts of up to 3 tokens" in notes
+    others = left_out_for(notes, "embedded")
+    assert sorted(others) == sorted(paths.values())
+    assert all(cost > chosen for cost, chosen in others.values())
     assert notes[-1].startswith("draft head: loaded; drafting 3 a step, all accepted, costs ")
-    (fact,) = asked(result, "decode_probe")
-    request = decode_steps.Request.parse(fact.arguments)
-    assert (request.model, request.head) == ((spec.model,), "")
+
+
+@linux_launch
+def test_every_head_file_is_measured_whatever_its_name_or_size(tmp_path):
+    # Without an embedded block, every head file is measured as well: the cheapest drafts, neither
+    # the head that borrows the model's matrices (shared-) nor the smallest.
+    heads = {
+        "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf": 8,
+        "mtp-Qwen3.8-Flash-Next-Q4_K.gguf": 4,
+        "mtp-Qwen3.8-Flash-Next-Q8_0.gguf": 8,
+    }
+    shared, small, q8 = heads
+    result, notes, spec, out, paths = head_launch(
+        tmp_path, heads, {shared: 0.5, small: 0.4, q8: 0.3}
+    )
+    order = sorted(paths.values())
+    assert measured_heads(result) == (order, order)
+    argv = list(result.argv)
+    assert argv[argv.index("--spec-draft-model") + 1] == paths[q8]
+    assert native(out, spec).at("expert.source").value == (spec.model, paths[q8])
+    others = left_out_for(notes, paths[q8])
+    assert sorted(others) == sorted([paths[shared], paths[small]])
+    assert all(cost > chosen for cost, chosen in others.values())
 
 
 @linux_launch
@@ -1028,14 +1130,14 @@ def test_nemochonk_mtp_sidecar_head_name_matching(tmp_path):
     )
     flash_mtp = touch(tmp_path / "flash" / "mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf")
     assert head_model(os.path.basename(flash_mtp)) == "nemochonk-flash-422b-a24b-preview"
-    assert draft_head(Files(), flash_main, os.path) == flash_mtp
+    assert draft_heads(Files(), flash_main, os.path) == [flash_mtp]
 
     nano_main = touch(tmp_path / "nano" / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
     nano_mtp = touch(tmp_path / "nano" / "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
     assert head_model(os.path.basename(nano_mtp)) == "nemochonk-nano-95b-a7b-preview"
-    assert draft_head(Files(), nano_main, os.path) == nano_mtp
+    assert draft_heads(Files(), nano_main, os.path) == [nano_mtp]
 
     # Cross-model MTP files do not match.
     wrong = touch(tmp_path / "cross" / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
     touch(tmp_path / "cross" / "mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf")
-    assert draft_head(Files(), wrong, os.path) is None
+    assert draft_heads(Files(), wrong, os.path) == []

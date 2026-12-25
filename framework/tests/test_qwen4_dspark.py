@@ -158,7 +158,9 @@ def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
     dflash2 = touch(tmp_path / "qwen4" / "UD-Q4_K_M" / "dflash2-Qwen4-35B-A3B-Q8_0.gguf", 12)
     dflash = touch(tmp_path / "qwen4" / "dflash-Qwen4-35B-A3B-Q4_0.gguf", 4)
     dspark = touch(tmp_path / "qwen4" / "DSpark" / "dspark-Qwen4-35B-A3B-Q8_0.gguf", 10)
-    assert paired_drafts(Files(), model, os.path) == sorted([dflash2, dflash, dspark])
+    # A repository can keep its drafters with its MTP heads.
+    beside_heads = touch(tmp_path / "qwen4" / "MTP" / "dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 3)
+    assert paired_drafts(Files(), model, os.path) == sorted([dflash2, dflash, dspark, beside_heads])
 
     # Drafters belonging to another model are ignored.
     other = touch(tmp_path / "other" / QWEN4)

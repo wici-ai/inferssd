@@ -7,11 +7,11 @@ facts. The strategy fills only settings and thread pool fields the user left
 unset, and its receipt records what it chose, what the user's values replaced
 and what it left out to agree with them.
 
-Where the model is published with an MTP head, the strategy also derives the
-launch that drafts with it, from the engine's facts of the model with the head
-loaded, has the engine measure that launch's decode steps once, and launches
-with the head only where drafting can be faster on this machine
-(inferssd.strategy.drafting).
+Where drafters are present with the model (its embedded MTP block, MTP head
+files, paired companions), the strategy also derives the launch that drafts
+with each, from the engine's facts of the model with it loaded, has the engine
+measure each launch's decode steps once, and launches with the cheapest drafter
+that can be faster on this machine, else none (inferssd.strategy.drafting).
 """
 
 from __future__ import annotations
@@ -41,8 +41,8 @@ class Planned:
     # A derived strategy prefills each prompt in one pass (-b and -ub as large as the context);
     # a skipped one leaves the launch's sizes.
     one_pass: bool = False
-    # the draft model or MTP head the server drafts with: a file path, "" for an embedded NextN
-    # block in the model's own shards, or None without one
+    # the draft model or MTP head the server drafts with: a file path (an MTP head file replaces
+    # a NextN block embedded in the model's shards), "" for that embedded block, or None without one
     draft_head: Optional[str] = None
     # True when draft_head is an MTP shard carrying routed experts that belong in expert.source.
     draft_is_expert_source: bool = True
@@ -109,13 +109,13 @@ def plan(
     the launch's memory budget: it is the strategy's budget and bounds the
     memory available to it. GPU_BACKENDS are the engine's, None when unknown.
     Without characteristics, or when no strategy can be derived from them, the
-    launch keeps its inputs and the receipt names why. DRAFT_HEAD finds all
-    eligible drafters (MTP heads and paired companions) published with the
-    model. Unless the user configures speculative decoding, the launch measures
-    each eligible candidate and drafts with the lowest-cost one that can beat
-    plain decoding on this machine, its memory counted; the server's adaptive
-    slot policy then chooses the runtime draft length within the model's block
-    bound, down to none.
+    launch keeps its inputs and the receipt names why. DRAFT_HEAD finds every
+    drafter present with the model (its embedded MTP block, each MTP head file
+    and each paired companion). Unless the user configures speculative
+    decoding, the launch measures each candidate and drafts with the
+    lowest-cost one that can beat plain decoding on this machine, its memory
+    counted; the server's adaptive slot policy then chooses the runtime draft
+    length within the model's block bound, down to none.
     """
 
     def skipped(reason: str) -> Planned:

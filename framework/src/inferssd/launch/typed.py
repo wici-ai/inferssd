@@ -45,8 +45,8 @@ from inferssd.strategy.inputs import (
 )
 from inferssd.strategy.launch import DraftCandidate, DraftHead, Planned, plan
 
-# The architectures whose NextN block the engine drafts with (MTP), from a head file published
-# with the model.
+# The architectures whose NextN block the engine drafts with (MTP), embedded in the model's own
+# shards or from a head file published with the model.
 DRAFT_ARCHITECTURES = frozenset({"nemochonk", "qwen4exp"})
 # The architectures with target hidden-state taps for companion paired drafters
 # (DSpark / DFlash2 / DFlash).
@@ -91,6 +91,10 @@ def paired_draft_model(name: str) -> str:
 def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
     """Companion DSpark / DFlash2 / DFlash GGUF paths published beside MODEL.
 
+    A companion lies beside the model's files or in the directory above them, or in a draft,
+    DSpark, DFlash2 or MTP directory of either (a repository can keep its drafters with its MTP
+    heads), and names the model.
+
     Returns every matching companion in deterministic path order so the launch strategy chooses
     among all eligible candidates (including MTP) by measured cost rather than filename priority.
     """
@@ -104,10 +108,12 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
             os_path.join(here, "draft"),
             os_path.join(here, "DSpark"),
             os_path.join(here, "DFlash2"),
+            os_path.join(here, "MTP"),
             above,
             os_path.join(above, "draft"),
             os_path.join(above, "DSpark"),
             os_path.join(above, "DFlash2"),
+            os_path.join(above, "MTP"),
         )
     )
     for directory in search_dirs:
@@ -127,29 +133,27 @@ def head_model(name: str) -> str:
     return stem.split("-shared-")[0] if "-shared-" in stem else stem.rsplit("-", 1)[0]
 
 
-def draft_head(s: State, model: str, os_path: ModuleType) -> Optional[str]:
-    """The MTP head published with MODEL that a launch drafts with, None for none.
+def draft_heads(s: State, model: str, os_path: ModuleType) -> list[str]:
+    """The MTP head files published with MODEL, in path order.
 
     A head file (mtp-*.gguf) lies beside the model's files, in the directory above
     them (a repository with a directory a quantization), or in an MTP directory of
-    either, and names the model (head_model begins the model's file name). A head
-    that borrows the model's embedding and output (shared-) is taken first, then
-    the smallest, whose draft steps read the least.
+    either, and names the model (head_model begins the model's file name). Every
+    such head is returned: the launch strategy measures each and chooses by cost,
+    not by name or size.
     """
     here = os_path.dirname(model)
     above = os_path.dirname(here)
     name = os_path.basename(model).lower()
-    found: dict[str, int] = {}
+    found: set[str] = set()
     for directory in dict.fromkeys(
         (here, os_path.join(here, "MTP"), above, os_path.join(above, "MTP"))
     ):
-        for head, size in cast(list[list[object]], s.value("draft_heads", directory)):
+        for head, _ in cast(list[list[object]], s.value("draft_heads", directory)):
             named = head_model(os_path.basename(cast(str, head)))
             if named and name.startswith(named + "-"):
-                found[cast(str, head)] = cast(int, size)
-    if not found:
-        return None
-    return min(found, key=lambda h: ("shared-" not in os_path.basename(h).lower(), found[h], h))
+                found.add(cast(str, head))
+    return sorted(found)
 
 
 # The engine options that name a model: the launch names the model itself.
@@ -1005,16 +1009,19 @@ def _resolve(
         def find_drafters() -> list[DraftCandidate]:
             candidates: list[DraftCandidate] = []
             if facts.architecture in DRAFT_ARCHITECTURES:
-                mtp_head = "" if facts.embedded_draft_layers else draft_head(s, model, os_path)
-                if mtp_head is not None:
-                    candidates.append(DraftCandidate(mtp_head, parallel=False))
+                # The model's own NextN block, then every head file, each of which replaces that
+                # block when it loads.
+                if facts.embedded_draft_layers:
+                    candidates.append(DraftCandidate("", parallel=False))
+                for path in draft_heads(s, model, os_path):
+                    candidates.append(DraftCandidate(path, parallel=False))
             if facts.architecture in PAIRED_DRAFT_ARCHITECTURES:
                 for path in paired_drafts(s, model, os_path):
                     candidates.append(DraftCandidate(path, parallel=True))
             return candidates
 
-        # Eligible drafters (MTP heads and paired companions), discovered once the strategy runs
-        # and chosen by measured cost through one DraftHead path.
+        # Every drafter present (the embedded MTP block, MTP head files and paired companions),
+        # discovered once the strategy runs and chosen by measured cost through one DraftHead path.
         drafter = (
             DraftHead(find_drafters, candidate_facts, measure)
             if facts.architecture in (DRAFT_ARCHITECTURES | PAIRED_DRAFT_ARCHITECTURES)
