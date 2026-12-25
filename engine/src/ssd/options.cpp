@@ -232,6 +232,12 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
         if (!services.gpu || !sources.resolve || mode != LLAMA_SPLIT_MODE_NONE || dense_streaming) {
             throw std::runtime_error("expert-parallel peer GPUs require routed SSD experts, a primary GPU, and --split-mode none");
         }
+        const char * reg_name = registry ? ggml_backend_reg_name(registry) : nullptr;
+        if (!llama_ssd_setting_allows_backend("expert.parallel", reg_name)) {
+            throw std::runtime_error(
+                "expert.parallel > 1 is only supported on its declared GPU backends, got " +
+                std::string(reg_name ? reg_name : "unknown"));
+        }
         if (dev == primary_device || additional_devices.count(dev)) {
             throw std::runtime_error("expert-parallel peer GPU must be distinct from already attached devices");
         }
@@ -317,6 +323,39 @@ ggml_backend_dev_t llama_ssd_context::device_for(const ssd::runtime_services & t
     return nullptr;
 }
 
+bool llama_ssd_setting_allows_backend(const char * key, const char * backend_name) {
+    if (!key) {
+        return false;
+    }
+    const char * declared = nullptr;
+    for (const auto & d : ssd::settings::registry()) {
+        if (std::strcmp(d.key, key) == 0) {
+            declared = d.backend;
+            break;
+        }
+    }
+    if (!declared || !*declared) {
+        return true;
+    }
+    if (!backend_name || !*backend_name) {
+        return false;
+    }
+    const std::string target(backend_name);
+    const char * p = declared;
+    while (*p) {
+        const char * comma = std::strchr(p, ',');
+        const size_t len = comma ? size_t(comma - p) : std::strlen(p);
+        if (target.size() == len && std::strncmp(p, target.c_str(), len) == 0) {
+            return true;
+        }
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    return false;
+}
+
 std::vector<ggml_backend_dev_t> llama_ssd_select_ep_peers(
         ggml_backend_dev_t primary_dev,
         const std::vector<ggml_backend_dev_t> & eligible_devices,
@@ -328,6 +367,19 @@ std::vector<ggml_backend_dev_t> llama_ssd_select_ep_peers(
         throw std::runtime_error("expert.parallel > 1 requires a primary GPU device");
     }
     ggml_backend_reg_t primary_reg = ggml_backend_dev_backend_reg(primary_dev);
+    const char * reg_name = primary_reg ? ggml_backend_reg_name(primary_reg) : nullptr;
+    if (!llama_ssd_setting_allows_backend("expert.parallel", reg_name)) {
+        const char * declared = "CUDA,ROCm";
+        for (const auto & d : ssd::settings::registry()) {
+            if (std::strcmp(d.key, "expert.parallel") == 0 && d.backend && *d.backend) {
+                declared = d.backend;
+                break;
+            }
+        }
+        throw std::runtime_error(
+            "expert.parallel=" + std::to_string(ep_size) + " is only supported on " + std::string(declared) +
+            " backends, got " + std::string(reg_name ? reg_name : "unknown"));
+    }
     std::vector<ggml_backend_dev_t> peers;
     peers.reserve(size_t(ep_size - 1));
     for (ggml_backend_dev_t dev : eligible_devices) {

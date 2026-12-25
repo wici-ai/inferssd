@@ -632,6 +632,10 @@ llama_context::llama_context(
                             peer_names += ",";
                             peer_names += ggml_backend_dev_name(ep_peers[r]);
                         }
+                        std::string thread_err;
+                        if (!cpu_sink_runtime->validate_decode_threads(cparams.n_threads, &thread_err)) {
+                            throw std::runtime_error(thread_err);
+                        }
                         LLAMA_LOG_INFO("%u-way expert parallelism enabled: dense %s; routed expert id modulo %u across %s\n",
                             unsigned(ep_size), ggml_backend_dev_name(model.devices.front().dev),
                             unsigned(ep_size), peer_names.c_str());
@@ -5836,6 +5840,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (!reserve_cpu_work_guarded(&invalidated) || invalidated) {
             return false;
         }
+        if (cpu_sink_runtime && cpu_sink_runtime->is_expert_parallel() &&
+                res && !res->cpu_sink_nodes.empty()) {
+            ssd_reserve_failure ws_fail = {};
+            if (!cpu_sink_runtime->reserve_workspace(0, ubatch.n_tokens, /*ep_exact=*/false,
+                    res->cpu_sink_nodes, &ws_fail)) {
+                return false;
+            }
+        }
         return dense_homes_generation() == dh_gen &&
                expert_homes_generation() == eh_gen &&
                (!memory || memory->get_generation() == m_gen);
@@ -8590,7 +8602,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         ssd_reserve_failure ws_fail = {};
         const uint32_t prefill_ws_tokens = want_prefill_ws ? pass_tokens : 0;
         const uint32_t ep_ws_tokens = want_ep_ws ? ep_tokens : 0;
-        const bool ep_exact = !prefill || pass_tokens > 0;
+        const bool ep_exact = prefill && pass_tokens > 0;
         if (!cpu_sink_runtime->reserve_workspace(prefill_ws_tokens, ep_ws_tokens, ep_exact,
                 pass_graph->cpu_sink_nodes, &ws_fail)) {
             if (ws_fail.cause == SSD_RESERVE_FAIL_RESOURCE) {
@@ -9588,6 +9600,18 @@ ggml_status llama_context::graph_compute(
         // Decode runs on the pool's threads that the machine's other work leaves a CPU each; the others wait. Where the
         // GPU computes every layer's experts, the CPU's part of the graph is bookkeeping: one thread, none woken.
         if (!batched) { n_threads = gf_res_prev->cpu_sink_computes ? cpu_sink_runtime->primary().decode_threads(n_threads) : 1; }
+        if (cpu_sink_runtime->is_expert_parallel()) {
+            const bool has_decode_sink = std::any_of(
+                gf_res_prev->cpu_sink_nodes.begin(), gf_res_prev->cpu_sink_nodes.end(),
+                [](const auto & n) { return n && !n->prefill; });
+            if (has_decode_sink) {
+                std::string thread_err;
+                if (!cpu_sink_runtime->validate_decode_threads(n_threads, &thread_err)) {
+                    LLAMA_LOG_ERROR("%s: %s\n", __func__, thread_err.c_str());
+                    return GGML_STATUS_FAILED;
+                }
+            }
+        }
     }
 
     // set the number of threads for all the backends

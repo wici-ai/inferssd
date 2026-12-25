@@ -177,9 +177,11 @@ struct llama_ssd_cpu_sink_runtime {
     std::vector<llama_ssd_cpu_sink_runtime *> ep_peers;
     const int ep_rank, ep_size;
     const int ep_full_experts;
+    const int ep_decode_participants;
     llama_ssd_vm_buffer<int32_t> ep_ids, ep_hint;
     llama_ssd_vm_buffer<float> ep_partial, ep_post_norm, ep_up_bias, ep_gate_bias, ep_down_bias, ep_scales;
     uint64_t ep_workspace = 0;
+    double ep_node_total_us = 0.0;
     std::mutex ep_mutex;
     std::condition_variable ep_condition;
     bool ep_ready = false;
@@ -311,6 +313,7 @@ struct llama_ssd_cpu_sink_runtime {
         : settings(configured), services(runtime_services), gpu_dev(device),
           layout(ssd::store::expert_layout::build(routed, source, rank, shards)),
           ep_rank(rank), ep_size(shards), ep_full_experts(int(routed_expert_count(routed))),
+          ep_decode_participants(configured.integer("cpu.decode_participants") ? int(*configured.integer("cpu.decode_participants")) : 0),
           epoch(context_epoch) {
         // Supported v0.1 profile: resource-sized RAM cache, model-order priority,
         // fixed eight-expert read ring.
@@ -1152,14 +1155,35 @@ struct llama_ssd_executor_group {
         return false;
     }
 
-    // the wall time the executors' calls took, in microseconds, as each sums its calls' rows
+    // the wall time the executors' calls took, in microseconds.
+    // For single-rank and layer-split graphs, layers run sequentially across executors so summing each
+    // executor's total_us matches elapsed sink time. For expert-parallel graphs, concurrent ranks overlap
+    // within each node, so primary().ep_node_total_us accounts elapsed wall time once per node through
+    // combination while each executor retains its own rank total_us separately.
     double total_us() const {
+        if (is_expert_parallel()) {
+            std::lock_guard<std::mutex> lock(primary().mutex);
+            return primary().ep_node_total_us;
+        }
         double us = 0.0;
         for (const auto & executor : executors) {
             std::lock_guard<std::mutex> lock(executor->mutex);
             us += executor->total_us;
         }
         return us;
+    }
+
+    bool validate_decode_threads(int n_threads, std::string * error = nullptr) const {
+        if (!is_expert_parallel()) { return true; }
+        const int fixed = primary().ep_decode_participants;
+        if (fixed > 0 && fixed > n_threads) {
+            if (error) {
+                *error = "cpu.decode_participants=" + std::to_string(fixed) +
+                    " exceeds the call's " + std::to_string(n_threads) + " decode threads";
+            }
+            return false;
+        }
+        return true;
     }
 
     void begin(ggml_backend_reg_t registry, uint64_t token, bool decode, llama_seq_id seq = 0) {
@@ -1725,9 +1749,10 @@ inline void llama_ssd_cpu_sink_compute_rank(ggml_tensor * dst, int ith, int nth,
 }
 
 // The graph's existing CPU workers form one team per EP rank, including each
-// rank's CPU miss path. Only the coordinators rendezvous before the graph can
-// consume their sum. When fewer graph threads exist than EP ranks, remaining
-// partitions run sequentially on thread 0.
+// rank's CPU miss path. In decode with a fixed cpu.decode_participants > 0,
+// only the first cpu.decode_participants threads participate and are split
+// across active ranks (any remaining ranks run sequentially on thread 0). Only
+// the coordinators rendezvous before the graph can consume their sum.
 inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
     auto & node = *static_cast<llama_ssd_cpu_sink_node *>(userdata);
     GGML_ASSERT(node.runtime);
@@ -1736,10 +1761,18 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
         llama_ssd_cpu_sink_compute_rank(dst, ith, nth, node, primary);
         return;
     }
+    const int fixed = !node.prefill ? primary.ep_decode_participants : 0;
+    if (fixed > nth) {
+        GGML_ABORT("cpu.decode_participants=%d exceeds the call's %d threads", fixed, nth);
+    }
+    const int pool_nth = fixed > 0 ? fixed : nth;
+    if (ith >= pool_nth) {
+        return;
+    }
     const int ep_ranks = 1 + int(primary.ep_peers.size());
-    const int active = std::min(ep_ranks, nth);
-    const int base = nth / active;
-    const int rem = nth % active;
+    const int active = std::min(ep_ranks, pool_nth);
+    const int base = pool_nth / active;
+    const int rem = pool_nth % active;
     auto rank_begin = [&](int r) { return r * base + std::min(r, rem); };
     auto rank_size = [&](int r) { return base + (r < rem ? 1 : 0); };
 
@@ -1774,11 +1807,13 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     if (local_ith != 0) { return; }
     const auto local_end = ggml_time_us();
 
+    int64_t node_start = start;
     for (int r = 1; r < active; ++r) {
         auto & peer = *primary.ep_peers[size_t(r - 1)];
         std::unique_lock<std::mutex> lock(peer.ep_mutex);
         peer.ep_condition.wait(lock, [&] { return peer.ep_ready; });
         peer.ep_ready = false;
+        node_start = std::min(node_start, peer.ep_start);
     }
     for (int r = active; r < ep_ranks; ++r) {
         auto & peer = *primary.ep_peers[size_t(r - 1)];
@@ -1797,16 +1832,21 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
             result[i] += partial[i];
         }
     }
+    const auto combine_end = ggml_time_us();
+    {
+        std::lock_guard<std::mutex> lock(primary.mutex);
+        primary.ep_node_total_us += double(std::max<int64_t>(0, combine_end - node_start));
+    }
     if (primary.services.events) {
         const auto & peer1 = *primary.ep_peers.front();
         const int64_t overlap = std::max<int64_t>(0, std::min(local_end, peer1.ep_end) - std::max(start, peer1.ep_start));
         const auto saved = primary.services.events->event("ssd.ep.combine",
             "{\"layer\":" + std::to_string(node.layer) + ",\"tokens\":" + std::to_string(dst->ne[1]) +
-            ",\"prefill\":" + std::to_string(node.prefill) + ",\"threads\":" + std::to_string(nth) +
+            ",\"prefill\":" + std::to_string(node.prefill) + ",\"threads\":" + std::to_string(pool_nth) +
             ",\"ep_size\":" + std::to_string(ep_ranks) +
             ",\"rank0_us\":" + std::to_string(local_end - start) + ",\"rank1_us\":" + std::to_string(peer1.ep_end - peer1.ep_start) +
             ",\"overlap_us\":" + std::to_string(overlap) + ",\"join_us\":" + std::to_string(both_ready - local_end) +
-            ",\"sum_us\":" + std::to_string(ggml_time_us() - both_ready) + "}");
+            ",\"sum_us\":" + std::to_string(combine_end - both_ready) + "}");
         if (!saved) { GGML_ABORT("expert-parallel timing: %s", saved.error.c_str()); }
     }
 }

@@ -69,8 +69,13 @@ struct llama_ssd_host_reservation {
     ssd::host::allocation_ticket ticket;
 };
 
+// Check whether `backend_name` is in the comma-separated backend set declared for `key`
+// in `ssd::settings::registry()` (true when the setting declares no backend restriction).
+bool llama_ssd_setting_allows_backend(const char * key, const char * backend_name);
+
 // Select `ep_size - 1` distinct discrete peer GPUs matching `primary_dev`'s backend registry,
-// preserving the order in `eligible_devices`. Throws if fewer eligible peers are available.
+// preserving the order in `eligible_devices`. Throws if the backend is outside `expert.parallel`'s
+// declared backend set or fewer eligible peers are available.
 std::vector<ggml_backend_dev_t> llama_ssd_select_ep_peers(
         ggml_backend_dev_t primary_dev,
         const std::vector<ggml_backend_dev_t> & eligible_devices,

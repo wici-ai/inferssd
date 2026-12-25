@@ -69,7 +69,10 @@ list (`--device` when given) while dense weights and attention stay on the
 single primary GPU (`--split-mode none`). Each peer GPU runs its own SSD expert
 executor and VRAM tier outside the dense graph scheduler, shares the process
 host-memory arbiter and CPU thread pool, and sums per-rank partial outputs on
-the host.
+the host. When `cpu.decode_participants` is nonzero with `expert.parallel > 1`,
+it caps the total decode compute threads partitioned across active ranks (excess
+ranks run sequentially on thread 0; values above the decode thread count are
+refused before execution).
 
 On a discrete GPU with growable host buffers, context fitting admits a larger logical
 window using available host RAM even when `kv.spill_directory` is empty: the cache starts

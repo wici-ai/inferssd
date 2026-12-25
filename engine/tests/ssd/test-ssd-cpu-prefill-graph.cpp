@@ -14,6 +14,7 @@
 #include "ggml-ssd/host/ledger-native.h"
 #endif
 
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <set>
@@ -634,6 +635,7 @@ static void expert_parallel_device_selection_cases() {
     };
     ggml_backend_reg cuda_reg = make_reg("CUDA");
     ggml_backend_reg rocm_reg = make_reg("ROCm");
+    ggml_backend_reg vulkan_reg = make_reg("Vulkan");
 
     struct mock_dev {
         ggml_backend_device dev{};
@@ -652,6 +654,9 @@ static void expert_parallel_device_selection_cases() {
     mock_dev cuda2(&cuda_reg, "CUDA2");
     mock_dev igpu(&cuda_reg, "iGPU0", GGML_BACKEND_DEVICE_TYPE_IGPU);
     mock_dev rocm0(&rocm_reg, "ROCm0");
+    mock_dev rocm1(&rocm_reg, "ROCm1");
+    mock_dev vk0(&vulkan_reg, "Vulkan0");
+    mock_dev vk1(&vulkan_reg, "Vulkan1");
 
     // Restricted list (--device CUDA0,CUDA2 --main-gpu 0): must select CUDA2 and never touch CUDA1.
     const std::vector<ggml_backend_dev_t> restricted = { &cuda0.dev, &cuda2.dev };
@@ -692,6 +697,20 @@ static void expert_parallel_device_selection_cases() {
     }
     require(refused_dup, "duplicate eligible device must not satisfy extra EP rank");
 
+    // Backend contract (F7): ROCm pair is allowed (in registry.def CUDA,ROCm), Vulkan pair is refused.
+    const std::vector<ggml_backend_dev_t> rocm_pair = { &rocm0.dev, &rocm1.dev };
+    const auto p_rocm = llama_ssd_select_ep_peers(&rocm0.dev, rocm_pair, 2);
+    require(p_rocm.size() == 1 && p_rocm[0] == &rocm1.dev, "ROCm eligible device pair must be accepted");
+
+    const std::vector<ggml_backend_dev_t> vk_pair = { &vk0.dev, &vk1.dev };
+    bool refused_vk = false;
+    try {
+        (void) llama_ssd_select_ep_peers(&vk0.dev, vk_pair, 2);
+    } catch (const std::runtime_error & e) {
+        refused_vk = std::string(e.what()).find("Vulkan") != std::string::npos;
+    }
+    require(refused_vk, "Vulkan discrete pair must be refused outside expert.parallel declared backends");
+
     std::printf("case=expert_parallel_device_selection status=PASS\n");
 }
 
@@ -716,7 +735,7 @@ static void expert_parallel_attach_backend_cases() {
         },
         [](void *) noexcept {},
         [](void *) noexcept { ++active_state->transport_destroys; },
-        [](void *, const ssd::gpu::stream_item *, size_t, size_t, size_t, void *) noexcept { return true; },
+        [](void *, const ssd::gpu::stream_item *, size_t, uint64_t, uint64_t, void *) noexcept { return true; },
         [](void *, size_t, void *, bool *) noexcept { return true; },
         [](void *, size_t, void *) noexcept { return true; },
         [](void *, const ssd::gpu::stream_file *, size_t) noexcept { return true; },
@@ -741,6 +760,8 @@ static void expert_parallel_attach_backend_cases() {
     };
     static ssd::gpu::provider_v1 main_provider = make_provider(&transport_tbl);
     static ssd::gpu::provider_v1 other_provider = make_provider(&transport_tbl);
+    static ssd::gpu::provider_v1 rocm_provider = make_provider(&transport_tbl);
+    static ssd::gpu::provider_v1 vulkan_provider = make_provider(&transport_tbl);
 
     auto make_reg = [](const char * name) {
         ggml_backend_reg reg{};
@@ -748,10 +769,15 @@ static void expert_parallel_attach_backend_cases() {
         reg.iface.get_name = [](ggml_backend_reg_t r) { return static_cast<const char *>(r->context); };
         reg.iface.get_proc_address = [](ggml_backend_reg_t r, const char * sym) -> void * {
             if (std::strcmp(sym, "ggml_backend_ssd_provider_v1") == 0) {
-                const bool is_cuda = r->context && std::strcmp(static_cast<const char *>(r->context), "CUDA") == 0;
-                const ssd::gpu::get_provider_v1 fn = is_cuda
-                    ? static_cast<ssd::gpu::get_provider_v1>([]() -> const ssd::gpu::provider_v1 * { return &main_provider; })
-                    : static_cast<ssd::gpu::get_provider_v1>([]() -> const ssd::gpu::provider_v1 * { return &other_provider; });
+                const char * reg_name = r->context ? static_cast<const char *>(r->context) : "";
+                ssd::gpu::get_provider_v1 fn = []() -> const ssd::gpu::provider_v1 * { return &other_provider; };
+                if (std::strcmp(reg_name, "CUDA") == 0) {
+                    fn = []() -> const ssd::gpu::provider_v1 * { return &main_provider; };
+                } else if (std::strcmp(reg_name, "ROCm") == 0) {
+                    fn = []() -> const ssd::gpu::provider_v1 * { return &rocm_provider; };
+                } else if (std::strcmp(reg_name, "Vulkan") == 0) {
+                    fn = []() -> const ssd::gpu::provider_v1 * { return &vulkan_provider; };
+                }
                 return reinterpret_cast<void *>(fn);
             }
             return nullptr;
@@ -760,6 +786,8 @@ static void expert_parallel_attach_backend_cases() {
         return reg;
     };
     ggml_backend_reg cuda_reg = make_reg("CUDA");
+    ggml_backend_reg rocm_reg = make_reg("ROCm");
+    ggml_backend_reg vulkan_reg = make_reg("Vulkan");
     ggml_backend_reg other_reg = make_reg("OTHER");
 
     struct mock_gpu_backend {
@@ -842,6 +870,25 @@ static void expert_parallel_attach_backend_cases() {
         "expert peer must receive shared provider, dedicated host client, and transport");
     require(state.attach_calls == 2 && state.transport_creates == 2, "expert peer must create transport and attach services");
 
+    // Same-registry discrete Vulkan pair with residency + transport must be refused for expert_peer (F7).
+    mock_gpu_backend vk0(&vulkan_reg, "Vulkan0", "0000:05:00.0", 0);
+    mock_gpu_backend vk1(&vulkan_reg, "Vulkan1", "0000:06:00.0", 1);
+    llama_ssd_context vk_ctx(opts);
+    vk_ctx.sources.resolve = ssd_ctx.sources.resolve;
+    vk_ctx.attach_backend(&vk0.backend, LLAMA_SPLIT_MODE_NONE, false);
+    must_throw([&] {
+        vk_ctx.attach_backend(&vk1.backend, LLAMA_SPLIT_MODE_NONE, false, llama_ssd_context::backend_role::expert_peer);
+    }, "same-registry discrete Vulkan pair with residency+transport must be refused as EP peer");
+
+    // Same-registry discrete ROCm pair with residency + transport must be admitted as EP peer.
+    mock_gpu_backend rocm0(&rocm_reg, "ROCm0", "0000:07:00.0", 0);
+    mock_gpu_backend rocm1(&rocm_reg, "ROCm1", "0000:08:00.0", 1);
+    llama_ssd_context rocm_ctx(opts);
+    rocm_ctx.sources.resolve = ssd_ctx.sources.resolve;
+    rocm_ctx.attach_backend(&rocm0.backend, LLAMA_SPLIT_MODE_NONE, false);
+    rocm_ctx.attach_backend(&rocm1.backend, LLAMA_SPLIT_MODE_NONE, false, llama_ssd_context::backend_role::expert_peer);
+    require(rocm_ctx.additional_devices.count(&rocm1.dev) == 1, "ROCm expert peer must be admitted");
+
     std::printf("case=expert_parallel_attach_backend status=PASS\n");
 }
 
@@ -868,7 +915,7 @@ static void expert_parallel_workspace_admission_cases(ggml_backend_t cpu) {
     //   verifying cross-rank rollback and structured host deficit propagation.
     constexpr uint64_t MiB = 1ull << 20;
 #if defined(__linux__)
-    const uint64_t cgroup_limit_bytes = 528 * MiB;
+    const uint64_t cgroup_limit_bytes = 532 * MiB;
     const uint64_t cgroup_used_bytes = 520 * MiB;
     auto owner = std::make_shared<ssd::host::process_arbiter>(
         [cgroup_limit_bytes, cgroup_used_bytes](const std::string & path, std::string & out) -> bool {
@@ -884,12 +931,20 @@ static void expert_parallel_workspace_admission_cases(ggml_backend_t cpu) {
         });
     const auto & budget_settings = configured.value;
 #else
+#if defined(__APPLE__)
+    constexpr const char * native_platform = "darwin";
+#elif defined(_WIN32)
+    constexpr const char * native_platform = "windows";
+#else
+    constexpr const char * native_platform = "linux";
+#endif
     auto owner = std::make_shared<ssd::host::process_arbiter>();
     uint64_t used = 0;
     require(ssd::host::native::process_use(used, {}), "process_use failed");
-    const uint64_t budget_mib = (used + 8 * MiB + MiB - 1) / MiB;
+    const uint64_t budget_mib = (used + 12 * MiB + MiB - 1) / MiB;
     const auto tight_cfg = ssd::settings::parse(
-        "inferssd-settings 1\nhost.budget_mib = " + std::to_string(budget_mib) + "\n", "");
+        "inferssd-settings 1\nhost.budget_mib = " + std::to_string(budget_mib) + "\n",
+        "ep-ws.ssd", {}, native_platform);
     require(bool(tight_cfg), "non-Linux constrained budget settings failed");
     const auto & budget_settings = tight_cfg.value;
 #endif
@@ -949,10 +1004,10 @@ static void expert_parallel_workspace_admission_cases(ggml_backend_t cpu) {
             "release_workspace must free all EP scratch buffers");
     }
 
-    // 3) Constrained budget refusal on real process_arbiter: rank 0 (~2 MiB) admits, rank 1 (~18 MiB including
-    //    16 MiB ep_partial) exceeds the 16 MiB surplus, and reserve_workspace rolls back ALL ranks cleanly.
+    // 3) Constrained budget refusal on real process_arbiter: rank 0 (< 2 MiB) admits, rank 1 (> 32 MiB including
+    //    32 MiB ep_partial) exceeds the 12 MiB surplus, and reserve_workspace rolls back ALL ranks cleanly.
     ws_fail = {};
-    const bool admitted_tight = group.reserve_workspace(0, 4096, true, nodes, &ws_fail);
+    const bool admitted_tight = group.reserve_workspace(0, 8192, true, nodes, &ws_fail);
     require(!admitted_tight, "constrained budget must refuse rank 1 EP workspace");
     require(ws_fail.host_pool && ws_fail.cause == SSD_RESERVE_FAIL_RESOURCE &&
             ws_fail.has_deficit && ws_fail.deficit_bytes > 0,
@@ -963,9 +1018,21 @@ static void expert_parallel_workspace_admission_cases(ggml_backend_t cpu) {
             "failed EP workspace reservation must roll back all ranks cleanly");
     }
 
-    // Subsequent smaller decode reservation succeeds cleanly after rollback.
-    require(group.reserve_workspace(0, 1, true, nodes, &ws_fail),
+    // 4) Subsequent smaller decode reservation succeeds cleanly after rollback, and cached-plan reuse (F5)
+    //    growing back up to 4 rows succeeds while growing to 8192 rows refuses and rolls back all ranks.
+    require(group.reserve_workspace(0, 1, false, nodes, &ws_fail),
         "decode EP workspace must succeed after constrained-budget rollback");
+    require(group.reserve_workspace(0, 4, false, nodes, &ws_fail),
+        "decode EP workspace reuse must grow from 1 to 4 rows");
+    require(group.executors[1]->ep_partial.capacity() >= 4 * latent,
+        "peer rank must cover grown 4-row decode plan");
+    ws_fail = {};
+    require(!group.reserve_workspace(0, 8192, false, nodes, &ws_fail),
+        "cached-plan reuse exceeding budget must be refused");
+    for (const auto & exec : group.executors) {
+        require(exec->ep_workspace_bytes() == 0 && exec->ep_ids.capacity() == 0 && exec->ep_partial.capacity() == 0,
+            "failed cached-plan EP reuse must roll back all ranks cleanly");
+    }
     group.release_workspace();
 
     std::printf("case=expert_parallel_workspace_admission status=PASS\n");
@@ -1203,6 +1270,409 @@ static void expert_parallel_compute_cases(ggml_backend_t cpu) {
     std::printf("case=expert_parallel_compute status=PASS\n");
 }
 
+// F5: Decode 4 -> 1 -> 4 rows hitting a cached scheduler plan must keep / re-admit EP scratch
+// covering all 4 * slots routes before compute without asserting.
+static void expert_parallel_cached_plan_reuse_cases(ggml_backend_t cpu) {
+    constexpr int latent = 4, hidden = 4, full_experts = 16, slots = 8;
+    const auto configured = ssd::settings::parse("inferssd-settings 1\n", "ep-cache.ssd");
+    require(bool(configured), "EP cache settings rejected");
+    ssd::runtime_services services;
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> meta(
+        ggml_init({ ggml_tensor_overhead() * 16 + 4096, nullptr, true }), ggml_free);
+    require(bool(meta), "EP cache metadata context failed");
+    ggml_tensor * up = ggml_new_tensor_3d(meta.get(), GGML_TYPE_F32, latent, hidden, full_experts);
+    ggml_tensor * gate = ggml_new_tensor_3d(meta.get(), GGML_TYPE_F32, latent, hidden, full_experts);
+    ggml_tensor * down = ggml_new_tensor_3d(meta.get(), GGML_TYPE_F32, hidden, latent, full_experts);
+    ggml_set_name(up, "blk.0.ffn_up_exps.weight");
+    ggml_set_name(gate, "blk.0.ffn_gate_exps.weight");
+    ggml_set_name(down, "blk.0.ffn_down_exps.weight");
+    ssd::store::source_view unread = {};
+    unread.resolve = [](void *, const char *, int expert, size_t bytes, int64_t, int * fd, uint64_t * offset,
+            size_t * logical) noexcept {
+        *fd = 0; *offset = uint64_t(expert) * uint64_t(bytes); *logical = bytes; return true;
+    };
+    const std::vector<ssd::store::expert_layout::routed_layer> routed = { { 0, { up, gate, down } } };
+
+    struct simple_sink { int rank = 0; int calls = 0; };
+    static auto take_ok = [](ssd_cpu_sink *, const ssd::settings::snapshot *, const ssd::runtime_services *,
+            uint64_t, uint64_t, uint64_t) noexcept -> ssd::result<ssd::host::allocation_ticket> {
+        return { ssd::host::allocation_ticket(), ssd::status::ok, {} };
+    };
+    static ssd::cpu::api_v2 mock_api = {};
+    mock_api.call_open = [](ssd_cpu_sink *, int, char *, size_t) -> bool { return true; };
+    mock_api.call_join = [](ssd_cpu_sink *, int, int) {};
+    mock_api.call_close = [](ssd_cpu_sink *) {};
+    mock_api.take_room = take_ok;
+
+    llama_ssd_executor_group group;
+    simple_sink s0{ 0, 0 }, s1{ 1, 0 };
+    simple_sink * sinks[2] = { &s0, &s1 };
+    for (int r = 0; r < 2; ++r) {
+        group.add(1, routed, configured.value, services, unread, false, nullptr, r, 2);
+        auto & exec = *group.executors.back();
+        exec.sink = reinterpret_cast<ssd_cpu_sink *>(sinks[r]);
+        exec.cpu_api = &mock_api;
+        exec.run_rows = [](ssd_cpu_sink * p, int32_t, const float * input, const int32_t * ids,
+                const float * weights, int nslots, int rows, const ssd_cpu_sink_activation *, float * output,
+                ssd_cpu_sink_stats * stats, char *, size_t) -> bool {
+            auto & st = *reinterpret_cast<simple_sink *>(p);
+            ++st.calls;
+            std::fill(output, output + size_t(rows) * latent, 0.0f);
+            for (int t = 0; t < rows; ++t) {
+                for (int s = 0; s < nslots; ++s) {
+                    const int32_t id = ids[t * nslots + s];
+                    if (id < 0) { continue; }
+                    const float tag = float(id * 2 + st.rank + 1);
+                    for (int c = 0; c < latent; ++c) {
+                        output[t * latent + c] += weights[t * nslots + s] * (input[t * latent + c] + tag);
+                    }
+                }
+            }
+            if (stats) { *stats = {}; }
+            return true;
+        };
+        exec.run_activation = [](ssd_cpu_sink * p, int32_t, const float * input, const int32_t * ids,
+                const float * weights, int nslots, const ssd_cpu_sink_activation *, float * output,
+                ssd_cpu_sink_stats * stats, char *, size_t) -> bool {
+            auto & st = *reinterpret_cast<simple_sink *>(p);
+            ++st.calls;
+            std::fill(output, output + latent, 0.0f);
+            for (int s = 0; s < nslots; ++s) {
+                if (ids[s] < 0) { continue; }
+                const float tag = float(ids[s] * 2 + st.rank + 1);
+                for (int c = 0; c < latent; ++c) { output[c] += weights[s] * (input[c] + tag); }
+            }
+            if (stats) { *stats = {}; }
+            return true;
+        };
+        exec.cache_get_stats = [](ssd_cpu_sink *, ssd_cpu_sink_cache_stats * out) { if (out) { *out = {}; } };
+        exec.destroy = [](ssd_cpu_sink *) {};
+        if (r > 0) { group.primary().ep_peers.push_back(&exec); }
+    }
+
+    // Build two real MoE decode graphs (4 rows and 1 row) on one scheduler and detach/swap the 4-row plan.
+    ggml_backend_t backends[] = { cpu };
+    ggml_backend_buffer_type_t bufts[] = { ggml_backend_cpu_buffer_type() };
+    std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+        ggml_backend_sched_new(backends, bufts, 1, 2048, false, false), ggml_backend_sched_free);
+    require(bool(sched), "EP cache scheduler creation failed");
+    llama_adapter_loras loras;
+
+    std::vector<float> inp4_buf(4 * latent, 0.0f);
+    std::vector<float> logits4_buf(4 * full_experts, 0.0f);
+    std::vector<float> inp1_buf(1 * latent, 0.0f);
+    std::vector<float> logits1_buf(1 * full_experts, 0.0f);
+
+    auto build_decode_plan = [&](llm_graph_result & res, int ntokens, std::vector<float> & inp_buf,
+            std::vector<float> & logits_buf, ggml_tensor *& out_sink) {
+        llm_graph_params params = {};
+        params.arch = LLM_ARCH_DEEPSEEK41;
+        params.hparams.n_embd = latent;
+        params.hparams.n_layer = 1;
+        params.hparams.n_expert = full_experts;
+        params.hparams.n_expert_used = slots;
+        params.hparams.n_head_arr.fill(1);
+        params.hparams.n_head_kv_arr.fill(1);
+        params.hparams.n_embd_head_k_full = latent;
+        params.hparams.n_embd_head_v_full = latent;
+        params.hparams.swiglu_clamp_exp.fill(7.0f);
+        params.cparams.n_ctx = params.cparams.n_ctx_seq = 128;
+        params.cparams.n_batch = params.cparams.n_ubatch = 64;
+        params.cparams.n_seq_max = 1;
+        params.cparams.causal_attn = true;
+        params.ubatch.b_equal_seqs = 1;
+        params.ubatch.n_tokens = params.ubatch.n_seq_tokens = ntokens;
+        params.ubatch.n_seqs = params.ubatch.n_seqs_unq = 1;
+        params.ubatch.data = std::make_shared<llama_ubatch::data_t>();
+        params.ubatch.data->seq_id_unq.push_back(0);
+        params.ubatch.seq_id_unq = params.ubatch.data->seq_id_unq.data();
+        params.gtype = LLM_GRAPH_TYPE_DEFAULT;
+        params.sched = sched.get();
+        params.backend_cpu = cpu;
+        params.loras = &loras;
+        params.n_outputs = 1;
+        params.cpu_sink_prefill = false;
+        params.cpu_sink_decode = true;
+        params.cpu_sink_runtime = &group;
+        params.res = &res;
+
+        llm_graph_context gctx(params);
+        ggml_context * ctx = res.get_ctx();
+        ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, ntokens);
+        ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, full_experts, ntokens);
+        inp->data = inp_buf.data();
+        logits->data = logits_buf.data();
+        ggml_tensor * u = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, latent, hidden, full_experts);
+        ggml_tensor * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, latent, hidden, full_experts);
+        ggml_tensor * d = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden, latent, full_experts);
+        ggml_set_name(u, "blk.0.ffn_up_exps.weight");
+        ggml_set_name(g, "blk.0.ffn_gate_exps.weight");
+        ggml_set_name(d, "blk.0.ffn_down_exps.weight");
+        out_sink = gctx.build_moe_ffn(inp, nullptr, u, g, d, nullptr,
+            full_experts, slots, LLM_FFN_SILU, true, 1.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, 0, logits);
+        ggml_build_forward_expand(res.get_gf(), out_sink);
+        require(res.cpu_sink_nodes.size() == 1, "decode plan must emit one CPU sink node");
+    };
+
+    llm_graph_result res4(2048);
+    ggml_tensor * sink4 = nullptr;
+    build_decode_plan(res4, 4, inp4_buf, logits4_buf, sink4);
+    ssd_reserve_failure ws_fail = {};
+    require(group.reserve_workspace(0, 4, false, res4.cpu_sink_nodes, &ws_fail), "4-row EP reserve failed");
+    require(ggml_backend_sched_alloc_graph(sched.get(), res4.get_gf()), "4-row sched alloc failed");
+    ggml_backend_sched_plan_t cached_plan4 = ggml_backend_sched_plan_detach(sched.get());
+    require(cached_plan4 != nullptr, "detach 4-row cached plan failed");
+
+    // 1-row build with ep_exact=false must keep >= 4-row capacity.
+    llm_graph_result res1(2048);
+    ggml_tensor * sink1 = nullptr;
+    ggml_backend_sched_reset(sched.get());
+    build_decode_plan(res1, 1, inp1_buf, logits1_buf, sink1);
+    require(group.reserve_workspace(0, 1, false, res1.cpu_sink_nodes, &ws_fail), "1-row EP reserve failed");
+    require(group.executors[0]->ep_ids.capacity() >= 4 * slots &&
+            group.executors[1]->ep_partial.capacity() >= 4 * latent,
+        "1-row decode must not shrink cached 4-row EP scratch");
+    require(ggml_backend_sched_alloc_graph(sched.get(), res1.get_gf()), "1-row sched alloc failed");
+
+    // Explicitly force shrinkage to 1-row (reproducing exact F5 shrinkage) AND full release,
+    // then swap the cached 4-row plan back in and verify reuse re-admission + 4-row compute succeed.
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode == 0) {
+            require(group.reserve_workspace(0, 1, true, res1.cpu_sink_nodes, &ws_fail), "exact 1-row shrink failed");
+            require(group.executors[0]->ep_ids.capacity() == 1 * slots, "expected 1-row shrunk capacity");
+        } else {
+            group.release_workspace();
+            require(group.executors[0]->ep_ids.capacity() == 0, "expected cleared capacity");
+        }
+        require(ggml_backend_sched_plan_swap(sched.get(), cached_plan4), "swap back 4-row cached plan failed");
+        require(group.reserve_workspace(0, 4, false, res4.cpu_sink_nodes, &ws_fail),
+            "cached 4-row plan reuse must re-admit 32-ID EP scratch");
+        require(group.executors[0]->ep_ids.capacity() >= 4 * slots &&
+                group.executors[1]->ep_ids.capacity() >= 4 * slots &&
+                group.executors[1]->ep_partial.capacity() >= 4 * latent,
+            "re-admitted EP scratch must cover all 4 cached rows");
+
+        // Populate sink4 inputs (4 rows x 8 slots = 32 routes) and execute EP compute callback directly.
+        auto * in_data = static_cast<float *>(sink4->src[0]->data);
+        auto * id_data = static_cast<int32_t *>(sink4->src[1]->data);
+        auto * wt_data = static_cast<float *>(sink4->src[2]->data);
+        auto * out_data = static_cast<float *>(sink4->data);
+        for (int t = 0; t < 4; ++t) {
+            for (int c = 0; c < latent; ++c) { in_data[t * latent + c] = 0.5f * float(t + c + 1); }
+            for (int s = 0; s < slots; ++s) {
+                id_data[t * slots + s] = (t * slots + s) % full_experts;
+                wt_data[t * slots + s] = 0.125f;
+            }
+        }
+        std::fill_n(out_data, 4 * latent, -1.0f);
+        std::thread t1([&] { llama_ssd_cpu_sink_compute(sink4, 1, 2, res4.cpu_sink_nodes[0].get()); });
+        llama_ssd_cpu_sink_compute(sink4, 0, 2, res4.cpu_sink_nodes[0].get());
+        t1.join();
+        for (int t = 0; t < 4; ++t) {
+            for (int c = 0; c < latent; ++c) {
+                float expected = 0.0f;
+                for (int s = 0; s < slots; ++s) {
+                    const int e = (t * slots + s) % full_experts;
+                    expected += 0.125f * (0.5f * float(t + c + 1) + float(e + 1));
+                }
+                require(std::fabs(out_data[t * latent + c] - expected) <= 1e-4f,
+                    "cached 4-row EP decode output mismatch");
+            }
+        }
+        // Swap cached_plan4 back out so cached_plan4 remains valid for the next iteration / cleanup.
+        require(ggml_backend_sched_plan_swap(sched.get(), cached_plan4), "restore 1-row plan failed");
+    }
+    ggml_backend_sched_plan_free(cached_plan4);
+    group.release_workspace();
+    std::printf("case=expert_parallel_cached_plan_reuse status=PASS\n");
+}
+
+// F6 (EP coordinator partitioning + validation) & F8 (non-double-counted elapsed wall time + retained per-rank metrics).
+static void expert_parallel_participants_and_timing_cases() {
+    constexpr int latent = 4, hidden = 4, full_experts = 6, slots = 3;
+    ssd::runtime_services services;
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> meta(
+        ggml_init({ ggml_tensor_overhead() * 8 + 2048, nullptr, false }), ggml_free);
+    require(bool(meta), "EP timing meta failed");
+    ggml_tensor * up = ggml_new_tensor_3d(meta.get(), GGML_TYPE_F32, latent, hidden, full_experts);
+    ggml_tensor * down = ggml_new_tensor_3d(meta.get(), GGML_TYPE_F32, hidden, latent, full_experts);
+    ggml_set_name(up, "blk.0.ffn_up_exps.weight");
+    ggml_set_name(down, "blk.0.ffn_down_exps.weight");
+    ssd::store::source_view unread = {};
+    unread.resolve = [](void *, const char *, int expert, size_t bytes, int64_t, int * fd, uint64_t * offset,
+            size_t * logical) noexcept {
+        *fd = 0; *offset = uint64_t(expert) * uint64_t(bytes); *logical = bytes; return true;
+    };
+    const std::vector<ssd::store::expert_layout::routed_layer> routed = { { 0, { up, nullptr, down }, true, nullptr } };
+
+    ggml_tensor * inp = ggml_new_tensor_1d(meta.get(), GGML_TYPE_F32, latent);
+    ggml_tensor * ids = ggml_new_tensor_2d(meta.get(), GGML_TYPE_I32, slots, 1);
+    ggml_tensor * wts = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, slots, 1);
+    ggml_tensor * dst = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, latent, 1);
+    for (int c = 0; c < latent; ++c) { static_cast<float *>(inp->data)[c] = 1.0f; }
+    int32_t rids[slots] = { 0, 1, 2 };
+    float rwts[slots] = { 0.5f, 0.3f, 0.2f };
+    std::copy_n(rids, slots, static_cast<int32_t *>(ids->data));
+    std::copy_n(rwts, slots, static_cast<float *>(wts->data));
+    dst->src[0] = inp; dst->src[1] = ids; dst->src[2] = wts;
+
+    struct timing_sink {
+        int rank = 0;
+        int last_nth = 0;
+        int joined = 0;
+        int expected_workers = 0;
+        int sleep_ms = 0;
+        std::atomic<int> * overlap_barrier = nullptr;
+        int overlap_target = 0;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open = false;
+    };
+    static ssd::cpu::api_v2 mock_api = {};
+    mock_api.call_open = [](ssd_cpu_sink * p, int nth, char *, size_t) -> bool {
+        auto & st = *reinterpret_cast<timing_sink *>(p);
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.last_nth = nth;
+        st.expected_workers = nth - 1;
+        st.joined = 0;
+        st.open = true;
+        st.cv.notify_all();
+        return true;
+    };
+    mock_api.call_join = [](ssd_cpu_sink * p, int, int) {
+        auto & st = *reinterpret_cast<timing_sink *>(p);
+        std::unique_lock<std::mutex> lock(st.mu);
+        st.cv.wait(lock, [&] { return st.open; });
+        ++st.joined;
+        st.cv.notify_all();
+        st.cv.wait(lock, [&] { return !st.open; });
+    };
+    mock_api.call_close = [](ssd_cpu_sink * p) {
+        auto & st = *reinterpret_cast<timing_sink *>(p);
+        std::unique_lock<std::mutex> lock(st.mu);
+        st.cv.wait(lock, [&] { return st.joined >= st.expected_workers; });
+        st.open = false;
+        st.cv.notify_all();
+    };
+    mock_api.take_room = [](ssd_cpu_sink *, const ssd::settings::snapshot *, const ssd::runtime_services *,
+            uint64_t, uint64_t, uint64_t) noexcept -> ssd::result<ssd::host::allocation_ticket> {
+        return { ssd::host::allocation_ticket(), ssd::status::ok, {} };
+    };
+
+    auto run_case = [&](int shards, int nth, int fixed_participants, int sleep_ms, bool sync_overlap,
+            const std::vector<int> & expected_rank_nth) -> std::pair<double, std::vector<double>> {
+        const auto cfg = ssd::settings::parse(
+            "inferssd-settings 1\ncpu.decode_participants = " + std::to_string(fixed_participants) + "\n",
+            "ep-part.ssd");
+        require(bool(cfg), "EP participants settings rejected");
+
+        llama_ssd_executor_group group;
+        std::vector<std::unique_ptr<timing_sink>> states;
+        std::atomic<int> arrived{ 0 };
+        for (int r = 0; r < shards; ++r) {
+            group.add(1, routed, cfg.value, services, unread, false, nullptr, r, shards);
+            auto & exec = *group.executors.back();
+            auto st = std::make_unique<timing_sink>();
+            st->rank = r;
+            st->sleep_ms = sleep_ms;
+            if (sync_overlap) {
+                st->overlap_barrier = &arrived;
+                st->overlap_target = shards;
+            }
+            exec.sink = reinterpret_cast<ssd_cpu_sink *>(st.get());
+            exec.cpu_api = &mock_api;
+            exec.run_activation = [](ssd_cpu_sink * p, int32_t, const float *, const int32_t *, const float *, int,
+                    const ssd_cpu_sink_activation *, float * output, ssd_cpu_sink_stats * stats, char *, size_t) -> bool {
+                auto & st = *reinterpret_cast<timing_sink *>(p);
+                if (st.overlap_barrier) {
+                    st.overlap_barrier->fetch_add(1, std::memory_order_acq_rel);
+                    while (st.overlap_barrier->load(std::memory_order_acquire) < st.overlap_target) {
+                        std::this_thread::yield();
+                    }
+                }
+                if (st.sleep_ms > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(st.sleep_ms));
+                }
+                std::fill(output, output + latent, float(st.rank + 1));
+                if (stats) {
+                    *stats = {};
+                    stats->total_us = double(st.sleep_ms) * 1000.0;
+                }
+                return true;
+            };
+            exec.cache_get_stats = [](ssd_cpu_sink *, ssd_cpu_sink_cache_stats * out) { if (out) { *out = {}; } };
+            exec.destroy = [](ssd_cpu_sink *) {};
+            if (r > 0) { group.primary().ep_peers.push_back(&exec); }
+            states.push_back(std::move(st));
+        }
+
+        std::string err;
+        require(group.validate_decode_threads(nth, &err), "valid fixed decode_participants must pass pre-check");
+        if (fixed_participants > 1) {
+            std::string bad_err;
+            require(!group.validate_decode_threads(fixed_participants - 1, &bad_err) && !bad_err.empty(),
+                "fixed decode_participants > nth must be refused before execution");
+        }
+
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> nodes;
+        auto node_ptr = std::make_unique<llama_ssd_cpu_sink_node>();
+        node_ptr->runtime = &group.primary();
+        node_ptr->activation.kind = SSD_CPU_SINK_ACTIVATION_RELU_SQR;
+        node_ptr->layer = 0;
+        node_ptr->slots = slots;
+        node_ptr->prefill = false;
+        nodes.push_back(std::move(node_ptr));
+        ssd_reserve_failure ws_fail = {};
+        require(group.reserve_workspace(0, 1, false, nodes, &ws_fail), "EP participants reserve failed");
+
+        std::vector<std::thread> workers;
+        for (int ith = 1; ith < nth; ++ith) {
+            workers.emplace_back([&, ith] { llama_ssd_cpu_sink_compute(dst, ith, nth, nodes[0].get()); });
+        }
+        llama_ssd_cpu_sink_compute(dst, 0, nth, nodes[0].get());
+        for (auto & t : workers) { t.join(); }
+
+        for (int r = 0; r < shards; ++r) {
+            require(states[size_t(r)]->last_nth == expected_rank_nth[size_t(r)],
+                "unexpected EP rank team thread count under cpu.decode_participants");
+        }
+        std::vector<double> rank_us;
+        for (const auto & exec : group.executors) { rank_us.push_back(exec->total_us); }
+        const double wall_us = group.total_us();
+        group.release_workspace();
+        return { wall_us, rank_us };
+    };
+
+    // F6: even teams (ep=2, nth=4, fixed=4 -> 2+2), uneven subset (ep=2, nth=5, fixed=3 -> 2+1),
+    // sequential peer (ep=2, nth=4, fixed=1 -> 1+1), mixed parallel+sequential (ep=3, nth=2, fixed=2 -> 1+1+1).
+    (void) run_case(2, 4, 4, 0, false, { 2, 2 });
+    (void) run_case(2, 5, 3, 0, false, { 2, 1 });
+    (void) run_case(2, 4, 1, 0, false, { 1, 1 });
+    (void) run_case(3, 2, 2, 0, false, { 1, 1, 1 });
+
+    // F8 concurrent: two overlapping 25 ms ranks must report ~25 ms elapsed (not 50 ms), while each rank keeps 25 ms.
+    const auto t_par_start = ggml_time_us();
+    const auto [par_us, par_ranks] = run_case(2, 4, 0, 25, true, { 2, 2 });
+    const double par_outer_us = double(ggml_time_us() - t_par_start);
+    require(par_ranks.size() == 2 && par_ranks[0] == 25000.0 && par_ranks[1] == 25000.0,
+        "concurrent EP must retain separate per-rank total_us");
+    require(par_us >= 20000.0 && par_us < 45000.0 && par_us <= par_outer_us + 2000.0,
+        "concurrent EP group.total_us() must account overlapping wall time once per node");
+
+    // F8 sequential: two 15 ms ranks running sequentially on nth=1 must report ~30 ms elapsed (both ranks).
+    const auto t_seq_start = ggml_time_us();
+    const auto [seq_us, seq_ranks] = run_case(2, 1, 0, 15, false, { 1, 1 });
+    const double seq_outer_us = double(ggml_time_us() - t_seq_start);
+    require(seq_ranks.size() == 2 && seq_ranks[0] == 15000.0 && seq_ranks[1] == 15000.0,
+        "sequential EP must retain separate per-rank total_us");
+    require(seq_us >= 27000.0 && seq_us <= seq_outer_us + 2000.0,
+        "sequential EP group.total_us() must cover all sequential ranks through combination");
+
+    std::printf("case=expert_parallel_participants_and_timing status=PASS\n");
+}
+
 int main() {
     try {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(), ggml_backend_free);
@@ -1241,6 +1711,8 @@ int main() {
         expert_parallel_attach_backend_cases();
         expert_parallel_workspace_admission_cases(cpu.get());
         expert_parallel_compute_cases(cpu.get());
+        expert_parallel_cached_plan_reuse_cases(cpu.get());
+        expert_parallel_participants_and_timing_cases();
         std::printf("CPU_PREFILL_GRAPH_OK execution=not_run kda_validation=not_run\n");
         return 0;
     } catch (const std::exception & e) {

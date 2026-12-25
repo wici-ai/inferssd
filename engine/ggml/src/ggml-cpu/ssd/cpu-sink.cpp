@@ -211,6 +211,7 @@ struct sink_configuration {
     bool gpu_ungated_relu_sqr = false;
     bool gpu_ungated_relu_sqr_decode = false;
     int gpu_device = 0;
+    int ep_size = 1;
     const ssd::store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
     ssd::cpu::testing::execution_policy policy;
@@ -2336,11 +2337,18 @@ struct ssd_cpu_sink {
     // placement ggml thread i runs on the i-th CPU of its mask.
     void decode_threads_setup() {
         const int fixed = configuration.policy.decode_participants;
-        if (fixed > threads) {
-            throw std::runtime_error("cpu.decode_participants=" + std::to_string(fixed) + " exceeds the call's " +
-                std::to_string(threads) + " threads");
+        if (configuration.ep_size <= 1) {
+            if (fixed > threads) {
+                throw std::runtime_error("cpu.decode_participants=" + std::to_string(fixed) + " exceeds the call's " +
+                    std::to_string(threads) + " threads");
+            }
+            run_participants = fixed ? fixed : threads;
+        } else {
+            // In expert-parallel mode, cpu.decode_participants caps total decode participants across the EP group;
+            // the EP coordinator validates fixed <= total_nth before execution and gives each active rank its team's
+            // threads (sequential ranks run with 1 thread).
+            run_participants = fixed ? std::min(fixed, threads) : threads;
         }
-        run_participants = fixed ? fixed : threads;
         if (decode_threads_for == threads) { return; }
         decode_threads_for = threads;
         GGML_LOG_INFO("[ssd_cpu_sink_threads] participants=%d decode_participants=%d\n", threads,
@@ -6550,12 +6558,14 @@ sink_configuration configured(const settings::snapshot * input, const runtime_se
         return *value;
     };
     const uint64_t participants = integer("cpu.decode_participants");
+    const uint64_t ep = integer("expert.parallel");
     const uint64_t prefetch = integer("prefetch.depth");
-    if (participants > uint64_t(sink_max_participants) || prefetch > 64 || !out.settings.cpus("cpu.io_cpus") ||
-            !out.settings.vram_budget() || !out.settings.costs() || !out.settings.sources() ||
-            integer("host.headroom_mib") > UINT32_MAX || integer("vram.reserve_mib") > 8192) {
+    if (participants > uint64_t(sink_max_participants) || ep < 1 || ep > 16 || prefetch > 64 ||
+            !out.settings.cpus("cpu.io_cpus") || !out.settings.vram_budget() || !out.settings.costs() ||
+            !out.settings.sources() || integer("host.headroom_mib") > UINT32_MAX || integer("vram.reserve_mib") > 8192) {
         throw std::runtime_error("invalid typed SSD executor dependencies");
     }
+    out.ep_size = int(ep);
     if (!out.has_gpu && out.settings.vram_budget()->tier_bytes(false)) {
         throw std::runtime_error("nonzero GPU tier budget requires an injected GPU provider");
     }
