@@ -704,6 +704,55 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
     }
 
+    // Attempt same-device GPU tap ingestion for a single-sequence, identity-indexed 1D token batch.
+    // Explicit M-RoPE embedding batches (!batch.token && batch.embd) keep 4D spatial coordinates on
+    // the host inject path. Sets ingested=true on success; returns false only on a hard decode error.
+    bool try_ingest_device_taps(
+            const llama_batch          & batch,
+            const std::vector<int32_t> & rows,
+            llama_seq_id                 sid,
+            llama_pos                    fallback_first_pos,
+            bool                       & ingested) {
+        ingested = false;
+        const bool can_use_1d_pos = (n_pos_per_embd_dft == 1) || (batch.token != nullptr);
+        if (!use_device_taps || !can_use_1d_pos ||
+                (int32_t) rows.size() != batch.n_tokens || batch.n_tokens > capacity) {
+            return true;
+        }
+        if (batch.pos == nullptr && fallback_first_pos < 0) {
+            return true;
+        }
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (rows[(size_t) i] != i) {
+                return true;
+            }
+        }
+
+        auto * ctx = draft_context.get();
+        inject_dev.n_tokens = batch.n_tokens;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            inject_dev.token[i] = 0;
+            inject_dev.pos[i] = batch.pos ? batch.pos[i] : (fallback_first_pos + (llama_pos) i);
+            inject_dev.n_seq_id[i] = 1;
+            inject_dev.seq_id[i][0] = sid;
+            inject_dev.logits[i] = 0;
+        }
+        const bool track_reuse = common_speculative_graph_reuse_enabled();
+        const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
+        const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
+        const int32_t rc = llama_decode_dflash_device_taps(ctx, target, inject_dev, taps.data(), taps.size());
+        if (rc == 0) {
+            if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
+                    llama_ssd_backend_graph_captures(ctx) != captures_before)) {
+                last_process_graph_rebuilt = true;
+            }
+            n_ingest_tokens += (size_t) batch.n_tokens;
+            ingested = true;
+            return true;
+        }
+        return rc == -100;
+    }
+
     common_speculative_state_dflash(
             llama_context * target,
             std::unique_ptr<llama_context, decltype(&llama_free)> draft_context,
@@ -897,43 +946,20 @@ struct common_speculative_state_dflash : public common_speculative_state {
             return true;
         }
 
-        // Device-tap ingest passes a token batch with 1D positions; fall back to host staging
-        // for multimodal M-RoPE embedding batches that carry explicit 4D spatial coordinates.
-        const bool can_use_1d_pos = (n_pos_per_embd_dft == 1) || (batch.token != nullptr);
-        if (use_device_taps && can_use_1d_pos && batch.pos != nullptr &&
-                (int32_t) rows.size() == batch.n_tokens && batch.n_tokens <= capacity) {
-            bool single_seq_identity = true;
-            const llama_seq_id first_sid = row_seqs.front();
-            for (int32_t i = 0; i < batch.n_tokens; ++i) {
-                if (rows[(size_t) i] != i || row_seqs[(size_t) i] != first_sid) {
-                    single_seq_identity = false;
-                    break;
-                }
+        bool single_seq = !row_seqs.empty();
+        const llama_seq_id first_sid = single_seq ? row_seqs.front() : 0;
+        for (size_t i = 1; i < row_seqs.size() && single_seq; ++i) {
+            if (row_seqs[i] != first_sid) {
+                single_seq = false;
             }
-            if (single_seq_identity) {
-                inject_dev.n_tokens = batch.n_tokens;
-                for (int32_t i = 0; i < batch.n_tokens; ++i) {
-                    inject_dev.token[i] = 0;
-                    inject_dev.pos[i] = batch.pos[i];
-                    inject_dev.n_seq_id[i] = 1;
-                    inject_dev.seq_id[i][0] = first_sid;
-                    inject_dev.logits[i] = 0;
-                }
-                const bool track_reuse = common_speculative_graph_reuse_enabled();
-                const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
-                const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
-                const int32_t rc = llama_decode_dflash_device_taps(ctx, target, inject_dev, taps.data(), taps.size());
-                if (rc == 0) {
-                    if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
-                            llama_ssd_backend_graph_captures(ctx) != captures_before)) {
-                        last_process_graph_rebuilt = true;
-                    }
-                    n_ingest_tokens += (size_t) batch.n_tokens;
-                    return true;
-                }
-                if (rc != -100) {
-                    return false;
-                }
+        }
+        if (single_seq && batch.pos != nullptr) {
+            bool ingested = false;
+            if (!try_ingest_device_taps(batch, rows, first_sid, -1, ingested)) {
+                return false;
+            }
+            if (ingested) {
+                return true;
             }
         }
 
@@ -1204,51 +1230,13 @@ struct common_speculative_state_dflash : public common_speculative_state {
             return false;
         }
 
-        if (use_device_taps && (int32_t) rows.size() == batch.n_tokens && batch.n_tokens <= capacity) {
-            bool identity = true;
-            for (int32_t i = 0; i < batch.n_tokens; ++i) {
-                if (rows[(size_t) i] != i) {
-                    identity = false;
-                    break;
-                }
+        {
+            bool ingested = false;
+            if (!try_ingest_device_taps(batch, rows, 0, first_pos, ingested)) {
+                return false;
             }
-            if (identity) {
-                inject_dev.n_tokens = batch.n_tokens;
-                for (int32_t i = 0; i < batch.n_tokens; ++i) {
-                    inject_dev.token[i] = 0;
-                    const llama_pos p0 = batch.pos ? batch.pos[i] : (first_pos + (llama_pos) i);
-                    if (n_pos_per_embd_dft > 1) {
-                        if (!batch.token && batch.embd && batch.pos && n_pos_per_embd_tgt == n_pos_per_embd_dft) {
-                            for (int32_t j = 0; j < n_pos_per_embd_dft; ++j) {
-                                inject_dev.pos[(size_t) j * batch.n_tokens + i] = batch.pos[(size_t) j * batch.n_tokens + i];
-                            }
-                        } else {
-                            for (int32_t j = 0; j < n_pos_per_embd_dft; ++j) {
-                                inject_dev.pos[(size_t) j * batch.n_tokens + i] = p0;
-                            }
-                        }
-                    } else {
-                        inject_dev.pos[i] = p0;
-                    }
-                    inject_dev.n_seq_id[i] = 1;
-                    inject_dev.seq_id[i][0] = 0;
-                    inject_dev.logits[i] = 0;
-                }
-                const bool track_reuse = common_speculative_graph_reuse_enabled();
-                const int32_t n_reused_before = track_reuse ? llama_perf_context(ctx).n_reused : 0;
-                const uint64_t captures_before = track_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
-                const int32_t rc = llama_decode_dflash_device_taps(ctx, target, inject_dev, taps.data(), taps.size());
-                if (rc == 0) {
-                    if (track_reuse && (llama_perf_context(ctx).n_reused == n_reused_before ||
-                            llama_ssd_backend_graph_captures(ctx) != captures_before)) {
-                        last_process_graph_rebuilt = true;
-                    }
-                    n_ingest_tokens += (size_t) batch.n_tokens;
-                    return true;
-                }
-                if (rc != -100) {
-                    return false;
-                }
+            if (ingested) {
+                return true;
             }
         }
 

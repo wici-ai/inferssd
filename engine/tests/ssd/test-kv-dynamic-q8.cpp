@@ -3000,6 +3000,7 @@ bool test_vulkan_admission_and_vmm_rounding(
 bool test_soft_q8_limit_preserves_prefill_headroom(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
 bool test_mapped_slots_release_rebuilds_decode_graph(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
 bool test_retained_sched_survives_cpu_scratch_reclaim(const std::filesystem::path & directory);
+bool test_retained_sched_survives_layer_inp_host_reclaim(const std::filesystem::path & directory);
 
 bool write_tiny_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, uint32_t n_layer = 4, bool shexp_q4k = false) {
     constexpr uint32_t n_embd   = 256;
@@ -3151,6 +3152,7 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
         ok = fixture.ok && test_mapped_slots_release_rebuilds_decode_graph(moe_path, opts.get()) && ok;
     }
     ok = test_retained_sched_survives_cpu_scratch_reclaim(directory) && ok;
+    ok = test_retained_sched_survives_layer_inp_host_reclaim(directory) && ok;
     return ok;
 }
 
@@ -6766,6 +6768,249 @@ bool test_retained_sched_survives_cpu_scratch_reclaim(const std::filesystem::pat
     llama_set_n_threads(ctx.get(), 1, 1);
     ok = require(run_tokens(4, 1) == 0,
                  "13 (F6): subsequent decode after pressure cleared succeeded cleanly") && ok;
+
+    return ok;
+}
+
+bool write_tiny_minicpm5_moe_gguf(const std::filesystem::path & path, uint32_t n_expert, uint32_t n_layer = 4) {
+    constexpr uint32_t n_embd   = 256;
+    constexpr uint32_t n_ff     = 256;
+    constexpr uint32_t n_head   = 4;
+    constexpr uint32_t n_kv     = 2;
+    constexpr uint32_t head_dim = n_embd / n_head; // 64
+    constexpr uint32_t n_used   = 1;
+    constexpr uint32_t n_vocab  = 64;
+    constexpr uint32_t n_train  = 4096;
+
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str(gguf.get(), "general.architecture", "minicpm5_moe");
+    gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "no_vocab");
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.vocab_size", n_vocab);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.context_length", n_train);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.embedding_length", n_embd);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.block_count", n_layer);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.leading_dense_block_count", 0);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.expert_feed_forward_length", n_ff);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.expert_count", n_expert);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.expert_used_count", n_used);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.expert_shared_count", 0);
+    gguf_set_val_f32(gguf.get(), "minicpm5_moe.expert_weights_scale", 1.0f);
+    gguf_set_val_bool(gguf.get(), "minicpm5_moe.expert_weights_norm", true);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.attention.head_count", n_head);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.attention.key_length", head_dim);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.attention.value_length", head_dim);
+    gguf_set_val_f32(gguf.get(), "minicpm5_moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(gguf.get(), "minicpm5_moe.rope.dimension_count", head_dim);
+
+    const size_t ctx_bytes = (size_t(32) << 20) + size_t(n_expert) * (size_t(1) << 20);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> w(ggml_init({ ctx_bytes, nullptr, false }), ggml_free);
+    if (!require(w != nullptr, "14 (F2): alloc tiny minicpm5_moe ggml context")) {
+        return false;
+    }
+    const auto add1 = [&](const std::string & name, int64_t ne0) {
+        auto * t = ggml_new_tensor_1d(w.get(), GGML_TYPE_F32, ne0);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+        return t;
+    };
+    const auto add2 = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        auto * t = ggml_new_tensor_2d(w.get(), GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+        return t;
+    };
+    const auto add3_q4k = [&](const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2) {
+        auto * t = ggml_new_tensor_3d(w.get(), GGML_TYPE_Q4_K, ne0, ne1, ne2);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+        return t;
+    };
+
+    auto * tok = add2("token_embd.weight", n_embd, n_vocab);
+    auto * tok_f32 = static_cast<float *>(tok->data);
+    for (int64_t i = 0; i < ggml_nelements(tok); ++i) {
+        tok_f32[i] = det_signal(i + 71) * 0.25f;
+    }
+    add1("output_norm.weight", n_embd);
+    add2("output.weight", n_embd, n_vocab);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add1(p + "attn_norm.weight", n_embd);
+        add2(p + "attn_q.weight", n_embd, head_dim * n_head);
+        add2(p + "attn_k.weight", n_embd, head_dim * n_kv);
+        add2(p + "attn_v.weight", n_embd, head_dim * n_kv);
+        add2(p + "attn_output.weight", head_dim * n_head, n_embd);
+        add2(p + "attn_gate.weight", n_embd, head_dim * n_head);
+        add1(p + "ffn_norm.weight", n_embd);
+        add2(p + "ffn_gate_inp.weight", n_embd, n_expert);
+        add1(p + "exp_probs_b.bias", n_expert);
+        add3_q4k(p + "ffn_gate_exps.weight", n_embd, n_ff, n_expert);
+        add3_q4k(p + "ffn_up_exps.weight", n_embd, n_ff, n_expert);
+        add3_q4k(p + "ffn_down_exps.weight", n_ff, n_embd, n_expert);
+    }
+    return require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "14 (F2): write tiny minicpm5_moe gguf");
+}
+
+// Test 14 (F2): Lazy device-tap materialization via llama_get_embeddings_layer_inp() under
+// unified-memory host pressure must NOT let shrink_idle_compute_buffers() destroy the retained
+// scheduler / gf_res_prev while live layer-input tensors are being allocated and copied.
+bool test_retained_sched_survives_layer_inp_host_reclaim(const std::filesystem::path & directory) {
+    bool ok = true;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    const auto f2_path = directory / "tiny-moe-f2-layer-inp.gguf";
+    if (!write_tiny_minicpm5_moe_gguf(f2_path, /*n_expert=*/2, /*n_layer=*/4)) {
+        return false;
+    }
+    std::string escaped;
+    for (char c : f2_path.string()) {
+        if (c == '\\' || c == '"') { escaped.push_back('\\'); }
+        escaped.push_back(c);
+    }
+    const std::string expert_src = "[\"" + escaped + "\"]";
+    const llama_ssd_override ovs[] = {
+        { "expert.source", expert_src.c_str() },
+    };
+    char err[256] = {};
+    std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
+        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_free);
+    if (!require(bool(opts), "14 (F2): created SSD options")) { return false; }
+
+    host_fixture fixture(opts.get(), /*unified=*/true);
+    ok = fixture.ok && ok;
+
+    fake_fit_gpu igpu("FakeRetainedLayerInpF2", GGML_BACKEND_DEVICE_TYPE_IGPU, 128 * MiB, 256 * MiB);
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+    mp.devices       = devs;
+    mp.n_gpu_layers  = 999;
+    mp.defer_experts = true;
+
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(f2_path.string().c_str(), mp), llama_model_free);
+    if (!require(bool(model), "14 (F2): loaded tiny moe model")) { return false; }
+
+    auto make_ctx = [&](bool lazy) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 1024;
+        cp.n_batch         = 64;
+        cp.n_ubatch        = 64;
+        cp.n_seq_max       = 1;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts.get();
+        std::unique_ptr<llama_context, decltype(&llama_free)> c(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (c) {
+            llama_set_embeddings_layer_inp(c.get(), 0, true);
+            llama_set_embeddings_layer_inp_lazy(c.get(), lazy);
+        }
+        return c;
+    };
+
+    auto run_tokens = [](llama_context * c, llama_pos p0, int32_t n_tok) -> int {
+        llama_batch batch = llama_batch_init(n_tok, 0, 1);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            batch.token[i]     = (llama_token) ((p0 + i) % 32 + 1);
+            batch.pos[i]       = p0 + i;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = (i + 1 == n_tok) ? 1 : 0;
+        }
+        batch.n_tokens = n_tok;
+        const int rc = llama_decode(c, batch);
+        llama_batch_free(batch);
+        return rc;
+    };
+
+    // Reference non-lazy run to capture expected layer-0 input floats on token pos=2.
+    std::vector<float> ref_tap(256, 0.0f);
+    {
+        auto ref_ctx = make_ctx(/*lazy=*/false);
+        if (!require(bool(ref_ctx), "14 (F2): created reference context")) { return false; }
+        ok = require(run_tokens(ref_ctx.get(), 0, 2) == 0, "14 (F2): ref prompt decoded") && ok;
+        ok = require(run_tokens(ref_ctx.get(), 2, 1) == 0, "14 (F2): ref decode succeeded") && ok;
+        llama_synchronize(ref_ctx.get());
+        const float * ptr = llama_get_embeddings_layer_inp(ref_ctx.get(), 0);
+        if (!require(ptr != nullptr, "14 (F2): ref layer-0 tap non-null")) { return false; }
+        ref_tap.assign(ptr, ptr + 256);
+        bool any_nonzero = false;
+        for (float v : ref_tap) {
+            if (v != 0.0f) { any_nonzero = true; break; }
+        }
+        ok = require(any_nonzero, "14 (F2): ref layer-0 tap contains non-zero embedding signal") && ok;
+    }
+
+    // Lazy run with retained compute buffers + host pressure forcing synchronous homes_reclaimer.
+    auto ctx = make_ctx(/*lazy=*/true);
+    if (!require(bool(ctx), "14 (F2): created lazy unified SSD context")) { return false; }
+
+    ok = require(llama_ssd_prefill_phase(ctx.get(), true, 2, 2), "14 (F2): begin 2-token prompt phase") && ok;
+    ok = require(run_tokens(ctx.get(), 0, 2) == 0, "14 (F2): 2-token prompt pass decoded") && ok;
+    ok = require(llama_ssd_prefill_phase(ctx.get(), false, 0, 0), "14 (F2): end prompt phase") && ok;
+    ok = require(run_tokens(ctx.get(), 2, 1) == 0, "14 (F2): 1-token lazy decode succeeded") && ok;
+
+    ggml_backend_sched_t retained_sched = ctx->get_sched();
+    ok = require(retained_sched != nullptr && model->expert_homes() && model->expert_homes()->held_bytes() > 0,
+                 "14 (F2): scheduler is alive and routed experts are held before on-demand tap materialization") && ok;
+
+    bool host_headroom_readable = false;
+    {
+        llama_ssd_context probe_peer(*opts);
+        ssd::host::client_config base_cfg;
+        base_cfg.unified = true;
+        const auto base_conf = probe_peer.host->configure(base_cfg);
+        ok = require(bool(base_conf), "14 (F2): configured baseline peer on shared arbiter") && ok;
+        const auto base_measured = probe_peer.host->measure(0, /*full_boost=*/true);
+        host_headroom_readable = base_measured && base_measured.value.surplus() >= (16 * MiB);
+    }
+
+    {
+        llama_ssd_context pressure_peer(*opts);
+        ssd::host::client_config pcfg;
+        pcfg.unified       = true;
+        pcfg.reserve_bytes = 1024ull << 30; // 1 TiB -> forces surplus == 0 -> invokes homes_reclaimer
+        const auto pconf = pressure_peer.host->configure(pcfg);
+        ok = require(bool(pconf), "14 (F2): configured high-reserve peer") && ok;
+
+        // First on-demand host materialization allocates buf_layer_inp_host via host_take().
+        // homes_reclaimer must fire (evicting routed experts), while in_layer_inp_read prevents
+        // shrink_idle_compute_buffers() from dropping `sched` / `gf_res_prev` before the copy completes.
+        const float * got = llama_get_embeddings_layer_inp(ctx.get(), 0);
+        ok = require(got != nullptr && ctx->get_sched() == retained_sched &&
+                     model->expert_homes()->held_bytes() == 0,
+                     "14 (F2): on-demand tap materialization ran homes_reclaimer while keeping retained scheduler alive") && ok;
+        if (got != nullptr) {
+            bool exact = true;
+            for (size_t i = 0; i < ref_tap.size(); ++i) {
+                if (got[i] != ref_tap[i]) {
+                    exact = false;
+                    break;
+                }
+            }
+            ok = require(exact, "14 (F2): materialized layer-0 tap matches non-lazy reference bitwise") && ok;
+        }
+
+        // Now that in_layer_inp_read has cleared, idle host pressure must cleanly reclaim `sched`.
+        const auto idle_ticket = ctx->host_take(1 * MiB);
+        (void) idle_ticket;
+        if (host_headroom_readable) {
+            ok = require(ctx->get_sched() == nullptr,
+                         "14 (F2): idle host pressure reclaimed retained scheduler after tap materialization finished") && ok;
+        }
+    }
+
+    ok = require(run_tokens(ctx.get(), 3, 1) == 0,
+                 "14 (F2): subsequent decode after pressure cleared succeeded cleanly") && ok;
 
     return ok;
 }

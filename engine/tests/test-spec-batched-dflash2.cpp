@@ -10,6 +10,7 @@
 #include "ggml-backend.h"
 #include "gguf.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "speculative.h"
 
 #include <algorithm>
@@ -160,11 +161,11 @@ void write_muse_glimmer_target(const std::filesystem::path & path) {
     GGML_ASSERT(b.write(path));
 }
 
-void write_dflash2_drafter(const std::filesystem::path & path) {
+void write_dflash2_drafter(const std::filesystem::path & path, bool all_swa = true) {
     gguf_builder b;
     b.rng = 0xfeedfacecafebeefULL;
     gguf_set_val_str(b.ctx, "general.architecture", "dflash");
-    gguf_set_val_str(b.ctx, "general.name", "tiny-dflash2-batched");
+    gguf_set_val_str(b.ctx, "general.name", all_swa ? "tiny-dflash2-batched" : "tiny-dflash2-mixed-swa");
     gguf_set_val_u32(b.ctx, "dflash.context_length", 256);
     gguf_set_val_u32(b.ctx, "dflash.embedding_length", kEmbd);
     gguf_set_val_u32(b.ctx, "dflash.block_count", kDftLayers);
@@ -178,7 +179,7 @@ void write_dflash2_drafter(const std::filesystem::path & path) {
     gguf_set_val_u32(b.ctx, "dflash.rope.dimension_count", kHeadK);
     gguf_set_val_u32(b.ctx, "dflash.block_size", kBlockSize);
     gguf_set_val_u32(b.ctx, "dflash.attention.sliding_window", 64);
-    const int8_t swa_pat[kDftLayers] = { 1, 1 };
+    const int8_t swa_pat[kDftLayers] = { all_swa ? (int8_t) 1 : (int8_t) 0, 1 };
     gguf_set_arr_data(b.ctx, "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa_pat, kDftLayers);
     const int32_t tgt_layers[2] = { 0, 1 };
     gguf_set_arr_data(b.ctx, "dflash.target_layers", GGUF_TYPE_INT32, tgt_layers, 2);
@@ -480,6 +481,201 @@ void run_for_device(const std::filesystem::path & tgt_path, const std::filesyste
     std::printf("[%s] PASS (DFlash2-selector-detect, batched-parity-3seq, per-req-pmin-explicit, varied-nmin/ndraft, dup/oob-seqid, clear-seq-isolation)\n", label);
 }
 
+// Regression tests for device-tap API boundary (F4) and mixed-window horizon growth mid-ingest (F3):
+// 1. Direct llama_decode_dflash_device_taps() must reject multi-sequence, null-token, and oversized
+//    batches with -100 before mutating draft memory.
+// 2. A mixed-window DFlash2 drafter (1 non-SWA + 1 SWA layer) crossing its reserve horizon during
+//    llama_decode_dflash_device_taps() must still reserve BOTH its token draft graph and its ingest
+//    graph, and match host-staged drafting after horizon growth.
+void run_device_tap_contract_and_horizon_tests(
+        const std::filesystem::path & tgt_path,
+        const std::filesystem::path & dft_mixed_path,
+        int32_t ngl,
+        const char * label) {
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = ngl;
+    llama_model * tgt_model = llama_model_load_from_file(tgt_path.string().c_str(), mp);
+    llama_model * dft_model = llama_model_load_from_file(dft_mixed_path.string().c_str(), mp);
+    GGML_ASSERT(tgt_model != nullptr && dft_model != nullptr);
+
+    const int32_t tap_lids[2] = { 0, 1 };
+
+    // F4: Direct API boundary enforcement (multi-seq 0,1,0 on non-unified draft, null token, n_tokens > n_ubatch).
+    {
+        llama_context_params tcp = llama_context_default_params();
+        tcp.n_ctx = 256; tcp.n_batch = 32; tcp.n_ubatch = 32;
+        tcp.n_seq_max = 2; tcp.kv_unified = true; tcp.n_threads = 2; tcp.n_threads_batch = 2;
+        llama_context * tgt = llama_init_from_model(tgt_model, tcp);
+        GGML_ASSERT(tgt != nullptr);
+        llama_set_embeddings_layer_inp(tgt, 0, true);
+        llama_set_embeddings_layer_inp(tgt, 1, true);
+        llama_set_embeddings_layer_inp_lazy(tgt, true);
+
+        llama_context_params dcp = llama_context_default_params();
+        dcp.n_ctx = 256; dcp.n_batch = 16; dcp.n_ubatch = 16;
+        dcp.n_seq_max = 2; dcp.kv_unified = false; dcp.n_threads = 2; dcp.n_threads_batch = 2;
+        dcp.ctx_other = tgt;
+        llama_context * dft = llama_init_from_model(dft_model, dcp);
+        GGML_ASSERT(dft != nullptr);
+        llama_set_causal_attn(dft, true);
+        llama_set_embeddings_nextn(dft, true, false);
+        const bool can_dev = llama_dflash_can_use_device_taps(dft, tgt);
+        if (can_dev) {
+            llama_set_dflash_device_taps(dft, true);
+        }
+        GGML_ASSERT(llama_prepare_speculative(dft, 0));
+
+        // Decode 3 rows (seqs 0, 1, 0) in one unified target batch.
+        llama_batch tb = llama_batch_init(3, 0, 1);
+        common_batch_add(tb, 1, 0, { 0 }, false);
+        common_batch_add(tb, 2, 0, { 1 }, false);
+        common_batch_add(tb, 3, 1, { 0 }, true);
+        GGML_ASSERT(llama_decode(tgt, tb) == 0);
+
+        // Multi-seq 0,1,0 must be rejected with -100 before touching draft KV.
+        const int32_t rc_multi = llama_decode_dflash_device_taps(dft, tgt, tb, tap_lids, 2);
+        GGML_ASSERT(rc_multi == -100);
+        llama_memory_t dmem = llama_get_memory(dft);
+        GGML_ASSERT(llama_memory_seq_pos_max(dmem, 0) == -1);
+        GGML_ASSERT(llama_memory_seq_pos_max(dmem, 1) == -1);
+
+        // Embedding batch (token == nullptr) must be rejected with -100.
+        std::vector<float> dummy_embd((size_t) 3 * kEmbd, 0.0f);
+        llama_batch eb = llama_batch_init(3, 0, 1);
+        llama_token * saved_tok = eb.token;
+        eb.token = nullptr;
+        eb.embd = dummy_embd.data();
+        eb.n_tokens = 3;
+        for (int i = 0; i < 3; ++i) {
+            eb.pos[i] = i; eb.n_seq_id[i] = 1; eb.seq_id[i][0] = 0; eb.logits[i] = 0;
+        }
+        GGML_ASSERT(llama_decode_dflash_device_taps(dft, tgt, eb, tap_lids, 2) == -100);
+        eb.token = saved_tok;
+        eb.embd = nullptr;
+        llama_batch_free(eb);
+
+        // Oversized n_tokens > draft n_ubatch must be rejected with -100.
+        llama_batch big = llama_batch_init(17, 0, 1);
+        for (int i = 0; i < 17; ++i) {
+            common_batch_add(big, 1, i, { 0 }, false);
+        }
+        GGML_ASSERT(llama_decode_dflash_device_taps(dft, tgt, big, tap_lids, 2) == -100);
+        llama_batch_free(big);
+        llama_batch_free(tb);
+        llama_free(dft);
+        llama_free(tgt);
+        std::printf("[PASS] %s F4 device-tap API boundary contract\n", label);
+    }
+
+    // F3: Mixed-window DFlash2 crossing its reserve horizon during llama_decode_dflash_device_taps().
+    {
+        auto run_mixed_horizon = [&](bool enable_dev_taps) -> std::vector<llama_token> {
+            llama_context_params tcp = llama_context_default_params();
+            tcp.n_ctx = 256; tcp.n_batch = 32; tcp.n_ubatch = 32;
+            tcp.n_seq_max = 1; tcp.n_threads = 2; tcp.n_threads_batch = 2;
+            llama_context * tgt = llama_init_from_model(tgt_model, tcp);
+            GGML_ASSERT(tgt != nullptr);
+            llama_set_embeddings_layer_inp(tgt, 0, true);
+            llama_set_embeddings_layer_inp(tgt, 1, true);
+            llama_set_embeddings_layer_inp_lazy(tgt, enable_dev_taps);
+
+            llama_context_params dcp = llama_context_default_params();
+            dcp.n_ctx = 256; dcp.n_batch = 32; dcp.n_ubatch = 32;
+            dcp.n_seq_max = 1; dcp.n_threads = 2; dcp.n_threads_batch = 2;
+            dcp.ctx_other = tgt;
+            llama_context * dft = llama_init_from_model(dft_model, dcp);
+            GGML_ASSERT(dft != nullptr);
+            llama_set_causal_attn(dft, true);
+            llama_set_embeddings_nextn(dft, true, false);
+            const bool use_dev = enable_dev_taps && llama_dflash_can_use_device_taps(dft, tgt);
+            if (use_dev) {
+                llama_set_dflash_device_taps(dft, true);
+            }
+            GGML_ASSERT(llama_prepare_speculative(dft, 0));
+
+            auto ingest_chunk = [&](int pos_start, int count) {
+                llama_batch tb = llama_batch_init(count, 0, 1);
+                for (int i = 0; i < count; ++i) {
+                    common_batch_add(tb, (llama_token) ((pos_start + i) % 50 + 1), pos_start + i, { 0 }, i + 1 == count);
+                }
+                GGML_ASSERT(llama_decode(tgt, tb) == 0);
+                if (use_dev) {
+                    llama_batch db = llama_batch_init(count, 0, 1);
+                    for (int i = 0; i < count; ++i) {
+                        common_batch_add(db, 0, pos_start + i, { 0 }, false);
+                    }
+                    GGML_ASSERT(llama_decode_dflash_device_taps(dft, tgt, db, tap_lids, 2) == 0);
+                    llama_batch_free(db);
+                } else {
+                    llama_synchronize(tgt);
+                    const float * t0 = llama_get_embeddings_layer_inp(tgt, 0);
+                    const float * t1 = llama_get_embeddings_layer_inp(tgt, 1);
+                    GGML_ASSERT(t0 != nullptr && t1 != nullptr);
+                    llama_batch eb = llama_batch_init(count, kEmbd * 2, 1);
+                    eb.n_tokens = count;
+                    for (int i = 0; i < count; ++i) {
+                        eb.pos[i] = pos_start + i;
+                        eb.n_seq_id[i] = 1;
+                        eb.seq_id[i][0] = 0;
+                        eb.logits[i] = 0;
+                        float * dst = eb.embd + (size_t) i * (kEmbd * 2);
+                        std::memcpy(dst,         t0 + (size_t) i * kEmbd, kEmbd * sizeof(float));
+                        std::memcpy(dst + kEmbd, t1 + (size_t) i * kEmbd, kEmbd * sizeof(float));
+                    }
+                    GGML_ASSERT(llama_decode(dft, eb) == 0);
+                    llama_batch_free(eb);
+                }
+                llama_batch_free(tb);
+            };
+
+            // Chunk 1 (pos 0..23): within initial reserve horizon 32.
+            ingest_chunk(0, 24);
+            // Chunk 2 (pos 24..47): crosses reserve horizon 32 -> 64 during active device-tap ingest!
+            ingest_chunk(24, 24);
+
+            // Draft a 4-token noise block immediately after horizon growth (exercises token draft graph).
+            auto draft_block = [&](int pos_base, llama_token anchor) -> std::vector<llama_token> {
+                llama_batch nb = llama_batch_init(kBlockSize, 0, 1);
+                for (int i = 0; i < kBlockSize; ++i) {
+                    common_batch_add(nb, i == 0 ? anchor : kMaskToken, pos_base + i, { 0 }, i > 0);
+                }
+                GGML_ASSERT(llama_decode(dft, nb) == 0);
+                std::vector<llama_token> out;
+                for (int i = 1; i < kBlockSize; ++i) {
+                    const float * logits = llama_get_logits_ith(dft, i);
+                    GGML_ASSERT(logits != nullptr);
+                    llama_token best = 0;
+                    for (int v = 1; v < kVocab; ++v) {
+                        if (logits[v] > logits[best]) { best = v; }
+                    }
+                    out.push_back(best);
+                }
+                llama_batch_free(nb);
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(dft), 0, pos_base, -1));
+                return out;
+            };
+
+            std::vector<llama_token> d1 = draft_block(48, 7);
+            // Chunk 3 (pos 48..49): confirm device-tap ingest still works cleanly after token draft.
+            ingest_chunk(48, 2);
+            std::vector<llama_token> d2 = draft_block(50, 9);
+            d1.insert(d1.end(), d2.begin(), d2.end());
+
+            llama_free(dft);
+            llama_free(tgt);
+            return d1;
+        };
+
+        const auto host_drafts = run_mixed_horizon(false);
+        const auto dev_drafts  = run_mixed_horizon(true);
+        GGML_ASSERT(host_drafts == dev_drafts);
+        std::printf("[PASS] %s F3 mixed-window horizon growth mid-ingest + draft parity\n", label);
+    }
+
+    llama_model_free(dft_model);
+    llama_model_free(tgt_model);
+}
+
 } // namespace
 
 int main() {
@@ -490,12 +686,15 @@ int main() {
     std::filesystem::remove_all(guard.dir, ec);
     std::filesystem::create_directories(guard.dir, ec);
 
-    const auto tgt_path = guard.dir / "tiny-mg.gguf";
-    const auto dft_path = guard.dir / "tiny-dflash2.gguf";
+    const auto tgt_path       = guard.dir / "tiny-mg.gguf";
+    const auto dft_path       = guard.dir / "tiny-dflash2.gguf";
+    const auto dft_mixed_path = guard.dir / "tiny-dflash2-mixed.gguf";
     write_muse_glimmer_target(tgt_path);
-    write_dflash2_drafter(dft_path);
+    write_dflash2_drafter(dft_path, true);
+    write_dflash2_drafter(dft_mixed_path, false);
 
     run_for_device(tgt_path, dft_path, 0, "cpu");
+    run_device_tap_contract_and_horizon_tests(tgt_path, dft_mixed_path, 0, "cpu");
 
     bool has_gpu = false;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -507,6 +706,7 @@ int main() {
     }
     if (has_gpu) {
         run_for_device(tgt_path, dft_path, 99, "gpu");
+        run_device_tap_contract_and_horizon_tests(tgt_path, dft_mixed_path, 99, "gpu");
     }
     return 0;
 }

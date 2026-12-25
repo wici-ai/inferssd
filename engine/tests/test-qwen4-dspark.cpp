@@ -2377,6 +2377,151 @@ bool test_multiseq_layer_inp_order(
     return ok;
 }
 
+// Regression for F1:
+// 1. A full-capacity (n_tokens == draft ubatch == 64) single-slot M-RoPE prompt through
+//    common_speculative_process() must not write past the 1D inject_dev.pos allocation and must
+//    match host-only drafting.
+// 2. An explicit M-RoPE embedding batch (!batch.token && batch.embd) with distinct 4D spatial
+//    coordinates (plane 1 != plane 0) must stay on the host inject path, preserving spatial coords
+//    instead of broadcasting plane 0.
+bool test_mrope_single_slot_full_cap_and_spatial(
+        const char * label,
+        llama_model * tgt_model,
+        const std::filesystem::path & dft_path,
+        int32_t ngl) {
+    llama_model_params dmparams = llama_model_default_params();
+    dmparams.n_gpu_layers = ngl;
+    llama_model * dft_model = llama_model_load_from_file(dft_path.string().c_str(), dmparams);
+    if (!dft_model) {
+        std::fprintf(stderr, "[%s] failed to load DFlash2 draft model\n", label);
+        return false;
+    }
+
+    constexpr int32_t kCap = 64;
+    auto make_pair = [&](bool force_host_only, llama_context *& out_tgt, common_speculative *& out_spec) -> bool {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 256; cp.n_batch = kCap; cp.n_ubatch = kCap;
+        cp.n_seq_max = 1; cp.n_threads = 2; cp.n_threads_batch = 2;
+        out_tgt = llama_init_from_model(tgt_model, cp);
+        if (!out_tgt) { return false; }
+
+        common_params_speculative sp;
+        sp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        sp.draft.model = dft_model;
+        sp.draft.cparams = cp;
+        sp.draft.n_max = 3;
+        sp.draft.n_min = 0;
+        sp.draft.p_min = 0.0f;
+        out_spec = common_speculative_init(sp, out_tgt);
+        if (!out_spec) {
+            llama_free(out_tgt);
+            out_tgt = nullptr;
+            return false;
+        }
+        if (force_host_only) {
+            llama_set_embeddings_layer_inp_lazy(out_tgt, false);
+        }
+        return true;
+    };
+
+    common_params_speculative dp;
+    dp.type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+    dp.draft.n_max = 3;
+    dp.draft.n_min = 0;
+    dp.draft.p_min = 0.0f;
+
+    bool ok = true;
+
+    // Part 1: Full-capacity (64-token == capacity) single-slot M-RoPE text prompt.
+    {
+        llama_tokens full_prompt;
+        full_prompt.reserve(kCap);
+        for (int32_t i = 0; i < kCap; ++i) {
+            full_prompt.push_back((llama_token) ((i * 7 + 3) % 58 + 1));
+        }
+        auto run_full = [&](bool force_host, llama_tokens & out_draft) -> bool {
+            llama_context * tgt = nullptr;
+            common_speculative * spec = nullptr;
+            if (!make_pair(force_host, tgt, spec)) { return false; }
+            llama_batch b = llama_batch_init(kCap, 0, 1);
+            for (int32_t i = 0; i < kCap; ++i) {
+                common_batch_add(b, full_prompt[(size_t) i], i, { 0 }, i + 1 == kCap);
+            }
+            bool step_ok = llama_decode(tgt, b) == 0 && common_speculative_process(spec, b, 0);
+            if (step_ok) {
+                out_draft = common_speculative_draft(spec, dp, full_prompt, 11);
+                step_ok = !out_draft.empty();
+            }
+            llama_batch_free(b);
+            common_speculative_free(spec);
+            llama_free(tgt);
+            return step_ok;
+        };
+        llama_tokens ref_draft, dev_draft;
+        if (!run_full(true, ref_draft) || !run_full(false, dev_draft) || ref_draft != dev_draft) {
+            std::fprintf(stderr, "[%s] full-capacity single-slot M-RoPE draft mismatch or failure\n", label);
+            ok = false;
+        }
+    }
+
+    // Part 2: Explicit 4D M-RoPE embedding batch with distinct spatial coordinates (plane 1 != plane 0).
+    if (ok) {
+        constexpr int32_t kImgToks = 6;
+        constexpr int32_t kPosDims = 4;
+        std::vector<float> embd((size_t) kImgToks * kEmbd);
+        for (size_t i = 0; i < embd.size(); ++i) {
+            embd[i] = 0.05f * std::sin((float) (i + 1) * 0.37f);
+        }
+        std::vector<llama_pos> pos4d((size_t) kPosDims * kImgToks, 0);
+        for (int32_t i = 0; i < kImgToks; ++i) {
+            pos4d[0 * kImgToks + i] = i;          // temporal plane
+            pos4d[1 * kImgToks + i] = 17 + i * 3; // distinct spatial Y plane (active in section 1)
+            pos4d[2 * kImgToks + i] = 29 + i * 2; // spatial X plane
+            pos4d[3 * kImgToks + i] = 0;
+        }
+
+        auto run_spatial = [&](bool force_host, llama_tokens & out_draft) -> bool {
+            llama_context * tgt = nullptr;
+            common_speculative * spec = nullptr;
+            if (!make_pair(force_host, tgt, spec)) { return false; }
+
+            llama_batch b = llama_batch_init(kImgToks, kEmbd, 1);
+            llama_pos * orig_pos = b.pos;
+            b.pos = pos4d.data();
+            b.n_tokens = kImgToks;
+            std::memcpy(b.embd, embd.data(), embd.size() * sizeof(float));
+            for (int32_t i = 0; i < kImgToks; ++i) {
+                b.n_seq_id[i] = 1;
+                b.seq_id[i][0] = 0;
+                b.logits[i] = (i + 1 == kImgToks) ? 1 : 0;
+            }
+            bool step_ok = llama_decode(tgt, b) == 0 && common_speculative_process(spec, b, 0);
+            if (step_ok) {
+                llama_tokens hist(kImgToks, 1);
+                out_draft = common_speculative_draft(spec, dp, hist, 13);
+                step_ok = !out_draft.empty();
+            }
+            b.pos = orig_pos;
+            llama_batch_free(b);
+            common_speculative_free(spec);
+            llama_free(tgt);
+            return step_ok;
+        };
+
+        llama_tokens ref_draft, dev_draft;
+        if (!run_spatial(true, ref_draft) || !run_spatial(false, dev_draft) || ref_draft != dev_draft) {
+            std::fprintf(stderr, "[%s] explicit 4D M-RoPE spatial embedding draft mismatch or failure\n", label);
+            ok = false;
+        }
+    }
+
+    llama_model_free(dft_model);
+    if (ok) {
+        std::printf("[PASS] %s (full-capacity 64-tok M-RoPE + distinct 4D spatial embedding parity)\n", label);
+    }
+    return ok;
+}
+
 bool test_warmup_and_gf_cache_moe_parity(const char * label, llama_model * tgt_model, int32_t ngl) {
     auto make_ctx = [&]() {
         llama_context_params cp = llama_context_default_params();
@@ -3227,6 +3372,10 @@ int main() {
 
         ok = ok && test_multiseq_layer_inp_order(
                 ("multiseq-layer-inp-order-" + tag).c_str(),
+                tgt_model, dflash2_path, ngl);
+
+        ok = ok && test_mrope_single_slot_full_cap_and_spatial(
+                ("mrope-fullcap-spatial-" + tag).c_str(),
                 tgt_model, dflash2_path, ngl);
 
         ok = ok && test_warmup_and_gf_cache_moe_parity(

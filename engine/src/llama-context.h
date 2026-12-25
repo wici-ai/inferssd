@@ -568,6 +568,7 @@ private:
     bool dense_reclaimer_registered = false;
     bool in_graph_compute = false;
     bool in_sched_scratch_reserve = false;
+    bool in_layer_inp_read = false;
     bool deferred_graph_invalidate = false;
     bool expert_homes_bound = false;
     bool expert_homes_plain_target_fits = false;
