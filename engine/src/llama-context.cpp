@@ -939,9 +939,11 @@ llama_context::llama_context(
 
         // Nothing is cached yet: the first reserve covers one ubatch of positions and
         // grows with the context (decode) or is sized per request (actual-shape prefill).
-        // When every layer uses a fixed sliding-window cache (e.g. DFlash2 drafters with 0
-        // non-SWA layers), horizon growth saves zero memory and only wipes captured graphs.
-        if (reserve_horizon_enabled && model.hparams.n_swa > 0 && !params.swa_full && model.hparams.n_layer > 0) {
+        // Fixed-window paired DFlash drafters with all-SWA layers have position-independent
+        // compute graphs; skipping horizon growth avoids pointless re-reserves and graph wipes
+        // while preserving memory_init_reserve() for every other architecture.
+        if (model.arch == LLM_ARCH_DFLASH && reserve_horizon_enabled &&
+                model.hparams.n_swa > 0 && !params.swa_full && model.hparams.n_layer > 0) {
             bool all_swa = true;
             for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
                 if (!model.hparams.is_swa(il)) {
