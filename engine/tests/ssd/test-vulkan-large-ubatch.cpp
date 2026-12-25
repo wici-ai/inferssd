@@ -440,6 +440,164 @@ bool test_vulkan_unpinned_large_transfer(ggml_backend_t vk, ggml_backend_dev_t v
     return true;
 }
 
+bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, ggml_backend_dev_t vk_dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(vk_dev);
+    using set_limit_fn = void (*)(size_t);
+    using get_sizes_fn = void (*)(ggml_backend_t, size_t *, size_t *, size_t *);
+    auto set_limit = reinterpret_cast<set_limit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_set_prealloc_limit"));
+    auto get_sizes = reinterpret_cast<get_sizes_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_get_prealloc_sizes"));
+    auto get_fail  = reinterpret_cast<ggml_backend_get_last_reserve_failure_fn>(
+        ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME));
+    if (!set_limit || !get_sizes || !get_fail) {
+        std::fprintf(stderr, "graph_reserve_prealloc: missing Vulkan reserve proc(s)\n");
+        return false;
+    }
+
+    struct limit_guard {
+        set_limit_fn fn;
+        ~limit_guard() { fn(0); }
+    } guard{ set_limit };
+
+    // Build a graph whose op deterministically needs prealloc_x and prealloc_y on every Vulkan GPU
+    // (large-column SOFT_MAX with ncols > 16384 allocates tmp_size in both prealloc_x and prealloc_y,
+    // independent of vendor coopmat/mmq features).
+    auto build_large_softmax = [](ggml_context * ctx, int64_t nrows) -> ggml_cgraph * {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32768, nrows);
+        ggml_tensor * out = ggml_soft_max(ctx, a);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+        ggml_build_forward_expand(gf, out);
+        return gf;
+    };
+
+    ggml_backend_t backends[2] = { vk, cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, true);
+    if (!sched) {
+        std::fprintf(stderr, "graph_reserve_prealloc: failed to create scheduler\n");
+        return false;
+    }
+
+    // 1. Reserve a 256-row large-column softmax (needs 64 * 256 * 4 = 64 KiB in prealloc_x and prealloc_y).
+    bool ok = true;
+    {
+        ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_cgraph * gf = build_large_softmax(ctx, 256);
+        set_limit(0);
+        if (!ggml_backend_sched_reserve(sched, gf)) {
+            std::fprintf(stderr, "graph_reserve_prealloc: unconstrained 256-row reserve failed\n");
+            ok = false;
+        } else {
+            size_t sx = 0, sy = 0, ssk = 0;
+            get_sizes(vk, &sx, &sy, &ssk);
+            const size_t expected = size_t(64) * 256 * sizeof(float);
+            if (sx < expected || sy < expected) {
+                std::fprintf(stderr, "graph_reserve_prealloc: expected prealloc >= %zu, got x=%zu y=%zu\n",
+                             expected, sx, sy);
+                ok = false;
+            }
+        }
+        ggml_free(ctx);
+    }
+
+    // 2. Under a tight 128 KiB scratch budget, growing to a 2048-row graph (512 KiB) must fail cleanly
+    //    inside ggml_backend_sched_reserve with structured scratch memory-pressure deficit
+    //    instead of succeeding and aborting inside graph_compute.
+    if (ok) {
+        constexpr size_t tight_limit = size_t(128) << 10;
+        ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_cgraph * gf = build_large_softmax(ctx, 2048);
+        set_limit(tight_limit);
+        const bool reserved = ggml_backend_sched_reserve(sched, gf);
+        const auto info = ggml_backend_sched_get_reserve_failure_info(sched);
+        struct ggml_backend_alloc_failure_info vk_fail = {};
+        const bool has_vk_fail = get_fail(vk, &vk_fail);
+        if (reserved ||
+            info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH ||
+            !info.is_memory_pressure || info.host_pool || !info.has_deficit || info.deficit_bytes == 0 ||
+            !has_vk_fail || !vk_fail.is_memory_pressure || !vk_fail.has_deficit) {
+            std::fprintf(stderr,
+                "graph_reserve_prealloc: tight limit expected SCRATCH OOM failure (reserved=%d kind=%d mp=%d host=%d has_def=%d def=%zu vk=%d)\n",
+                int(reserved), int(info.kind), int(info.is_memory_pressure), int(info.host_pool),
+                int(info.has_deficit), info.deficit_bytes, int(has_vk_fail));
+            ok = false;
+        }
+        ggml_free(ctx);
+    }
+
+    // 3. Refitting to a smaller 256-row graph (64 KiB <= 128 KiB limit) under the same tight limit
+    //    must succeed cleanly in reserve and compute without triggering any OOM.
+    if (ok) {
+        constexpr size_t tight_limit = size_t(128) << 10;
+        ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        ggml_cgraph * gf = build_large_softmax(ctx, 256);
+        set_limit(tight_limit);
+        if (!ggml_backend_sched_reserve(sched, gf)) {
+            std::fprintf(stderr, "graph_reserve_prealloc: refitted 256-row reserve failed under 128 KiB limit\n");
+            ok = false;
+        } else {
+            size_t sx = 0, sy = 0, ssk = 0;
+            get_sizes(vk, &sx, &sy, &ssk);
+            if (sx > tight_limit || sy > tight_limit || sx < size_t(64) * 256 * sizeof(float)) {
+                std::fprintf(stderr, "graph_reserve_prealloc: refitted prealloc out of bounds (x=%zu y=%zu)\n", sx, sy);
+                ok = false;
+            } else {
+                ggml_backend_sched_alloc_graph(sched, gf);
+                ggml_tensor * a = ggml_graph_node(gf, 0)->src[0];
+                std::vector<float> host_in(ggml_nelements(a), 0.25f);
+                ggml_backend_tensor_set(a, host_in.data(), 0, host_in.size() * sizeof(float));
+                const ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
+                if (st != GGML_STATUS_SUCCESS) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: refitted graph_compute failed (%d)\n", int(st));
+                    ok = false;
+                }
+            }
+        }
+        ggml_free(ctx);
+    }
+
+    // 4. Shrinking from a 2048-row graph back to a small-column graph (0 prealloc needed)
+    //    releases scratch VRAM instead of pinning prefill scratch across decode.
+    if (ok) {
+        set_limit(0);
+        {
+            ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_cgraph * gf = build_large_softmax(ctx, 2048);
+            ok = ggml_backend_sched_reserve(sched, gf);
+            ggml_free(ctx);
+        }
+        if (ok) {
+            ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4);
+            ggml_tensor * out = ggml_soft_max(ctx, a);
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+            ggml_build_forward_expand(gf, out);
+            if (!ggml_backend_sched_reserve(sched, gf)) {
+                std::fprintf(stderr, "graph_reserve_prealloc: small-graph shrink reserve failed\n");
+                ok = false;
+            } else {
+                size_t sx = 0, sy = 0, ssk = 0;
+                get_sizes(vk, &sx, &sy, &ssk);
+                if (sx != 0 || sy != 0) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: expected shrink to 0, got x=%zu y=%zu\n", sx, sy);
+                    ok = false;
+                }
+            }
+            ggml_free(ctx);
+        }
+    }
+
+    set_limit(0);
+    ggml_backend_sched_free(sched);
+    if (ok) {
+        std::printf("  PASS %-32s\n", "graph_reserve_prealloc");
+    }
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -478,6 +636,9 @@ int main() {
 
     // 0. > 16 MiB unpinned host<->device staging roundtrip & constrained 64 KiB staging test
     ok = ok && test_vulkan_unpinned_large_transfer(vk, vk_dev);
+
+    // 0b. graph_reserve prealloc sizing, structured scratch OOM failure, and ubatch-shrink refit
+    ok = ok && test_vulkan_graph_reserve_prealloc(vk, cpu, vk_dev);
 
     // 1. RMS_NORM X-dim > 65535 (hidden-dim norm)
     ok = ok && run_case(vk, cpu, "rms_norm_x_66k", [](ggml_context * ctx) {
