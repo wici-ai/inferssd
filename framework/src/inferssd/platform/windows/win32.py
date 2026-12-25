@@ -9,6 +9,7 @@ functions import on any platform; their tests replace these functions.
 from __future__ import annotations
 
 import ctypes
+import errno
 import mmap
 import os
 import socket
@@ -738,6 +739,11 @@ def pagefile_in_use() -> int:
     return pages * mmap.PAGESIZE
 
 
+_ERROR_NOT_SUPPORTED = 50
+_WSAEACCES = 10013
+_WSAEADDRINUSE = 10048
+
+
 def tcp_listeners() -> list[tuple[str, int, int]]:
     """(address, port, owning process ID) of every IPv4 TCP listener."""
     iphlpapi = _dll("iphlpapi")
@@ -762,3 +768,51 @@ def tcp_listeners() -> list[tuple[str, int, int]]:
             (socket.inet_ntoa(struct.pack("<I", address)), socket.ntohs(port & 0xFFFF), pid)
         )
     return rows
+
+
+def tcp6_listeners() -> list[tuple[str, int, int]]:
+    """(address, port, owning process ID) of every IPv6 TCP listener."""
+    iphlpapi = _dll("iphlpapi")
+    size = c_uint32(0)
+    while True:
+        buffer = ctypes.create_string_buffer(size.value or 4)
+        # AF_INET6 (23), TCP_TABLE_OWNER_PID_LISTENER (3)
+        code = iphlpapi.GetExtendedTcpTable(buffer, byref(size), False, 23, 3, 0)
+        if code == 0:
+            break
+        if code in (_ERROR_NOT_SUPPORTED, _ERROR_NO_DATA):
+            return []
+        if code != _ERROR_INSUFFICIENT_BUFFER:
+            raise _failed("GetExtendedTcpTable", code)
+    (count,) = struct.unpack_from("<I", buffer.raw)
+    rows = []
+    for index in range(count):
+        # MIB_TCP6ROW_OWNER_PID: 16B local addr, local scope, local port (net order),
+        # 16B remote addr, remote scope, remote port, state, owning PID (56 bytes total).
+        local_addr, _scope, port, _remote_addr, _rscope, _rport, _state, pid = struct.unpack_from(
+            "<16sII16sIIII", buffer.raw, 4 + 56 * index
+        )
+        rows.append(
+            (socket.inet_ntop(socket.AF_INET6, local_addr), socket.ntohs(port & 0xFFFF), pid)
+        )
+    return rows
+
+
+def port_bind_blocked(bind_address: str, port: int) -> bool:
+    """Whether binding IPv4 BIND_ADDRESS:PORT is rejected on Windows (e.g. Hyper-V/WinNAT
+    excluded port range or SO_EXCLUSIVEADDRUSE conflict), while letting TIME_WAIT pass."""
+    addresses = ("0.0.0.0", "127.0.0.1") if bind_address == "0.0.0.0" else (bind_address,)
+    for address in addresses:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind((address, port))
+            except OSError as error:
+                winerror = getattr(error, "winerror", None)
+                if error.errno in (errno.EADDRINUSE, errno.EACCES) or winerror in (
+                    _WSAEADDRINUSE,
+                    _WSAEACCES,
+                ):
+                    return True
+                raise
+    return False

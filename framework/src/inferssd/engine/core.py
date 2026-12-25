@@ -55,11 +55,23 @@ def _bind_in_use(address: str, port: int, *, ignore_permission: bool = False) ->
 def _windows_port_busy(bind_address: str, port: int) -> bool:
     from inferssd.platform.windows import win32
 
-    return any(
+    if any(
         listener_port == port
         and (bind_address == "0.0.0.0" or listener_address in (bind_address, "0.0.0.0"))
         for listener_address, listener_port, _ in win32.tcp_listeners()
-    )
+    ):
+        return True
+    if any(
+        listener_port == port
+        and (
+            bind_address == "0.0.0.0"
+            or listener_address == "::"
+            or (bind_address == "127.0.0.1" and listener_address == "::1")
+        )
+        for listener_address, listener_port, _ in win32.tcp6_listeners()
+    ):
+        return True
+    return bool(win32.port_bind_blocked(bind_address, port))
 
 
 class NativeEffects:
