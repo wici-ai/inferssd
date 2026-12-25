@@ -1381,6 +1381,14 @@ int main() {
                 ? reinterpret_cast<ggml_backend_dev_get_admission_headroom_fn>(
                       ggml_backend_reg_get_proc_address(vk_reg, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME))
                 : nullptr;
+            auto adm_includes_host = vk_reg
+                ? reinterpret_cast<ggml_backend_dev_admission_includes_host_fn>(
+                      ggml_backend_reg_get_proc_address(vk_reg, GGML_BACKEND_DEV_ADMISSION_INCLUDES_HOST_PROC_NAME))
+                : nullptr;
+            if (!adm_includes_host || adm_includes_host(device)) {
+                provider->api->destroy(rtier);
+                fail("Vulkan backend must report admission_includes_host == false");
+            }
             auto query_heap_free = [&]() -> size_t {
                 size_t free_b = 0, overage_b = 0;
                 if (get_headroom && get_headroom(device, &free_b, &overage_b)) {

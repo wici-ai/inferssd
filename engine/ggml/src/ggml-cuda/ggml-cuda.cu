@@ -8002,6 +8002,16 @@ static bool ggml_backend_cuda_dev_get_admission_headroom(
     return true;
 }
 
+static bool ggml_backend_cuda_dev_admission_includes_host(ggml_backend_dev_t dev) {
+    if (!dev || !dev->context) {
+        return false;
+    }
+    const int device = static_cast<const ggml_backend_cuda_device_context *>(dev->context)->device;
+    // Unified-memory CUDA headroom tracks OS available memory, which plain CPU host staging
+    // draws from directly; discrete CUDA headroom tracks device VRAM only.
+    return ggml_cuda_memory_is_unified(device);
+}
+
 struct ggml_cuda_kv_copy_pool {
     static constexpr int kMaxHelpers = 7; // + caller thread = up to 8 threads total
 
@@ -8701,6 +8711,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_dev_get_admission_headroom;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_ADMISSION_INCLUDES_HOST_PROC_NAME) == 0) {
+        return (void *)ggml_backend_cuda_dev_admission_includes_host;
     }
     if (strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
         return (void *)ggml_backend_cuda_device_shares_host_memory;

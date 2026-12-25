@@ -19867,6 +19867,13 @@ static bool ggml_backend_vk_dev_get_admission_headroom(
     return true;
 }
 
+static bool ggml_backend_vk_dev_admission_includes_host(ggml_backend_dev_t dev) {
+    (void) dev;
+    // Vulkan device-memory / VK_EXT_memory_budget headroom counts Vulkan heap allocations only,
+    // not plain CPU host allocations such as KV Q8_0 staging buffers.
+    return false;
+}
+
 static const ssd::gpu::provider_v1 * ggml_backend_vk_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return ssd::gpu::graph_lane_provider();
@@ -21536,6 +21543,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
         return (void *) ggml_backend_vk_dev_get_admission_headroom;
+    }
+    if (strcmp(name, GGML_BACKEND_DEV_ADMISSION_INCLUDES_HOST_PROC_NAME) == 0) {
+        return (void *) ggml_backend_vk_dev_admission_includes_host;
     }
     if (strcmp(name, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
         return (void *) ggml_backend_vk_buft_get_last_alloc_failure;

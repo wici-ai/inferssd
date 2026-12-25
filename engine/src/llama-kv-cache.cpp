@@ -379,6 +379,21 @@ static bool llama_kv_dev_admission_headroom(
     return get_headroom(dev, out_free_bytes, out_overage_bytes);
 }
 
+static bool llama_kv_dev_admission_includes_host(ggml_backend_dev_t dev, bool is_shared) {
+    if (!dev || !is_shared) {
+        return false;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto * includes_host = reg ? (ggml_backend_dev_admission_includes_host_fn)
+        ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_DEV_ADMISSION_INCLUDES_HOST_PROC_NAME) : nullptr;
+    if (includes_host) {
+        return includes_host(dev);
+    }
+    // Conservative default when a shared-memory backend does not report whether its admission
+    // headroom counter includes plain CPU host allocations.
+    return true;
+}
+
 // commitment rounding granularity of a KV buffer:
 // - for growable buffers, queries the backend's optional proc (returning 0 when unknown so
 //   callers never assume unrounded savings on a VMM/sparse buffer);
@@ -2895,7 +2910,8 @@ bool llama_kv_cache::compress_layers_to_q8(const std::vector<size_t> & idxs, boo
                 const size_t step1_need = staging > SIZE_MAX - new_total ? SIZE_MAX : new_total + staging;
                 if (adm_overage > 0 || adm_free < step1_need) {
                     const size_t saved       = layer_releasable_f16_device_bytes(layer);
-                    const size_t pending_rot = pending_attn_rot_bytes_for_pool(layer.home_dev, layer_is_shared(layer));
+                    const bool adm_host      = llama_kv_dev_admission_includes_host(layer.home_dev, layer_is_shared(layer));
+                    const size_t pending_rot = pending_attn_rot_bytes_for_pool(layer.home_dev, adm_host);
                     if (!layer_can_convert_resident(layer, adm_free, adm_overage, saved, pending_rot)) {
                         LLAMA_LOG_WARN("%s: insufficient device headroom for in-place Q8_0 conversion of layer %zu; keeping resident F16 intact\n",
                                        __func__, idx);
@@ -4731,7 +4747,7 @@ size_t llama_kv_cache::pending_attn_rot_bytes_for_pool(ggml_backend_dev_t dev, b
 }
 
 size_t llama_kv_cache::layer_shared_staging_bytes(const kv_layer & l) const {
-    if (!layer_is_shared(l) || l.n_committed == 0) {
+    if (!llama_kv_dev_admission_includes_host(l.home_dev, layer_is_shared(l)) || l.n_committed == 0) {
         return 0;
     }
     const size_t page = llama_kv_host_page_bytes();
@@ -4749,9 +4765,12 @@ bool llama_kv_cache::layer_can_convert_resident(
         size_t           saved,
         size_t           pending_rot) const {
     // The in-place retry commits both Q8_0 stores after freeing the F16 pair while the staged
-    // Q8_0 data remains live. On shared-DRAM devices (unified CUDA, Metal/Vulkan UMA),
-    // staging comes out of the same admission pool, so peak headroom after committing both
-    // replacements is (adm_free - adm_overage) + saved - staging >= 0. Once staging is freed, the first
+    // Q8_0 data remains live. When the device's admission headroom pool also tracks plain CPU
+    // host allocations (e.g. unified CUDA reading OS MemAvailable), staging reduces that same
+    // pool, so peak headroom after committing both replacements is
+    // (adm_free - adm_overage) + saved - staging >= 0. On backends whose admission counter tracks
+    // only GPU allocations (Vulkan VK_EXT_memory_budget, Metal currentAllocatedSize), CPU host
+    // staging does not draw from adm_free (staging == 0). Once staging is freed, the first
     // conversion also allocates attention rotation storage (pending_rot), requiring
     // (adm_free - adm_overage) + saved - pending_rot >= 0 so rotation stays resident too.
     const size_t staging = layer_shared_staging_bytes(l);
@@ -4830,7 +4849,9 @@ size_t llama_kv_cache::reclaimable_device_f16_bytes(ggml_backend_dev_t dev) cons
         // start or finish resident replacement.
         size_t cur_free    = adm_free;
         size_t cur_overage = adm_overage;
-        const size_t pending_rot = pending_attn_rot_bytes_for_pool(d, dev_is_shared);
+        const bool   adm_host        = llama_kv_dev_admission_includes_host(d, dev_is_shared);
+        const size_t adm_pending_rot = pending_attn_rot_bytes_for_pool(d, adm_host);
+        const size_t net_pending_rot = pending_attn_rot_bytes_for_pool(d, dev_is_shared);
         bool rot_charged   = false;
         size_t dev_saved   = 0;
         for (;;) {
@@ -4840,7 +4861,7 @@ size_t llama_kv_cache::reclaimable_device_f16_bytes(ggml_backend_dev_t dev) cons
                     continue;
                 }
                 const kv_layer & l = layers[cands[c].idx];
-                if (!layer_can_convert_resident(l, cur_free, cur_overage, cands[c].saved, rot_charged ? 0 : pending_rot)) {
+                if (!layer_can_convert_resident(l, cur_free, cur_overage, cands[c].saved, rot_charged ? 0 : adm_pending_rot)) {
                     continue;
                 }
                 if (pick == SIZE_MAX ||
@@ -4862,12 +4883,12 @@ size_t llama_kv_cache::reclaimable_device_f16_bytes(ggml_backend_dev_t dev) cons
                 cur_overage = 0;
                 cur_free = gain > SIZE_MAX - cur_free ? SIZE_MAX : cur_free + gain;
             }
-            if (!rot_charged && pending_rot > 0) {
+            if (!rot_charged && adm_pending_rot > 0) {
                 rot_charged = true;
-                if (cur_free >= pending_rot) {
-                    cur_free -= pending_rot;
+                if (cur_free >= adm_pending_rot) {
+                    cur_free -= adm_pending_rot;
                 } else {
-                    const size_t rem = pending_rot - cur_free;
+                    const size_t rem = adm_pending_rot - cur_free;
                     cur_free = 0;
                     cur_overage = rem > SIZE_MAX - cur_overage ? SIZE_MAX : cur_overage + rem;
                 }
@@ -4876,7 +4897,7 @@ size_t llama_kv_cache::reclaimable_device_f16_bytes(ggml_backend_dev_t dev) cons
         if (dev_saved == 0) {
             continue;
         }
-        const size_t dev_net = dev_saved > pending_rot ? dev_saved - pending_rot : 0;
+        const size_t dev_net = dev_saved > net_pending_rot ? dev_saved - net_pending_rot : 0;
         total_net = dev_net > SIZE_MAX - total_net ? SIZE_MAX : total_net + dev_net;
     }
     return total_net;
@@ -4910,14 +4931,17 @@ bool llama_kv_cache::compress_one_device_f16_layer(ggml_backend_dev_t dev, int64
             if (!llama_kv_dev_admission_headroom(l.home_dev, &adm_free, &adm_overage)) {
                 continue;
             }
-            const size_t pending_rot = pending_attn_rot_bytes_for_pool(l.home_dev, layer_is_shared(l));
-            if (!layer_can_convert_resident(l, adm_free, adm_overage, saved, pending_rot)) {
+            const bool   is_shared       = layer_is_shared(l);
+            const bool   adm_host        = llama_kv_dev_admission_includes_host(l.home_dev, is_shared);
+            const size_t adm_pending_rot = pending_attn_rot_bytes_for_pool(l.home_dev, adm_host);
+            const size_t net_pending_rot = pending_attn_rot_bytes_for_pool(l.home_dev, is_shared);
+            if (!layer_can_convert_resident(l, adm_free, adm_overage, saved, adm_pending_rot)) {
                 continue;
             }
             if (reclaimable_device_f16_bytes(l.home_dev) == 0) {
                 continue;
             }
-            if (saved > pending_rot &&
+            if (saved > net_pending_rot &&
                     (best_positive_after_rot == SIZE_MAX ||
                      l.reuse_count < layers[best_positive_after_rot].reuse_count ||
                      (l.reuse_count == layers[best_positive_after_rot].reuse_count && i > best_positive_after_rot))) {
@@ -5219,9 +5243,10 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         }
     }
 
-    size_t final_host   = 0;
-    size_t final_device = 0;
-    bool any_rebound    = false;
+    size_t final_host        = 0;
+    size_t final_device      = 0;
+    bool any_rebound         = false;
+    bool retry_without_defer = false;
     for (;;) {
         size_t steady_host        = 0;
         size_t steady_host_phys   = 0;
@@ -5497,7 +5522,8 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
             return true;
         };
 
-        bool committed = false;
+        bool committed      = false;
+        bool deferred_homes = false;
         if (commit) {
             struct defer_homes_guard {
                 llama_kv_spill_budget * budget = nullptr;
@@ -5508,10 +5534,11 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
                     }
                 }
             } guard;
-            if (spill_budget && has_compressible_device_f16_layers()) {
+            if (spill_budget && !retry_without_defer && has_compressible_device_f16_layers()) {
                 guard.budget = spill_budget.get();
                 guard.prev   = spill_budget->defer_homes_evict;
                 spill_budget->defer_homes_evict = true;
+                deferred_homes = true;
             }
             committed = commit(peak_host, peak_device, restoring, allocate);
         } else {
@@ -5520,6 +5547,7 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         if (committed) {
             break;
         }
+        retry_without_defer = false;
 
         if (spill_budget && spill_budget->device_limit_exceeded) {
             spill_budget->device_limit_exceeded = false;
@@ -5529,6 +5557,13 @@ bool llama_kv_cache::grow_cells(uint32_t n, bool restoring) {
         const bool prefer_device = peak_device > 0 &&
             (failed_idx == SIZE_MAX || (layers[failed_idx].tier == kv_tier::RESIDENT && !layers[failed_idx].home_is_host));
         if (spill_budget && spill_one_reactive(n_old, n, restoring, prefer_device)) {
+            continue;
+        }
+        if (deferred_homes) {
+            // In-place Q8_0 compression and reactive spill made no progress while homes eviction
+            // was deferred (e.g. tight device admission headroom); retry allowing commit() to
+            // evict homed expert or dense layers.
+            retry_without_defer = true;
             continue;
         }
 

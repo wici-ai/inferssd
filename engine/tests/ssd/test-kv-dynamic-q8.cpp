@@ -1365,6 +1365,10 @@ struct fake_fit_gpu {
             is_unified, dummy_budget, self->free_vram, self->admission_reserve_bytes, 0, out_free, out_overage);
         return true;
     }
+    static bool dev_admission_includes_host(ggml_backend_dev_t dev) {
+        auto * self = dev ? from_dev(dev) : nullptr;
+        return self && self->charge_shared_kv_staging;
+    }
     static bool dev_shares_host_memory(ggml_backend_dev_t dev) {
         auto * self = dev ? from_dev(dev) : nullptr;
         return self && (self->type == GGML_BACKEND_DEVICE_TYPE_IGPU || self->shares_host_memory_override);
@@ -1394,6 +1398,9 @@ struct fake_fit_gpu {
         }
         if (self && std::strcmp(proc, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
             return reinterpret_cast<void *>(&get_admission_headroom);
+        }
+        if (self && std::strcmp(proc, GGML_BACKEND_DEV_ADMISSION_INCLUDES_HOST_PROC_NAME) == 0) {
+            return reinterpret_cast<void *>(&dev_admission_includes_host);
         }
         if (self && self->enable_scratch_reserve && self->scratch_report_last_failure &&
                 std::strcmp(proc, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME) == 0) {
@@ -6260,6 +6267,134 @@ bool test_vulkan_admission_and_vmm_rounding(
                          budget_c->host_used == expect_host_c &&
                          verify_probe_rows(*kv_c, ugpu_c, 0.05f),
                          "10n-grow-shared-C: unreported-headroom V refusal preserves readable Q8_0 in host RAM without throwing") && ok;
+
+            // Subcase D (GPU-only admission pool on UMA, e.g. Vulkan VK_EXT_memory_budget or Metal
+            // currentAllocatedSize at 0 MiB free while host RAM has room): plain CPU host staging
+            // does NOT consume the GPU admission counter (`admission_includes_host == false`), so
+            // proactive Q8_0 compression and reclaimable_device_f16_bytes() must succeed at 0 MiB
+            // free instead of refusing every layer and keeping resident F16.
+            {
+                ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                ggml_backend_reg_t cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+                auto * cpu_inc_host = cpu_reg ? reinterpret_cast<ggml_backend_dev_admission_includes_host_fn>(
+                    ggml_backend_reg_get_proc_address(cpu_reg, GGML_BACKEND_DEV_ADMISSION_INCLUDES_HOST_PROC_NAME)) : nullptr;
+                ok = require(cpu_inc_host != nullptr && cpu_inc_host(cpu_dev),
+                             "10n-grow-shared-D: CPU backend reports admission_includes_host == true") && ok;
+
+                fake_fit_gpu igpu_d("FakeVulkanUmaZeroFree", GGML_BACKEND_DEVICE_TYPE_IGPU, 2048 * MiB, 4096 * MiB);
+                igpu_d.track_allocations         = true;
+                igpu_d.commit_granularity_bytes  = 64 * KiB;
+                igpu_d.enforce_reserve_on_commit = false;
+                igpu_d.charge_shared_kv_staging  = false; // GPU-only admission counter (Vulkan/Metal UMA)
+
+                auto kv_d = std::make_unique<llama_kv_cache>(
+                    *model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false,
+                    /*unified=*/true, /*kv_size=*/32768, /*n_seq_max=*/1, /*n_pad=*/1,
+                    /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, llama_memory_i::layer_filter_cb{}, llama_memory_i::layer_reuse_cb{},
+                    "", /*n_grow=*/init_cells, &igpu_d.device);
+                auto budget_d = std::make_shared<llama_kv_spill_budget>();
+                budget_d->dynamic_q8 = true;
+                budget_d->host_spill = false;
+                budget_d->host_buft  = nullptr;
+                budget_d->device_limit[&igpu_d.device]    = 4096 * MiB;
+                budget_d->device_q8_limit[&igpu_d.device] = 0; // proactive soft ceiling (as when homed experts fill GPU)
+                budget_d->device_shared[&igpu_d.device]   = true;
+                budget_d->host_limit                      = 4096 * MiB;
+
+                ok = require(kv_d->set_kv_spill(budget_d) && kv_d->get_size() == init_cells &&
+                             kv_d->get_n_layers_quantized() == 0,
+                             "10n-grow-shared-D: prepared GPU-only-admission UMA F16 KV") && ok;
+                seed_probe_rows(*kv_d);
+
+                {
+                    std::lock_guard<std::mutex> lk(igpu_d.alloc_mtx);
+                    igpu_d.free_vram = 0;
+                }
+                // Each 16,384-cell F16 layer is 64 MiB -> 34 MiB Q8_0 (30 MiB saved/layer, 80 KiB rot).
+                ok = require(kv_d->reclaimable_device_f16_bytes(&igpu_d.device) == 2 * 30 * MiB - 80 * KiB,
+                             "10n-grow-shared-D: GPU-only UMA admission reports full Q8 savings at 0 MiB free") && ok;
+                const bool grew_d = kv_d->grow_cells(32768);
+                ok = require(grew_d &&
+                             kv_d->get_size() == 32768 &&
+                             kv_d->get_n_layers_quantized() == 2 &&
+                             kv_d->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                             kv_d->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                             budget_d->device_used[&igpu_d.device] == q8_total_32k &&
+                             budget_d->host_used == q8_total_32k &&
+                             budget_d->total_spilled_layers == 0 &&
+                             verify_probe_rows(*kv_d, igpu_d, 0.05f),
+                             "10n-grow-shared-D: UMA GPU-only admission at 0 MiB free compresses to RESIDENT Q8_0 and grows") && ok;
+            }
+
+            // Subcase E (defer_homes_evict retry): When Q8_0 compression is genuinely refused under
+            // tight unified-CUDA admission headroom (1,025 MiB free vs 1,024 MiB reserve) while
+            // evictable homed expert layers exist, grow_cells() must not deadlock behind
+            // defer_homes_evict=true — it must retry commit() allowing homes eviction to succeed.
+            {
+                fake_fit_gpu ugpu_e("FakeUnifiedCudaDeferRetry", GGML_BACKEND_DEVICE_TYPE_GPU, 2048 * MiB, 4096 * MiB);
+                ugpu_e.track_allocations           = true;
+                ugpu_e.shares_host_memory_override = true;
+                ugpu_e.commit_granularity_bytes    = 2 * MiB;
+                ugpu_e.enforce_reserve_on_commit   = true;
+                ugpu_e.charge_shared_kv_staging    = true;
+
+                auto kv_e = std::make_unique<llama_kv_cache>(
+                    *model, GGML_TYPE_F16, GGML_TYPE_F16, /*v_trans=*/false, /*offload=*/false,
+                    /*unified=*/true, /*kv_size=*/32768, /*n_seq_max=*/1, /*n_pad=*/1,
+                    /*n_swa=*/0, LLAMA_SWA_TYPE_NONE, llama_memory_i::layer_filter_cb{}, llama_memory_i::layer_reuse_cb{},
+                    "", /*n_grow=*/init_cells, &ugpu_e.device);
+                auto budget_e = std::make_shared<llama_kv_spill_budget>();
+                budget_e->dynamic_q8 = true;
+                budget_e->host_spill = false;
+                budget_e->host_buft  = nullptr;
+                budget_e->device_limit[&ugpu_e.device]  = 4096 * MiB;
+                budget_e->device_shared[&ugpu_e.device] = true;
+                budget_e->host_limit                    = 4096 * MiB;
+
+                ok = require(kv_e->set_kv_spill(budget_e) && kv_e->get_size() == init_cells &&
+                             kv_e->get_n_layers_quantized() == 0,
+                             "10n-grow-shared-E: prepared unified-CUDA F16 KV with evictable homes") && ok;
+                seed_probe_rows(*kv_e);
+
+                int deferred_calls = 0;
+                int evicted_layers = 0;
+                kv_e->set_commit([&](size_t, size_t device_bytes, bool, const std::function<bool()> & allocate) {
+                    if (allocate()) {
+                        return true;
+                    }
+                    if (device_bytes && budget_e->defer_homes_evict) {
+                        ++deferred_calls;
+                        return false;
+                    }
+                    if (device_bytes && evicted_layers == 0) {
+                        ++evicted_layers;
+                        {
+                            std::lock_guard<std::mutex> lk(ugpu_e.alloc_mtx);
+                            ugpu_e.free_vram += 256 * MiB;
+                        }
+                        return allocate();
+                    }
+                    return false;
+                });
+
+                {
+                    std::lock_guard<std::mutex> lk(ugpu_e.alloc_mtx);
+                    ugpu_e.free_vram               = 1025 * MiB;
+                    ugpu_e.admission_reserve_bytes = 1024 * MiB;
+                }
+                const bool grew_e = kv_e->grow_cells(32768);
+                const size_t f16_total_32k = size_t(2) * (f16_row * 2) * 32768;
+                ok = require(grew_e &&
+                             deferred_calls == 1 &&
+                             evicted_layers == 1 &&
+                             kv_e->get_size() == 32768 &&
+                             kv_e->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 2 &&
+                             kv_e->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST) == 0 &&
+                             budget_e->device_used[&ugpu_e.device] == f16_total_32k &&
+                             budget_e->host_used == f16_total_32k &&
+                             verify_probe_rows(*kv_e, ugpu_e, 0.0f),
+                             "10n-grow-shared-E: grow_cells retries commit without defer_homes_evict when Q8_0 compression is refused") && ok;
+            }
         }
 
         // 10n-e2e-1..10n-e2e-3: End-to-end prefill refit on unified-CUDA shared pool (8 attention layers,
