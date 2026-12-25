@@ -34,6 +34,72 @@ template<class T, class F> result<T> boundary(F operation) noexcept {
 
 struct staged_read { read_range source; void * data; uint64_t tag; bool fixed; };
 
+struct win_io_error_info {
+    const char * backend = "";
+    const char * op = "";
+    uint32_t hresult = 0;
+    uint32_t win32_error = 0;
+    int32_t  mapped_res = 0;
+    uint64_t tag = 0;
+    uint64_t information = 0;
+    uint32_t inflight = 0;
+    size_t   registered_buffers = 0;
+    size_t   registered_files = 0;
+    uint64_t avail_phys_bytes = 0;
+    uint64_t total_phys_bytes = 0;
+    uint64_t avail_page_bytes = 0;
+    uint64_t total_page_bytes = 0;
+    uint64_t proc_commit_bytes = 0;
+    uint64_t proc_ws_bytes = 0;
+    bool     has_sys_mem = false;
+    bool     has_proc_mem = false;
+};
+
+inline std::string format_win_io_error(const win_io_error_info & e) {
+    constexpr uint32_t kFacilityNtBit = 0x10000000u;
+    constexpr uint32_t kFacilityWin32 = 7u;
+    const bool has_nt = (e.hresult & kFacilityNtBit) != 0;
+    const uint32_t ntstatus = has_nt ? (e.hresult & ~kFacilityNtBit) : 0u;
+    const uint32_t facility = (e.hresult >> 16) & 0x1FFFu;
+    const uint32_t win32 = e.win32_error ? e.win32_error
+        : (!has_nt && facility == kFacilityWin32 ? (e.hresult & 0xFFFFu) : 0u);
+    char head[320];
+    std::snprintf(head, sizeof(head),
+        "[ssd_cpu_sink_io] win_ring read error backend=%s op=%s hr=0x%08x ntstatus=0x%08x win32=%u "
+        "mapped_errno=%d tag=%llu info=%llu inflight=%u reg_bufs=%zu reg_files=%zu",
+        e.backend ? e.backend : "",
+        e.op ? e.op : "",
+        static_cast<unsigned>(e.hresult),
+        static_cast<unsigned>(ntstatus),
+        static_cast<unsigned>(win32),
+        int(-e.mapped_res),
+        static_cast<unsigned long long>(e.tag),
+        static_cast<unsigned long long>(e.information),
+        static_cast<unsigned>(e.inflight),
+        e.registered_buffers,
+        e.registered_files);
+    std::string out(head);
+    if (e.has_sys_mem) {
+        char sys[160];
+        std::snprintf(sys, sizeof(sys),
+            " avail_phys_mib=%.1f total_phys_mib=%.1f avail_commit_mib=%.1f total_commit_mib=%.1f",
+            e.avail_phys_bytes / 1048576.0,
+            e.total_phys_bytes / 1048576.0,
+            e.avail_page_bytes / 1048576.0,
+            e.total_page_bytes / 1048576.0);
+        out += sys;
+    }
+    if (e.has_proc_mem) {
+        char proc[96];
+        std::snprintf(proc, sizeof(proc),
+            " proc_commit_mib=%.1f proc_ws_mib=%.1f",
+            e.proc_commit_bytes / 1048576.0,
+            e.proc_ws_bytes / 1048576.0);
+        out += proc;
+    }
+    return out;
+}
+
 // One platform read mechanism. Every read handed to start() yields exactly one
 // completion through collect(), including reads that fail before reaching the
 // device (for example a bad descriptor), as io_uring reports them.

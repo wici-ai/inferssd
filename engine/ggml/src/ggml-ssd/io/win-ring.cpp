@@ -27,6 +27,54 @@ namespace {
 
 std::atomic<bool> g_force_fallback{false};
 std::atomic<bool> g_backend_logged{false};
+std::atomic<uint32_t> g_io_error_logged{0};
+
+struct proc_memory_counters_partial {
+    DWORD  cb;
+    DWORD  PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+};
+
+void log_win_io_error(detail::win_io_error_info info) noexcept {
+    constexpr uint32_t kMaxErrorLogs = 8;
+    if (g_io_error_logged.fetch_add(1, std::memory_order_relaxed) >= kMaxErrorLogs) {
+        return;
+    }
+    MEMORYSTATUSEX ms {};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        info.has_sys_mem = true;
+        info.avail_phys_bytes = ms.ullAvailPhys;
+        info.total_phys_bytes = ms.ullTotalPhys;
+        info.avail_page_bytes = ms.ullAvailPageFile;
+        info.total_page_bytes = ms.ullTotalPageFile;
+    }
+    using get_proc_mem_fn = BOOL (WINAPI *)(HANDLE, proc_memory_counters_partial *, DWORD);
+    static const get_proc_mem_fn get_proc_mem = []() -> get_proc_mem_fn {
+        const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+        if (!kernel32) { return nullptr; }
+        return reinterpret_cast<get_proc_mem_fn>(
+            reinterpret_cast<void (*)()>(GetProcAddress(kernel32, "K32GetProcessMemoryInfo")));
+    }();
+    if (get_proc_mem) {
+        proc_memory_counters_partial pmc {};
+        pmc.cb = sizeof(pmc);
+        if (get_proc_mem(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            info.has_proc_mem = true;
+            info.proc_commit_bytes = pmc.PagefileUsage;
+            info.proc_ws_bytes = pmc.WorkingSetSize;
+        }
+    }
+    const std::string line = detail::format_win_io_error(info);
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
 
 std::runtime_error win_error(const char * operation, DWORD code) {
     return std::runtime_error(std::string(operation) + " failed: Win32 error " + std::to_string(code));
@@ -206,6 +254,19 @@ public:
         }
         if (inflight_) { --inflight_; }
         const int32_t res = SUCCEEDED(entry.ResultCode) ? static_cast<int32_t>(entry.Information) : hresult_result(entry.ResultCode);
+        if (FAILED(entry.ResultCode) && res < 0) {
+            detail::win_io_error_info info {};
+            info.backend = "ioring";
+            info.op = "collect";
+            info.hresult = static_cast<uint32_t>(entry.ResultCode);
+            info.mapped_res = res;
+            info.tag = static_cast<uint64_t>(entry.UserData);
+            info.information = static_cast<uint64_t>(entry.Information);
+            info.inflight = inflight_;
+            info.registered_buffers = registered_buffers_.size();
+            info.registered_files = registered_handles_.size();
+            log_win_io_error(info);
+        }
         out = {static_cast<uint64_t>(entry.UserData), res, 0};
         return true;
     }
@@ -399,7 +460,19 @@ public:
         if (!ReadFile(handle, read.data, static_cast<DWORD>(read.source.nbytes), nullptr, &slot.overlapped)) {
             const DWORD error = GetLastError();
             if (error != ERROR_IO_PENDING) {
-                rejected_.push_back({read.tag, win32_result(error), 0});
+                const int32_t res = win32_result(error);
+                if (res < 0) {
+                    detail::win_io_error_info info {};
+                    info.backend = "overlapped";
+                    info.op = "start";
+                    info.win32_error = static_cast<uint32_t>(error);
+                    info.mapped_res = res;
+                    info.tag = read.tag;
+                    info.information = read.source.nbytes;
+                    info.inflight = static_cast<uint32_t>(active_.size());
+                    log_win_io_error(info);
+                }
+                rejected_.push_back({read.tag, res, 0});
                 return;
             }
         }
@@ -419,8 +492,23 @@ public:
             request & slot = slots_[active_[i]];
             if (!HasOverlappedIoCompleted(&slot.overlapped)) { continue; }
             DWORD got = 0;
-            const int32_t res = GetOverlappedResult(slot.handle, &slot.overlapped, &got, FALSE) ?
-                static_cast<int32_t>(got) : win32_result(GetLastError());
+            int32_t res = 0;
+            if (GetOverlappedResult(slot.handle, &slot.overlapped, &got, FALSE)) {
+                res = static_cast<int32_t>(got);
+            } else {
+                const DWORD error = GetLastError();
+                res = win32_result(error);
+                if (res < 0) {
+                    detail::win_io_error_info info {};
+                    info.backend = "overlapped";
+                    info.op = "collect";
+                    info.win32_error = static_cast<uint32_t>(error);
+                    info.mapped_res = res;
+                    info.tag = slot.tag;
+                    info.inflight = static_cast<uint32_t>(active_.size() ? active_.size() - 1 : 0);
+                    log_win_io_error(info);
+                }
+            }
             out = {slot.tag, res, 0};
             free_.push_back(active_[i]);
             active_[i] = active_.back();
