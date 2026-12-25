@@ -516,6 +516,40 @@ llama_context::llama_context(
                 }
                 (void) ssd_runtime->stream.stream_files(files.data(), files.size());
             }
+            const auto * ep_setting = ssd_runtime->settings.integer("expert.parallel");
+            const uint64_t ep_size = ep_setting ? *ep_setting : 1;
+            std::vector<ggml_backend_dev_t> ep_peers;
+            if (ep_size > 1) {
+                if (!cpu_sink_enabled) {
+                    throw std::runtime_error("expert.parallel > 1 requires SSD routed expert execution");
+                }
+                if (model.n_devices() != 1 || model.split_mode() != LLAMA_SPLIT_MODE_NONE) {
+                    throw std::runtime_error("expert.parallel > 1 requires --split-mode none with a single dense GPU");
+                }
+                ggml_backend_dev_t primary_dev = model.devices.front().dev;
+                if (!ssd_runtime->services.gpu || !ssd_runtime->services.gpu->residency ||
+                        ssd_runtime->services.gpu->device_is_unified(ssd_runtime->services.gpu_device)) {
+                    throw std::runtime_error("expert.parallel > 1 requires discrete GPUs with a resident SSD expert tier");
+                }
+                std::vector<ggml_backend_dev_t> eligible_devs;
+                eligible_devs.reserve(model.eligible_devices.size());
+                for (const auto & entry : model.eligible_devices) {
+                    if (!entry.is_meta && entry.dev) {
+                        eligible_devs.push_back(entry.dev);
+                    }
+                }
+                ep_peers = llama_ssd_select_ep_peers(primary_dev, eligible_devs, ep_size);
+                for (ggml_backend_dev_t peer : ep_peers) {
+                    ggml_backend_ptr peer_backend(ggml_backend_dev_init(peer, nullptr));
+                    if (!peer_backend) {
+                        throw std::runtime_error(format("could not initialize expert-parallel peer GPU %s",
+                                ggml_backend_dev_name(peer)));
+                    }
+                    ssd_runtime->attach_backend(peer_backend.get(), model.split_mode(), /*dense_streaming=*/false,
+                        llama_ssd_context::backend_role::expert_peer);
+                    ep_backends.push_back(std::move(peer_backend));
+                }
+            }
             // After the backends: the sink has a GPU tier only when one of them injected its provider.
             if (cpu_sink_enabled) {
                 // the routed layers (up, gate and down experts each) and their expert layout, described once here
@@ -579,7 +613,29 @@ llama_context::llama_context(
                 }
                 for (const auto & group : groups) {
                     cpu_sink_runtime->add(epoch, group.second, ssd_runtime->settings, *group.first, ssd_runtime->sources,
-                        ssd_runtime->probe_mode, ssd_runtime->device_for(*group.first));
+                        ssd_runtime->probe_mode, ssd_runtime->device_for(*group.first), 0, int(ep_size));
+                    if (ep_size > 1) {
+                        if (groups.size() != 1) {
+                            throw std::runtime_error("expert.parallel > 1 requires all routed layers on one primary GPU group");
+                        }
+                        std::string peer_names = ggml_backend_dev_name(model.devices.front().dev);
+                        for (size_t r = 0; r < ep_peers.size(); ++r) {
+                            const auto & remote = ssd_runtime->services_for(ep_peers[r]);
+                            if (!remote.gpu || !remote.gpu->residency || remote.gpu_device < 0) {
+                                throw std::runtime_error(format(
+                                        "expert-parallel peer %s must have an independent resident SSD GPU provider",
+                                        ggml_backend_dev_name(ep_peers[r])));
+                            }
+                            cpu_sink_runtime->add(epoch, group.second, ssd_runtime->settings, remote, ssd_runtime->sources,
+                                ssd_runtime->probe_mode, ssd_runtime->device_for(remote), int(r + 1), int(ep_size));
+                            cpu_sink_runtime->primary().ep_peers.push_back(cpu_sink_runtime->executors.back().get());
+                            peer_names += ",";
+                            peer_names += ggml_backend_dev_name(ep_peers[r]);
+                        }
+                        LLAMA_LOG_INFO("%u-way expert parallelism enabled: dense %s; routed expert id modulo %u across %s\n",
+                            unsigned(ep_size), ggml_backend_dev_name(model.devices.front().dev),
+                            unsigned(ep_size), peer_names.c_str());
+                    }
                 }
             }
             auto * registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
@@ -1345,6 +1401,7 @@ llama_context::~llama_context() {
         if (sched) { synchronize(); }
         cpu_sink_runtime.reset();
     }
+    ep_backends.clear();
     if (sched && !model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
@@ -2714,7 +2771,8 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         expert_homes_plain_target_fits = false;
     }
     llama_expert_homes * homes = model.expert_homes();
-    if (!homes || !homes->has_eligible() || !cpu_sink_enabled || !cpu_sink_runtime || !ssd_runtime) {
+    if (!homes || !homes->has_eligible() || !cpu_sink_enabled || !cpu_sink_runtime || !ssd_runtime ||
+            cpu_sink_runtime->primary().ep_size > 1) {
         return;
     }
     const auto * vb = ssd_runtime->settings.vram_budget();
@@ -4516,7 +4574,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         }
 
         if (!cpu_prefill_actual_shape_active) {
-            if (cpu_sink_runtime) {
+            if (cpu_sink_runtime && phase_changed) {
                 cpu_sink_runtime->release_workspace();
             }
             const bool reserved = !phase_changed || reserve_ubatch(1);
@@ -4646,7 +4704,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         return decode_reserved(graph_restored && vram_complete);
     }
 
-    if (!active && cpu_sink_runtime) {
+    if (!active && cpu_sink_runtime && phase_changed) {
         cpu_sink_runtime->release_workspace();
     }
     if (!active && !cpu_sink_runtime && ssd_runtime && ssd_runtime->host) {
@@ -5942,7 +6000,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         prefetch();
                     }
                     allocated = reserve_compute_graph(gf, prompt_pass, prefetch,
-                            prompt_pass && (cpu_prefill_reserve_pending || in_dense_decode_refit) ? ubatch.n_tokens : 0, res) &&
+                            prompt_pass && (cpu_prefill_reserve_pending || in_dense_decode_refit) ? ubatch.n_tokens : 0, res,
+                            ubatch.n_tokens) &&
                         ggml_backend_sched_alloc_prepared(sched.get(), gf) &&
                         reserve_cpu_work_guarded(&cpu_work_invalidated);
                 } else {
@@ -5996,9 +6055,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 ggml_backend_sched_reset(sched.get());
                 res->reset();
                 clear_gf_cache();
-                if (prompt_pass && cpu_prefill_reserve_pending && cpu_sink_runtime) {
+                if (cpu_sink_runtime && ((prompt_pass && cpu_prefill_reserve_pending) || cpu_sink_runtime->is_expert_parallel())) {
                     cpu_sink_runtime->release_workspace();
-                    cpu_sink_runtime->release_pass();
+                    if (prompt_pass && cpu_prefill_reserve_pending) {
+                        cpu_sink_runtime->release_pass();
+                    }
                 }
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return nullptr;
@@ -7944,7 +8005,7 @@ void llama_context::refresh_decode_gpu_nodes(uint32_t n_seqs, const llama_memory
 }
 
 bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, const std::function<void()> & admitted,
-        uint32_t pass_tokens, const llm_graph_result * pass_graph) {
+        uint32_t pass_tokens, const llm_graph_result * pass_graph, uint32_t ep_tokens) {
     last_reserve_failure = {};
     const uint64_t gpu_reserve = ssd_runtime ? ssd_runtime->services.gpu_reserve_bytes : 0;
     const auto device_full_shortfall = [](uint64_t need, uint64_t keep, uint64_t free) noexcept -> uint64_t {
@@ -8128,7 +8189,10 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // Skip when every routed layer in this pass runs natively on the GPU (no CPU-sink nodes).
     const bool has_sink_nodes = !pass_graph || !pass_graph->cpu_sink_nodes.empty();
     const bool want_pass = cpu_sink_runtime && prefill && pass_tokens > 1 && has_sink_nodes;
-    const bool want_workspace = cpu_sink_runtime && prefill && pass_tokens > 1 && pass_graph && !pass_graph->cpu_sink_nodes.empty();
+    const bool want_prefill_ws = cpu_sink_runtime && prefill && pass_tokens > 1 && pass_graph && !pass_graph->cpu_sink_nodes.empty();
+    const bool want_ep_ws = cpu_sink_runtime && cpu_sink_runtime->is_expert_parallel() &&
+        ep_tokens > 0 && pass_graph && !pass_graph->cpu_sink_nodes.empty();
+    const bool want_workspace = want_prefill_ws || want_ep_ws;
     bool pass_reserved = false;
     bool workspace_reserved = false;
     ggml_backend_dev_t failed_pass_dev = nullptr;
@@ -8194,7 +8258,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     // its pass buffers and check the heap before evicting RAM experts for a graph that
     // may need a smaller batch. Other tiers need the host reclaim before reserve_pass.
     bool check_heap_first = false;
-    if (want_workspace && refit_before_evict && shared_bytes.size() == 1 && device_growth.size() == 1) {
+    if (want_prefill_ws && refit_before_evict && shared_bytes.size() == 1 && device_growth.size() == 1) {
         const auto dev = shared_bytes.begin()->first;
         const char * name = ggml_backend_dev_name(dev);
         check_heap_first = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
@@ -8524,7 +8588,11 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
     GGML_ASSERT(!prefill || pass_tokens <= 1 || pass_graph);
     if (want_workspace) {
         ssd_reserve_failure ws_fail = {};
-        if (!cpu_sink_runtime->reserve_workspace(pass_tokens, pass_graph->cpu_sink_nodes, &ws_fail)) {
+        const uint32_t prefill_ws_tokens = want_prefill_ws ? pass_tokens : 0;
+        const uint32_t ep_ws_tokens = want_ep_ws ? ep_tokens : 0;
+        const bool ep_exact = !prefill || pass_tokens > 0;
+        if (!cpu_sink_runtime->reserve_workspace(prefill_ws_tokens, ep_ws_tokens, ep_exact,
+                pass_graph->cpu_sink_nodes, &ws_fail)) {
             if (ws_fail.cause == SSD_RESERVE_FAIL_RESOURCE) {
                 const bool has_deficit = ws_fail.has_deficit && ws_fail.deficit_bytes > 0;
                 if (try_compress_shared_kv(has_deficit, ws_fail.deficit_bytes)) {
@@ -8827,7 +8895,7 @@ ggml_cgraph * llama_context::graph_reserve(
             break;
         }
         if (reserve_compute_graph(gf, n_tokens > n_seqs && !cpu_sink_decode_active, {},
-                cpu_prefill_reserve_pending && !cpu_sink_decode_active ? n_tokens : 0, res)) {
+                cpu_prefill_reserve_pending && !cpu_sink_decode_active ? n_tokens : 0, res, n_tokens)) {
             break;
         }
         if (expert_homes_generation() != homes_gen ||

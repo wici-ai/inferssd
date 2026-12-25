@@ -7,6 +7,7 @@
 #include "../../ggml/src/ggml-impl.h"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -181,7 +182,8 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options, const st
     services.gpu_reserve_bytes = static_cast<size_t>(*reserve_mib) * mib;
 }
 
-void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode, bool dense_streaming) {
+void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode mode, bool dense_streaming,
+        backend_role role) {
     const auto dev = ggml_backend_get_device(backend);
     const auto dev_type = ggml_backend_dev_type(dev);
     // The host ledger reads the video memory of the discrete GPUs the context allocates on, not of every one in the
@@ -226,14 +228,28 @@ void llama_ssd_context::attach_backend(ggml_backend_t backend, llama_split_mode 
     if (device < 0) { throw std::runtime_error("SSD GPU device is unavailable"); }
     auto * bound = &services;
     auto * owned_transport = &gpu_transport;
-    if (services.gpu) {
-        if (!sources.resolve) {
-            if (dense_streaming) {
-                throw std::runtime_error("dense SSD weight streaming supports one GPU per context");
-            }
-        } else if (mode != LLAMA_SPLIT_MODE_LAYER || provider != services.gpu || !transport ||
+    if (role == backend_role::expert_peer) {
+        if (!services.gpu || !sources.resolve || mode != LLAMA_SPLIT_MODE_NONE || dense_streaming) {
+            throw std::runtime_error("expert-parallel peer GPUs require routed SSD experts, a primary GPU, and --split-mode none");
+        }
+        if (dev == primary_device || additional_devices.count(dev)) {
+            throw std::runtime_error("expert-parallel peer GPU must be distinct from already attached devices");
+        }
+        if (provider != services.gpu || !provider->residency || !transport ||
                 provider->device_is_unified(device) || provider->device_is_unified(services.gpu_device)) {
-            throw std::runtime_error("multiple SSD expert executors require discrete GPUs of one backend and layer split");
+            throw std::runtime_error("expert-parallel peer GPUs require discrete GPUs of one backend with a resident SSD expert tier");
+        }
+    }
+    if (services.gpu) {
+        if (role == backend_role::model) {
+            if (!sources.resolve) {
+                if (dense_streaming) {
+                    throw std::runtime_error("dense SSD weight streaming supports one GPU per context");
+                }
+            } else if (mode != LLAMA_SPLIT_MODE_LAYER || provider != services.gpu || !transport ||
+                    provider->device_is_unified(device) || provider->device_is_unified(services.gpu_device)) {
+                throw std::runtime_error("multiple SSD expert executors require discrete GPUs of one backend and layer split");
+            }
         }
         auto & binding = additional_devices[ggml_backend_get_device(backend)];
         auto registered = host_owner->make_client();
@@ -299,4 +315,39 @@ ggml_backend_dev_t llama_ssd_context::device_for(const ssd::runtime_services & t
         }
     }
     return nullptr;
+}
+
+std::vector<ggml_backend_dev_t> llama_ssd_select_ep_peers(
+        ggml_backend_dev_t primary_dev,
+        const std::vector<ggml_backend_dev_t> & eligible_devices,
+        uint64_t ep_size) {
+    if (ep_size <= 1) {
+        return {};
+    }
+    if (!primary_dev) {
+        throw std::runtime_error("expert.parallel > 1 requires a primary GPU device");
+    }
+    ggml_backend_reg_t primary_reg = ggml_backend_dev_backend_reg(primary_dev);
+    std::vector<ggml_backend_dev_t> peers;
+    peers.reserve(size_t(ep_size - 1));
+    for (ggml_backend_dev_t dev : eligible_devices) {
+        if (peers.size() + 1 >= ep_size) {
+            break;
+        }
+        if (!dev || dev == primary_dev ||
+                ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                ggml_backend_dev_backend_reg(dev) != primary_reg ||
+                std::find(peers.begin(), peers.end(), dev) != peers.end()) {
+            continue;
+        }
+        peers.push_back(dev);
+    }
+    if (peers.size() + 1 < ep_size) {
+        const char * reg_name = primary_reg ? ggml_backend_reg_name(primary_reg) : "unknown";
+        throw std::runtime_error(
+            "expert.parallel=" + std::to_string(ep_size) + " requires " + std::to_string(ep_size) +
+            " discrete GPUs of backend " + std::string(reg_name ? reg_name : "unknown") +
+            " in the model's eligible device list, found " + std::to_string(peers.size() + 1));
+    }
+    return peers;
 }

@@ -4,6 +4,7 @@
 #include "cpu-prefill.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/shared-memory.h"
+#include "ggml-ssd/platform/memory.h"
 #include "ggml-ssd/settings/settings.h"
 #include "ggml-ssd/telemetry/telemetry.h"
 #include "ggml-ssd/store/expert-layout.h"
@@ -14,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +45,7 @@ struct llama_ssd_cpu_sink_node {
     ssd_cpu_sink_activation activation = {};
     int layer; // a routed layer of the runtime's expert layout
     int slots = 0; // routes a token
+    int hint_slots = 0; // predicted next-layer routes a token (0: no hint)
     bool post_exp_norm = false;
     float post_exp_norm_eps = 0.0f;
     bool up_bias = false;
@@ -62,6 +65,77 @@ struct llama_ssd_prefill_pass {
     int slots = 0;
     bool swiglu = false;
     bool post_exp_norm = false;
+};
+
+// What a graph's sink nodes on an EP rank ask of its EP scratch buffers (both prefill and decode).
+struct llama_ssd_ep_pass {
+    bool active = false;
+    int slots = 0;
+    int hint_slots = 0;
+    bool ungated_post_exp_norm = false;
+    bool up_bias = false;
+    bool gate_bias = false;
+    bool down_bias = false;
+    int scale_cols = 0;
+};
+
+// OS VM-backed scratch buffer mirroring prefill_vm_buffer in ggml-cpu/ssd/cpu-prefill.cpp:
+// releasing returns pages directly to the OS so host admission reflects drops immediately.
+template<class T>
+struct llama_ssd_vm_buffer {
+    T * ptr = nullptr;
+    size_t count = 0;
+    size_t mapped_bytes = 0;
+
+    llama_ssd_vm_buffer() = default;
+    ~llama_ssd_vm_buffer() { (void) release(); }
+    llama_ssd_vm_buffer(const llama_ssd_vm_buffer &) = delete;
+    llama_ssd_vm_buffer & operator=(const llama_ssd_vm_buffer &) = delete;
+
+    T * data() noexcept { return ptr; }
+    const T * data() const noexcept { return ptr; }
+    T & operator[](size_t i) noexcept { return ptr[i]; }
+    const T & operator[](size_t i) const noexcept { return ptr[i]; }
+    size_t capacity() const noexcept { return count; }
+
+    bool release() noexcept {
+        if (!ptr) { return false; }
+        ssd::platform::arena_release(ptr, mapped_bytes);
+        ptr = nullptr;
+        count = 0;
+        mapped_bytes = 0;
+        return true;
+    }
+
+    static size_t aligned_bytes(size_t elements) {
+        if (!elements) { return 0; }
+        if (elements > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
+        const size_t raw = elements * sizeof(T);
+        const size_t page = ssd::platform::page_size();
+        if (raw > std::numeric_limits<size_t>::max() - (page - 1)) {
+            throw std::bad_alloc();
+        }
+        return (raw + page - 1) & ~(page - 1);
+    }
+
+    void allocate(size_t elements) {
+        (void) release();
+        if (!elements) { return; }
+        const size_t bytes = aligned_bytes(elements);
+        std::string why;
+        void * mem = ssd::platform::arena_reserve(bytes, nullptr, 0, &why);
+        if (!mem) { throw std::runtime_error(why.empty() ? "EP workspace reserve failed" : why); }
+        if (!ssd::platform::arena_commit(mem, bytes)) {
+            ssd::platform::arena_release(mem, bytes);
+            throw std::bad_alloc();
+        }
+        ssd::platform::arena_populate(mem, bytes);
+        ptr = static_cast<T *>(mem);
+        count = elements;
+        mapped_bytes = bytes;
+    }
 };
 
 // A routed layer's RAM cache slots as its GPU maps them (ssd_cpu_sink_map_slots): decode's graph computes the layer's
@@ -100,6 +174,55 @@ struct llama_ssd_cpu_sink_runtime {
     const ssd::store::expert_layout layout;
     std::mutex mutex;
     ssd_cpu_sink * sink = nullptr;
+    std::vector<llama_ssd_cpu_sink_runtime *> ep_peers;
+    const int ep_rank, ep_size;
+    const int ep_full_experts;
+    llama_ssd_vm_buffer<int32_t> ep_ids, ep_hint;
+    llama_ssd_vm_buffer<float> ep_partial, ep_post_norm, ep_up_bias, ep_gate_bias, ep_down_bias, ep_scales;
+    uint64_t ep_workspace = 0;
+    std::mutex ep_mutex;
+    std::condition_variable ep_condition;
+    bool ep_ready = false;
+    int64_t ep_start = 0, ep_end = 0;
+
+    static int64_t routed_expert_count(const std::vector<ssd::store::expert_layout::routed_layer> & routed) {
+        if (routed.empty()) { return 0; }
+        const auto & first = routed.front();
+        const ggml_tensor * t = first.gate_up ? first.gate_up : first.role[SSD_EXPERT_UP];
+        return t ? t->ne[2] : 0;
+    }
+
+    int64_t full_experts() const noexcept {
+        return ep_size > 1 ? int64_t(ep_full_experts) : layout.abi()->experts;
+    }
+
+    uint64_t ep_workspace_bytes() const noexcept {
+        return ep_workspace;
+    }
+
+    const int32_t * routes(const ggml_tensor * tensor, llama_ssd_vm_buffer<int32_t> & local) const {
+        const auto * src = static_cast<const int32_t *>(tensor->data);
+        if (ep_size == 1) { return src; }
+        const size_t count = size_t(ggml_nelements(tensor));
+        GGML_ASSERT(local.capacity() >= count);
+        std::transform(src, src + count, local.data(), [this](int32_t id) {
+            return id >= 0 && id % ep_size == ep_rank ? id / ep_size : -1;
+        });
+        return local.data();
+    }
+
+    const float * gather_ep_rows(const float * src, int64_t row_width, llama_ssd_vm_buffer<float> & dst) const {
+        if (ep_size == 1 || !src) { return src; }
+        const int64_t local_experts = layout.abi()->experts;
+        const size_t needed = size_t(local_experts) * size_t(row_width);
+        GGML_ASSERT(dst.capacity() >= needed);
+        for (int64_t e = 0; e < local_experts; ++e) {
+            const int64_t global_e = e * ep_size + ep_rank;
+            std::memcpy(dst.data() + size_t(e) * size_t(row_width),
+                src + size_t(global_e) * size_t(row_width), size_t(row_width) * sizeof(float));
+        }
+        return dst.data();
+    }
     llama_ssd_cpu_prefill_runtime prefill;
     decltype(&ssd_cpu_sink_run) run = nullptr;
     decltype(&ssd_cpu_sink_run_activation) run_activation = nullptr;
@@ -184,9 +307,10 @@ struct llama_ssd_cpu_sink_runtime {
             const std::vector<ssd::store::expert_layout::routed_layer> & routed,
             const ssd::settings::snapshot & configured, const ssd::runtime_services & runtime_services,
             const ssd::store::source_view & source, bool probe_mode = false,
-            ggml_backend_dev_t device = nullptr)
+            ggml_backend_dev_t device = nullptr, int rank = 0, int shards = 1)
         : settings(configured), services(runtime_services), gpu_dev(device),
-          layout(ssd::store::expert_layout::build(routed, source)),
+          layout(ssd::store::expert_layout::build(routed, source, rank, shards)),
+          ep_rank(rank), ep_size(shards), ep_full_experts(int(routed_expert_count(routed))),
           epoch(context_epoch) {
         // Supported v0.1 profile: resource-sized RAM cache, model-order priority,
         // fixed eight-expert read ring.
@@ -198,7 +322,7 @@ struct llama_ssd_cpu_sink_runtime {
         for (int i = 0; i < experts.n_layers; ++i) { layer_priority.push_back(experts.layers[i].id); }
         // A GPU that keeps experts in no tier of its own (vram.budget 0 leaves them to the CPU) but maps host memory
         // computes decode's in the RAM cache.
-        if (device && vram_budget && services.gpu && !services.gpu->residency && ssd::gpu::shares_host_memory(device)) {
+        if (ep_size == 1 && device && vram_budget && services.gpu && !services.gpu->residency && ssd::gpu::shares_host_memory(device)) {
             ggml_backend_dev_props props = {};
             ggml_backend_dev_get_props(device, &props);
             if (props.caps.buffer_from_host_ptr) { slot_device = device; }
@@ -214,6 +338,7 @@ struct llama_ssd_cpu_sink_runtime {
     }
 
     ~llama_ssd_cpu_sink_runtime() {
+        release_ep_workspace_locked();
         prefill.reset();
         if (sink) {
             GGML_LOG_INFO(
@@ -758,7 +883,172 @@ struct llama_ssd_cpu_sink_runtime {
         return true;
     }
 
-    // Release any CPU prefill workspace held for a prompt pass back to the OS immediately.
+    bool release_ep_workspace_locked() noexcept {
+        bool freed = false;
+        freed |= ep_ids.release();
+        freed |= ep_hint.release();
+        freed |= ep_partial.release();
+        freed |= ep_post_norm.release();
+        freed |= ep_up_bias.release();
+        freed |= ep_gate_bias.release();
+        freed |= ep_down_bias.release();
+        freed |= ep_scales.release();
+        if (freed && services.host) {
+            (void) services.host->note_known_memory_change();
+        }
+        ep_workspace = 0;
+        return freed;
+    }
+
+    // Admit and reserve all EP scratch buffers through the host arbiter before first touch
+    // (both prefill and decode), matching cpu-prefill.cpp's VM-backed exact-sizing lifecycle.
+    bool reserve_ep_workspace(uint32_t tokens, const llama_ssd_ep_pass & pass, bool exact,
+            ssd_reserve_failure * failure = nullptr) {
+        if (failure) { *failure = {}; }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (ep_size <= 1 || !pass.active || tokens == 0) {
+            if (exact) { release_ep_workspace_locked(); }
+            return true;
+        }
+        const auto * abi = layout.abi();
+        if (!abi) { return true; }
+        const size_t latent = size_t(abi->latent);
+        const size_t hidden = size_t(abi->hidden);
+        const size_t local_experts = size_t(abi->experts);
+        auto mul_checked = [](size_t a, size_t b) -> size_t {
+            if (a != 0 && b > std::numeric_limits<size_t>::max() / a) { throw std::bad_alloc(); }
+            return a * b;
+        };
+        size_t i_want[2] = {};
+        size_t f_want[6] = {};
+        try {
+            i_want[0] = mul_checked(size_t(tokens), size_t(std::max(0, pass.slots)));
+            i_want[1] = pass.hint_slots > 0 ? mul_checked(size_t(tokens), size_t(pass.hint_slots)) : 0;
+            f_want[0] = ep_rank != 0 ? mul_checked(size_t(tokens), latent) : 0;
+            f_want[1] = pass.ungated_post_exp_norm ? mul_checked(local_experts, latent) : 0;
+            f_want[2] = pass.up_bias ? mul_checked(local_experts, hidden) : 0;
+            f_want[3] = pass.gate_bias ? mul_checked(local_experts, hidden) : 0;
+            f_want[4] = pass.down_bias ? mul_checked(local_experts, latent) : 0;
+            f_want[5] = pass.scale_cols > 0 ? mul_checked(local_experts, size_t(pass.scale_cols)) : 0;
+        } catch (const std::bad_alloc &) {
+            if (failure) {
+                failure->host_pool = true;
+                failure->cause = SSD_RESERVE_FAIL_RESOURCE;
+            }
+            if (exact) { release_ep_workspace_locked(); }
+            return false;
+        }
+
+        llama_ssd_vm_buffer<int32_t> * i_bufs[2] = { &ep_ids, &ep_hint };
+        llama_ssd_vm_buffer<float> * f_bufs[6] = {
+            &ep_partial, &ep_post_norm, &ep_up_bias, &ep_gate_bias, &ep_down_bias, &ep_scales
+        };
+        bool replace_i[2] = {};
+        bool replace_f[6] = {};
+        bool freed = false;
+        uint64_t growth = 0;
+        auto add_growth = [&](size_t add_bytes) {
+            if (add_bytes > std::numeric_limits<uint64_t>::max() - growth) { throw std::bad_alloc(); }
+            growth += uint64_t(add_bytes);
+        };
+        try {
+            for (size_t k = 0; k < 2; ++k) {
+                const bool change = exact ? i_bufs[k]->capacity() != i_want[k] : i_want[k] > i_bufs[k]->capacity();
+                if (change) {
+                    freed |= i_bufs[k]->release();
+                    replace_i[k] = i_want[k] > 0;
+                    if (replace_i[k]) { add_growth(llama_ssd_vm_buffer<int32_t>::aligned_bytes(i_want[k])); }
+                }
+            }
+            for (size_t k = 0; k < 6; ++k) {
+                const bool change = exact ? f_bufs[k]->capacity() != f_want[k] : f_want[k] > f_bufs[k]->capacity();
+                if (change) {
+                    freed |= f_bufs[k]->release();
+                    replace_f[k] = f_want[k] > 0;
+                    if (replace_f[k]) { add_growth(llama_ssd_vm_buffer<float>::aligned_bytes(f_want[k])); }
+                }
+            }
+        } catch (const std::bad_alloc &) {
+            if (freed && services.host) { (void) services.host->note_known_memory_change(); }
+            release_ep_workspace_locked();
+            if (failure) {
+                failure->host_pool = true;
+                failure->cause = SSD_RESERVE_FAIL_RESOURCE;
+            }
+            return false;
+        }
+        if (freed && services.host) {
+            (void) services.host->note_known_memory_change();
+        }
+        auto update_total = [&]() noexcept {
+            uint64_t total = 0;
+            for (auto * b : i_bufs) { total += uint64_t(b->mapped_bytes); }
+            for (auto * b : f_bufs) { total += uint64_t(b->mapped_bytes); }
+            ep_workspace = total;
+        };
+        if (growth == 0) {
+            update_total();
+            return true;
+        }
+
+        ssd::host::allocation_ticket ticket;
+        try {
+            bind_provider_before_create();
+            auto admitted = cpu_api->take_room(sink, &settings, &services, growth, 0, UINT64_MAX);
+            if (!admitted) {
+                if (failure) {
+                    failure->host_pool = true;
+                    if (admitted.code == ssd::status::resource) {
+                        failure->cause = SSD_RESERVE_FAIL_RESOURCE;
+                        const auto & obs = admitted.value.observation();
+                        const uint64_t deficit = std::max(obs.limits_shortage, obs.cgroup_shortage);
+                        const uint64_t shortfall = deficit > 0 ? deficit : obs.shortage();
+                        if (shortfall > 0) {
+                            failure->has_deficit = true;
+                            failure->deficit_bytes = shortfall;
+                        }
+                    } else {
+                        failure->cause = SSD_RESERVE_FAIL_OTHER;
+                    }
+                }
+                GGML_LOG_INFO("[ssd_ep_workspace] rank=%d/%d tokens=%u refused %" PRIu64 " bytes: %s\n",
+                    ep_rank, ep_size, tokens, growth, admitted.error.c_str());
+                if (exact) { release_ep_workspace_locked(); }
+                else { update_total(); }
+                return false;
+            }
+            ticket = std::move(admitted.value);
+            for (size_t k = 0; k < 2; ++k) {
+                if (replace_i[k]) { i_bufs[k]->allocate(i_want[k]); }
+            }
+            for (size_t k = 0; k < 6; ++k) {
+                if (replace_f[k]) { f_bufs[k]->allocate(f_want[k]); }
+            }
+            ticket.commit();
+            update_total();
+            return true;
+        } catch (const std::bad_alloc &) {
+            ticket.cancel();
+            release_ep_workspace_locked();
+            if (failure) {
+                failure->host_pool = true;
+                failure->cause = SSD_RESERVE_FAIL_RESOURCE;
+            }
+            return false;
+        } catch (const std::exception & e) {
+            ticket.cancel();
+            release_ep_workspace_locked();
+            if (failure) {
+                failure->host_pool = true;
+                failure->cause = SSD_RESERVE_FAIL_OTHER;
+            }
+            GGML_LOG_INFO("[ssd_ep_workspace] rank=%d/%d tokens=%u failed: %s\n",
+                ep_rank, ep_size, tokens, e.what());
+            return false;
+        }
+    }
+
+    // Release any CPU prefill and EP scratch workspace back to the OS immediately.
     void release_workspace() {
         std::lock_guard<std::mutex> lock(mutex);
         if (prefill.context && prefill.release) {
@@ -768,6 +1058,7 @@ struct llama_ssd_cpu_sink_runtime {
             GGML_LOG_INFO("[ssd_cpu_prefill] event=workspace_release bytes=%" PRIu64 "\n", prefill_workspace);
             prefill_workspace = 0;
         }
+        release_ep_workspace_locked();
     }
 
     bool phase_complete(bool decode) {
@@ -807,13 +1098,13 @@ struct llama_ssd_executor_group {
 
     void add(uint64_t epoch, const std::vector<routed_layer> & routed, const ssd::settings::snapshot & settings,
             const ssd::runtime_services & services, const ssd::store::source_view & sources, bool probe_mode = false,
-            ggml_backend_dev_t device = nullptr) {
+            ggml_backend_dev_t device = nullptr, int rank = 0, int shards = 1) {
         auto executor = std::make_unique<llama_ssd_cpu_sink_runtime>(
-            epoch, routed, settings, services, sources, probe_mode, device);
+            epoch, routed, settings, services, sources, probe_mode, device, rank, shards);
         if (!executors.empty()) {
             const auto & first = *primary().layout.abi();
             const auto & next = *executor->layout.abi();
-            if (first.latent != next.latent || first.hidden != next.hidden || first.experts != next.experts) {
+            if (first.latent != next.latent || first.hidden != next.hidden || (shards == 1 && first.experts != next.experts)) {
                 throw std::runtime_error("routed expert dimensions differ across devices");
             }
         }
@@ -821,17 +1112,23 @@ struct llama_ssd_executor_group {
             by_layer.resize(size_t(routed.back().id) + 1);
             by_layer_primary.resize(size_t(routed.back().id) + 1);
         }
-        for (const auto & layer : routed) {
-            by_layer[layer.id] = executor.get();
-            by_layer_primary[layer.id] = layer.gate_up ? layer.gate_up : layer.role[SSD_EXPERT_UP];
+        if (rank == 0) {
+            for (const auto & layer : routed) {
+                by_layer[layer.id] = executor.get();
+                by_layer_primary[layer.id] = layer.gate_up ? layer.gate_up : layer.role[SSD_EXPERT_UP];
+            }
         }
         executors.emplace_back(std::move(executor));
     }
 
     llama_ssd_cpu_sink_runtime & primary() const { return *executors.front(); }
 
+    bool is_expert_parallel() const noexcept {
+        return !executors.empty() && executors.front()->ep_size > 1;
+    }
+
     bool can_prefetch_after(int layer) const {
-        return executors.size() == 1 ||
+        return executors.size() == 1 || !primary().ep_peers.empty() ||
             (layer >= 0 && size_t(layer + 1) < by_layer.size() && by_layer[layer] == by_layer[layer + 1]);
     }
 
@@ -902,15 +1199,33 @@ struct llama_ssd_executor_group {
         for (auto & executor : executors) { executor->release_pass(); }
     }
 
-    // A prompt graph's CPU workspace (llama_ssd_cpu_sink_runtime::reserve_workspace): each executor's, for the sink
-    // nodes it runs.
-    bool reserve_workspace(uint32_t tokens, const std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes,
+    // Reserve each executor's prefill workspace (when prefill_tokens > 0) and EP scratch workspace
+    // (when ep_tokens > 0 and ep_size > 1, for both prefill and decode). Any failure rolls back all ranks.
+    bool reserve_workspace(uint32_t prefill_tokens, uint32_t ep_tokens, bool ep_exact,
+            const std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes,
             ssd_reserve_failure * failure = nullptr) {
         if (failure) { *failure = {}; }
         for (auto & executor : executors) {
             llama_ssd_prefill_pass pass;
+            llama_ssd_ep_pass ep_pass;
             for (const auto & node : nodes) {
-                if (!node->prefill || node->runtime != executor.get()) { continue; }
+                const bool owned = node->runtime == executor.get() ||
+                    std::find(node->runtime->ep_peers.begin(), node->runtime->ep_peers.end(), executor.get()) !=
+                        node->runtime->ep_peers.end();
+                if (!owned) { continue; }
+                ep_pass.active = true;
+                ep_pass.slots = std::max(ep_pass.slots, node->slots);
+                ep_pass.hint_slots = std::max(ep_pass.hint_slots, node->hint_slots);
+                const bool ungated_act = node->activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR ||
+                    node->activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP;
+                ep_pass.ungated_post_exp_norm = ep_pass.ungated_post_exp_norm || (node->post_exp_norm && ungated_act);
+                ep_pass.up_bias = ep_pass.up_bias || node->up_bias;
+                ep_pass.gate_bias = ep_pass.gate_bias || node->gate_bias;
+                ep_pass.down_bias = ep_pass.down_bias || node->down_bias;
+                const int n_cols = int(node->up_scale) +
+                    int(node->gate_scale && !node->merged_gate_up_scale) + int(node->down_scale);
+                ep_pass.scale_cols = std::max(ep_pass.scale_cols, n_cols);
+                if (!node->prefill) { continue; }
                 pass.layers = true;
                 pass.slots = std::max(pass.slots, node->slots);
                 pass.swiglu = pass.swiglu ||
@@ -922,13 +1237,24 @@ struct llama_ssd_executor_group {
                 pass.post_exp_norm = pass.post_exp_norm || node->post_exp_norm;
             }
             ssd_reserve_failure exec_fail = {};
-            if (!executor->reserve_workspace(tokens, pass, &exec_fail)) {
+            if (prefill_tokens > 0 && !executor->reserve_workspace(prefill_tokens, pass, &exec_fail)) {
+                if (failure) { *failure = exec_fail; }
+                release_workspace();
+                return false;
+            }
+            if (executor->ep_size > 1 && ep_tokens > 0 &&
+                    !executor->reserve_ep_workspace(ep_tokens, ep_pass, ep_exact, &exec_fail)) {
                 if (failure) { *failure = exec_fail; }
                 release_workspace();
                 return false;
             }
         }
         return true;
+    }
+
+    bool reserve_workspace(uint32_t tokens, const std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> & nodes,
+            ssd_reserve_failure * failure = nullptr) {
+        return reserve_workspace(tokens, is_expert_parallel() ? tokens : 0, true, nodes, failure);
     }
 
     void release_workspace() {
@@ -1027,7 +1353,8 @@ struct llama_ssd_executor_group {
     // The slots of physical layer `layer` the GPU maps, when it computes a ubatch of `routes` routes (`ntokens` rows) there; else null.
     const llama_ssd_slot_map * slots_for(int layer, int64_t routes, int ntokens = 1) const {
         const auto * runtime = layer >= 0 && size_t(layer) < by_layer.size() ? by_layer[size_t(layer)] : nullptr;
-        const auto * map = runtime ? runtime->slots_of(layer) : nullptr;
+        if (!runtime || runtime->ep_size > 1) { return nullptr; }
+        const auto * map = runtime->slots_of(layer);
         return map && map->takes(routes, runtime->layout.abi()->experts, ntokens) ? map : nullptr;
     }
 };
@@ -1093,14 +1420,14 @@ inline void llama_ssd_add_row_stats(ssd_cpu_sink_stats & sum, const ssd_cpu_sink
 // The next layer's predicted experts (hint: each row's, likeliest first) to the sink's prefetch: every row's likeliest,
 // then every row's next, without repeats.
 inline void llama_ssd_hand_hint(llama_ssd_cpu_sink_runtime & runtime, int layer, const ggml_tensor * hint, int ntokens) {
-    const auto * predicted = static_cast<const int32_t *>(hint->data);
+    const auto * predicted = runtime.routes(hint, runtime.ep_hint);
     const int per_row = static_cast<int>(ggml_nelements(hint) / ntokens);
     int32_t merged[64];
     int n = 0;
     for (int rank = 0; rank < per_row && n < 64; ++rank) {
         for (int r = 0; r < ntokens && n < 64; ++r) {
             const int32_t expert = predicted[size_t(r) * per_row + rank];
-            if (std::find(merged, merged + n, expert) == merged + n) { merged[n++] = expert; }
+            if (expert >= 0 && std::find(merged, merged + n, expert) == merged + n) { merged[n++] = expert; }
         }
     }
     runtime.prefetch_hint(runtime.sink, layer + 1, merged, n);
@@ -1163,13 +1490,11 @@ inline void llama_ssd_cpu_sink_resolve(ggml_tensor * dst, int ith, int nth, void
     runtime.total_us += stats.total_us;
 }
 
-inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
+inline void llama_ssd_cpu_sink_compute_rank(ggml_tensor * dst, int ith, int nth,
+        llama_ssd_cpu_sink_node & node, llama_ssd_cpu_sink_runtime & runtime) {
     // Every CPU-backend ggml thread enters (n_tasks = GGML_N_TASKS_MAX). No C++
     // exception may escape this callback.
     GGML_ASSERT(ith >= 0 && ith < nth);
-    auto & node = *static_cast<llama_ssd_cpu_sink_node *>(userdata);
-    GGML_ASSERT(node.runtime);
-    auto & runtime = *node.runtime;
     // The graph prepared the executor before it started (prepare_graph).
     GGML_ASSERT(runtime.sink && runtime.cpu_api);
     if (ith != 0) {
@@ -1193,51 +1518,79 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     GGML_ASSERT(ggml_nelements(ids) % ntokens == 0);
     const int nslots = static_cast<int>(ggml_nelements(ids) / ntokens);
 
+    const auto * selected = runtime.routes(ids, runtime.ep_ids);
+    auto * result = static_cast<float *>(dst->data);
+    if (runtime.ep_rank != 0) {
+        GGML_ASSERT(runtime.ep_partial.capacity() >= size_t(latent) * size_t(ntokens));
+        result = runtime.ep_partial.data();
+    }
+    if (runtime.ep_size > 1 && std::all_of(selected, selected + size_t(nslots) * size_t(ntokens),
+            [](int32_t expert) { return expert < 0; })) {
+        std::fill(result, result + size_t(latent) * size_t(ntokens), 0.0f);
+        return;
+    }
+
     ssd_cpu_sink_stats stats = {};
     ssd_cpu_prefill_stats grouped_stats = {};
     char error[512] = {};
     bool ok;
     ssd_cpu_sink_activation activation = node.activation;
+    const int64_t hidden = runtime.layout.abi()->hidden;
+    const int64_t local_experts = runtime.layout.abi()->experts;
+    const int64_t full_experts = runtime.full_experts();
     if (node.post_exp_norm) {
         const ggml_tensor * norm = dst->src[3];
         GGML_ASSERT(norm && norm->type == GGML_TYPE_F32 && ggml_is_contiguous(norm));
         const bool ungated_act = activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR ||
             activation.kind == SSD_CPU_SINK_ACTIVATION_RELU_SQR_CLAMP;
-        const int rows = ungated_act ? runtime.layout.abi()->experts : 1;
+        const int64_t rows = ungated_act ? full_experts : 1;
         GGML_ASSERT(ggml_nelements(norm) == latent * rows);
-        activation.post_exp_norm = static_cast<const float *>(norm->data);
+        const auto * norm_data = static_cast<const float *>(norm->data);
+        activation.post_exp_norm = ungated_act ? runtime.gather_ep_rows(norm_data, latent, runtime.ep_post_norm) : norm_data;
         activation.post_exp_norm_eps = node.post_exp_norm_eps;
     }
-    const int64_t hidden = runtime.layout.abi()->hidden;
-    const int64_t experts = runtime.layout.abi()->experts;
-    auto bind_bias = [&](bool enabled, int slot, int64_t rows) -> const float * {
+    auto bind_bias = [&](bool enabled, int slot, int64_t rows, llama_ssd_vm_buffer<float> & scratch) -> const float * {
         if (!enabled) { return nullptr; }
         const ggml_tensor * bias = dst->src[slot];
         GGML_ASSERT(bias && bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias));
-        GGML_ASSERT(ggml_nelements(bias) == rows * experts);
-        return static_cast<const float *>(bias->data);
+        GGML_ASSERT(ggml_nelements(bias) == rows * full_experts);
+        return runtime.gather_ep_rows(static_cast<const float *>(bias->data), rows, scratch);
     };
-    activation.up_bias = bind_bias(node.up_bias, 5, hidden);
-    activation.gate_bias = bind_bias(node.gate_bias, 6, hidden);
-    activation.down_bias = bind_bias(node.down_bias, 7, latent);
+    activation.up_bias = bind_bias(node.up_bias, 5, hidden, runtime.ep_up_bias);
+    activation.gate_bias = bind_bias(node.gate_bias, 6, hidden, runtime.ep_gate_bias);
+    activation.down_bias = bind_bias(node.down_bias, 7, latent, runtime.ep_down_bias);
     const bool has_scales = node.up_scale || node.gate_scale || node.down_scale;
     if (has_scales) {
         const ggml_tensor * scales = dst->src[8];
         const int n_cols = int(node.up_scale) + int(node.gate_scale && !node.merged_gate_up_scale) + int(node.down_scale);
         GGML_ASSERT(scales && scales->type == GGML_TYPE_F32 && ggml_is_contiguous(scales));
-        GGML_ASSERT(ggml_nelements(scales) == experts * n_cols);
+        GGML_ASSERT(ggml_nelements(scales) == full_experts * n_cols);
         const auto * base = static_cast<const float *>(scales->data);
+        const float * col_base = base;
+        int64_t col_stride = full_experts;
+        if (runtime.ep_size > 1) {
+            GGML_ASSERT(runtime.ep_scales.capacity() >= size_t(local_experts) * size_t(n_cols));
+            for (int c = 0; c < n_cols; ++c) {
+                for (int64_t e = 0; e < local_experts; ++e) {
+                    const int64_t global_e = e * runtime.ep_size + runtime.ep_rank;
+                    runtime.ep_scales[size_t(c) * size_t(local_experts) + size_t(e)] =
+                        base[size_t(c) * size_t(full_experts) + size_t(global_e)];
+                }
+            }
+            col_base = runtime.ep_scales.data();
+            col_stride = local_experts;
+        }
         int col = 0;
         if (node.up_scale) {
-            activation.up_scale = base + size_t(col++) * size_t(experts);
+            activation.up_scale = col_base + size_t(col++) * size_t(col_stride);
         }
         if (node.gate_scale) {
             activation.gate_scale = node.merged_gate_up_scale
                 ? activation.up_scale
-                : base + size_t(col++) * size_t(experts);
+                : col_base + size_t(col++) * size_t(col_stride);
         }
         if (node.down_scale) {
-            activation.down_scale = base + size_t(col++) * size_t(experts);
+            activation.down_scale = col_base + size_t(col++) * size_t(col_stride);
         }
     }
     const bool has_bias = node.up_bias || node.gate_bias || node.down_bias;
@@ -1247,14 +1600,14 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
         // the next layer's predicted experts for every token, for the sink's read-ahead
         if (const ggml_tensor * hint = dst->src[4]; hint && runtime.prefill_hint) {
             GGML_ASSERT(hint->type == GGML_TYPE_I32 && ggml_is_contiguous(hint) && hint->ne[1] == ntokens);
-            runtime.prefill_hint(runtime.sink, node.layer + 1, static_cast<const int32_t *>(hint->data), ntokens,
+            runtime.prefill_hint(runtime.sink, node.layer + 1, runtime.routes(hint, runtime.ep_hint), ntokens,
                 static_cast<int>(hint->ne[0]));
         }
         runtime.prefill.initialize(node.cpu_reg, runtime.sink);
         ok = runtime.prefill.run_activation(runtime.prefill.context, node.layer,
-            static_cast<const float *>(input->data), static_cast<const int32_t *>(ids->data),
+            static_cast<const float *>(input->data), selected,
             static_cast<const float *>(weights->data), nslots, ntokens,
-            &activation, static_cast<float *>(dst->data),
+            &activation, result,
             &grouped_stats, error, sizeof(error));
         stats = grouped_stats.stream;
     } else {
@@ -1265,9 +1618,9 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
         GGML_ASSERT(!hint || (hint->type == GGML_TYPE_I32 && ggml_is_contiguous(hint) &&
             ggml_nelements(hint) % ntokens == 0));
         const auto * in = static_cast<const float *>(input->data);
-        const auto * id = static_cast<const int32_t *>(ids->data);
+        const auto * id = selected;
         const auto * wt = static_cast<const float *>(weights->data);
-        auto * out = static_cast<float *>(dst->data);
+        auto * out = result;
         llama_ssd_record_slot_gap_enter(runtime, node.layer, ntokens, ggml_time_us());
         const int per_run = ntokens == 1 ? 1 : std::max(1, 256 / std::max(1, nslots));
         ok = true;
@@ -1371,3 +1724,89 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     }
 }
 
+// The graph's existing CPU workers form one team per EP rank, including each
+// rank's CPU miss path. Only the coordinators rendezvous before the graph can
+// consume their sum. When fewer graph threads exist than EP ranks, remaining
+// partitions run sequentially on thread 0.
+inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    auto & node = *static_cast<llama_ssd_cpu_sink_node *>(userdata);
+    GGML_ASSERT(node.runtime);
+    auto & primary = *node.runtime;
+    if (primary.ep_peers.empty()) {
+        llama_ssd_cpu_sink_compute_rank(dst, ith, nth, node, primary);
+        return;
+    }
+    const int ep_ranks = 1 + int(primary.ep_peers.size());
+    const int active = std::min(ep_ranks, nth);
+    const int base = nth / active;
+    const int rem = nth % active;
+    auto rank_begin = [&](int r) { return r * base + std::min(r, rem); };
+    auto rank_size = [&](int r) { return base + (r < rem ? 1 : 0); };
+
+    int my_rank = 0;
+    for (int r = 0; r < active; ++r) {
+        if (ith < rank_begin(r) + rank_size(r)) {
+            my_rank = r;
+            break;
+        }
+    }
+    const int local_ith = ith - rank_begin(my_rank);
+    const int local_nth = rank_size(my_rank);
+
+    if (my_rank > 0) {
+        auto & peer = *primary.ep_peers[size_t(my_rank - 1)];
+        const auto start = ggml_time_us();
+        llama_ssd_cpu_sink_compute_rank(dst, local_ith, local_nth, node, peer);
+        if (local_ith == 0) {
+            {
+                std::lock_guard<std::mutex> lock(peer.ep_mutex);
+                peer.ep_start = start;
+                peer.ep_end = ggml_time_us();
+                peer.ep_ready = true;
+            }
+            peer.ep_condition.notify_one();
+        }
+        return;
+    }
+
+    const auto start = ggml_time_us();
+    llama_ssd_cpu_sink_compute_rank(dst, local_ith, local_nth, node, primary);
+    if (local_ith != 0) { return; }
+    const auto local_end = ggml_time_us();
+
+    for (int r = 1; r < active; ++r) {
+        auto & peer = *primary.ep_peers[size_t(r - 1)];
+        std::unique_lock<std::mutex> lock(peer.ep_mutex);
+        peer.ep_condition.wait(lock, [&] { return peer.ep_ready; });
+        peer.ep_ready = false;
+    }
+    for (int r = active; r < ep_ranks; ++r) {
+        auto & peer = *primary.ep_peers[size_t(r - 1)];
+        peer.ep_start = ggml_time_us();
+        llama_ssd_cpu_sink_compute_rank(dst, 0, 1, node, peer);
+        peer.ep_end = ggml_time_us();
+    }
+
+    const auto both_ready = ggml_time_us();
+    auto * result = static_cast<float *>(dst->data);
+    const size_t n_out = size_t(ggml_nelements(dst));
+    for (auto * peer : primary.ep_peers) {
+        GGML_ASSERT(peer->ep_partial.capacity() >= n_out);
+        const float * partial = peer->ep_partial.data();
+        for (size_t i = 0; i < n_out; ++i) {
+            result[i] += partial[i];
+        }
+    }
+    if (primary.services.events) {
+        const auto & peer1 = *primary.ep_peers.front();
+        const int64_t overlap = std::max<int64_t>(0, std::min(local_end, peer1.ep_end) - std::max(start, peer1.ep_start));
+        const auto saved = primary.services.events->event("ssd.ep.combine",
+            "{\"layer\":" + std::to_string(node.layer) + ",\"tokens\":" + std::to_string(dst->ne[1]) +
+            ",\"prefill\":" + std::to_string(node.prefill) + ",\"threads\":" + std::to_string(nth) +
+            ",\"ep_size\":" + std::to_string(ep_ranks) +
+            ",\"rank0_us\":" + std::to_string(local_end - start) + ",\"rank1_us\":" + std::to_string(peer1.ep_end - peer1.ep_start) +
+            ",\"overlap_us\":" + std::to_string(overlap) + ",\"join_us\":" + std::to_string(both_ready - local_end) +
+            ",\"sum_us\":" + std::to_string(ggml_time_us() - both_ready) + "}");
+        if (!saved) { GGML_ABORT("expert-parallel timing: %s", saved.error.c_str()); }
+    }
+}

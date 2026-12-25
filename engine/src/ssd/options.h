@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <map>
+#include <vector>
 
 struct llama_ssd_options {
     ssd::settings::snapshot settings;
@@ -52,8 +53,13 @@ struct llama_ssd_context {
         ssd::runtime_services services;
         std::unique_ptr<void, llama_ssd_source_delete> transport;
     };
+    enum class backend_role {
+        model,
+        expert_peer,
+    };
     std::map<ggml_backend_dev_t, device_binding> additional_devices;
-    void attach_backend(ggml_backend_t backend, llama_split_mode mode, bool dense_streaming = true);
+    void attach_backend(ggml_backend_t backend, llama_split_mode mode, bool dense_streaming = true,
+            backend_role role = backend_role::model);
     const ssd::runtime_services & services_for(ggml_backend_dev_t device) const;
     const ssd::runtime_services * bound_services_for(ggml_backend_dev_t device) const;
     ggml_backend_dev_t device_for(const ssd::runtime_services & target) const;
@@ -62,3 +68,10 @@ struct llama_ssd_context {
 struct llama_ssd_host_reservation {
     ssd::host::allocation_ticket ticket;
 };
+
+// Select `ep_size - 1` distinct discrete peer GPUs matching `primary_dev`'s backend registry,
+// preserving the order in `eligible_devices`. Throws if fewer eligible peers are available.
+std::vector<ggml_backend_dev_t> llama_ssd_select_ep_peers(
+        ggml_backend_dev_t primary_dev,
+        const std::vector<ggml_backend_dev_t> & eligible_devices,
+        uint64_t ep_size);

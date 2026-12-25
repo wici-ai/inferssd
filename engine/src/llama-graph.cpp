@@ -2691,8 +2691,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         descriptor->cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
         descriptor->runtime = cpu_sink_runtime->by_layer.at(physical_layer);
         // Validate against physical tensor expert count (ne[2]), not logical n_expert,
-        // so callers with virtual router columns (e.g. zaya1's skip-expert class) match cleanly.
-        GGML_ASSERT(physical_exps && physical_exps->ne[2] == descriptor->runtime->layout.abi()->experts);
+        // so callers with virtual router columns (e.g. zaya1's skip-expert class) match cleanly,
+        // and sharded EP runtimes compare against their unsharded full expert count.
+        GGML_ASSERT(physical_exps && physical_exps->ne[2] == descriptor->runtime->full_experts());
         if (arch == LLM_ARCH_GROVEMOE) {
             GGML_ASSERT(cpu_sink_runtime->matches_layer_tensor(physical_layer, physical_exps));
         }
@@ -2748,6 +2749,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         descriptor->merged_gate_up_scale = gate_up_exps != nullptr && up_exps_s != nullptr;
         descriptor->layer = physical_layer;
         descriptor->slots = int(ggml_nelements(selected_experts) / n_tokens);
+        descriptor->hint_slots = cpu_sink_prefetch_hint ? int(ggml_nelements(cpu_sink_prefetch_hint) / n_tokens) : 0;
         descriptor->prefill = cpu_sink_prefill;
         if (post_exp_norm && post_exp_norm->type != GGML_TYPE_F32) {
             post_exp_norm = ggml_cast(ctx0, post_exp_norm, GGML_TYPE_F32);

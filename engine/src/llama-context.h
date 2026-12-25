@@ -451,7 +451,7 @@ public:
     // pass_tokens: the tokens of the prompt pass the graph is reserved for, whose executor memory is held with it (0: none);
     // pass_graph: the graph's result, whose sink nodes the pass runs
     bool reserve_compute_graph(ggml_cgraph * graph, bool prefill, const std::function<void()> & admitted = {},
-        uint32_t pass_tokens = 0, const llm_graph_result * pass_graph = nullptr);
+        uint32_t pass_tokens = 0, const llm_graph_result * pass_graph = nullptr, uint32_t ep_tokens = 0);
 
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
@@ -673,6 +673,7 @@ private:
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
     uint32_t cpu_sink_warm_reserve_ubatch = 0; // temporary token floor for warm prefill baseline step-down (does not inflate n_outputs)
+    std::vector<ggml_backend_ptr> ep_backends; // expert-only peer GPUs, outside the dense graph scheduler
     std::unique_ptr<llama_ssd_executor_group> cpu_sink_runtime;
     std::atomic<bool> ssd_sink_pass_active { false };
     std::unique_ptr<ssd::ple_warmer> ple_warmer;

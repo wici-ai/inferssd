@@ -51,11 +51,15 @@ int main(int argc, char ** argv) {
         return 0;
     }
     using namespace ssd::settings;
-    assert(registry().size() == 14);
+    assert(registry().size() == 15);
     assert(parse("inferssd-settings 1\nmodel.engram_prefetch=1\nmodel.hc_fused=0\n", "model.ssd"));
     assert(!parse("inferssd-settings 1\nmodel.hc_fused=2\n", "model-invalid.ssd"));
+    assert(parse("inferssd-settings 1\nexpert.parallel=2\n", "ep.ssd"));
+    assert(!parse("inferssd-settings 1\nexpert.parallel=0\n", "ep-zero.ssd"));
+    assert(!parse("inferssd-settings 1\nexpert.parallel=17\n", "ep-high.ssd"));
     auto base = parse("", "");
     assert(base);
+    assert(*base.value.integer("expert.parallel") == 1);
     assert(*base.value.integer("prefetch.depth") == 64);
     assert(base.value.integer("expert.source") == nullptr);
     assert(base.value.paths("kv.spill_directory") && base.value.paths("kv.spill_directory")->empty());
@@ -126,6 +130,8 @@ int main(int argc, char ** argv) {
         assert(scopes.at("cpu.decode_participants").object.at("scope").text == "all");
         assert(scopes.at("vram.max_slots").object.at("scope").text == "all");
         assert(scopes.at("vram.budget").object.at("scope").text == "all");
+        assert(scopes.at("expert.parallel").object.at("scope").text == "all");
+        assert(scopes.at("expert.parallel").object.at("backend").text == "CUDA,ROCm");
         // The VRAM tier's keys name the backends that carry it; the others have none.
         for (const char * key : { "vram.max_slots", "vram.reserve_mib" }) {
             assert(scopes.at(key).object.at("backend").text == "CUDA,ROCm,Vulkan");
@@ -144,6 +150,8 @@ int main(int argc, char ** argv) {
     std::vector<override_value> cli;
     assert(cli_override("--ssd-prefetch-depth", "6", cli));
     assert(cli.size() == 1 && cli[0].key == "prefetch.depth");
+    assert(cli_override("--ssd-expert-parallel", "2", cli));
+    assert(cli.size() == 2 && cli[1].key == "expert.parallel" && cli[1].literal == "2");
     assert(!cli_override("--ssd-cpu-threads", "6", cli));
     assert(!cli_override("--ssd-unknown", "3", cli));
     const auto unrelated = cli_override("--port", "8080", cli);
