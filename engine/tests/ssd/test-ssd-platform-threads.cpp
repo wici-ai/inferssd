@@ -154,6 +154,38 @@ static void test_pin(const cpu_list & cpus) {
         std::string why_neg, why_hi;
         require(!pin_current_thread({ -1 }, &why_neg) && !why_neg.empty(), "invalid negative CPU reports a diagnostic reason");
         require(!pin_current_thread({ 100000 }, &why_hi) && !why_hi.empty(), "out-of-range CPU reports a diagnostic reason");
+#if defined(__linux__) || defined(__FreeBSD__)
+        const int unallowed = CPU_SETSIZE - 1;
+        if (!contains(cpus, unallowed)) {
+            std::string why_err;
+            require(!pin_current_thread({ unallowed }, &why_err) &&
+                    why_err.find(std::to_string(unallowed)) != std::string::npos &&
+                    why_err.find("errno ") != std::string::npos,
+                    "POSIX pthread_setaffinity_np failure reports requested CPUs and numeric errno: " + why_err);
+
+            std::string why_mismatch;
+            require(!pin_current_thread({ cpus.front(), unallowed }, &why_mismatch) &&
+                    why_mismatch.find(std::to_string(unallowed)) != std::string::npos &&
+                    (why_mismatch.find("actual=") != std::string::npos || why_mismatch.find("errno ") != std::string::npos),
+                    "POSIX narrowed/rejected mask reports requested and observed details: " + why_mismatch);
+            require(pin_current_thread(cpus), "restore thread affinity after POSIX diagnostic check");
+        }
+#elif defined(_WIN32)
+        std::string why_bad_handle;
+        require(!pin_thread(nullptr, { cpus.front() }, &why_bad_handle) &&
+                why_bad_handle.find("GetThreadGroupAffinity failed: error 6") != std::string::npos,
+                "Windows invalid thread handle captures Win32 error 6 at source: " + why_bad_handle);
+        int disallowed_cpu = -1;
+        for (int c = 0; c < int(sizeof(DWORD_PTR) * 8); ++c) {
+            if (!contains(cpus, c)) { disallowed_cpu = c; break; }
+        }
+        if (disallowed_cpu >= 0) {
+            std::string why_disallowed;
+            require(!pin_current_thread({ disallowed_cpu }, &why_disallowed) &&
+                    why_disallowed.find("exceeds process affinity mask") != std::string::npos,
+                    "Windows disallowed CPU reports requested vs process affinity mask: " + why_disallowed);
+        }
+#endif
         require(placement() == before, "a refused pin leaves the thread as it was");
     }
     for (int cpu : { cpus.front(), cpus.back() }) {
