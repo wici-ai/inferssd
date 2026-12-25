@@ -590,6 +590,94 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
         }
     }
 
+    // 5. LIGHTNING_INDEXER_SELECT (internally tiled indexer + nested Top-K):
+    //    must reserve nested Top-K scratch via the shared dispatcher, fail cleanly before
+    //    compute when budget is below the 64-row Top-K double buffer, and cause zero scratch
+    //    growth during graph_compute after a successful reserve.
+    if (ok) {
+        auto build_indexer_select = [](ggml_context * ctx) -> ggml_cgraph * {
+            const int64_t hsk = 128, nh = 4, n_pool = 65, nb = 135;
+            const int32_t n_top = 8, n_blk = 4, n_extra = 3, n_kv = 260, n_tile = 64;
+            const int64_t tile_cap = std::min<int64_t>(n_tile, nb);
+            ggml_tensor * q      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, nh, nb);
+            ggml_tensor * k      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hsk, 1, n_pool);
+            ggml_tensor * w      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, tile_cap);
+            ggml_tensor * vis    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nb);
+            ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pool);
+            ggml_tensor * extra  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, nb);
+            ggml_tensor * out    = ggml_lightning_indexer_select(
+                ctx, q, k, w, vis, blocks, extra, n_top, n_kv, 0,
+                GGML_LIGHTNING_INDEXER_SELECT_USE_SCORE, n_tile);
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, 32, false);
+            ggml_build_forward_expand(gf, out);
+            return gf;
+        };
+
+        // First: tight limit (4096 B) must fail during reserve before compute.
+        {
+            ggml_init_params p { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_cgraph * gf = build_indexer_select(ctx);
+            set_limit(4096);
+            const bool reserved = ggml_backend_sched_reserve(sched, gf);
+            const auto info = ggml_backend_sched_get_reserve_failure_info(sched);
+            if (reserved ||
+                info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH ||
+                !info.is_memory_pressure || !info.has_deficit || info.deficit_bytes == 0) {
+                std::fprintf(stderr,
+                    "graph_reserve_prealloc: indexer tight limit expected SCRATCH OOM (reserved=%d kind=%d mp=%d has_def=%d def=%zu)\n",
+                    int(reserved), int(info.kind), int(info.is_memory_pressure),
+                    int(info.has_deficit), info.deficit_bytes);
+                ok = false;
+            }
+            ggml_free(ctx);
+        }
+
+        // Second: unconstrained reserve must preallocate nested Top-K scratch and compute
+        // must execute with zero additional scratch growth.
+        if (ok) {
+            set_limit(0);
+            ggml_init_params p { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_cgraph * gf = build_indexer_select(ctx);
+            if (!ggml_backend_sched_reserve(sched, gf)) {
+                std::fprintf(stderr, "graph_reserve_prealloc: unconstrained indexer reserve failed\n");
+                ok = false;
+            } else {
+                size_t sx0 = 0, sy0 = 0, ssk0 = 0;
+                get_sizes(vk, &sx0, &sy0, &ssk0);
+                if (sx0 == 0) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: indexer reserve left prealloc_x=0\n");
+                    ok = false;
+                } else {
+                    ggml_backend_sched_alloc_graph(sched, gf);
+                    ggml_tensor * out = ggml_graph_node(gf, 0);
+                    for (int s = 0; s < 6; ++s) {
+                        ggml_tensor * t = out->src[s];
+                        if (!t) { continue; }
+                        if (t->type == GGML_TYPE_F32) {
+                            std::vector<float> v(ggml_nelements(t), 0.125f);
+                            ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+                        } else if (t->type == GGML_TYPE_I32) {
+                            std::vector<int32_t> v(ggml_nelements(t), s == 3 ? 65 : 0);
+                            ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(int32_t));
+                        }
+                    }
+                    const ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
+                    size_t sx1 = 0, sy1 = 0, ssk1 = 0;
+                    get_sizes(vk, &sx1, &sy1, &ssk1);
+                    if (st != GGML_STATUS_SUCCESS || sx1 != sx0 || sy1 != sy0 || ssk1 != ssk0) {
+                        std::fprintf(stderr,
+                            "graph_reserve_prealloc: indexer compute failed or grew scratch (st=%d x:%zu->%zu y:%zu->%zu sk:%zu->%zu)\n",
+                            int(st), sx0, sx1, sy0, sy1, ssk0, ssk1);
+                        ok = false;
+                    }
+                }
+            }
+            ggml_free(ctx);
+        }
+    }
+
     set_limit(0);
     ggml_backend_sched_free(sched);
     if (ok) {
