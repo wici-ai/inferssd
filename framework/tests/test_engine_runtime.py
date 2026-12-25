@@ -200,7 +200,7 @@ def test_windows_port_busy_queries_active_tcp_listeners(monkeypatch, bind_addres
     fake_win32 = types.SimpleNamespace(
         tcp_listeners=lambda: listeners,
         tcp6_listeners=lambda: [],
-        port_bind_blocked=lambda _address, _port: False,
+        port_bind_blocked=lambda _address, _port, *, check_dual_stack=False: False,
     )
     monkeypatch.setitem(sys.modules, "inferssd.platform.windows.win32", fake_win32)
     monkeypatch.setitem(
@@ -212,26 +212,34 @@ def test_windows_port_busy_queries_active_tcp_listeners(monkeypatch, bind_addres
 
 
 @pytest.mark.parametrize(
-    "bind_address,listeners6,bind_blocked,busy",
+    "bind_address,listeners6,expected_dual_check,bind_blocked,busy",
     [
-        ("127.0.0.1", [], False, False),
-        ("127.0.0.1", [("::", 8080, 200)], False, True),
-        ("127.0.0.1", [("::1", 8080, 201)], False, True),
-        ("127.0.0.1", [("::1", 8081, 202)], False, False),
-        ("127.0.0.1", [("fe80::1", 8080, 203)], False, False),
-        ("0.0.0.0", [("fe80::1", 8080, 204)], False, True),
-        ("127.0.0.1", [], True, True),
-        ("0.0.0.0", [], True, True),
+        ("127.0.0.1", [], False, False, False),
+        ("127.0.0.1", [("::", 8080, 200)], True, False, False),
+        ("127.0.0.1", [("::", 8080, 200)], True, True, True),
+        ("127.0.0.1", [("::1", 8080, 201)], False, False, False),
+        ("127.0.0.1", [("::ffff:127.0.0.1", 8080, 202)], True, True, True),
+        ("127.0.0.1", [("fe80::1", 8080, 203)], False, False, False),
+        ("0.0.0.0", [("::", 8080, 204)], True, True, True),
+        ("0.0.0.0", [("fe80::1", 8080, 205)], False, False, False),
+        ("127.0.0.1", [], False, True, True),
+        ("0.0.0.0", [], False, True, True),
     ],
 )
-def test_windows_port_busy_detects_ipv6_listeners_and_excluded_ports(
-    monkeypatch, bind_address, listeners6, bind_blocked, busy
+def test_windows_port_busy_distinguishes_ipv6_only_dual_stack_and_excluded_ports(
+    monkeypatch, bind_address, listeners6, expected_dual_check, bind_blocked, busy
 ):
     monkeypatch.setattr(core.sys, "platform", "win32")
+    seen_dual: list[bool] = []
+
+    def _fake_blocked(_address: str, _port: int, *, check_dual_stack: bool = False) -> bool:
+        seen_dual.append(check_dual_stack)
+        return bind_blocked
+
     fake_win32 = types.SimpleNamespace(
         tcp_listeners=lambda: [],
         tcp6_listeners=lambda: listeners6,
-        port_bind_blocked=lambda _address, _port: bind_blocked,
+        port_bind_blocked=_fake_blocked,
     )
     monkeypatch.setitem(sys.modules, "inferssd.platform.windows.win32", fake_win32)
     monkeypatch.setitem(
@@ -240,6 +248,55 @@ def test_windows_port_busy_detects_ipv6_listeners_and_excluded_ports(
         types.SimpleNamespace(win32=fake_win32),
     )
     assert core.NativeEffects("127.0.0.1", bind_address=bind_address).port_busy(8080) is busy
+    assert seen_dual == [expected_dual_check]
+
+
+def test_windows_port_busy_live_ipv6_only_and_dual_stack_sockets(monkeypatch):
+    from inferssd.platform.windows import win32
+
+    if not getattr(socket, "has_ipv6", False):
+        pytest.skip("IPv6 not available")
+
+    def _run_with_listener(
+        listen_addr: str, v6only: int, reported_rows: list[tuple[str, int, int]]
+    ) -> None:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as srv6:
+            srv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+            try:
+                srv6.bind((listen_addr, 0))
+            except OSError:
+                pytest.skip(f"cannot bind {listen_addr} with IPV6_V6ONLY={v6only}")
+            srv6.listen(1)
+            port = srv6.getsockname()[1]
+
+            monkeypatch.setattr(core.sys, "platform", "win32")
+            fake_win32 = types.SimpleNamespace(
+                tcp_listeners=lambda: [],
+                tcp6_listeners=lambda: [(a, port, pid) for a, _p, pid in reported_rows],
+                port_bind_blocked=win32.port_bind_blocked,
+            )
+            monkeypatch.setitem(sys.modules, "inferssd.platform.windows.win32", fake_win32)
+            monkeypatch.setitem(
+                sys.modules,
+                "inferssd.platform.windows",
+                types.SimpleNamespace(win32=fake_win32),
+            )
+
+            expected_busy = v6only == 0
+            for bind_addr in ("127.0.0.1", "0.0.0.0"):
+                assert (
+                    core.NativeEffects("127.0.0.1", bind_address=bind_addr).port_busy(port)
+                    is expected_busy
+                )
+            if v6only == 1:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv4:
+                    srv4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    srv4.bind(("127.0.0.1", port))
+                    srv4.listen(1)
+
+    _run_with_listener("::1", 1, [("::1", 0, 101)])
+    _run_with_listener("::", 1, [("::", 0, 102)])
+    _run_with_listener("::", 0, [("::", 0, 103)])
 
 
 def test_windows_port_bind_blocked_handles_excluded_range_and_in_use(monkeypatch):

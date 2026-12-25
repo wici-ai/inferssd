@@ -798,13 +798,26 @@ def tcp6_listeners() -> list[tuple[str, int, int]]:
     return rows
 
 
-def port_bind_blocked(bind_address: str, port: int) -> bool:
-    """Whether binding IPv4 BIND_ADDRESS:PORT is rejected on Windows (e.g. Hyper-V/WinNAT
-    excluded port range or SO_EXCLUSIVEADDRUSE conflict), while letting TIME_WAIT pass."""
-    addresses = ("0.0.0.0", "127.0.0.1") if bind_address == "0.0.0.0" else (bind_address,)
-    for address in addresses:
+def port_bind_blocked(bind_address: str, port: int, *, check_dual_stack: bool = False) -> bool:
+    """Whether binding IPv4 BIND_ADDRESS:PORT is rejected on Windows.
+
+    When CHECK_DUAL_STACK is set (a wildcard or IPv4-mapped IPv6 listener exists on PORT),
+    probe the target IPv4 address(es) exclusively (SO_EXCLUSIVEADDRUSE on Windows, or
+    without SO_REUSEADDR elsewhere) so a dual-stack (IPV6_V6ONLY=0) listener fails with
+    WSAEACCES/WSAEADDRINUSE while an IPv6-only (IPV6_V6ONLY=1) listener and listeners on
+    other IPv4 interfaces stay free. Always follow with a SO_REUSEADDR probe on the target
+    IPv4 address(es) to catch Hyper-V/WinNAT excluded port ranges and SO_EXCLUSIVEADDRUSE
+    conflicts while letting TIME_WAIT pass.
+    """
+
+    def _probe(address: str, *, reuse_addr: bool, exclusive: bool = False) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if exclusive:
+                exclusive_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if exclusive_opt is not None:
+                    probe.setsockopt(socket.SOL_SOCKET, exclusive_opt, 1)
+            elif reuse_addr:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((address, port))
             except OSError as error:
@@ -815,4 +828,14 @@ def port_bind_blocked(bind_address: str, port: int) -> bool:
                 ):
                     return True
                 raise
+        return False
+
+    addresses = ("0.0.0.0", "127.0.0.1") if bind_address == "0.0.0.0" else (bind_address,)
+    if check_dual_stack:
+        for address in addresses:
+            if _probe(address, reuse_addr=False, exclusive=True):
+                return True
+    for address in addresses:
+        if _probe(address, reuse_addr=True):
+            return True
     return False
