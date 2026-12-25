@@ -44,7 +44,6 @@
 // Differences from the upstream port:
 //  - no per-model classes in this tree, so the engram constants live on llama_model;
 //  - hyper-connection mixing always uses plain ggml ops (the fused DSV4 HC kernels are not ported);
-//  - wo_a is loaded 2D and reshaped in the graph;
 //  - no per-layer input embedding extraction and no MTP graph.
 
 namespace {
@@ -696,10 +695,7 @@ ggml_tensor * llm_build_deepseek41::build_attention_tail(
     out = ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, nt);
     out = ggml_permute(ctx0, out, 0, 2, 1, 3);
 
-    // the loader keeps wo_a as the file stores it, (o_group_dim, o_lora_rank * n_groups)
-    ggml_tensor * wo_a = ggml_reshape_3d(ctx0, layer.wo_a, layer.wo_a->ne[0], o_lora_rank, n_groups);
-
-    ggml_tensor * oa = ggml_mul_mat(ctx0, wo_a, out);
+    ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
     cb(oa, "attn_wo_a", il);
 
     oa = ggml_permute(ctx0, oa, 0, 2, 1, 3);

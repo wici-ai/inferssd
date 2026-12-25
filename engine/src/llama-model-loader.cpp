@@ -1496,7 +1496,48 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_tensor * t_meta = get_tensor_meta(tn.str().c_str());
-    ggml_backend_buffer_type_t buft = buft_for_tensor(t_meta);
+    ggml_tensor reshaped_meta;
+    bool reshaped = false;
+    if (t_meta != nullptr && (flags & TENSOR_ALLOW_RESHAPE)) {
+        int64_t expected_nelements = 1;
+        bool dims_match = true;
+        for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
+            const int64_t want = i < ne.size() ? ne.begin()[i] : 1;
+            if (want <= 0) {
+                dims_match = false;
+                expected_nelements = -1;
+                break;
+            }
+            if (want != t_meta->ne[i]) {
+                dims_match = false;
+            }
+            expected_nelements *= want;
+        }
+        if (!dims_match) {
+            const int64_t ne0 = ne.size() > 0 ? ne.begin()[0] : 1;
+            if (!ggml_is_contiguous(t_meta) || expected_nelements != ggml_nelements(t_meta) || ne0 % ggml_blck_size(t_meta->type) != 0) {
+                throw std::runtime_error(
+                        format("%s: tensor '%s' has wrong shape; expected %s, got %s",
+                            __func__, tn.str().c_str(),
+                            llama_format_tensor_shape(std::vector<int64_t>(ne)).c_str(),
+                            llama_format_tensor_shape(t_meta).c_str()));
+            }
+            reshaped_meta = *t_meta;
+            for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
+                reshaped_meta.ne[i] = i < ne.size() ? ne.begin()[i] : 1;
+            }
+            reshaped_meta.nb[0] = ggml_type_size(reshaped_meta.type);
+            reshaped_meta.nb[1] = reshaped_meta.nb[0] * (reshaped_meta.ne[0] / ggml_blck_size(reshaped_meta.type));
+            for (size_t i = 2; i < GGML_MAX_DIMS; ++i) {
+                reshaped_meta.nb[i] = reshaped_meta.nb[i - 1] * reshaped_meta.ne[i - 1];
+            }
+            reshaped = true;
+        }
+    }
+
+    // Select the buffer type against the target (post-reshape) shape so op-support checks
+    // such as CPU online repacking see the actual runtime dimensions.
+    ggml_backend_buffer_type_t buft = buft_for_tensor(reshaped ? &reshaped_meta : t_meta);
     if (buft == nullptr) {
         return nullptr; // return type is ggml_tensor *
     }
@@ -1527,44 +1568,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
-    const struct ggml_tensor * cur = nullptr;
-    bool reshaped = false;
-    if (flags & TENSOR_ALLOW_RESHAPE) {
-        cur = get_tensor_meta(tn.str().c_str());
-        if (cur == NULL) {
-            if (!(flags & TENSOR_NOT_REQUIRED)) {
-                throw std::runtime_error(format("%s: tensor '%s' not found", __func__, tn.str().c_str()));
-            }
-            return NULL;
-        }
-        int64_t expected_nelements = 1;
-        bool dims_match = true;
-        for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
-            const int64_t want = i < ne.size() ? ne.begin()[i] : 1;
-            if (want <= 0) {
-                dims_match = false;
-                expected_nelements = -1;
-                break;
-            }
-            if (want != cur->ne[i]) {
-                dims_match = false;
-            }
-            expected_nelements *= want;
-        }
-        if (!dims_match) {
-            const int64_t ne0 = ne.size() > 0 ? ne.begin()[0] : 1;
-            if (!ggml_is_contiguous(cur) || expected_nelements != ggml_nelements(cur) || ne0 % ggml_blck_size(cur->type) != 0) {
-                throw std::runtime_error(
-                        format("%s: tensor '%s' has wrong shape; expected %s, got %s",
-                            __func__, tn.str().c_str(),
-                            llama_format_tensor_shape(std::vector<int64_t>(ne)).c_str(),
-                            llama_format_tensor_shape(cur).c_str()));
-            }
-            reshaped = true;
-        }
-    } else {
-        cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED));
-    }
+    const struct ggml_tensor * cur = (flags & TENSOR_ALLOW_RESHAPE)
+        ? t_meta
+        : check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED));
 
     if (cur == NULL) {
         return NULL;

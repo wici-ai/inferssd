@@ -5705,6 +5705,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto TENSOR_DUPLICATED      = llama_model_loader::TENSOR_DUPLICATED;
     const auto TENSOR_NOT_REQUIRED    = llama_model_loader::TENSOR_NOT_REQUIRED;
     const auto TENSOR_SKIP_IF_VIRTUAL = llama_model_loader::TENSOR_SKIP_IF_VIRTUAL;
+    const auto TENSOR_ALLOW_RESHAPE   = llama_model_loader::TENSOR_ALLOW_RESHAPE;
 
     // create tensors for the weights
     {
@@ -8218,8 +8219,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.wq_b          = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,       "weight", i), {q_lora_rank, n_head * n_embd_head}, 0);
                         layer.wkv           = create_tensor(tn(LLM_TENSOR_ATTN_KV,        "weight", i), {n_embd, n_embd_head}, 0);
                         layer.attn_kv_norm  = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), {n_embd_head}, 0);
-                        // loaded 2D as stored in GGUF and reshaped to 3D in the graph (matching deepseek41)
-                        layer.wo_a          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_A,     "weight", i), {n_head * n_embd_head / o_groups, o_lora_rank * o_groups}, 0);
+                        // GGUFs store wo_a either 2D (o_group_dim, o_lora_rank * o_groups) or 3D (o_group_dim, o_lora_rank, o_groups);
+                        // reshape at load so buffer selection and the graph both see the 3D grouped layout (matching upstream)
+                        layer.wo_a          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_A,     "weight", i), {n_head * n_embd_head / o_groups, o_lora_rank, o_groups}, TENSOR_ALLOW_RESHAPE);
                         layer.wo_b          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_B,     "weight", i), {o_groups * o_lora_rank, n_embd}, 0);
 
                         layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc_dim, hc_mix_dim}, 0);
@@ -8423,9 +8425,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.wq_b          = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,       "weight", i), {q_lora_rank, n_head * n_embd_head}, 0);
                         layer.wkv           = create_tensor(tn(LLM_TENSOR_ATTN_KV,        "weight", i), {n_embd, n_embd_head}, 0);
                         layer.attn_kv_norm  = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), {n_embd_head}, 0);
-                        // the file lays wo_a out as (n_head * n_embd_head / o_groups, o_lora_rank * o_groups);
-                        // upstream reshapes it at load, this loader keeps it 2D and the graph reshapes it
-                        layer.wo_a          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_A,     "weight", i), {n_head * n_embd_head / o_groups, o_lora_rank * o_groups}, 0);
+                        // GGUFs store wo_a either 2D (o_group_dim, o_lora_rank * o_groups) or 3D (o_group_dim, o_lora_rank, o_groups);
+                        // reshape at load so buffer selection and the graph both see the 3D grouped layout (matching upstream)
+                        layer.wo_a          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_A,     "weight", i), {n_head * n_embd_head / o_groups, o_lora_rank, o_groups}, TENSOR_ALLOW_RESHAPE);
                         layer.wo_b          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_B,     "weight", i), {o_groups * o_lora_rank, n_embd}, 0);
 
                         layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc_dim, hc_mix_dim}, 0);
