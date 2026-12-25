@@ -939,6 +939,20 @@ llama_context::llama_context(
 
         // Nothing is cached yet: the first reserve covers one ubatch of positions and
         // grows with the context (decode) or is sized per request (actual-shape prefill).
+        // When every layer uses a fixed sliding-window cache (e.g. DFlash2 drafters with 0
+        // non-SWA layers), horizon growth saves zero memory and only wipes captured graphs.
+        if (reserve_horizon_enabled && model.hparams.n_swa > 0 && !params.swa_full && model.hparams.n_layer > 0) {
+            bool all_swa = true;
+            for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+                if (!model.hparams.is_swa(il)) {
+                    all_swa = false;
+                    break;
+                }
+            }
+            if (all_swa) {
+                reserve_horizon_enabled = false;
+            }
+        }
         reserve_horizon_min = std::max<uint32_t>(1, std::min(cparams.n_ubatch, cparams.n_ctx));
         sched_reserve_n_ctx = reserve_horizon_bucket(1);
         // Where each prompt reserves its own graph (actual-shape prefill), the context starts as a request leaves
@@ -3600,10 +3614,10 @@ void llama_context::sched_reserve() {
         ggml_backend_sched_set_abort_callback(sched.get(), abort_callback, abort_callback_data);
     };
 
-    auto reserve_with_recovery = [&](uint32_t nt, uint32_t ns, uint32_t no, bool split_only, size_t * sizes) -> ggml_cgraph * {
+    auto reserve_with_recovery = [&](uint32_t nt, uint32_t ns, uint32_t no, bool split_only, size_t * sizes, bool dflash_ingest = false) -> ggml_cgraph * {
         const bool refit_before_evict = nt > ns && !cpu_sink_decode_active &&
             prefill_refit_before_evict(true, nt);
-        auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes);
+        auto * gf = graph_reserve(nt, ns, no, mctx.get(), split_only, sizes, dflash_ingest);
         bool trimmed_graph_caches = false;
         while (!gf && !model.hparams.no_alloc) {
             if (last_reserve_failure.kind == reserve_failure_kind::placement ||
@@ -3620,7 +3634,7 @@ void llama_context::sched_reserve() {
                 trimmed_graph_caches = true;
                 if (trim_backend_graph_caches() > 0) {
                     ggml_backend_sched_reset(sched.get());
-                    gf = graph_reserve(nt, ns, no, mctx.get());
+                    gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
                     continue;
                 }
             }
@@ -3628,7 +3642,7 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 rebuild_sched();
-                gf = graph_reserve(nt, ns, no, mctx.get());
+                gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
                 continue;
             }
             // Prefer compressing resident F16 KV layers in-place to Q8_0 ONLY on the confirmed
@@ -3668,7 +3682,7 @@ void llama_context::sched_reserve() {
                 if (compressed) {
                     host_note_memory_change();
                     ggml_backend_sched_reset(sched.get());
-                    gf = graph_reserve(nt, ns, no, mctx.get());
+                    gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
                     continue;
                 }
             }
@@ -3682,14 +3696,14 @@ void llama_context::sched_reserve() {
                     give_expert_layers(nullptr, std::max<size_t>(256ULL << 20, ehomes->largest_layer_bytes()))) {
                 sync_cpu_sink_layer_priority();
                 ggml_backend_sched_reset(sched.get());
-                gf = graph_reserve(nt, ns, no, mctx.get());
+                gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
                 continue;
             }
             llama_dense_homes * homes = model.dense_homes();
             if (homes && homes->held_bytes() > 0 &&
                     give_dense_layers(std::max<size_t>(256ULL << 20, homes->largest()), /*unified_only=*/false, /*allow_pin=*/false)) {
                 ggml_backend_sched_reset(sched.get());
-                gf = graph_reserve(nt, ns, no, mctx.get());
+                gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
                 continue;
             }
             const bool prev_pp = cparams.pipeline_parallel;
@@ -3699,7 +3713,7 @@ void llama_context::sched_reserve() {
                 } else {
                     ggml_backend_sched_reset(sched.get());
                 }
-                gf = graph_reserve(nt, ns, no, mctx.get());
+                gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
                 continue;
             }
             break;
@@ -3710,58 +3724,112 @@ void llama_context::sched_reserve() {
     // [TAG_RESERVE_DIAG_DECAY]: inp_diag_decay scales with n_seq_tokens^2, so n_seqs == 1 is the worst-case pp reserve
     const uint32_t n_seqs_pp = model.arch == LLM_ARCH_MINIMAX_01 ? 1u : n_seqs;
 
-    // reserve pp (prompt processing) graph first so that buffers are only allocated once
-    {
-        auto * gf = reserve_with_recovery(n_tokens, n_seqs_pp, n_outputs_pp,
-                model.hparams.no_alloc, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
-        if (!gf) {
-            throw std::runtime_error("failed to allocate compute pp buffers");
-        }
-
-        n_splits_pp = ggml_backend_sched_get_n_splits(sched.get());
-        n_nodes_pp  = ggml_graph_n_nodes(gf);
-    }
-
-    // During prefill_refit candidate probing we only size a prompt-phase ubatch graph
-    // (decode's tg graph is restored on prefill release, and decode_gpu_nodes is already known).
-    // Skipping the redundant tg + second pp graph build/reserve cuts probe cost by 3x.
-    const bool skip_tg_and_re_pp =
-        in_prefill_refit_probe && n_tokens > n_seqs && !model.hparams.no_alloc &&
-        (!has_ssd_host() || decode_gpu_nodes_valid);
-    if (skip_tg_and_re_pp) {
-        n_splits_tg = n_splits_pp;
-        n_nodes_tg  = n_nodes_pp;
-    } else {
-        // reserve with tg (token generation) graph to get the number of splits and nodes
+    if (model.arch == LLM_ARCH_DFLASH && !in_prefill_refit_probe) {
+        // DFlash/DFlash2/DSpark runs two distinct graphs: context ingestion (up to n_ubatch
+        // target-feature rows) and parallel block drafting (at most dflash_block_size * n_seqs
+        // tokens). Reserve both real graphs instead of a fictional n_ubatch-wide token draft.
+        const uint32_t draft_tokens = std::min<uint32_t>(
+            n_tokens,
+            std::max<uint32_t>(2u, model.hparams.dflash_block_size) * n_seqs_pp);
+        std::vector<size_t> draft_sizes(backend_ptrs.size(), 0);
+        std::vector<size_t> ingest_sizes(backend_ptrs.size(), 0);
         {
-            std::vector<size_t> tg_sizes;
-            if (model.hparams.no_alloc) {
-                tg_sizes.assign(backend_buf_exp_size.size(), 0);
-            }
-            auto * gf = reserve_with_recovery(n_seqs, n_seqs, n_seqs, model.hparams.no_alloc,
-                    model.hparams.no_alloc ? tg_sizes.data() : nullptr);
+            auto * gf = reserve_with_recovery(draft_tokens, n_seqs_pp, draft_tokens, true, draft_sizes.data(), false);
             if (!gf) {
-                throw std::runtime_error("failed to allocate compute tg buffers");
+                throw std::runtime_error("failed to size compute draft buffers");
             }
-            if (model.hparams.no_alloc) {
-                for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
-                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], tg_sizes[i]);
-                }
-            }
-
             n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
             n_nodes_tg  = ggml_graph_n_nodes(gf);
         }
-
-        // reserve again with pp graph to avoid ggml-alloc reallocations during inference
         {
-            // TODO: not sure if the following graph would be worst case for multi-stream KV caches:
-            //
-            // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
-            //
-            auto * gf = reserve_with_recovery(n_tokens, n_seqs_pp, n_outputs_pp, model.hparams.no_alloc, nullptr);
+            auto * gf = reserve_with_recovery(n_tokens, n_seqs_pp, n_seqs_pp, true, ingest_sizes.data(), true);
+            if (!gf) {
+                throw std::runtime_error("failed to size compute ingest buffers");
+            }
+            n_splits_pp = ggml_backend_sched_get_n_splits(sched.get());
+            n_nodes_pp  = ggml_graph_n_nodes(gf);
+        }
+        if (model.hparams.no_alloc) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(draft_sizes[i], ingest_sizes[i]);
+            }
+        } else {
+            size_t draft_gpu_bytes = 0;
+            size_t ingest_gpu_bytes = 0;
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                if (!ggml_backend_buft_is_host(backend_buft[i])) {
+                    draft_gpu_bytes  += draft_sizes[i];
+                    ingest_gpu_bytes += ingest_sizes[i];
+                }
+            }
+            const bool ingest_last = ingest_gpu_bytes >= draft_gpu_bytes;
+            auto * gf_first = ingest_last
+                ? reserve_with_recovery(draft_tokens, n_seqs_pp, draft_tokens, false, nullptr, false)
+                : reserve_with_recovery(n_tokens, n_seqs_pp, n_seqs_pp, false, nullptr, true);
+            if (!gf_first) {
+                throw std::runtime_error("failed to allocate dflash compute buffers");
+            }
+            auto * gf_second = ingest_last
+                ? reserve_with_recovery(n_tokens, n_seqs_pp, n_seqs_pp, false, nullptr, true)
+                : reserve_with_recovery(draft_tokens, n_seqs_pp, draft_tokens, false, nullptr, false);
+            if (!gf_second) {
+                throw std::runtime_error("failed to allocate dflash compute buffers");
+            }
+        }
+    } else {
+        // reserve pp (prompt processing) graph first so that buffers are only allocated once
+        {
+            auto * gf = reserve_with_recovery(n_tokens, n_seqs_pp, n_outputs_pp,
+                    model.hparams.no_alloc, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
+            }
+
+            n_splits_pp = ggml_backend_sched_get_n_splits(sched.get());
+            n_nodes_pp  = ggml_graph_n_nodes(gf);
+        }
+
+        // During prefill_refit candidate probing we only size a prompt-phase ubatch graph
+        // (decode's tg graph is restored on prefill release, and decode_gpu_nodes is already known).
+        // Skipping the redundant tg + second pp graph build/reserve cuts probe cost by 3x.
+        const bool skip_tg_and_re_pp =
+            in_prefill_refit_probe && n_tokens > n_seqs && !model.hparams.no_alloc &&
+            (!has_ssd_host() || decode_gpu_nodes_valid);
+        if (skip_tg_and_re_pp) {
+            n_splits_tg = n_splits_pp;
+            n_nodes_tg  = n_nodes_pp;
+        } else {
+            // reserve with tg (token generation) graph to get the number of splits and nodes
+            {
+                std::vector<size_t> tg_sizes;
+                if (model.hparams.no_alloc) {
+                    tg_sizes.assign(backend_buf_exp_size.size(), 0);
+                }
+                auto * gf = reserve_with_recovery(n_seqs, n_seqs, n_seqs, model.hparams.no_alloc,
+                        model.hparams.no_alloc ? tg_sizes.data() : nullptr);
+                if (!gf) {
+                    throw std::runtime_error("failed to allocate compute tg buffers");
+                }
+                if (model.hparams.no_alloc) {
+                    for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
+                        backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], tg_sizes[i]);
+                    }
+                }
+
+                n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
+                n_nodes_tg  = ggml_graph_n_nodes(gf);
+            }
+
+            // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+            {
+                // TODO: not sure if the following graph would be worst case for multi-stream KV caches:
+                //
+                // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
+                //
+                auto * gf = reserve_with_recovery(n_tokens, n_seqs_pp, n_outputs_pp, model.hparams.no_alloc, nullptr);
+                if (!gf) {
+                    throw std::runtime_error("failed to allocate compute pp buffers");
+                }
             }
         }
     }
@@ -5504,6 +5572,39 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     GGML_ASSERT(lid < cparams.embeddings_layer_inp.size());
     cparams.embeddings_layer_inp[lid] = enable;
     sched_need_reserve = true;
+}
+
+bool llama_context::prepare_speculative(uint32_t min_outputs) {
+    const uint32_t max_tokens = std::min(cparams.n_ctx, dense_active_ubatch());
+    const uint32_t want_outputs = std::min(max_tokens, std::max(cparams.n_seq_max, min_outputs));
+    if (cpu_prefill_output_sizing_enabled && !cpu_prefill_actual_shape_enabled &&
+            want_outputs > sched_reserve_n_outputs) {
+        sched_reserve_n_outputs = want_outputs;
+        sched_need_reserve = true;
+    }
+    if (sched_need_reserve) {
+        try {
+            sched_reserve();
+        } catch (const std::exception & err) {
+            LLAMA_LOG_WARN("%s: speculative pre-reserve failed: %s\n", __func__, err.what());
+            sched_need_reserve = true;
+            return false;
+        }
+    }
+    bool any_layer_inp = false;
+    for (bool enabled : cparams.embeddings_layer_inp) {
+        if (enabled) {
+            any_layer_inp = true;
+            break;
+        }
+    }
+    if (want_outputs > cparams.n_seq_max || (any_layer_inp && max_tokens > 0)) {
+        const uint32_t reserve_tokens = any_layer_inp ? std::max(want_outputs, max_tokens) : want_outputs;
+        if (output_reserve((int32_t) want_outputs, reserve_tokens) < want_outputs) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void llama_context::set_causal_attn(bool value) {
@@ -8744,7 +8845,7 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool dflash_ingest) {
     last_reserve_failure = {};
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
@@ -8779,6 +8880,12 @@ ggml_cgraph * llama_context::graph_reserve(
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+
+    static float dflash_reserve_embd_sentinel = 0.0f;
+    if (dflash_ingest && model.arch == LLM_ARCH_DFLASH) {
+        ubatch.token = nullptr;
+        ubatch.embd  = &dflash_reserve_embd_sentinel;
+    }
 
     // set one output token per sequence in order to activate all backend samplers
     std::vector<llama_seq_id> seq_ids(n_seqs);
@@ -10880,6 +10987,10 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+bool llama_prepare_speculative(llama_context * ctx, uint32_t min_outputs) {
+    return ctx->prepare_speculative(min_outputs);
 }
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {

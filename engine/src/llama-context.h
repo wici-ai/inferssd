@@ -294,6 +294,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    bool prepare_speculative(uint32_t min_outputs);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -454,7 +455,7 @@ public:
         uint32_t pass_tokens = 0, const llm_graph_result * pass_graph = nullptr);
 
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, bool dflash_ingest = false);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 

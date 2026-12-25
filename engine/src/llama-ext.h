@@ -135,6 +135,11 @@ LLAMA_API void llama_set_embeddings_layer_inp(
 LLAMA_API float * llama_get_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid);
 
+// Pre-reserve compute buffers and output staging for speculative decoding at load time so
+// the first request avoids deferred sched_reserve() calls and step-by-step output reserve growth.
+LLAMA_API bool llama_prepare_speculative(
+        struct llama_context * ctx, uint32_t min_outputs);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 LLAMA_API const int32_t * llama_model_target_layer_ids(const struct llama_model * model);

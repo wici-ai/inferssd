@@ -5342,6 +5342,7 @@ static int test_muse_glimmer_contracts(const size_t seed, const ggml_log_level l
 
         common_speculative * spec = common_speculative_init(sp, ctx_tgt.get());
         GGML_ASSERT(spec != nullptr);
+        GGML_ASSERT(llama_prepare_speculative(ctx_tgt.get(), 9));
 
         llama_batch b = llama_batch_init(32, 0, 1);
         for (size_t i = 0; i < prompt.size(); ++i) {

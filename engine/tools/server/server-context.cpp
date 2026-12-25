@@ -1812,6 +1812,33 @@ private:
             slot.reset();
         }
 
+        // Pre-reserve target compute buffers once after speculative initialization enables any
+        // target layer taps or multi-output verification widths, avoiding cold load-deferred
+        // sched_reserve() calls and step-by-step output reserve growth on the first request.
+        {
+            uint32_t spec_max_outputs = 0;
+            bool any_spec = false;
+            for (const auto & slot : slots) {
+                if (slot.spec) {
+                    any_spec = true;
+                    const int32_t n_max = common_speculative_n_max(slot.spec.get(), params_base.speculative);
+                    if (n_max > 0) {
+                        spec_max_outputs = std::max<uint32_t>(spec_max_outputs, (uint32_t) (n_max + 1));
+                    }
+                }
+            }
+            if (any_spec) {
+                const uint32_t n_ubatch_tgt = llama_n_ubatch(ctx);
+                const uint64_t scaled = (uint64_t) std::max<uint32_t>(1u, spec_max_outputs) *
+                        (uint64_t) std::max<int32_t>(1, params_base.n_parallel);
+                const uint32_t total_outputs = (uint32_t) std::min<uint64_t>(n_ubatch_tgt, scaled);
+                if (!llama_prepare_speculative(ctx, total_outputs)) {
+                    SRV_WRN("%s: failed to pre-reserve speculative verification outputs (%u)\n",
+                            __func__, total_outputs);
+                }
+            }
+        }
+
         {
             const char * LLAMA_SERVER_SLOTS_DEBUG = getenv("LLAMA_SERVER_SLOTS_DEBUG");
             slots_debug = LLAMA_SERVER_SLOTS_DEBUG ? atoi(LLAMA_SERVER_SLOTS_DEBUG) : 0;

@@ -779,6 +779,10 @@ struct common_speculative_state_dflash : public common_speculative_state {
         for (int32_t layer : taps) {
             llama_set_embeddings_layer_inp(target, layer, true);
         }
+
+        // Pre-reserve the draft context once after all draft-side flags (causal_attn, nextn)
+        // are set so the first prompt avoids a cold load-deferred sched_reserve().
+        llama_prepare_speculative(draft, 0);
     }
 
     ~common_speculative_state_dflash() override {
