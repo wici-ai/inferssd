@@ -6093,10 +6093,14 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
         }
     };
 
-    auto make_dense_gguf = []() {
+    auto make_dense_gguf = [](llm_arch arch = LLM_ARCH_LLAMA) {
         gguf_context_ptr gguf(gguf_init_empty());
-        llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
-        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+        llama_model_saver ms(arch, gguf.get());
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(arch));
+        if (arch == LLM_ARCH_MUSE_GLIMMER) {
+            ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, uint32_t(128));
+            ms.add_kv(LLM_KV_LOGIT_SCALE, 1.0f);
+        }
         ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
         ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(512));
         ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
@@ -6590,6 +6594,67 @@ static bool test_dense_ssd_governance_context_paths(ggml_backend_t cpu, const st
             ctx_solo.reset();
             sgpu.async_ctrl = nullptr;
         }
+    }
+
+    // A discrete GPU reclaims pinned dense weights through reclaim_cache during lazy tap
+    // admission. The graph must survive until the copy finishes, then be invalidated.
+    {
+        gov_streaming_gpu sgpu("FakeDenseTap", false, 512 * 1024, 256 * MiB, /*has_host_buft=*/true);
+        auto gguf = make_dense_gguf(LLM_ARCH_MUSE_GLIMMER);
+        llama_model_params mp = llama_model_default_params();
+        ggml_backend_dev_t devs[] = { &sgpu.device, nullptr };
+        mp.devices = devs;
+        mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+        mp.n_gpu_layers = 999;
+        mp.ssd_homes = true;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mp), llama_model_free);
+        if (!require(model && model->dense_homes(), "dense tap: loaded streaming model")) { return false; }
+        // Give token 1 a nonzero residual so a cleared host buffer cannot pass the comparison.
+        const float signal = 1.0f;
+        ggml_backend_tensor_set(model->tok_embd, &signal, model->tok_embd->nb[1], sizeof(signal));
+
+        std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> plain_opts(
+            llama_ssd_options_create(nullptr, nullptr, 0, nullptr, err, sizeof(err)), llama_ssd_options_free);
+        if (!require(bool(plain_opts), "dense tap: created SSD options")) { return false; }
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 256;
+        cp.n_batch = cp.n_ubatch = 64;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.ssd_options = plain_opts.get();
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cp), llama_free);
+        if (!require(bool(ctx), "dense tap: created context")) { return false; }
+        llama_set_embeddings_layer_inp(ctx.get(), 1, true);
+        llama_set_embeddings_layer_inp_lazy(ctx.get(), true);
+        {
+            llama_dense_homes::scoped_mutate guard(model->dense_homes(), 0);
+            while (model->dense_homes()->pin_next()) {}
+        }
+        llama_token token = 1;
+        if (!require(llama_decode(ctx.get(), llama_batch_get_one(&token, 1)) == 0,
+                     "dense tap: decoded token")) { return false; }
+        llama_synchronize(ctx.get());
+        const size_t pinned = model->dense_homes()->pinned_bytes();
+        auto * tap = ctx->get_gf_res_prev()->get_layer_inp(1);
+        if (!require(pinned && tap && tap->buffer && !ggml_backend_buffer_is_host(tap->buffer),
+                     "dense tap: live device tap with pinned weights")) { return false; }
+        std::vector<float> expected(ggml_nelements(tap));
+        ggml_backend_tensor_get(tap, expected.data(), 0, ggml_nbytes(tap));
+        ok = require(expected.front() != 0.0f, "dense tap: residual signal reached layer 1") && ok;
+        {
+            llama_ssd_context pressure_peer(*plain_opts);
+            ssd::host::client_config pcfg;
+            pcfg.reserve_bytes = 1024ull << 30;
+            ok = require(bool(pressure_peer.host->configure(pcfg)), "dense tap: configured pressure peer") && ok;
+            const float * got = llama_get_embeddings_layer_inp(ctx.get(), 1);
+            ok = require(got && std::memcmp(got, expected.data(), expected.size() * sizeof(float)) == 0 &&
+                         model->dense_homes()->pinned_bytes() < pinned &&
+                         ctx->get_gf_res_prev()->get_layer_inp(1) == nullptr,
+                         "dense tap: copied before graph reset on unpin") && ok;
+        }
+        ok = require(llama_decode(ctx.get(), llama_batch_get_one(&token, 1)) == 0,
+                     "dense tap: rebuilt after unpin") && ok;
     }
 
     // --- gov-d-overlap (F7): Concurrent pinned-layer reclaim + decode across two shared contexts ---

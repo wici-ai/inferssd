@@ -2600,7 +2600,7 @@ bool llama_context::unpin_dense_layers(size_t bytes) {
     }
     if (!freed) {
         if (had_ring) {
-            if (in_sched_scratch_reserve) {
+            if (in_sched_scratch_reserve || in_layer_inp_read) {
                 deferred_graph_invalidate = true;
             } else {
                 if (gf_res_prev) { gf_res_prev->reset(); }
@@ -2616,7 +2616,7 @@ bool llama_context::unpin_dense_layers(size_t bytes) {
     host_note_memory_change();
     LLAMA_LOG_INFO("[ssd_dense_homes] event=unpin freed_mib=%.1f pinned_mib=%.1f\n",
             freed / 1048576.0, homes->pinned_bytes() / 1048576.0);
-    if (in_sched_scratch_reserve) {
+    if (in_sched_scratch_reserve || in_layer_inp_read) {
         deferred_graph_invalidate = true;
     } else {
         if (gf_res_prev) { gf_res_prev->reset(); }
@@ -5758,7 +5758,7 @@ int32_t llama_context::decode_dflash_device_taps(
     if (!target || !tap_lids || n_taps == 0 || model.arch != LLM_ARCH_DFLASH ||
             batch_pos_seq.token == nullptr || batch_pos_seq.embd != nullptr ||
             batch_pos_seq.n_tokens <= 0 ||
-            (uint32_t) batch_pos_seq.n_tokens > cparams.n_ubatch ||
+            (uint32_t) batch_pos_seq.n_tokens > dense_active_ubatch() ||
             (uint32_t) batch_pos_seq.n_tokens > cparams.n_batch) {
         return -100;
     }
@@ -7054,6 +7054,11 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             const uint32_t n_ubatch_split = cpu_sink_decode_active && cpu_prefill_actual_shape_enabled
                 ? std::max(cparams.n_ubatch, cpu_prefill_configured_ubatch)
                 : (cpu_prefill_actual_shape_enabled ? cparams.n_ubatch : dense_active_ubatch());
+            // A dense refit can reduce the pass size after the device-tap eligibility check.
+            // The source tensors cover the entire batch, so fall back before submitting any rows.
+            if (dflash_device_taps_active && n_tokens_all > n_ubatch_split) {
+                return -100;
+            }
             mctx = mem_batch->init_batch(*balloc, n_ubatch_split, output_all);
             if (!mctx) {
                 return -2;
