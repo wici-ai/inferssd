@@ -151,7 +151,9 @@ static void test_pin(const cpu_list & cpus) {
 #endif
     require(thread_cpus_now() == cpus, "an unpinned thread runs on the process CPUs");
     if (affinity_supported()) {
-        require(!pin_current_thread({ -1 }) && !pin_current_thread({ 100000 }), "invalid CPUs are refused");
+        std::string why_neg, why_hi;
+        require(!pin_current_thread({ -1 }, &why_neg) && !why_neg.empty(), "invalid negative CPU reports a diagnostic reason");
+        require(!pin_current_thread({ 100000 }, &why_hi) && !why_hi.empty(), "out-of-range CPU reports a diagnostic reason");
         require(placement() == before, "a refused pin leaves the thread as it was");
     }
     for (int cpu : { cpus.front(), cpus.back() }) {

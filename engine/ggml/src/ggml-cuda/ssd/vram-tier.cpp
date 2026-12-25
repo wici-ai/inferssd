@@ -2117,9 +2117,13 @@ struct tier {
     ssd::platform::cpu_list thread_cpus;
     void place_threads(){
         if(!worker.joinable())return; // placed when they start
-        for(std::thread * t:{&worker,&upload_thread})
-            if(t->joinable() && !ssd::platform::pin_thread(t->native_handle(),thread_cpus)) // none yet: a no-op
-                throw std::runtime_error("GPU tier threads could not be placed on the CPUs the sink gave them");
+        for(std::thread * t:{&worker,&upload_thread}){
+            std::string why;
+            if(t->joinable() && !ssd::platform::pin_thread(t->native_handle(),thread_cpus,&why)) // none yet: a no-op
+                throw std::runtime_error(why.empty()
+                    ? "GPU tier threads could not be placed on the CPUs the sink gave them"
+                    : "GPU tier threads could not be placed on the CPUs the sink gave them: " + why);
+        }
         ssd::platform::cpu_list cpus=thread_cpus;
         if(cpus.empty())ssd::platform::current_thread_cpus(cpus); // their starter's, which they inherit
         std::fprintf(stderr,"[ssd_vram_tier] event=threads cpus=%zu first_cpu=%d\n",cpus.size(),cpus.empty()?-1:cpus.front());

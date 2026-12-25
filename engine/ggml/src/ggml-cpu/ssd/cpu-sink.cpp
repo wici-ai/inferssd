@@ -238,8 +238,11 @@ static std::vector<int> sink_cpus(const std::vector<int> & cpus) {
 }
 
 static void sink_pin(std::thread & thread, const std::vector<int> & cpus) {
-    if (!ssd::platform::pin_thread(thread.native_handle(), cpus)) {
-        throw std::runtime_error("CPU sink affinity could not be applied exactly (no fallback)");
+    std::string why;
+    if (!ssd::platform::pin_thread(thread.native_handle(), cpus, &why)) {
+        throw std::runtime_error(why.empty()
+            ? "CPU sink affinity could not be applied exactly (no fallback)"
+            : "CPU sink affinity could not be applied exactly (no fallback): " + why);
     }
 }
 

@@ -40,8 +40,8 @@ bool affinity_supported(); // true when a caller can observe and change exact pl
 // Restrict a thread to exactly `cpus` and read the result back; false if the
 // OS refused or the read-back differs. An empty list is a no-op. Windows uses
 // group affinity and matching CPU Sets so parked cores cannot ignore the pin.
-bool pin_current_thread(const cpu_list & cpus);
-bool pin_thread(std::thread::native_handle_type thread, const cpu_list & cpus);
+bool pin_current_thread(const cpu_list & cpus, std::string * why = nullptr);
+bool pin_thread(std::thread::native_handle_type thread, const cpu_list & cpus, std::string * why = nullptr);
 
 // Scheduler hints for the calling thread. io opts out of Windows EcoQoS
 // throttling and takes the macOS user-initiated QoS; background returns to the
