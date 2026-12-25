@@ -118,7 +118,7 @@ const ssd::gpu::provider_v1 * serving_provider() {
         tier_finish, [](void *, char *, size_t) { return 0; } };
     static const ssd_vram_residency_api residency = { 3, sizeof(ssd_vram_residency_api), tier_held };
     static const ssd_vram_format_api format = { 5, sizeof(ssd_vram_format_api), tier_prepare, tier_launch,
-        tier_prepare_rows, tier_launch_rows };
+        tier_prepare_rows, tier_launch_rows, nullptr };
     static const ssd_vram_prefill_api prefill = { 12, sizeof(ssd_vram_prefill_api),
         [](void *, const ssd_vram_request *, int count, int * slots, char *, size_t) {
             std::fill(slots, slots + count, -1); return 0; },

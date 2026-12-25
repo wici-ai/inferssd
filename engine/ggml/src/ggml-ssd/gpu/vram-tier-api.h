@@ -108,7 +108,7 @@ struct ssd_vram_activation {
     const float * down_scale;
 };
 struct ssd_vram_format_api {
-    uint32_t version, size;   // 5
+    uint32_t version, size;   // 5..6
     // requests: at most 16 experts of one routed layer.
     int (*prepare)(void * context, const struct ssd_vram_request * requests, int count, int * slots,
                    char * error, size_t error_size);
@@ -126,6 +126,10 @@ struct ssd_vram_format_api {
     int (*launch_rows)(void * context, const void * input, size_t input_stride, const int32_t * route_request,
                        const int32_t * route_row, const float * route_weight, int routes,
                        const struct ssd_vram_activation * activation, char * error, size_t error_size);
+    // Version 6: all requests are resident, in route order, with no post-expert norm or pre-FFN weighting.
+    // finish writes one weighted sum row instead of per-expert rows.
+    int (*launch_sum)(void * context, const void * input, size_t input_bytes,
+                      const struct ssd_vram_activation * activation, char * error, size_t error_size);
 };
 // One host-resident expert selected for transient GPU prefill compute. The
 // request index addresses the distinct-expert union passed to prepare. RAM

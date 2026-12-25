@@ -4934,7 +4934,7 @@ const ssd_vram_residency_api residency_table = {
 };
 const ssd_vram_format_api format_table = {
     5, sizeof(ssd_vram_format_api),
-    format_prepare, format_launch, format_prepare_rows, format_launch_rows,
+    format_prepare, format_launch, format_prepare_rows, format_launch_rows, nullptr,
 };
 const ssd_vram_prefill_api prefill_table = {
     12, sizeof(ssd_vram_prefill_api),

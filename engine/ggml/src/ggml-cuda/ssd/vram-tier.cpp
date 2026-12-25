@@ -97,7 +97,7 @@ struct tier {
     // A decode layer's engine calls, its residents' (launch_activation) and each batch of its host jobs' (launch_host):
     // the sink's thread launches them and finish collects them. A call takes the engine's rows [first, first + count),
     // and start and end time it on the engine's stream; call_events are free ones.
-    struct engine_call { void * engine; int first,count; cudaEvent_t start,end; bool host; std::vector<host_task> tasks; };
+    struct engine_call { void * engine; int first,count; cudaEvent_t start,end; bool host; std::vector<host_task> tasks; bool summed = false; };
     std::vector<engine_call> calls;std::vector<cudaEvent_t> call_events;
     static constexpr size_t host_scratch_slots=2;
     char * host_scratch=nullptr;std::vector<uint8_t> host_scratch_busy;bool host_scratch_wanted=false,host_scratch_failed=false;
@@ -2235,7 +2235,7 @@ struct tier {
             // the generic engine serves every format the CUDA backend has a matrix-vector kernel for, and refuses the
             // others when it is created
             format_api=ssd_vram_generic_format_compute_get_api();
-            if(!format_api || format_api->version!=5 || format_api->size!=sizeof(*format_api) || !format_api->create ||
+            if(!format_api || format_api->version!=6 || format_api->size!=sizeof(*format_api) || !format_api->create ||
                     !format_api->destroy || !format_api->compute || !format_api->device_scratch_bytes || !format_api->host_scratch_bytes ||
                     !format_api->launch || !format_api->host_rows)
                 throw std::runtime_error("explicit-format VRAM engine ABI mismatch");
@@ -2417,7 +2417,7 @@ struct tier {
             a.kind==SSD_VRAM_ACTIVATION_SWIGLU || a.kind==SSD_VRAM_ACTIVATION_GEGLU ||
             a.kind==SSD_VRAM_ACTIVATION_REGLU;
     }
-    void launch_activation(const void * q,size_t bytes,const ssd_vram_activation * a){
+    void launch_activation(const void * q,size_t bytes,const ssd_vram_activation * a,bool sum=false){
         if(!active || !table || !table->in_flight)return;
         if(!format_mode || !q || !a)throw std::runtime_error("explicit-format VRAM launch without its format");
         // the engine takes the f32 input row
@@ -2442,8 +2442,11 @@ struct tier {
         activation=*a;activation.up_bias=activation.gate_bias=activation.down_bias=nullptr;
         activation.up_scale=activation.gate_scale=activation.down_scale=nullptr;
         if(work.empty())return;
+        if(sum && (a->weight_before_ffn || work.size()!=table->requests.size() || work.size()<2 || work.size()>16)){
+            throw std::runtime_error("EP output sum requires 2..16 post-weighted resident expert rows on this device");
+        }
         if(timing)++launches;
-        launch_call(work,nullptr,false,{});
+        launch_call(work,nullptr,false,{},sum);
     }
     // A decode step of several rows (format_launch_rows): each row's routes to the prepared hits, in slot order, as one
     // engine call on the row's input, as a one-row layer's residents run; route k's output row is k. The calls stay in
@@ -2499,12 +2502,16 @@ struct tier {
     }
     // Queues an engine call over the layer's next rows, after `ready` (null: at once), and returns. A refused launch
     // fails the layer at finish, which collects the calls launched before it.
-    void launch_call(const std::vector<vram_compute_expert> & experts,cudaEvent_t ready,bool host,std::vector<host_task> tasks){
+    void launch_call(const std::vector<vram_compute_expert> & experts,cudaEvent_t ready,bool host,std::vector<host_task> tasks,bool sum=false){
         engine_call c{now().engine,calls.empty()?0:calls.back().first+calls.back().count,int(experts.size()),
-            take_event(),take_event(),host,std::move(tasks)};
+            take_event(),take_event(),host,std::move(tasks),sum};
+        float weights[16]={};
+        if(sum){
+            for(int i=0;i<c.count;++i){weights[i]=output_weights[size_t(c.first+i)];}
+        }
         char error[512]={};
-        if(format_api->launch(c.engine,experts.data(),c.count,c.first,input.data(),input.size(),&activation,ready,c.start,
-                c.end,error,sizeof(error))){
+        if(format_api->launch(c.engine,experts.data(),c.count,c.first,input.data(),input.size(),&activation,
+                sum ? weights : nullptr,ready,c.start,c.end,error,sizeof(error))){
             std::lock_guard<std::mutex> lock(mutex);return_call(c);if(failure.empty())failure=error;
             return;
         }
@@ -2819,6 +2826,10 @@ struct tier {
         // jobs' order.
         for(const auto & c:calls){
             const float * rows=format_api->host_rows(c.engine)+size_t(c.first)*size_t(latent);
+            if(c.summed){
+                std::copy_n(rows,latent,output);
+                continue;
+            }
             for(int i=0;i<c.count;++i){
                 const size_t row=c.host?size_t(c.tasks[size_t(i)].job.row):output_rows[size_t(c.first+i)];
                 const float * src=rows+size_t(i)*size_t(latent);
@@ -3271,6 +3282,8 @@ int format_prepare_rows(void * p,const ssd_vram_request * r,int count,int counte
 int format_launch_rows(void * p,const void * q,size_t stride,const int32_t * request,const int32_t * row,const float * weight,
         int routes,const ssd_vram_activation * a,char * e,size_t n){
     auto * t=static_cast<tier *>(p);try{t->launch_rows(q,stride,request,row,weight,routes,a);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
+int format_launch_sum(void * p,const void * q,size_t bytes,const ssd_vram_activation * a,char * e,size_t n){
+    auto * t=static_cast<tier *>(p);try{t->launch_activation(q,bytes,a,true);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int prefill_prepare(void * p,const ssd_vram_request * r,int count,int * slots,char * e,size_t n){
     auto * t=static_cast<tier *>(p);try{t->prepare_prefill(r,count,slots);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int prefill_transient_available(void * p){return p?static_cast<tier *>(p)->transient_prefill_available():0;}
@@ -3474,8 +3487,8 @@ extern "C" const ssd_vram_elastic_api * ssd_vram_elastic_get_api(){
         elastic_preload_slots,elastic_preload,elastic_reserve_pass,elastic_last_pass_failure};return &api;
 }
 extern "C" const ssd_vram_format_api * ssd_vram_format_get_api(){
-    static const ssd_vram_format_api api={5,sizeof(ssd_vram_format_api),format_prepare,format_launch,format_prepare_rows,
-        format_launch_rows};return &api;
+    static const ssd_vram_format_api api={6,sizeof(ssd_vram_format_api),format_prepare,format_launch,format_prepare_rows,
+        format_launch_rows,format_launch_sum};return &api;
 }
 extern "C" const ssd_vram_prefill_api * ssd_vram_prefill_get_api(){
     static const ssd_vram_prefill_api api={12,sizeof(ssd_vram_prefill_api),prefill_prepare,

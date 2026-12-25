@@ -24,7 +24,7 @@ struct vram_compute_expert {
 // [first, first + hits), which no other call in flight shares; the stream waits for `ready` first (null: no wait),
 // records `start` and `end` around the call, and its down rows are in host_rows() once `end` has completed.
 struct vram_format_compute_api {
-    uint32_t version, size; // 5
+    uint32_t version, size; // 6
     void * (*create)(int device, int latent, int hidden, int max_hits, int up_type, int gate_type, int down_type, char *,
                      size_t);
     void (*destroy)(void *);
@@ -33,8 +33,8 @@ struct vram_format_compute_api {
     size_t (*device_scratch_bytes)(void *);
     size_t (*host_scratch_bytes)(void *);
     int (*launch)(void *, const vram_compute_expert *, int hits, int first, const void * input, size_t input_bytes,
-                  const ssd_vram_activation * activation, cudaEvent_t ready, cudaEvent_t start, cudaEvent_t end,
-                  char * error, size_t error_size);
+                  const ssd_vram_activation * activation, const float * sum_weights, cudaEvent_t ready,
+                  cudaEvent_t start, cudaEvent_t end, char * error, size_t error_size);
     const float * (*host_rows)(void *); // [max_hits][latent]
 };
 typedef const vram_format_compute_api * (*vram_format_compute_get_api_fn)();

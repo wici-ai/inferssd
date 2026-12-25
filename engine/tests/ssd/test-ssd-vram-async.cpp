@@ -19,7 +19,7 @@ void CUDART_CB gate_host(void *) {
     std::unique_lock<std::mutex> lock(barrier_mutex); barrier_cv.wait(lock,[] { return proceed; });
 }
 int blocked_launch(void * p,const vram_compute_expert * w,int n,int first,const void * q,size_t bytes,
-                   const ssd_vram_activation * activation,cudaEvent_t ready,cudaEvent_t start,cudaEvent_t end,
+                   const ssd_vram_activation * activation,const float * sum_weights,cudaEvent_t ready,cudaEvent_t start,cudaEvent_t end,
                    char * error,size_t size) {
     { std::lock_guard<std::mutex> lock(barrier_mutex); entered = true; barrier_cv.notify_all(); }
     if (inject_error) { std::snprintf(error,size,"injected worker error"); return 1; }
@@ -30,7 +30,7 @@ int blocked_launch(void * p,const vram_compute_expert * w,int n,int first,const 
     if (ready) { cuda_check(cudaStreamWaitEvent(gate_stream,ready,0)); }
     cuda_check(cudaLaunchHostFunc(gate_stream,gate_host,nullptr));
     cuda_check(cudaEventRecord(gate_event,gate_stream));
-    return real_compute->launch(p,w,n,first,q,bytes,activation,gate_event,start,end,error,size);
+    return real_compute->launch(p,w,n,first,q,bytes,activation,sum_weights,gate_event,start,end,error,size);
 }
 int assertions = 0;
 void require(bool ok,const char * what) { ++assertions; if(!ok)throw std::runtime_error(what); }

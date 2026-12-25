@@ -76,6 +76,49 @@ __global__ void generic_post_down(float * values, const float * bias, const floa
     }
 }
 
+// Explicit non-contracted F32 multiply/add so on-device weighted reduction matches
+// host ordered reduction bit-for-bit on both CUDA and ROCm/HIP.
+static __device__ __forceinline__ float ep_fmul_rn(const float a, const float b) {
+#if defined(GGML_USE_HIP)
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+    float res = a * b;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(res));
+#endif
+    return res;
+#else
+    return __fmul_rn(a, b);
+#endif
+}
+
+static __device__ __forceinline__ float ep_fadd_rn(const float a, const float b) {
+#if defined(GGML_USE_HIP)
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#endif
+    return a + b;
+#else
+    return __fadd_rn(a, b);
+#endif
+}
+
+// The route weights travel in the kernel arguments. Each thread owns one
+// column, so the first input row can also hold the reduction result.
+struct route_weights { float value[16]; };
+__global__ void sum_expert_rows(float * rows, int count, int latent, route_weights weights) {
+    const int col = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (col >= latent) { return; }
+    float sum = ep_fmul_rn(rows[col], weights.value[0]);
+    for (int i = 1; i < count; ++i) {
+        sum = ep_fadd_rn(sum, ep_fmul_rn(rows[i * latent + col], weights.value[i]));
+    }
+    rows[col] = sum;
+}
+
 struct generic_engine {
     int device = -1;
     int latent = 0;
@@ -386,7 +429,7 @@ struct generic_engine {
     // once; and its down rows' copy into host_down. Every output row is what the matrix-vector kernel gives that row
     // alone: one product over more rows, or one quantization for more products, changes no bit.
     void enqueue(const vram_compute_expert * experts, int count, int first, const void * input, size_t input_bytes,
-            const ssd_vram_activation & activation) {
+            const ssd_vram_activation & activation, const float * sum_weights = nullptr) {
         float * staged = host_input + size_t(first) * latent;
         float * row_input = device_input + size_t(first) * latent;
         std::memcpy(staged, input, input_bytes);
@@ -435,8 +478,19 @@ struct generic_engine {
                 device_down + size_t(first) * latent, down_bias, down_scales, down_rows, latent);
             cuda_check(cudaGetLastError(), "generic down post launch");
         }
-        cuda_check(cudaMemcpyAsync(host_down + size_t(first) * latent, device_down + size_t(first) * latent,
-            size_t(count) * latent * sizeof(float), cudaMemcpyDeviceToHost, stream), "generic output D2H");
+        float * down = device_down + size_t(first) * latent;
+        if (sum_weights) {
+            if (count < 2 || count > 16) {
+                throw std::runtime_error("EP weighted output sum count out of range");
+            }
+            route_weights weights{};
+            std::copy_n(sum_weights, count, weights.value);
+            sum_expert_rows<<<(latent + 255) / 256, 256, 0, stream>>>(down, count, latent, weights);
+            cuda_check(cudaGetLastError(), "EP weighted output sum");
+        }
+        const int output_rows = sum_weights ? 1 : count;
+        cuda_check(cudaMemcpyAsync(host_down + size_t(first) * latent, down,
+            size_t(output_rows) * latent * sizeof(float), cudaMemcpyDeviceToHost, stream), "generic output D2H");
         ++calls;
         hits += uint64_t(count);
     }
@@ -453,13 +507,14 @@ struct generic_engine {
     }
 
     void launch(const vram_compute_expert * experts, int count, int first, const void * input, size_t input_bytes,
-            const ssd_vram_activation & activation, cudaEvent_t ready, cudaEvent_t start, cudaEvent_t end) {
+            const ssd_vram_activation & activation, const float * sum_weights, cudaEvent_t ready, cudaEvent_t start,
+            cudaEvent_t end) {
         check(experts, count, first, input, input_bytes, activation);
         if (!start || !end) { throw std::runtime_error("generic VRAM engine launch without its events"); }
         cuda_check(cudaSetDevice(device), "cudaSetDevice");
         if (ready) { cuda_check(cudaStreamWaitEvent(stream, ready, 0), "generic launch wait"); }
         cuda_check(cudaEventRecord(start, stream), "generic launch start");
-        enqueue(experts, count, first, input, input_bytes, activation);
+        enqueue(experts, count, first, input, input_bytes, activation, sum_weights);
         cuda_check(cudaEventRecord(end, stream), "generic launch end");
     }
 };
@@ -516,11 +571,11 @@ int compute(void * context, const vram_compute_expert * experts, int hits,
 }
 
 int launch(void * context, const vram_compute_expert * experts, int hits, int first,
-        const void * input, size_t input_bytes, const ssd_vram_activation * activation,
+        const void * input, size_t input_bytes, const ssd_vram_activation * activation, const float * sum_weights,
         cudaEvent_t ready, cudaEvent_t start, cudaEvent_t end, char * error, size_t error_size) {
     return guarded(context, error, error_size, [&](generic_engine & engine) {
         if (!activation) { throw std::runtime_error("null generic VRAM launch argument"); }
-        engine.launch(experts, hits, first, input, input_bytes, *activation, ready, start, end);
+        engine.launch(experts, hits, first, input, input_bytes, *activation, sum_weights, ready, start, end);
     });
 }
 
@@ -539,7 +594,7 @@ size_t host_bytes(void * context) {
 
 extern "C" const vram_format_compute_api * ssd_vram_generic_format_compute_get_api() {
     static const vram_format_compute_api api = {
-        5, sizeof(vram_format_compute_api), create, destroy, compute, device_bytes, host_bytes, launch, host_rows
+        6, sizeof(vram_format_compute_api), create, destroy, compute, device_bytes, host_bytes, launch, host_rows
     };
     return &api;
 }
