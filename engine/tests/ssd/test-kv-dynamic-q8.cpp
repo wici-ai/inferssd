@@ -467,6 +467,7 @@ struct fake_fit_gpu {
             },
             [](void *, const void *, size_t, const int32_t *, const int32_t *, const float *, int,
                const ssd_vram_activation *, char *, size_t) { return 0; },
+            nullptr,
         };
         static const ssd_vram_prefill_api prefill_api = {
             12, sizeof(ssd_vram_prefill_api),

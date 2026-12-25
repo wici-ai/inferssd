@@ -16,6 +16,8 @@ struct sink_vram {
     const ssd_vram_prefill_api * prefill_api = nullptr;
     const ssd_vram_elastic_api * elastic = nullptr;
     bool format_path = false;
+    bool ep_sum_enabled = false, returned_sum = false;
+    int returned_rows = 0;
     void * context = nullptr;
     std::vector<ssd_vram_request> requests;
     std::vector<int> slots;
@@ -98,6 +100,8 @@ struct sink_vram {
     // The routed layers the tier serves: the sink's layout, declared to the tier once it is made.
     int routed_layers = 0, layer_experts = 0;
     void initialize(bool ready_first, const sink_configuration & configuration, const ssd_expert_layout & layout) {
+        const auto * ep = configuration.production ? configuration.settings.integer("expert.parallel") : nullptr;
+        ep_sum_enabled = ready_first && ep && *ep > 1;
         const bool all_gated = sink_layout_all_gated(layout);
         // A native resident provider declares an entirely ungated layout for either new phase.
         const bool ungated_prefill = configuration.gpu_ungated_relu_sqr &&
@@ -157,7 +161,8 @@ struct sink_vram {
         }
         if (configuration.gpu.format && decode_supported) {
             format = configuration.gpu.format;
-            if (!format || format->version != 5 || format->size != sizeof(*format) || !format->prepare || !format->launch ||
+            if (!format || !((format->version == 5 && format->size >= offsetof(ssd_vram_format_api, launch_sum)) ||
+                    (format->version == 6 && format->size == sizeof(*format))) || !format->prepare || !format->launch ||
                     !format->prepare_rows || !format->launch_rows) {
                 throw std::runtime_error("GPU tier explicit-format ABI mismatch");
             }
@@ -427,12 +432,19 @@ struct sink_vram {
     }
     // The tier's engines take the f32 input row.
     void launch(const float * input, size_t bytes, const ssd_cpu_sink_activation & activation) {
+        returned_sum = false;
+        returned_rows = 0;
         if (!context || prefill_only || (!has_residency && !format_path)) { return; }
         char error[512] = {};
         int result;
         if (format_path) {
             const ssd_vram_activation a = make_vram_activation(activation);
-            result = format->launch(context, input, bytes, &a, error, sizeof(error));
+            returned_sum = ep_sum_enabled && decode && !activation.post_exp_norm && !activation.weight_before_ffn &&
+                hits > 1 && hits <= 16 && size_t(hits) == requests.size() &&
+                format->version == 6 && format->launch_sum;
+            const auto launch_fn = returned_sum ? format->launch_sum : format->launch;
+            result = launch_fn(context, input, bytes, &a, error, sizeof(error));
+            returned_rows = returned_sum ? 1 : hits;
         } else {
             throw std::runtime_error("GPU launch requires an explicit expert format");
         }
@@ -443,6 +455,8 @@ struct sink_vram {
     // unweighted, as a one-row layer's requests do.
     void launch_rows(const float * input, int latent, const std::vector<sink_route> & routes,
             const ssd_cpu_sink_activation & activation, bool unweighted) {
+        returned_sum = false;
+        returned_rows = 0;
         if (!context || prefill_only || (!has_residency && !format_path)) { return; }
         if (!format_path) { throw std::runtime_error("GPU launch requires an explicit expert format"); }
         route_request.clear(); route_row.clear(); route_weight.clear();
@@ -657,7 +671,7 @@ struct sink_vram {
         char error[512] = {};
         int accepted = 0;
         check(host_api->launch(context, jobs.data(), int(jobs.size()), &accepted, error, sizeof(error)), error);
-        if (accepted) { host_experts += jobs.size(); }
+        if (accepted) { host_experts += jobs.size(); returned_rows += int(jobs.size()); }
         return accepted != 0;
     }
     void finish(float * contributions, size_t stride, sink_cache & cache, const std::vector<sink_request> & source) {

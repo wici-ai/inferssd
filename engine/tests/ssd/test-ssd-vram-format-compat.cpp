@@ -12,6 +12,57 @@
 namespace {
 void require(bool ok,const char * message){if(!ok)throw std::runtime_error(message);}
 
+// Compare two device executions of the same resident experts. The unfused path
+// returns a weighted row per expert. The fused path may touch just one host row.
+void check_weighted_sum(fixture_inputs & inputs) {
+    constexpr int n = 256, experts = 6;
+    const auto layout = declared_layout::uniform(n,n,experts,GGML_TYPE_F16,GGML_TYPE_F16,GGML_TYPE_F16,{1});
+    tier t(32ULL<<20, inputs.tier_policy());
+    t.declare(layout.c);
+    std::vector<std::vector<ggml_fp16_t>> weights(experts, std::vector<ggml_fp16_t>(n*n));
+    std::vector<ssd_vram_request> req(experts);
+    std::vector<int> slots(experts);
+    std::vector<float> input(n), rows(experts*n), folded(experts*n, -12345.0f);
+    for (int j=0;j<n;++j) { input[j]=std::sin(0.19f*j); }
+    for (int e=0;e<experts;++e) {
+        for (int i=0;i<n*n;++i) {
+            weights[e][i]=ggml_fp32_to_fp16(float(((i*7+i/n*3+e*13)%31)-15)*0.003f);
+        }
+        req[e].layer=1; req[e].expert=e; req[e].weight=(e+1)*0.073f;
+        const size_t bytes=n*n*sizeof(ggml_fp16_t);
+        for (int r=0;r<3;++r) { req[e].role[r]={1,2,1U<<24,bytes*size_t(3*e+r),bytes,3,4,5,6}; }
+    }
+    t.begin(1,1,true);
+    t.prepare_format(req.data(),experts,slots.data());
+    for (int e=0;e<experts;++e) {
+        const void * data[]={weights[e].data(),weights[e].data(),weights[e].data()};
+        t.admit(req[e],data,true);
+    }
+    t.finish(rows.data(),n);
+    ssd_vram_activation act={};
+    act.kind=SSD_VRAM_ACTIVATION_SWIGLU;
+    for (int count=2;count<=experts;++count) {
+        auto compute=[&](bool sum, float * out) {
+            t.begin(1,count,true);
+            t.prepare_format(req.data(),count,slots.data());
+            require(std::none_of(slots.begin(), slots.begin()+count, [](int slot){return slot<0;}), "resident sum test miss");
+            t.launch_activation(input.data(),n*sizeof(float),&act,sum);
+            t.finish(out,n);
+        };
+        compute(false,rows.data());
+        compute(true,folded.data());
+        bool nonzero=false;
+        for (int j=0;j<n;++j) {
+            float expected=rows[j];
+            for (int e=1;e<count;++e) { expected+=rows[e*n+j]; }
+            require(std::memcmp(&expected,&folded[j],sizeof(float))==0,"device sum changed weighted result");
+            nonzero |= expected!=0;
+        }
+        require(nonzero,"empty numerical fixture");
+        require(std::all_of(folded.begin()+n,folded.end(),[](float f){return f==-12345.0f;}),"sum wrote extra output rows");
+    }
+}
+
 struct prefill_ring_receipt {
     std::array<int, 2> acquired = {}, returned = {};
 
@@ -201,6 +252,7 @@ int main(int argc,char ** argv){
     inputs.set("tier.min_count", "0");
     inputs.set("tier.policy", "lru");
     if(argc==2 && std::strcmp(argv[1],"--ergo-ungated-decode")==0){ungated_decode(inputs);return 0;}
+    check_weighted_sum(inputs);
     const auto role=lifecycle_role_bytes();std::vector<unsigned char> payload(role,0);
     const void * data[]={payload.data(),payload.data(),payload.data()};
     ssd_vram_request request={};request.layer=1;request.expert=0;request.weight=1;

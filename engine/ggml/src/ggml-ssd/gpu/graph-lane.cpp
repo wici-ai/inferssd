@@ -2947,7 +2947,7 @@ int format_launch_rows(void * context, const void * input, size_t input_stride, 
         activation, error, error_size);
 }
 const ssd_vram_format_api format_table = { 5, sizeof(ssd_vram_format_api), format_prepare, format_launch,
-    format_prepare_rows, format_launch_rows };
+    format_prepare_rows, format_launch_rows, nullptr };
 
 int prefill_prepare(void * context, const ssd_vram_request * requests, int count, int * slots, char * error, size_t error_size) {
     std::fill(slots, slots + count, -1);

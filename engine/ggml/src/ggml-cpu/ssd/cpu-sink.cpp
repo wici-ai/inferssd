@@ -3678,7 +3678,12 @@ struct ssd_cpu_sink {
                 << ",\"demand_bytes\":" << current.demand_bytes << ",\"cache_hit_bytes\":" << current.cache_hit_bytes
                 << ",\"cache_hits\":" << current.cache_hits << ",\"cache_misses\":" << current.cache_misses
                 << ",\"gpu_device\":" << (configuration.has_gpu ? configuration.gpu_device : -1)
-                << ",\"vram_hits\":" << vram.hits << ",\"wall_us\":" << current.total_us
+                << ",\"vram_hits\":" << vram.hits;
+            if (trace_decode && vram.ep_sum_enabled) {
+                out << ",\"gpu_decode_return_rows\":" << vram.returned_rows
+                    << ",\"gpu_decode_return_sum\":" << (vram.returned_sum ? "true" : "false");
+            }
+            out << ",\"wall_us\":" << current.total_us
                 << ",\"wait_io_us\":" << current.wait_io_us << ",\"compute_us\":" << current.compute_us
                 << ",\"compute_thread_cpu_us\":" << current.compute_cpu_us << ",\"io_thread_cpu_us\":" << current.io_cpu_us
                 << ",\"caller_thread_cpu_us\":" << current.caller_cpu_us;
@@ -7203,11 +7208,11 @@ static bool sink_run_decode(
             if (!sink->io_error.empty()) { throw std::runtime_error(sink->io_error); }
         }
         ssd::place::observe_read_rate(sink->learning, sink->current.read_bytes, sink->read_sample_us());
-        sink->vram.finish(sink->expert_output.data(), size_t(sink->latent), sink->cache, sink->requests);
+        sink->vram.finish(sink->vram.returned_sum ? output : sink->expert_output.data(), size_t(sink->latent), sink->cache, sink->requests);
         const double lanes_us = elapsed_us(sink->plan.start);
         sink->report_miss_cost();
         sink->vram.set_host_demand(sink->host_demand());
-        if (sink->ready_first) {
+        if (sink->ready_first && !sink->vram.returned_sum) {
             const auto reduce_start = sink_clock::now();
             const double cpu_start = sink->profile_enabled ? sink_thread_cpu_us() : 0;
             // Each stored value is the same rounded multiply as the old path. Each row's slot-order sum starts at its
