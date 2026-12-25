@@ -6,6 +6,7 @@
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
 #include "ssd/runtime.h"
+#include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/settings/settings.h"
 #include <thread>
 #include <array>

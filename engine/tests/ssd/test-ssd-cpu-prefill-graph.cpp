@@ -14,12 +14,20 @@
 #include "ggml-ssd/host/ledger-native.h"
 #endif
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void require(bool ok, const char * message) {
@@ -908,10 +916,10 @@ static void expert_parallel_workspace_admission_cases(ggml_backend_t cpu) {
             size_t * logical) noexcept { *fd = 0; *offset = uint64_t(expert) * bytes; *logical = bytes; return true; };
     const std::vector<ssd::store::expert_layout::routed_layer> routed = { { 0, { up, nullptr, down }, true, nullptr } };
 
-    // Build a bounded process_arbiter with 8 MiB free below the hard cgroup/budget limit:
+    // Build a bounded process_arbiter with 12 MiB free below the hard cgroup/budget limit:
     // - Decode (4 tokens, 3 ranks) uses < 1 MiB total and fits cleanly across all 3 ranks.
-    // - Large batch (4096 tokens, 3 ranks): rank 0 (no ep_partial, < 1 MiB) admits and allocates real VM pages,
-    //   then rank 1 (16 MiB ep_partial) exceeds the remaining 8 MiB and is refused by the real arbiter,
+    // - Large batch (8192 tokens, 3 ranks): rank 0 (no ep_partial, < 2 MiB) admits and allocates real VM pages,
+    //   then rank 1 (32 MiB ep_partial) exceeds the remaining 12 MiB and is refused by the real arbiter,
     //   verifying cross-rank rollback and structured host deficit propagation.
     constexpr uint64_t MiB = 1ull << 20;
 #if defined(__linux__)
@@ -1488,8 +1496,8 @@ static void expert_parallel_cached_plan_reuse_cases(ggml_backend_t cpu) {
     std::printf("case=expert_parallel_cached_plan_reuse status=PASS\n");
 }
 
-// F6 (EP coordinator partitioning + validation) & F8 (non-double-counted elapsed wall time + retained per-rank metrics).
-static void expert_parallel_participants_and_timing_cases() {
+// F6 (EP coordinator partitioning + undersized attached pool validation) & F8 (non-double-counted elapsed wall time + retained per-rank metrics).
+static void expert_parallel_participants_and_timing_cases(ggml_backend_t cpu) {
     constexpr int latent = 4, hidden = 4, full_experts = 6, slots = 3;
     ssd::runtime_services services;
 
@@ -1652,6 +1660,95 @@ static void expert_parallel_participants_and_timing_cases() {
     (void) run_case(2, 4, 1, 0, false, { 1, 1 });
     (void) run_case(3, 2, 2, 0, false, { 1, 1, 1 });
 
+    // F6 attached undersized ggml_threadpool regression: requested n_threads=4 with cpu.decode_participants=4
+    // and ep=2, but an attached 2-thread ggml_threadpool reduces effective CPU threads to 2.
+    // Validation against effective_cpu_threads must refuse BEFORE graph execution (no GGML_ABORT),
+    // while an attached 4-thread pool succeeds and runs through real ggml_graph_compute.
+    {
+        const auto cfg = ssd::settings::parse(
+            "inferssd-settings 1\ncpu.decode_participants = 4\n", "ep-tp-attach.ssd");
+        require(bool(cfg), "EP attached pool settings rejected");
+        llama_ssd_executor_group group;
+        std::vector<std::unique_ptr<timing_sink>> states;
+        for (int r = 0; r < 2; ++r) {
+            group.add(1, routed, cfg.value, services, unread, false, nullptr, r, 2);
+            auto & exec = *group.executors.back();
+            auto st = std::make_unique<timing_sink>();
+            st->rank = r;
+            exec.sink = reinterpret_cast<ssd_cpu_sink *>(st.get());
+            exec.cpu_api = &mock_api;
+            exec.run_activation = [](ssd_cpu_sink * p, int32_t, const float *, const int32_t *, const float *, int,
+                    const ssd_cpu_sink_activation *, float * output, ssd_cpu_sink_stats * stats, char *, size_t) -> bool {
+                auto & st = *reinterpret_cast<timing_sink *>(p);
+                std::fill(output, output + latent, float(st.rank + 1));
+                if (stats) { *stats = {}; }
+                return true;
+            };
+            exec.cache_get_stats = [](ssd_cpu_sink *, ssd_cpu_sink_cache_stats * out) { if (out) { *out = {}; } };
+            exec.destroy = [](ssd_cpu_sink *) {};
+            if (r > 0) { group.primary().ep_peers.push_back(&exec); }
+            states.push_back(std::move(st));
+        }
+
+        ggml_threadpool_params p2 = ggml_threadpool_params_default(2);
+        std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> pool2(
+            ggml_threadpool_new(&p2), ggml_threadpool_free);
+        require(bool(pool2), "2-thread ggml_threadpool_new failed");
+        require(ggml_threadpool_get_n_threads(pool2.get()) == 2, "ggml_threadpool_get_n_threads(pool2) must be 2");
+
+        ggml_backend_cpu_set_threadpool(cpu, pool2.get());
+        const int eff_undersized = llama_ssd_executor_group::effective_cpu_threads(cpu, pool2.get(), 4);
+        require(eff_undersized == 2, "undersized 2-thread attached pool must clamp effective threads from 4 to 2");
+        std::string tp_err;
+        require(!group.validate_decode_threads(eff_undersized, &tp_err) &&
+                tp_err.find("exceeds the call's 2 decode threads") != std::string::npos,
+            "undersized attached pool must fail pre-execution validation instead of aborting in callback");
+
+        ggml_threadpool_params p4 = ggml_threadpool_params_default(4);
+        std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> pool4(
+            ggml_threadpool_new(&p4), ggml_threadpool_free);
+        require(bool(pool4), "4-thread ggml_threadpool_new failed");
+        require(llama_ssd_executor_group::effective_cpu_threads(cpu, pool4.get(), 4) == 4 &&
+                llama_ssd_executor_group::effective_cpu_threads(cpu, nullptr, 4) == 4,
+            "4-thread or null pool must preserve requested 4 threads");
+        require(group.validate_decode_threads(
+                llama_ssd_executor_group::effective_cpu_threads(cpu, pool4.get(), 4), &tp_err),
+            "4-thread attached pool must pass validation for decode_participants=4");
+
+        // Execute EP custom node through real ggml_graph_compute on the attached 4-thread pool.
+        std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> nodes;
+        auto node_ptr = std::make_unique<llama_ssd_cpu_sink_node>();
+        node_ptr->runtime = &group.primary();
+        node_ptr->activation.kind = SSD_CPU_SINK_ACTIVATION_RELU_SQR;
+        node_ptr->layer = 0;
+        node_ptr->slots = slots;
+        node_ptr->prefill = false;
+        nodes.push_back(std::move(node_ptr));
+        ssd_reserve_failure ws_fail = {};
+        require(group.reserve_workspace(0, 1, false, nodes, &ws_fail), "EP attached-pool reserve failed");
+
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> gctx(
+            ggml_init({ ggml_tensor_overhead() * 8 + ggml_graph_overhead() + 4096, nullptr, false }), ggml_free);
+        require(bool(gctx), "EP attached-pool graph ctx failed");
+        ggml_tensor * args[3] = { inp, ids, wts };
+        ggml_tensor * out_t = ggml_custom_4d(gctx.get(), GGML_TYPE_F32, latent, 1, 1, 1, args, 3,
+            llama_ssd_cpu_sink_compute, GGML_N_TASKS_MAX, nodes[0].get());
+        ggml_cgraph * gf = ggml_new_graph(gctx.get());
+        ggml_build_forward_expand(gf, out_t);
+        ggml_cplan plan = ggml_graph_plan(gf, 4, pool4.get());
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data = work.data();
+        require(ggml_graph_compute(gf, &plan) == GGML_STATUS_SUCCESS, "EP attached-pool ggml_graph_compute failed");
+        require(states[0]->last_nth == 2 && states[1]->last_nth == 2,
+            "EP 4-thread attached pool must assign 2 threads per rank");
+        for (int c = 0; c < latent; ++c) {
+            require(std::fabs(static_cast<const float *>(out_t->data)[c] - 3.0f) <= 1e-4f,
+                "EP attached-pool output sum mismatch");
+        }
+        ggml_backend_cpu_set_threadpool(cpu, nullptr);
+        group.release_workspace();
+    }
+
     // F8 concurrent: two overlapping 25 ms ranks must report ~25 ms elapsed (not 50 ms), while each rank keeps 25 ms.
     const auto t_par_start = ggml_time_us();
     const auto [par_us, par_ranks] = run_case(2, 4, 0, 25, true, { 2, 2 });
@@ -1712,7 +1809,7 @@ int main() {
         expert_parallel_workspace_admission_cases(cpu.get());
         expert_parallel_compute_cases(cpu.get());
         expert_parallel_cached_plan_reuse_cases(cpu.get());
-        expert_parallel_participants_and_timing_cases();
+        expert_parallel_participants_and_timing_cases(cpu.get());
         std::printf("CPU_PREFILL_GRAPH_OK execution=not_run kda_validation=not_run\n");
         return 0;
     } catch (const std::exception & e) {

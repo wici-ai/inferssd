@@ -3654,6 +3654,10 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
+int ggml_threadpool_get_n_threads(struct ggml_threadpool * threadpool) {
+    return threadpool ? threadpool->n_threads : 0;
+}
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
 

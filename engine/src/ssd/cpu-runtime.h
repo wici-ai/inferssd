@@ -1186,6 +1186,26 @@ struct llama_ssd_executor_group {
         return true;
     }
 
+    // Effective CPU thread team size ggml_graph_compute will use, accounting for any attached
+    // ggml_threadpool that holds fewer threads than requested_threads (ggml-cpu.c clamps to tp->n_threads).
+    static int effective_cpu_threads(ggml_backend_t backend_cpu, ggml_threadpool_t tp, int requested_threads) {
+        int effective = requested_threads;
+        if (tp && backend_cpu) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            if (reg) {
+                auto * get_n_threads = reinterpret_cast<int (*)(ggml_threadpool_t)>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_get_n_threads"));
+                if (get_n_threads) {
+                    const int pool_threads = get_n_threads(tp);
+                    if (pool_threads > 0 && pool_threads < effective) {
+                        effective = pool_threads;
+                    }
+                }
+            }
+        }
+        return effective;
+    }
+
     void begin(ggml_backend_reg_t registry, uint64_t token, bool decode, llama_seq_id seq = 0) {
         for (auto & executor : executors) { executor->begin(registry, token, decode, seq); }
     }

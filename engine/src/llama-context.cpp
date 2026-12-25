@@ -9605,8 +9605,10 @@ ggml_status llama_context::graph_compute(
                 gf_res_prev->cpu_sink_nodes.begin(), gf_res_prev->cpu_sink_nodes.end(),
                 [](const auto & n) { return n && !n->prefill; });
             if (has_decode_sink) {
+                const int effective_threads =
+                    llama_ssd_executor_group::effective_cpu_threads(backend_cpu, tp, n_threads);
                 std::string thread_err;
-                if (!cpu_sink_runtime->validate_decode_threads(n_threads, &thread_err)) {
+                if (!cpu_sink_runtime->validate_decode_threads(effective_threads, &thread_err)) {
                     LLAMA_LOG_ERROR("%s: %s\n", __func__, thread_err.c_str());
                     return GGML_STATUS_FAILED;
                 }
