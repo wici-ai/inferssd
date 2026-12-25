@@ -590,79 +590,148 @@ static std::string gguf_basename_lower(const std::string & path) {
     return basename;
 }
 
-static bool gguf_is_quant_token(const std::string & token) {
-    static const std::regex quantization_suffix("^(i?q[0-9][a-z0-9_]*|b?f[0-9][a-z0-9_]*|(mx|nv)?fp[0-9][a-z0-9_]*)$");
-    return std::regex_match(token, quantization_suffix);
+static bool gguf_is_single_quant_token(const std::string & token) {
+    static const std::regex re_single("^(f16|f32|f64|bf16|fp8|fp16|fp32|mxfp4|nvfp4|q[1-8])$");
+    return std::regex_match(token, re_single);
+}
+
+static bool gguf_is_size_token(const std::string & token) {
+    static const std::regex re_size("^[0-9]+b$");
+    return std::regex_match(token, re_size);
+}
+
+// Consumes one bounded GGUF quantization/precision token sequence starting at raw[i]
+// (for example: q4 + 0, q4 + k + m, iq4 + xs, tq1 + 0, f16, bf16, mxfp4) without
+// swallowing subsequent model-variant tokens such as _it or _pt.
+static size_t gguf_quant_token_span(const std::vector<std::string> & raw, size_t i) {
+    const std::string & t0 = raw[i];
+    const size_t rem = raw.size() - i;
+    if (t0.size() == 2 && t0[0] == 'q' && t0[1] >= '1' && t0[1] <= '8') {
+        if (rem >= 4 && (raw[i + 1] == "0" || raw[i + 1] == "1") &&
+                (raw[i + 2] == "4" || raw[i + 2] == "8") &&
+                (raw[i + 3] == "4" || raw[i + 3] == "8")) {
+            return 4;
+        }
+        if (rem >= 3 && raw[i + 1] == "k" &&
+                (raw[i + 2] == "xxs" || raw[i + 2] == "xs" || raw[i + 2] == "s" ||
+                 raw[i + 2] == "m" || raw[i + 2] == "l" || raw[i + 2] == "xl")) {
+            return 3;
+        }
+        if (rem >= 3 && (raw[i + 1] == "0" || raw[i + 1] == "1") &&
+                (raw[i + 2] == "r4" || raw[i + 2] == "r8")) {
+            return 3;
+        }
+        if (rem >= 2 && (raw[i + 1] == "0" || raw[i + 1] == "1" || raw[i + 1] == "k" ||
+                         raw[i + 1] == "nl" || raw[i + 1] == "xxs" || raw[i + 1] == "xs" ||
+                         raw[i + 1] == "s" || raw[i + 1] == "m" || raw[i + 1] == "l" ||
+                         raw[i + 1] == "xl")) {
+            return 2;
+        }
+        return 1;
+    }
+    if (t0.size() == 3 && t0[0] == 'i' && t0[1] == 'q' && t0[2] >= '1' && t0[2] <= '4') {
+        if (rem >= 3 && (raw[i + 1] == "nl" || raw[i + 1] == "xs" || raw[i + 1] == "xxs" ||
+                         raw[i + 1] == "s" || raw[i + 1] == "m" || raw[i + 1] == "bn") &&
+                (raw[i + 2] == "r4" || raw[i + 2] == "r8")) {
+            return 3;
+        }
+        if (rem >= 2 && (raw[i + 1] == "xxs" || raw[i + 1] == "xs" || raw[i + 1] == "s" ||
+                         raw[i + 1] == "m" || raw[i + 1] == "nl" || raw[i + 1] == "bn")) {
+            return 2;
+        }
+        return 1;
+    }
+    if (t0.size() == 3 && t0[0] == 't' && t0[1] == 'q' && (t0[2] == '1' || t0[2] == '2')) {
+        if (rem >= 2 && raw[i + 1] == "0") {
+            return 2;
+        }
+        return 1;
+    }
+    if (gguf_is_single_quant_token(t0)) {
+        return 1;
+    }
+    return 0;
 }
 
 static std::vector<std::string> gguf_family_tokens(const std::string & path, bool projector) {
     const auto split = get_gguf_split_info(path);
-    std::string name = gguf_basename_lower(split.prefix);
-    const std::string quantization = gguf_basename_lower(split.tag);
-    if (gguf_is_quant_token(quantization) && string_ends_with(name, quantization)) {
-        name.resize(name.size() - quantization.size());
-    }
-    while (!name.empty() && (name.back() == '-' || name.back() == '_' || name.back() == '.')) {
-        name.pop_back();
-    }
+    const std::string name = gguf_basename_lower(split.prefix);
 
-    std::vector<std::string> tokens;
+    std::vector<std::string> raw;
     size_t pos = 0;
     while (pos < name.size()) {
-        size_t end = name.find_first_of("-.", pos);
+        size_t end = name.find_first_of("-_.", pos);
         if (end == std::string::npos) {
             end = name.size();
         }
-        std::string seg = name.substr(pos, end - pos);
+        if (end > pos) {
+            raw.push_back(name.substr(pos, end - pos));
+        }
         pos = end + 1;
-        if (seg.empty() || gguf_is_quant_token(seg)) {
+    }
+
+    std::vector<std::string> tokens;
+    for (size_t i = 0; i < raw.size(); ) {
+        if (projector && raw[i] == "mmproj") {
+            ++i;
+            // Preserve the ggml-org/LLaVA "mmproj-model-<quant>" marker convention
+            // while retaining any model family tokens before or after it.
+            if (i < raw.size() && raw[i] == "model") {
+                ++i;
+            }
             continue;
         }
-        // Strip a trailing quantization suffix joined by '_' (e.g. "e4b_q4_0", "ud_q4_k_xl", "mmproj_f16")
-        // before splitting remaining '_' tokens so multi-part quant tags stay intact.
-        for (size_t u = seg.find('_'); u != std::string::npos; u = seg.find('_', u + 1)) {
-            if (gguf_is_quant_token(seg.substr(u + 1))) {
-                seg.resize(u);
-                break;
-            }
+        if (const size_t qspan = gguf_quant_token_span(raw, i); qspan > 0) {
+            i += qspan;
+            continue;
         }
-        size_t sub_pos = 0;
-        while (sub_pos < seg.size()) {
-            size_t sub_end = seg.find('_', sub_pos);
-            if (sub_end == std::string::npos) {
-                sub_end = seg.size();
-            }
-            std::string tok = seg.substr(sub_pos, sub_end - sub_pos);
-            sub_pos = sub_end + 1;
-            if (tok.empty() || gguf_is_quant_token(tok)) {
-                continue;
-            }
-            if (projector && tok == "mmproj") {
-                continue;
-            }
-            tokens.push_back(std::move(tok));
-        }
+        tokens.push_back(raw[i]);
+        ++i;
     }
     return tokens;
 }
 
 // Match rank between a model's family tokens and a projector's family tokens:
-//   0 = incompatible (projector names a different model family)
-//   1 = generic repo-scoped projector (no model family in its name, e.g. mmproj-F16.gguf)
-//   2 = family prefix match (projector names the base family of a variant, e.g. Qwen3.5-4B-mmproj-F16 for Qwen3.5-4B.i1-Q4_K_M)
-//   3 = exact family match
+//   0 = incompatible (projector names a different model family or variant)
+//   1 = generic repo-scoped projector (no model family in its name, e.g. mmproj-F16.gguf, mmproj-model-f16.gguf)
+//   2 = prefixed base-model suffix match (adapter/modality prefix followed by >=2 tokens matching model's family prefix,
+//       e.g. mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf for Llama-3.2-1B-Instruct-Q8_0.gguf)
+//   3 = family prefix match (projector names the base family of a variant, e.g. Qwen3.5-4B-mmproj-F16 for Qwen3.5-4B.i1-Q4_K_M)
+//   4 = exact family match
 static int gguf_mmproj_family_rank(const std::vector<std::string> & model_tokens,
                                    const std::vector<std::string> & proj_tokens) {
     if (proj_tokens.empty()) {
         return 1;
     }
-    if (model_tokens.empty() || proj_tokens.size() > model_tokens.size()) {
+    if (model_tokens.empty()) {
         return 0;
     }
-    if (!std::equal(proj_tokens.begin(), proj_tokens.end(), model_tokens.begin())) {
-        return 0;
+    if (proj_tokens.size() <= model_tokens.size() &&
+            std::equal(proj_tokens.begin(), proj_tokens.end(), model_tokens.begin())) {
+        return proj_tokens.size() == model_tokens.size() ? 4 : 3;
     }
-    return proj_tokens.size() == model_tokens.size() ? 3 : 2;
+    // Account for adapter/modality-prefixed projectors that name their base model at the end
+    // (e.g. mmproj-ultravox-v0_5-llama-3_2-1b -> ["ultravox","v0","5","llama","3","2","1b"]).
+    for (size_t k = 1; k + 2 <= proj_tokens.size(); ++k) {
+        const size_t suffix_len = proj_tokens.size() - k;
+        if (suffix_len > model_tokens.size()) {
+            continue;
+        }
+        bool prefix_has_size = false;
+        for (size_t j = 0; j < k; ++j) {
+            if (gguf_is_size_token(proj_tokens[j])) {
+                prefix_has_size = true;
+                break;
+            }
+        }
+        if (prefix_has_size) {
+            break;
+        }
+        if (std::equal(proj_tokens.begin() + k, proj_tokens.end(), model_tokens.begin())) {
+            return 2;
+        }
+    }
+    return 0;
 }
 
 static hf_cache::hf_file find_best_mmproj(const hf_cache::hf_files & files,

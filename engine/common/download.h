@@ -92,8 +92,10 @@ struct common_download_model_result {
 // - URLs: uses ETag-based caching
 //
 // when opts.offline=true, no network requests are made
-// when download_mmproj=true, prefers a matching model name in the model directory or its ancestors,
-// then the closest directory and quantization
+// when download_mmproj=true, considers only compatible projectors in the model directory or its ancestors
+// (matching model family, base-model suffix after a modality prefix, or generic mmproj/mmproj-model),
+// rejecting named projectors for other families/variants, then prefers stronger family match,
+// deepest directory, and closest quantization bit width
 //
 // returns result with model_path and mmproj_path (empty on failure)
 common_download_model_result common_download_model(
