@@ -116,6 +116,16 @@ def test_this_process_owns_its_listener():
         assert ("127.0.0.1", port, os.getpid()) in win32.tcp_listeners()
 
 
+def test_exclusive_bind_is_busy_before_listen():
+    with socket.socket() as holder:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        holder.bind(("127.0.0.1", 0))
+        port = holder.getsockname()[1]
+        assert ("127.0.0.1", port, os.getpid()) not in win32.tcp_listeners()
+        assert NativeEffects("127.0.0.1").port_busy(port)
+        assert NativeEffects("127.0.0.1", bind_address="0.0.0.0").port_busy(port)
+
+
 @pytest.mark.skipif(not socket.has_ipv6, reason="needs IPv6")
 def test_ipv6_only_wildcard_and_unrelated_ipv4_listener_leave_loopback_free():
     with socket.socket(socket.AF_INET6) as ipv6, socket.socket() as ipv4:

@@ -231,19 +231,19 @@ def test_windows_port_busy_queries_active_tcp_listeners(monkeypatch, bind_addres
 def test_windows_port_busy_distinguishes_ipv6_only_mapped_and_excluded_ports(
     monkeypatch, bind_address, listeners6, bind_blocked, busy
 ):
+    from inferssd.platform.windows import win32
+
     monkeypatch.setattr(core.sys, "platform", "win32")
-    fake_win32 = types.SimpleNamespace(
-        tcp_listeners=lambda: [],
-        tcp6_listeners=lambda: listeners6,
-        port_bind_blocked=lambda _address, _port: bind_blocked,
-    )
-    monkeypatch.setitem(sys.modules, "inferssd.platform.windows.win32", fake_win32)
-    monkeypatch.setitem(
-        sys.modules,
-        "inferssd.platform.windows",
-        types.SimpleNamespace(win32=fake_win32),
-    )
+    monkeypatch.setattr(win32, "tcp_listeners", lambda: [])
+    monkeypatch.setattr(win32, "tcp6_listeners", lambda: listeners6)
+    outcomes = {bind_address: errno.EACCES} if bind_blocked else {}
+    bound, sockets = _fake_bind_factory(monkeypatch, outcomes)
     assert core.NativeEffects("127.0.0.1", bind_address=bind_address).port_busy(8080) is busy
+    expected = [] if busy and not bind_blocked else [(bind_address, 8080)]
+    if bind_address == "0.0.0.0" and not busy:
+        expected.append(("127.0.0.1", 8080))
+    assert bound == expected
+    assert all(item.closed for item in sockets)
 
 
 def test_windows_port_busy_live_ipv6_only_leaves_ipv4_free(monkeypatch):
