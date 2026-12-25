@@ -359,6 +359,11 @@ std::vector<float> eval_tokens(const std::filesystem::path & path, bool repeat_c
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
     mparams.use_mmap = use_mmap;
+    // A GPU host buffer can precede CPU repacking even with zero offloaded layers.
+    ggml_backend_dev_t no_devices[] = { nullptr };
+    if (!use_mmap) {
+        mparams.devices = no_devices;
+    }
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
         llama_model_load_from_file(path.string().c_str(), mparams), llama_model_free);
     require(bool(model), "failed to load synthetic deepseek4/deepseek41 model");
@@ -399,6 +404,10 @@ std::vector<float> eval_tokens(const std::filesystem::path & path, bool repeat_c
     return first;
 }
 
+void require_same_logits(const std::vector<float> & a, const std::vector<float> & b, const char * msg) {
+    require(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, msg);
+}
+
 void require_load_rejected(const std::filesystem::path & path) {
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
@@ -431,14 +440,15 @@ int main() {
         // DeepSeek-V4: 3D attn_output_a.weight matches 2D bitwise (F32 and Q4_0 with CPU no-mmap/repack path)
         const auto dsv4_3d_f32 = dir / "dsv4-3d-f32.gguf";
         write_deepseek4_hash_gguf(dsv4_3d_f32, false, wo_a_layout::grouped_3d, GGML_TYPE_F32);
-        require(eval_tokens(dsv4_3d_f32, false) == logits_a,
+        require_same_logits(eval_tokens(dsv4_3d_f32, false), logits_a,
                 "deepseek4 3D F32 attn_output_a logits differed from 2D");
 
         const auto dsv4_2d_q4 = dir / "dsv4-2d-q4.gguf";
         const auto dsv4_3d_q4 = dir / "dsv4-3d-q4.gguf";
         write_deepseek4_hash_gguf(dsv4_2d_q4, false, wo_a_layout::flat_2d, GGML_TYPE_Q4_0);
         write_deepseek4_hash_gguf(dsv4_3d_q4, false, wo_a_layout::grouped_3d, GGML_TYPE_Q4_0);
-        require(eval_tokens(dsv4_2d_q4, false, /*use_mmap=*/false) == eval_tokens(dsv4_3d_q4, false, /*use_mmap=*/false),
+        require_same_logits(eval_tokens(dsv4_2d_q4, false, /*use_mmap=*/false),
+                eval_tokens(dsv4_3d_q4, false, /*use_mmap=*/false),
                 "deepseek4 2D Q4_0 attn_output_a logits differed from 3D Q4_0 on CPU");
 
         // DeepSeek-V4.1: 2D and 3D attn_output_a.weight match bitwise (F32 and Q4_0 with CPU no-mmap/repack path)
@@ -446,17 +456,22 @@ int main() {
         const auto dsv41_3d_f32 = dir / "dsv41-3d-f32.gguf";
         write_deepseek41_gguf(dsv41_2d_f32, wo_a_layout::flat_2d, GGML_TYPE_F32);
         write_deepseek41_gguf(dsv41_3d_f32, wo_a_layout::grouped_3d, GGML_TYPE_F32);
-        require(eval_tokens(dsv41_2d_f32, true) == eval_tokens(dsv41_3d_f32, false),
+        require_same_logits(eval_tokens(dsv41_2d_f32, true), eval_tokens(dsv41_3d_f32, false),
                 "deepseek41 3D F32 attn_output_a logits differed from 2D");
 
         const auto dsv41_2d_q4 = dir / "dsv41-2d-q4.gguf";
         const auto dsv41_3d_q4 = dir / "dsv41-3d-q4.gguf";
         write_deepseek41_gguf(dsv41_2d_q4, wo_a_layout::flat_2d, GGML_TYPE_Q4_0);
         write_deepseek41_gguf(dsv41_3d_q4, wo_a_layout::grouped_3d, GGML_TYPE_Q4_0);
-        require(eval_tokens(dsv41_2d_q4, false, /*use_mmap=*/false) == eval_tokens(dsv41_3d_q4, false, /*use_mmap=*/false),
+        require_same_logits(eval_tokens(dsv41_2d_q4, false, /*use_mmap=*/false),
+                eval_tokens(dsv41_3d_q4, false, /*use_mmap=*/false),
                 "deepseek41 2D Q4_0 attn_output_a logits differed from 3D Q4_0 on CPU");
 
         // Mismatched element count is still rejected cleanly
+        const auto dsv4_bad = dir / "dsv4-bad-wo-a.gguf";
+        write_deepseek4_hash_gguf(dsv4_bad, false, wo_a_layout::bad_shape);
+        require_load_rejected(dsv4_bad);
+
         const auto dsv41_bad = dir / "dsv41-bad-wo-a.gguf";
         write_deepseek41_gguf(dsv41_bad, wo_a_layout::bad_shape, GGML_TYPE_F32);
         require_load_rejected(dsv41_bad);
