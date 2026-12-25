@@ -590,40 +590,91 @@ static std::string gguf_basename_lower(const std::string & path) {
     return basename;
 }
 
-static std::string gguf_family_name(const std::string & path, bool projector) {
+static bool gguf_is_quant_token(const std::string & token) {
+    static const std::regex quantization_suffix("^(i?q[0-9][a-z0-9_]*|b?f[0-9][a-z0-9_]*|(mx|nv)?fp[0-9][a-z0-9_]*)$");
+    return std::regex_match(token, quantization_suffix);
+}
+
+static std::vector<std::string> gguf_family_tokens(const std::string & path, bool projector) {
     const auto split = get_gguf_split_info(path);
     std::string name = gguf_basename_lower(split.prefix);
     const std::string quantization = gguf_basename_lower(split.tag);
-    static const std::regex quantization_suffix("^(i?q[0-9][a-z0-9_]*|b?f[0-9][a-z0-9_]*|(mx|nv)?fp[0-9][a-z0-9_]*)$");
-    if (std::regex_match(quantization, quantization_suffix) && string_ends_with(name, quantization)) {
+    if (gguf_is_quant_token(quantization) && string_ends_with(name, quantization)) {
         name.resize(name.size() - quantization.size());
     }
     while (!name.empty() && (name.back() == '-' || name.back() == '_' || name.back() == '.')) {
         name.pop_back();
     }
-    if (projector) {
-        if (string_starts_with(name, "mmproj")) {
-            name.erase(0, sizeof("mmproj") - 1);
-        } else if (string_ends_with(name, "mmproj")) {
-            name.resize(name.size() - sizeof("mmproj") + 1);
+
+    std::vector<std::string> tokens;
+    size_t pos = 0;
+    while (pos < name.size()) {
+        size_t end = name.find_first_of("-.", pos);
+        if (end == std::string::npos) {
+            end = name.size();
+        }
+        std::string seg = name.substr(pos, end - pos);
+        pos = end + 1;
+        if (seg.empty() || gguf_is_quant_token(seg)) {
+            continue;
+        }
+        // Strip a trailing quantization suffix joined by '_' (e.g. "e4b_q4_0", "ud_q4_k_xl", "mmproj_f16")
+        // before splitting remaining '_' tokens so multi-part quant tags stay intact.
+        for (size_t u = seg.find('_'); u != std::string::npos; u = seg.find('_', u + 1)) {
+            if (gguf_is_quant_token(seg.substr(u + 1))) {
+                seg.resize(u);
+                break;
+            }
+        }
+        size_t sub_pos = 0;
+        while (sub_pos < seg.size()) {
+            size_t sub_end = seg.find('_', sub_pos);
+            if (sub_end == std::string::npos) {
+                sub_end = seg.size();
+            }
+            std::string tok = seg.substr(sub_pos, sub_end - sub_pos);
+            sub_pos = sub_end + 1;
+            if (tok.empty() || gguf_is_quant_token(tok)) {
+                continue;
+            }
+            if (projector && tok == "mmproj") {
+                continue;
+            }
+            tokens.push_back(std::move(tok));
         }
     }
-    name.erase(std::remove_if(name.begin(), name.end(), [](char c) {
-        return c == '-' || c == '_' || c == '.';
-    }), name.end());
-    return name;
+    return tokens;
+}
+
+// Match rank between a model's family tokens and a projector's family tokens:
+//   0 = incompatible (projector names a different model family)
+//   1 = generic repo-scoped projector (no model family in its name, e.g. mmproj-F16.gguf)
+//   2 = family prefix match (projector names the base family of a variant, e.g. Qwen3.5-4B-mmproj-F16 for Qwen3.5-4B.i1-Q4_K_M)
+//   3 = exact family match
+static int gguf_mmproj_family_rank(const std::vector<std::string> & model_tokens,
+                                   const std::vector<std::string> & proj_tokens) {
+    if (proj_tokens.empty()) {
+        return 1;
+    }
+    if (model_tokens.empty() || proj_tokens.size() > model_tokens.size()) {
+        return 0;
+    }
+    if (!std::equal(proj_tokens.begin(), proj_tokens.end(), model_tokens.begin())) {
+        return 0;
+    }
+    return proj_tokens.size() == model_tokens.size() ? 3 : 2;
 }
 
 static hf_cache::hf_file find_best_mmproj(const hf_cache::hf_files & files,
                                           const std::string        & model) {
     hf_cache::hf_file best;
-    bool best_same_family = false;
+    int best_rank = 0;
     size_t best_depth = 0;
     int best_diff = 0;
     bool found = false;
 
     auto model_bits = extract_quant_bits(model);
-    const auto model_family = gguf_family_name(model, false);
+    const auto model_tokens = gguf_family_tokens(model, false);
     auto model_parts = string_split<std::string>(model, '/');
     auto model_dir = model_parts.end() - 1;
 
@@ -642,15 +693,19 @@ static hf_cache::hf_file find_best_mmproj(const hf_cache::hf_files & files,
             continue;
         }
 
+        const int rank = gguf_mmproj_family_rank(model_tokens, gguf_family_tokens(f.path, true));
+        if (rank == 0) {
+            continue;
+        }
+
         size_t depth = dir - mmproj_parts.begin();
         auto bits = extract_quant_bits(f.path);
         auto diff = std::abs(bits - model_bits);
-        const bool same_family = !model_family.empty() && gguf_family_name(f.path, true) == model_family;
 
-        if (!found || same_family > best_same_family ||
-                (same_family == best_same_family && (depth > best_depth || (depth == best_depth && diff < best_diff)))) {
+        if (!found || rank > best_rank ||
+                (rank == best_rank && (depth > best_depth || (depth == best_depth && diff < best_diff)))) {
             best = f;
-            best_same_family = same_family;
+            best_rank = rank;
             best_depth = depth;
             best_diff = diff;
             found = true;
