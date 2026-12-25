@@ -743,7 +743,7 @@ static void test_place_m8_same() {
         double t_old = 0;
         const size_t k_old = ssd_prefill_best_prefix(l, moves.data(), moves.size(), &t_old);
         const auto r = ssd_place_layer(t, ntokens, 8, items.data(), n);
-        // Ordered ring-backpressure stall only refines drive-bound skewed layers; all lane-bound layers match M8 bit-for-bit.
+        // For lane-bound layers, require the same M8 prefix and compare predicted times within tolerance.
         bool ok = !r.ring && r.moved.size() <= c.size();
         if (std::max(std::max(l.cpu, l.gpu), l.link) >= l.drive) {
             ok = ok && r.moved.size() == k_old && near(r.time, t_old, 1e-9);
@@ -853,7 +853,7 @@ static void test_place_stream_skew() {
     check(!slow.ring && slow.moved.empty(),
         "stream skew: slow copy that worsens ring backpressure keeps experts on CPU");
 
-    // 6. Randomized exactness: branch-and-bound fast path matches brute-force prefix evaluation bit-for-bit
+    // 6. Compare the selected prefix length exactly and predicted time within 1e-9 relative tolerance
     //    across random ring depths, in-place and copied GPUs, mixed RAM/SSD items, and skewed routes.
     {
         uint64_t state = 20260417ull;
@@ -949,8 +949,8 @@ static void test_place_stream_skew() {
             ++checked;
         }
         check(exact == checked && ring_triggered > 50,
-            "stream skew: branch-and-bound matches brute-force prefix scan bit-for-bit");
-        std::printf("stream skew b&b: %zu/%zu exact (%zu ring-stall triggered)\n", exact, checked, ring_triggered);
+            "stream skew: branch-and-bound matches brute-force prefix length and time within tolerance");
+        std::printf("stream skew b&b: %zu/%zu matched (%zu ring-stall triggered)\n", exact, checked, ring_triggered);
     }
 
     std::printf("stream skew: flat=%zu front=%zu (%.1f->%.1f ms) single=%zu mid=%zu tail=%zu (%.1f->%.1f ms) slow_copy=%zu\n",
