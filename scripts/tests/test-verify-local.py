@@ -1527,6 +1527,54 @@ class VerifyLocalTests(unittest.TestCase):
                     self.assertRaisesRegex(SystemExit, "--memory-gib must be"):
                 verify_local.main(["--candidate-build", "b", "--model", "m.gguf", "--out", tmp, "--memory-gib", value])
 
+    def test_ple_and_shard_forward_to_compare_and_e2e_launches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            resources = root / "engine-resources.json"
+            resources.write_text("{}", encoding="utf-8")
+            machine = root / "machine.json"
+            machine.write_text("{}", encoding="utf-8")
+            model = root / "m-00001-of-00005.gguf"
+            model.write_bytes(b"GGUF")
+            compare_calls = []
+            e2e_launch_argvs = []
+
+            def fake_measure(**kwargs):
+                compare_calls.append((kwargs["config"], kwargs["shards"]))
+                return {"config": kwargs["config"], "error": "stopped"}
+
+            def fake_launch(**kwargs):
+                e2e_launch_argvs.append(kwargs["launch_argv"])
+                return {"cold_page_cache": False, "wall_s": 0.1, "error": "stopped"}
+
+            with unittest.mock.patch.object(verify_local.BENCH, "measure", side_effect=fake_measure), \
+                    unittest.mock.patch.object(verify_local.BENCH, "launch", side_effect=fake_launch), \
+                    unittest.mock.patch.object(verify_local.BENCH, "side_python", return_value="python3"), \
+                    unittest.mock.patch.object(verify_local, "ensure_machine_profile", return_value=machine) as prof, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = verify_local.main([
+                    "--mode", "all",
+                    "--base-build", str(root),
+                    "--candidate-build", str(root),
+                    "--base-resources", str(resources),
+                    "--candidate-resources", str(resources),
+                    "--model", str(model),
+                    "--machine", str(machine),
+                    "--configs", "default",
+                    "--both-orders",
+                    "--ple", "engram.gguf",
+                    "--shard", 'a.gguf,"b,c.gguf"',
+                    "--out", str(root / "out"),
+                    "--no-drop-caches",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(prof.call_count, 1)
+            expected = ["engram.gguf", 'a.gguf,"b,c.gguf"']
+            self.assertEqual(compare_calls, [("default", expected)] * 4)
+            self.assertEqual(len(e2e_launch_argvs), 1)
+            e2e_shards = [e2e_launch_argvs[0][i + 1] for i, tok in enumerate(e2e_launch_argvs[0]) if tok == "--shard"]
+            self.assertEqual(e2e_shards, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

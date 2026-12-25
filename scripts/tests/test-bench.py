@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 spec = importlib.util.spec_from_file_location("bench_run", Path(__file__).resolve().parents[1] / "bench" / "run.py")
 bench = importlib.util.module_from_spec(spec)
@@ -647,6 +648,44 @@ time.sleep(60)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_ple_and_shard_options_forward_to_launcher(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            resources, model, machine = _fake_engine(root)
+            captured = []
+
+            def fake_launch(**kwargs):
+                captured.append(kwargs["launch_argv"])
+                return {"cold_page_cache": False, "wall_s": 0.1, "error": "stopped"}
+
+            with unittest.mock.patch.object(bench, "launch", side_effect=fake_launch):
+                bench.measure(model=model, out_dir=root / "plain", prompt_text="hello", output_tokens=1,
+                              framework=bench.ROOT / "framework" / "src", resources=resources, machine=machine,
+                              timeout=15, drop_cache=False)
+                bench.measure(model=model, out_dir=root / "with-ple", prompt_text="hello", output_tokens=1,
+                              framework=bench.ROOT / "framework" / "src", resources=resources, machine=machine,
+                              shards=["engram.gguf", 'a.gguf,"b,c.gguf"'], timeout=15, drop_cache=False)
+            self.assertNotIn("--shard", captured[0])
+            self.assertEqual(
+                [captured[1][i + 1] for i, tok in enumerate(captured[1]) if tok == "--shard"],
+                ["engram.gguf", 'a.gguf,"b,c.gguf"'],
+            )
+
+            seen = []
+
+            def fake_measure(**kwargs):
+                Path(kwargs["out_dir"]).mkdir(parents=True, exist_ok=True)
+                seen.append(kwargs["shards"])
+                return {"config": kwargs["config"], "error": "stopped"}
+
+            with unittest.mock.patch.object(bench, "measure", side_effect=fake_measure), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = bench.main(["--model", str(model), "--build", str(root), "--resources", str(resources),
+                                 "--tier", "512", "--ple", "engram.gguf", "--shard", "extra.gguf",
+                                 "--out", str(root / "cli-out")])
+            self.assertEqual(rc, 1)
+            self.assertEqual(seen, [["engram.gguf", "extra.gguf"]])
 
 
 if __name__ == "__main__":

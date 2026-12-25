@@ -31,6 +31,7 @@ python3 scripts/bench/run.py --model /path/to/model.gguf --build build-linux-cud
 
 | Option | Effect |
 | --- | --- |
+| `--ple FILE` / `--shard FILE` | Pass extra GGUF shards of the model (for example a separate Engram table), comma separated, repeatable |
 | `--tier 4096` | Run only this tier; repeat it for several (default: `512`, then `4096`) |
 | `--memory-gib N` | Plan and hold the launch to N GiB, less than the machine has (more is refused) |
 | `--context N` | Give the server N tokens of context instead of the launcher's choice |

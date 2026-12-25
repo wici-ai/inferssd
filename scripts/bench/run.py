@@ -466,8 +466,8 @@ def rates(request):
 
 def measure(*, model, out_dir, prompt_text, output_tokens, config="default", python=None, framework=None,
             build=None, resources=None, engine=None, venv=None, machine=None, port=PORT, sets=(), launch_args=(),
-            context=None, context_flag="--context", timeout=600, memory_budget=0, env=None, drop_cache=True,
-            layer_events=True):
+            shards=(), context=None, context_flag="--context", timeout=600, memory_budget=0, env=None,
+            drop_cache=True, layer_events=True):
     """One fresh owned server, one greedy completion of PROMPT_TEXT, and the run's evidence.
 
     CONFIG is `default` (what a user gets) or `numeric` (the reproducible configuration). The engine is RESOURCES,
@@ -487,6 +487,8 @@ def measure(*, model, out_dir, prompt_text, output_tokens, config="default", pyt
     python = python or sys.executable
 
     argv = ["--model", str(model), "--resources", str(resources), "--port", str(port), "--prompt-cache", "off"]
+    for shard in shards or ():
+        argv += ["--shard", str(shard)]
     if machine:
         argv += ["--machine", str(machine)]
     if config == "numeric":
@@ -598,6 +600,9 @@ def markdown(summary):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True, help="the GGUF file (its first shard)")
+    parser.add_argument("--ple", "--shard", dest="shards", action="append", default=[], metavar="FNAME,...",
+                        help="extra GGUF shards of the model, comma separated, repeatable (for example a separate "
+                             "per-layer embedding table)")
     parser.add_argument("--build", help="a build directory of this checkout (default: the installed InferSSD)")
     parser.add_argument("--resources", help="an engine descriptor, engine-resources.json (default: the installed "
                         "InferSSD's, or one written for --build)")
@@ -679,7 +684,7 @@ def _run_tiers(args, tiers, summary, out_root, python, framework, resources, mem
         report = measure(model=Path(args.model).resolve(), out_dir=out_root / tier, prompt_text=prompt_text,
                          output_tokens=args.output_tokens, config=args.config, python=python, framework=framework,
                          build=args.build, resources=resources, venv=out_root / ".venv", machine=args.machine,
-                         port=args.port, sets=args.sets, context=context, timeout=args.timeout,
+                         port=args.port, sets=args.sets, shards=args.shards, context=context, timeout=args.timeout,
                          memory_budget=memory_budget, drop_cache=not args.no_drop_caches,
                          layer_events=args.layer_events)
         report.update(tier=tier, prompt=str(prompt_path), prompt_sha256=prompt_sha)
