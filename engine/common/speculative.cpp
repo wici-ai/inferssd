@@ -3532,6 +3532,74 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
                 }
             }
         }
+        if (!warm_high_first && n_lens > 4) {
+            // Wide paired-draft bounds (n_lens > 4, i.e. strictly more widths than the 4-point
+            // bracket+bisection budget, which also guarantees both halves [n_min, mid] and
+            // [mid, n_max] have width >= 2 and strictly interior midpoints):
+            //   1. n_max
+            //   2. mid = n_min + (n_max - n_min) / 2
+            //   3. n_min
+            //   4. midpoint of the half containing best(n_min, n_max)
+            // Anchor selection checks t_len/probe_gen rather than raw n_warm indices so tail-of-turn
+            // n_draft_cap shrinkage or later n_max growth cannot skip an unmeasured anchor. Stamping
+            // probe_gen on warmed points lets steady-state re-probes refine unwarmed widths outward
+            // from best() before revisiting already-warmed anchors.
+            const int mid = n_min + (n_max - n_min) / 2;
+            const auto is_seen = [&](int n) {
+                return (size_t(n) < t_len.size() && t_len[n] > 0.0) ||
+                       (size_t(n) < probe_gen.size() && probe_gen[n] > 0);
+            };
+            bool hi_seen = false;
+            const int hi_limit = int(std::max(t_len.size(), probe_gen.size()));
+            for (int n = n_max; n < hi_limit; ++n) {
+                if (is_seen(n)) {
+                    hi_seen = true;
+                    break;
+                }
+            }
+            int  next_warm  = -1;
+            bool final_step = false;
+            if (!hi_seen) {
+                next_warm = n_max;
+            } else if (!is_seen(mid)) {
+                next_warm = mid;
+            } else if (!is_seen(n_min)) {
+                next_warm = n_min;
+            } else {
+                final_step = true;
+                const int b = best(n_min, n_max);
+                int q = -1;
+                if (b < mid) {
+                    q = n_min + (mid - n_min) / 2;
+                } else if (b > mid) {
+                    q = mid + (n_max - mid) / 2;
+                } else {
+                    q = (rate_of(n_max) > rate_of(n_min))
+                        ? (mid + (n_max - mid) / 2)
+                        : (n_min + (mid - n_min) / 2);
+                }
+                if (q != n_min && q != mid && q != n_max && !is_seen(q)) {
+                    next_warm = q;
+                }
+            }
+            if (next_warm < 0) {
+                n_warm = n_lens;
+            } else {
+                n_warm           = final_step ? n_lens : std::min(n_warm + 1, n_lens - 1);
+                held             = next_warm;
+                in_burst         = true;
+                burst_len        = held;
+                burst_is_reprobe = false;
+                burst_samples    = 0;
+                probe_gen[held]  = ++probe_clock;
+                if (size_t(held) < c_len.size()) {
+                    c_len[held]  = 0;
+                    cn_len[held] = 0;
+                }
+                hold = burst - 1;
+                return std::clamp(held, n_min, n_max);
+            }
+        }
         if (n_warm < n_lens) {
             held             = (warm_high_first && n_lens >= 3) ? (n_max - n_warm++) : (n_min + n_warm++);
             in_burst         = true;

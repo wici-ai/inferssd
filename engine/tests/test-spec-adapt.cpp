@@ -1011,6 +1011,221 @@ int main() {
         }
     }
 
+    // Bracketed warm-up for paired drafters (warm_high_first == false, n_lens > 4):
+    // Derived purely from [n_min, n_max] and measured rate_of()/best():
+    // probes {n_max, mid, n_min} plus one midpoint bisection of the winning half.
+    {
+        auto run_warmup = [](int n_min, int n_max, auto cost_fn, auto accept_fn, common_speculative_adapt & a) {
+            a.warm_high_first = false;
+            std::vector<int> bursts;
+            int prev = -1;
+            const int limit = 20 * common_speculative_adapt::burst;
+            for (int i = 0; i < limit && (a.n_warm < (n_max - n_min + 1) || a.hold > 0); ++i) {
+                const int n = a.choose(n_min, n_max);
+                if (!a.in_burst) {
+                    break;
+                }
+                if (bursts.empty() || n != prev) {
+                    bursts.push_back(n);
+                    prev = n;
+                }
+                const double ms = cost_fn(n);
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, accept_fn(n), ms);
+                }
+            }
+            return bursts;
+        };
+
+        // 1. Zero acceptance on 0..15: brackets {15, 7, 0} then bisects lower half -> 3, settles on 0
+        {
+            common_speculative_adapt a;
+            auto bursts = run_warmup(0, 15,
+                [](int n) { return 11.3 + (n > 0 ? 2.4 + 0.5 * n : 0.0); },
+                [](int) { return 0; },
+                a);
+            require(bursts == std::vector<int>({15, 7, 0, 3}),
+                    "bracketed zero-accept probes {15, 7, 0, 3}");
+            require(a.best(0, 15) == 0, "bracketed zero-accept settles on 0");
+        }
+
+        // 2. Non-monotonic GEMV->GEMM cost cliff (t(7)=24.1 > t(15)=18.8, t(0)=11.4) with ok=0:
+        //    probing n_min guarantees selecting 0 even when rate(15) > rate(7).
+        {
+            common_speculative_adapt a;
+            auto bursts = run_warmup(0, 15,
+                [](int n) {
+                    static const double row_ms[16] = {
+                        11.36, 14.56, 14.87, 16.47, 18.09, 19.90, 21.96, 24.06,
+                        18.03, 18.14, 18.20, 18.33, 18.42, 18.62, 18.66, 18.84
+                    };
+                    return row_ms[n];
+                },
+                [](int) { return 0; },
+                a);
+            require(bursts == std::vector<int>({15, 7, 0, 3}),
+                    "non-monotonic cliff zero-accept probes {15, 7, 0, 3}");
+            require(a.best(0, 15) == 0, "non-monotonic cliff zero-accept settles on 0");
+        }
+
+        // 3. Steep cost-dominated rows (plain 0 beats every drafted width despite 100% acceptance)
+        {
+            common_speculative_adapt a;
+            auto bursts = run_warmup(0, 15,
+                [](int n) { return 100.0 + n * 120.0; },
+                [](int n) { return n; },
+                a);
+            require(bursts == std::vector<int>({15, 7, 0, 3}),
+                    "steep cost-dominated rows probe {15, 7, 0, 3}");
+            require(a.best(0, 15) == 0, "steep cost-dominated rows settle on 0");
+        }
+
+        // 4. Small optimal width (ok=2, rising row cost): {15, 7, 0, 3} rescues small drafting
+        {
+            common_speculative_adapt a;
+            auto bursts = run_warmup(0, 15,
+                [](int n) { return 10.0 + (n > 0 ? 2.0 + 3.0 * n : 0.0); },
+                [](int n) { return std::min(n, 2); },
+                a);
+            require(bursts == std::vector<int>({15, 7, 0, 3}),
+                    "small optimal width probes {15, 7, 0, 3}");
+            require(a.best(0, 15) == 3, "small optimal width picks 3 after bisection");
+        }
+
+        // 5. High acceptance (ok=15, flat GEMM plateau): {15, 7, 0, 11} -> settles on 15
+        {
+            common_speculative_adapt a;
+            auto bursts = run_warmup(0, 15,
+                [](int n) { return 11.3 + (n > 0 ? 2.4 + 0.35 * n : 0.0); },
+                [](int n) { return n; },
+                a);
+            require(bursts == std::vector<int>({15, 7, 0, 11}),
+                    "full acceptance on 0..15 probes {15, 7, 0, 11}");
+            require(a.best(0, 15) == 15, "full acceptance on 0..15 settles on 15");
+            // Warmed anchors stamped probe_gen > 0, so the first 4 steady-state re-probes explore
+            // unwarmed neighbors 14, 13, 12, 10 (skipping already-warmed 11).
+            std::vector<int> reprobed;
+            for (int step = 0; step < 500 && reprobed.size() < 4; ++step) {
+                const int n = a.choose(0, 15);
+                if (a.burst_is_reprobe && (reprobed.empty() || reprobed.back() != n)) {
+                    reprobed.push_back(n);
+                }
+                const double ms = 11.3 + (n > 0 ? 2.4 + 0.35 * n : 0.0);
+                if (n == 0) { a.on_plain(ms); } else { a.on_block(n, n, ms); }
+            }
+            require(reprobed == std::vector<int>({14, 13, 12, 10}),
+                    "steady-state re-probes prioritize unwarmed neighbors over already-warmed anchors");
+        }
+
+        // 6. Mid-range optimal width (ok=6) refines smoothly via steady-state adjacent re-probes
+        {
+            common_speculative_adapt a;
+            auto bursts = run_warmup(0, 15,
+                [](int n) { return 10.0 + (n > 0 ? 2.0 + 1.0 * n : 0.0); },
+                [](int n) { return std::min(n, 6); },
+                a);
+            require(bursts == std::vector<int>({15, 7, 0, 11}),
+                    "mid-range ok=6 probes {15, 7, 0, 11}");
+            require(a.best(0, 15) == 7, "mid-range ok=6 starts steady state at 7");
+            for (int i = 0; i < 400; ++i) {
+                const int n = a.choose(0, 15);
+                const double ms = 10.0 + (n > 0 ? 2.0 + 1.0 * n : 0.0);
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, std::min(n, 6), ms);
+                }
+            }
+            require(a.best(0, 15) == 6, "steady-state adjacent re-probes refine 7 -> 6");
+        }
+
+        // 7. Ranges with n_lens <= 4 (0..2 and 0..3) preserve linear ascending warm-up
+        {
+            common_speculative_adapt a3;
+            auto b3 = run_warmup(0, 2,
+                [](int n) { return 10.0 + 0.5 * n; },
+                [](int n) { return n; },
+                a3);
+            require(b3 == std::vector<int>({0, 1, 2}),
+                    "small range 0..2 preserves linear ascending warm-up");
+
+            common_speculative_adapt a4;
+            auto b4 = run_warmup(0, 3,
+                [](int n) { return 10.0 + 5.0 * n; },
+                [](int) { return 0; },
+                a4);
+            require(b4 == std::vector<int>({0, 1, 2, 3}),
+                    "4-width range 0..3 preserves full linear warm-up");
+        }
+
+        // 8. Minimum bracketed range (n_lens == 5, 0..4) has strictly interior bisection on both halves
+        {
+            common_speculative_adapt a_lo;
+            auto b_lo = run_warmup(0, 4,
+                [](int n) { return 10.0 + 5.0 * n; },
+                [](int) { return 0; },
+                a_lo);
+            require(b_lo == std::vector<int>({4, 2, 0, 1}),
+                    "min bracketed range 0..4 low-winner probes {4, 2, 0, 1}");
+
+            common_speculative_adapt a_hi;
+            auto b_hi = run_warmup(0, 4,
+                [](int n) { return 10.0 + 0.2 * n; },
+                [](int n) { return n; },
+                a_hi);
+            require(b_hi == std::vector<int>({4, 2, 0, 3}),
+                    "min bracketed range 0..4 high-winner probes {4, 2, 0, 3}");
+        }
+
+        // 9. Tail-of-turn n_draft_cap shrinkage mid-warm-up neither spuriously probes the capped n_max
+        //    nor skips remaining anchors when the next turn resumes with the full range
+        {
+            common_speculative_adapt a;
+            a.warm_high_first = false;
+            // Turn 1: finishes burst 0 at 15, then tail step caps n_max to 8 (hi_seen is true via 15 -> probes mid=4, not 8)
+            for (int k = 0; k < common_speculative_adapt::burst; ++k) {
+                require(a.choose(0, 15) == 15, "turn 1 probes n_max=15");
+                a.on_block(15, 15, 18.0);
+            }
+            require(a.choose(0, 8) == 4, "capped tail after warming 15 moves to mid=4 rather than probing 8");
+            a.on_block(4, 4, 14.0);
+            for (int k = 1; k < common_speculative_adapt::burst; ++k) {
+                const int n = a.choose(0, 1);
+                a.on_block(n, n, 12.0);
+            }
+            // Turn 2: resumes with full [0, 15] -> must still probe unmeasured {7, 0, 11}
+            std::vector<int> turn2;
+            int prev = -1;
+            for (int i = 0; i < 20 * common_speculative_adapt::burst && (a.n_warm < 16 || a.hold > 0); ++i) {
+                const int n = a.choose(0, 15);
+                if (!a.in_burst) { break; }
+                if (turn2.empty() || n != prev) { turn2.push_back(n); prev = n; }
+                const double ms = 11.3 + (n > 0 ? 2.4 + 0.35 * n : 0.0);
+                if (n == 0) { a.on_plain(ms); } else { a.on_block(n, n, ms); }
+            }
+            require(turn2 == std::vector<int>({7, 0, 11}),
+                    "resumed wide turn after capped tail still probes missing anchors {7, 0, 11}");
+        }
+
+        // 10. Silent choose() without timing feedback still advances through 4 bracket bursts and exits warm-up
+        {
+            common_speculative_adapt a;
+            a.warm_high_first = false;
+            std::vector<int> bursts;
+            int prev = -1;
+            for (int i = 0; i < 5 * common_speculative_adapt::burst; ++i) {
+                const int n = a.choose(0, 15);
+                if (!a.in_burst) { break; }
+                if (bursts.empty() || n != prev) { bursts.push_back(n); prev = n; }
+            }
+            require(bursts == std::vector<int>({15, 7, 0, 3}),
+                    "silent choose() advances through 4 distinct bracket bursts without looping");
+            require(!a.is_probing(0, 15), "silent choose() exits warm-up after 4 bursts");
+        }
+    }
+
     test_draft_mtp_p_min_and_fast_step();
     std::printf("ok\n");
     return 0;
