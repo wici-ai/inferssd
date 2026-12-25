@@ -25,7 +25,12 @@ from inferssd.launch.types import State, Threads
 from inferssd.machine.characteristics import loads
 from inferssd.strategy.derive import Strategy, derive, tier_backends
 from inferssd.strategy.drafting import drafting, routed_ms
-from inferssd.strategy.estimate import Estimate, decode_estimate, tier_gpu
+from inferssd.strategy.estimate import (
+    Estimate,
+    decode_estimate,
+    dense_gpu_residency_room,
+    tier_gpu,
+)
 from inferssd.strategy.inputs import ModelFacts, cuda_device_order, runtime_facts_from, visible_gpus
 from inferssd.strategy.merge import apply, server_arguments
 
@@ -230,8 +235,9 @@ def plan(
         read = priced.dense_bytes if priced.dense_read_bytes is None else priced.dense_read_bytes
         return decode_estimate(characteristics, priced, read, runtime, platform, key)
 
-    plain = estimated(model)
-    plain_ms = routed_ms(plain)
+    is_dense = model.experts is None
+    plain = None if is_dense else estimated(model)
+    plain_ms = None if plain is None else routed_ms(plain)
     rejections: list[str] = []
     # (cost_ms, label, drafted_strategy, head, expert_source, win_note)
     admitted: list[tuple[float, str, Strategy, str, bool, str]] = []
@@ -285,14 +291,15 @@ def plan(
         # measured. When every target probe row has sink_ms == 0, every target routed layer ran
         # natively inside the GPU graph so dense_ms already includes the target's routed experts;
         # if the tail draft layer itself still ran on the CPU sink (draft["sink_ms"] > 0), charge
-        # the full measured draft step time so its sink cost is not dropped.
-        loaded = estimated(facts)
+        # the full measured draft step time so its sink cost is not dropped. Dense models have no
+        # routed experts, so target and draft step times are measured directly.
+        loaded = None if is_dense else estimated(facts)
         rows = measured["rows"][: max_tokens + 1]
-        target_gpu_homed = all(row["sink_ms"] == 0 for row in rows)
-        draft_gpu_homed = measured["draft"]["sink_ms"] == 0
+        target_gpu_homed = not is_dense and all(row["sink_ms"] == 0 for row in rows)
+        draft_gpu_homed = not is_dense and measured["draft"]["sink_ms"] == 0
         all_gpu_homed = target_gpu_homed and draft_gpu_homed
-        probe_plain_ms = None if target_gpu_homed else plain_ms
-        head_ms = None if target_gpu_homed else routed_ms(loaded)
+        probe_plain_ms = None if (is_dense or target_gpu_homed) else plain_ms
+        head_ms = None if (is_dense or target_gpu_homed or loaded is None) else routed_ms(loaded)
         draft_step_ms = (
             measured["draft"]["ms"]
             if target_gpu_homed and not draft_gpu_homed
@@ -313,7 +320,9 @@ def plan(
             draft_layers,
             parallel=candidate.parallel,
         )
-        if all_gpu_homed:
+        if is_dense:
+            experts = "dense model (no routed experts); step times are measured directly"
+        elif all_gpu_homed:
             experts = "routed experts homed natively on GPU and included in measured step times"
         elif target_gpu_homed:
             experts = (
@@ -321,7 +330,13 @@ def plan(
                 "draft step includes its CPU-sink routed experts"
             )
         elif probe_plain_ms is None or head_ms is None:
-            reason = plain.detail if probe_plain_ms is None else loaded.detail
+            reason = (
+                plain.detail
+                if probe_plain_ms is None and plain is not None
+                else loaded.detail
+                if loaded is not None
+                else "unavailable"
+            )
             experts = f"routed experts unpriced ({reason}), so the dense work alone is compared"
         else:
             experts = (
@@ -336,7 +351,34 @@ def plan(
             "(its one-row step stands for the launch without the head, which would save only the "
             f"cache writes the head adds to it); {experts}"
         )
-        if not target_gpu_homed:
+        if is_dense:
+            homes = measured.get("homes")
+            if homes is not None:
+                if homes["held"] < homes["target"] and homes["plain_target_fits"]:
+                    rejections.append(
+                        f"draft head: {label} left out; loading it breaks full GPU residency of "
+                        f"the dense target model ({homes['held']}/{homes['target']} held); "
+                        + numbers
+                    )
+                    continue
+            else:
+                pool, gpu_room = dense_gpu_residency_room(characteristics, runtime, platform)
+                if pool is not None:
+                    plain_bytes = (
+                        sum(model.cuda_layer_bytes) if model.cuda_layer_bytes else model.dense_bytes
+                    )
+                    loaded_bytes = (
+                        sum(facts.cuda_layer_bytes) if facts.cuda_layer_bytes else facts.dense_bytes
+                    )
+                    if plain_bytes <= gpu_room < loaded_bytes:
+                        rejections.append(
+                            f"draft head: {label} left out; loading it breaks full GPU residency "
+                            f"of the dense target model ({plain_bytes / (1 << 30):.2f} GiB plain "
+                            f"vs {loaded_bytes / (1 << 30):.2f} GiB loaded for "
+                            f"{gpu_room / (1 << 30):.2f} GiB {pool}); " + numbers
+                        )
+                        continue
+        elif not target_gpu_homed:
             homes = measured.get("homes")
             if homes is not None:
                 if homes["held"] < homes["target"] and homes["plain_target_fits"]:

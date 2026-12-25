@@ -22,9 +22,8 @@ class Model:
     revision: str  # the Hugging Face commit the facts were read at
     facts: ModelFacts
     lookup_bytes: int
-    # the MTP draft head file in the repository that the launch drafts with, "" for none: its
-    # routed experts read little more than the tested quantization's (a cache slot holds the
-    # largest expert)
+    # the draft head or paired drafter file in the repository that the launch drafts with
+    # (MTP head or DFlash/DFlash2/DSpark companion), "" for none
     head: str = ""
 
     @property
@@ -252,5 +251,22 @@ MODELS: tuple[Model, ...] = (
             }
         ),
         11869892608,  # token_embd.weight and per_layer_token_embd.weight
+    ),
+    Model(
+        "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        "INT4-Q4_K",
+        "916bf4e6737f6e99751310a7d4c569f21da516aa",
+        model_facts_from(
+            {
+                "paths": ["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
+                "architecture": "muse-glimmer",
+                "dense_bytes": 15673149440,
+                "layer_format_bytes": [["Q4_K", 14154596352], ["F32", 5591040]],
+                "cuda_layer_bytes": [272311296] * 52 + [756494336],
+                "experts": None,
+            }
+        ),
+        756467712,  # token_embd.weight
+        head="dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
     ),
 )

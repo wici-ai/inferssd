@@ -30,6 +30,28 @@ def test_catalog_tested_quantizations():
     assert hub.MODELS["google/gemma-4-E4B-it-qat-q4_0-gguf"] == "Q4_0"
     assert hub.MODELS["unsloth/Qwen3.6-35B-A3B-GGUF"] == "UD-Q4_K_XL"
     assert hub.MODELS["unsloth/Qwen4-35B-A3B-GGUF"] == "UD-Q4_K_M"
+    assert hub.MODELS["meta-models/Muse-Glimmer-1.5-30B-GGUF"] == "INT4-Q4_K"
+    assert (
+        hub.HEADS["meta-models/Muse-Glimmer-1.5-30B-GGUF"]
+        == "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    )
+
+
+def test_muse_glimmer_download_fetches_projector_and_dflash_head(tmp_path, fake_hub):
+    api, snapshot = fake_hub
+    repo = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+    model = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    mmproj = "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+    dflash = hub.HEADS[repo]
+    names = [model, mmproj, dflash, "README.md"]
+    api.model_info.return_value.siblings = [SimpleNamespace(rfilename=n, size=4) for n in names]
+    hub.native_plan.return_value = ([model], [mmproj])
+    downloaded = hub.download(repo, "main", tmp_path, binary="engine")
+    hub.native_plan.assert_called_once_with("engine", names, "INT4-Q4_K", "", True, True)
+    assert downloaded.model.name == model
+    assert downloaded.projector is not None and downloaded.projector.name == mmproj
+    assert snapshot.call_args.kwargs["allow_patterns"] == [model, mmproj, dflash]
+    assert (tmp_path / repo.replace("/", "--") / dflash).is_file()
 
 
 @pytest.mark.parametrize("name", ["NUL.gguf", ".. /model.gguf", "shards /model.gguf"])

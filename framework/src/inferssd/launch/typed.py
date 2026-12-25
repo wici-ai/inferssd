@@ -50,7 +50,7 @@ from inferssd.strategy.launch import DraftCandidate, DraftHead, Planned, plan
 DRAFT_ARCHITECTURES = frozenset({"nemochonk", "qwen4exp"})
 # The architectures with target hidden-state taps for companion paired drafters
 # (DSpark / DFlash2 / DFlash).
-PAIRED_DRAFT_ARCHITECTURES = frozenset({"qwen4exp"})
+PAIRED_DRAFT_ARCHITECTURES = frozenset({"qwen4exp", "muse-glimmer"})
 
 
 def paired_draft_kind(name: str) -> Optional[str]:
@@ -102,10 +102,12 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
         (
             here,
             os_path.join(here, "draft"),
+            os_path.join(here, "dflash"),
             os_path.join(here, "DSpark"),
             os_path.join(here, "DFlash2"),
             above,
             os_path.join(above, "draft"),
+            os_path.join(above, "dflash"),
             os_path.join(above, "DSpark"),
             os_path.join(above, "DFlash2"),
         )
@@ -678,8 +680,8 @@ def _resolve(
         gpu_backends = None if built is None else tuple(cast(list[str], built))
     # K3 fits its non-expert weights before the SSD tier takes the remaining memory.
     # Dense models on GPU backends also delegate placement to pre-load common_fit_params():
-    # single streaming GPUs (CUDA/ROCm via llama_dense_homes) keep all layers eligible while
-    # non-streaming GPUs (Vulkan/Metal) fit layers to actual free device memory before load.
+    # single streaming GPUs (CUDA/ROCm/Vulkan/Metal via llama_dense_homes) keep all layers
+    # eligible while non-streaming GPUs fit layers to actual free device memory before load.
     fit_layers = (profile == "kimi-k3" or not experts) and bool(gpu_backends)
     template = s.text("resolved_path", spec.template) if spec.template else None
     if template is not None and not s.value("is_file", template):

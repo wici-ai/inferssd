@@ -140,17 +140,23 @@ def companion_recorded(path: str, **kwargs: object) -> dict[str, object]:
 
 
 def test_paired_draft_names_and_kinds():
-    assert PAIRED_DRAFT_ARCHITECTURES == frozenset({"qwen4exp"})
+    assert PAIRED_DRAFT_ARCHITECTURES == frozenset({"qwen4exp", "muse-glimmer"})
     assert paired_draft_kind("dspark-Qwen4-35B-A3B-Q8_0.gguf") == "draft-dspark"
     assert paired_draft_kind("Qwen4-35B-A3B-DSpark-Q8_0.gguf") == "draft-dspark"
     assert paired_draft_kind("dflash2-Qwen4-35B-A3B-Q8_0.gguf") == "draft-dflash2"
     assert paired_draft_kind("dflash-Qwen4-35B-A3B-Q8_0.gguf") == "draft-dflash"
+    assert paired_draft_kind("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf") == "draft-dflash"
     assert paired_draft_kind("mtp-Qwen4-35B-A3B-Q8_0.gguf") is None
 
     assert paired_draft_model("dspark-Qwen4-35B-A3B-Q8_0.gguf") == "qwen4-35b-a3b"
     assert paired_draft_model("Qwen4-35B-A3B-DSpark-Q8_0.gguf") == "qwen4-35b-a3b"
     assert paired_draft_model("dflash2-Qwen4-35B-A3B-Q8_0.gguf") == "qwen4-35b-a3b"
     assert paired_draft_model("dflash-Qwen4-35B-A3B-F16.gguf") == "qwen4-35b-a3b"
+    assert (
+        paired_draft_model("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+        == "muse-glimmer-1.5-30b-int4"
+    )
+    assert paired_draft_model("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf") == "muse-glimmer-1.5-30b"
 
 
 def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
@@ -159,6 +165,16 @@ def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
     dflash = touch(tmp_path / "qwen4" / "dflash-Qwen4-35B-A3B-Q4_0.gguf", 4)
     dspark = touch(tmp_path / "qwen4" / "DSpark" / "dspark-Qwen4-35B-A3B-Q8_0.gguf", 10)
     assert paired_drafts(Files(), model, os.path) == sorted([dflash2, dflash, dspark])
+
+    # Official Muse Glimmer root companion and Unsloth root + dflash/ subdirectory companions.
+    official = touch(tmp_path / "meta-muse" / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+    official_draft = touch(tmp_path / "meta-muse" / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 8)
+    assert paired_drafts(Files(), official, os.path) == [official_draft]
+
+    unsloth = touch(tmp_path / "uns-muse" / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
+    uns_root = touch(tmp_path / "uns-muse" / "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 8)
+    uns_sub = touch(tmp_path / "uns-muse" / "dflash" / "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", 12)
+    assert paired_drafts(Files(), unsloth, os.path) == sorted([uns_root, uns_sub])
 
     # Drafters belonging to another model are ignored.
     other = touch(tmp_path / "other" / QWEN4)

@@ -19,6 +19,7 @@ from inferssd.strategy.derive import (
     IN_FLIGHT,
     cpu_affinity,
     drive_rate,
+    engine_gpu_backends,
     gpu_reserve_mib,
     host_headroom_mib,
     link_rates,
@@ -286,6 +287,42 @@ def _unified_gpu(
     elif vram_total > 0:
         device_cap = min(device_cap, max(0, vram_total - reserve_bytes - gpu_work_bytes))
     return gpu, device_cap, rows
+
+
+def dense_gpu_residency_room(
+    c: Characteristics, runtime: RuntimeFacts, platform: str
+) -> tuple[Optional[str], int]:
+    """Usable GPU memory room for checking whether a companion drafter breaks full GPU residency
+    of a dense target model, and a short label for that memory pool; (None, 0) when no single
+    GPU with measurable capacity applies (CPU-only, multi-GPU, or discrete without live free)."""
+    if not engine_gpu_backends(runtime.gpu_backends, c):
+        return None, 0
+    gpu, gpu_room, _ = tier_gpu(c, runtime, 0)
+    if gpu is not None:
+        usable = tier_gpus(runtime, c)
+        if usable and usable[0].free_bytes is not None:
+            return "VRAM", gpu_room
+        return None, 0
+    single = single_gpu(c, runtime)
+    if not (c["memory"]["unified"] or (single is not None and single["integrated"])):
+        return None, 0
+    available = host_memory_bytes(c, runtime)
+    room = max(
+        0,
+        available - headroom_bytes(c, runtime, platform) - shared_gpu_bytes(c, runtime, 0),
+    )
+    if single is not None:
+        usable = tier_gpus(runtime, c)
+        free = usable[0].free_bytes if usable else None
+        reserve_bytes = gpu_reserve_mib(usable) << 20
+        vram_total = single["vram_total_bytes"]
+        if free is not None and vram_total > 0:
+            room = min(room, max(0, min(free, vram_total) - reserve_bytes))
+        elif free is not None:
+            room = min(room, max(0, free - reserve_bytes))
+        elif vram_total > 0:
+            room = min(room, max(0, vram_total - reserve_bytes))
+    return "unified memory", room
 
 
 def moved_fraction(

@@ -166,3 +166,201 @@ def test_dense_launch_omits_cuda_placement_when_driver_order_unreadable(tmp_path
     result = resolved(inputs, spec, adapter, out, "linux")
     assert result.code == 0
     assert "--main-gpu" not in result.argv and "--split-mode" not in result.argv
+
+
+def _muse_glimmer_probe(rows, draft=2.5, *, homes=None):
+    data = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": index + 1, "ms": ms, "sink_ms": 0.0, "dense_ms": ms}
+            for index, ms in enumerate(rows)
+        ],
+        "draft": {"ms": draft, "sink_ms": 0.0, "dense_ms": draft},
+    }
+    if homes is not None:
+        data["homes"] = homes
+    return data
+
+
+def _muse_glimmer_setup(
+    tmp_path,
+    *,
+    machine_file="linux-x86-rtx5090.json",
+    platform="linux",
+    backends=("CUDA",),
+    free_vram_gib=30,
+    available_gib=64,
+    memory_gib=64,
+    companion_gib=2,
+    measured=None,
+    subdir=None,
+):
+    from test_qwen4_dspark import companion_recorded
+
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
+    model_dir = tmp_path / "muse-glimmer-1.5"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    model_path = model_dir / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    model_path.write_bytes(b"GGUF")
+    draft_dir = model_dir / subdir if subdir else model_dir
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    draft_path = draft_dir / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    draft_path.write_bytes(b"GGUF")
+
+    gib = 1 << 30
+    target_facts = {
+        "paths": [str(model_path)],
+        "architecture": "muse-glimmer",
+        "dense_bytes": 15 * gib,
+        "dense_read_bytes": 14 * gib,
+        "layer_format_bytes": [["Q4_K", 14 * gib]],
+        "cuda_layer_bytes": [256 << 20] * 52 + [768 << 20],  # 13.75 GiB GPU weights
+        "experts": None,
+    }
+    host["model_facts"] = target_facts
+    host["draft_model_facts"] = {
+        str(draft_path): companion_recorded(
+            str(draft_path),
+            kind="draft-dflash2",
+            block_size=16,
+            dense_bytes=companion_gib * gib,
+            lookup_bytes=0,
+        )
+    }
+    host["engine_gpu_backends"] = list(backends)
+    machine_data = json.loads(
+        (Path(__file__).parent / "fixtures/machine" / machine_file).read_text()
+    )
+    host["machine_characteristics"] = json.dumps(machine_data)
+    host["model_drive_key"] = (
+        machine_data["storage"][0]["drive_key"] if machine_data["storage"] else None
+    )
+    gpus = []
+    if free_vram_gib is not None and machine_data["gpus"]:
+        gpus = [
+            {
+                "uuid": machine_data["gpus"][0]["uuid"],
+                "backend": "CUDA",
+                "free_bytes": int(free_vram_gib * gib),
+                "processes": 0,
+            }
+        ]
+    host["runtime_facts"] = {
+        "cpus": [row["id"] for row in machine_data["cpu"]["logical"]],
+        "gpus": gpus,
+        "available_bytes": int(available_gib * gib),
+    }
+    if measured is not None:
+        host["decode_probe"] = {str(draft_path): measured}
+    spec = replace(spec, model=str(model_path), settings_file=None, strategy=True)
+    return replace(inputs, profile=""), spec, host, adapter, out, str(draft_path), memory_gib * gib
+
+
+def test_muse_glimmer_auto_discovers_and_admits_dflash2_drafter(tmp_path):
+    rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
+    inputs, spec, _, adapter, out, draft_path, mem = _muse_glimmer_setup(
+        tmp_path,
+        free_vram_gib=30,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    result = resolved(inputs, spec, adapter, out, "linux", memory=mem)
+    assert result.code == 0
+    argv = list(result.argv)
+    start = argv.index("--spec-type")
+    assert argv[start : start + 6] == [
+        "--spec-type",
+        "draft-dflash2",
+        "--spec-draft-model",
+        draft_path,
+        "--spec-draft-n-max",
+        "15",
+    ]
+    assert "--defer-experts" not in argv
+    settings = Path(argv[argv.index("--ssd-settings") + 1])
+    assert parse(settings.read_text(), platform="linux").at("expert.source").value == ()
+    receipt = json.loads(result.outputs[-1].text)
+    assert receipt["profile"] is None
+    notes = receipt["strategy"]["notes"]
+    assert any(
+        "draft head: loaded;" in note and "dense model (no routed experts)" in note
+        for note in notes
+    )
+    assert not any("routed experts homed natively on GPU" in note for note in notes)
+
+
+def test_muse_glimmer_rejects_drafter_that_breaks_full_discrete_gpu_residency(tmp_path):
+    # Target GPU footprint is 13.75 GiB; with a 2 GiB drafter it is 15.75 GiB.
+    # On 15.0 GiB free VRAM, plain fits resident while loaded spills -> must reject.
+    rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
+    inputs, spec, _, adapter, out, draft_path, mem = _muse_glimmer_setup(
+        tmp_path / "tight",
+        free_vram_gib=15.0,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    result = resolved(inputs, spec, adapter, out, "linux", memory=mem)
+    assert result.code == 0
+    assert "--spec-type" not in result.argv and draft_path not in result.argv
+    notes = json.loads(result.outputs[-1].text)["strategy"]["notes"]
+    assert any("breaks full GPU residency of the dense target model" in n for n in notes)
+
+    # On 10.0 GiB free VRAM, plain already exceeds VRAM (13.75 > 10.0) -> guard does not
+    # reject; the empirical decode probe decides.
+    inputs2, spec2, _, adapter2, out2, draft_path2, mem2 = _muse_glimmer_setup(
+        tmp_path / "already-spilled",
+        free_vram_gib=10.0,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    result2 = resolved(inputs2, spec2, adapter2, out2, "linux", memory=mem2)
+    assert result2.code == 0
+    assert draft_path2 in result2.argv
+
+
+def test_muse_glimmer_rejects_drafter_breaking_unified_residency_or_homes_status(tmp_path):
+    rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
+    # Unified memory (GB10, 4 GiB headroom): 19 GiB available -> 15 GiB room:
+    # plain 13.75 GiB fits while loaded 15.75 GiB exceeds unified memory -> reject.
+    inputs, spec, _, adapter, out, draft_path, mem = _muse_glimmer_setup(
+        tmp_path / "uma-tight",
+        machine_file="linux-arm-gb10.json",
+        free_vram_gib=19.0,
+        available_gib=19.0,
+        memory_gib=19,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    result = resolved(inputs, spec, adapter, out, "linux", memory=mem)
+    assert result.code == 0
+    assert "--spec-type" not in result.argv and draft_path not in result.argv
+    notes = json.loads(result.outputs[-1].text)["strategy"]["notes"]
+    assert any("unified memory" in n and "breaks full GPU residency" in n for n in notes)
+
+    # Probe-reported homes status showing eviction when plain target fits -> reject.
+    inputs2, spec2, _, adapter2, out2, draft_path2, mem2 = _muse_glimmer_setup(
+        tmp_path / "homes-evicted",
+        free_vram_gib=30.0,
+        measured=_muse_glimmer_probe(
+            rows,
+            draft=2.5,
+            homes={"held": 48, "target": 52, "total": 52, "plain_target_fits": True},
+        ),
+    )
+    result2 = resolved(inputs2, spec2, adapter2, out2, "linux", memory=mem2)
+    assert result2.code == 0
+    assert "--spec-type" not in result2.argv and draft_path2 not in result2.argv
+    notes2 = json.loads(result2.outputs[-1].text)["strategy"]["notes"]
+    assert any(
+        "breaks full GPU residency of the dense target model (48/52 held)" in n for n in notes2
+    )
+
+
+def test_muse_glimmer_draft_model_off_suppresses_auto_discovery(tmp_path):
+    rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
+    inputs, spec, _, adapter, out, draft_path, mem = _muse_glimmer_setup(
+        tmp_path,
+        free_vram_gib=30,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    result = resolved(inputs, replace(spec, draft_model="off"), adapter, out, "linux", memory=mem)
+    assert result.code == 0
+    assert draft_path not in result.argv
+    assert list(result.argv[-2:]) == ["--spec-type", "none"]

@@ -112,18 +112,22 @@ memory, the available memory) to choose:
   The engine can use smaller passes when the graph does not fit.
 - a host margin of 4096 MiB (`host.headroom_mib`) on Linux when the sole usable
   CUDA or ROCm GPU is profiled and shares host memory.
-- for a model published with an MTP draft head (an `mtp-*.gguf` file beside the model's
-  files), whether to load it. The server measures the launch's decode steps with the head
-  once (`--ssd-decode-probe`, about as long as loading the model): the dense time of a step
-  of one to four rows and of a draft. Drafts save only the dense work the rows of a step
-  share: each accepted token still pays its own routed experts, which the
-  [speed estimate](#speed-estimates) prices with and without the head, its tensors and its
-  routed layer taking expert cache. The head is loaded when drafting some length, every
-  draft accepted, costs less a token than decoding without it; the server then drafts the
-  length that pays as it runs, down to none. A request picks from `speculative.n_min` (0 by
-  default) to `speculative.n_max` tokens a step; the two equal fix the length, so the drafts
-  do not depend on how long the steps take. A `--spec-*` option of yours leaves speculative
-  decoding to you, and nothing is measured.
+- for a model published with an MTP draft head (an embedded NextN block or an `mtp-*.gguf`
+  file beside the model's files) or a companion paired drafter (`dflash-*`, `dflash2-*`, or
+  `dspark-*` beside the model's files or in a `draft/`, `dflash/`, `DFlash2/`, or `DSpark/`
+  subdirectory), whether to load it. The server measures the launch's decode steps with each
+  eligible candidate once (`--ssd-decode-probe`, about as long as loading the model): the
+  step time of one to `n_max + 1` rows and of a draft. For MoE models, drafts save only the
+  dense work the rows of a step share while each accepted token still pays its own routed
+  experts (priced by the [speed estimate](#speed-estimates) unless all routed layers are
+  GPU-homed); for dense models, target and draft step times are measured directly while
+  rejecting candidates whose footprint breaks full GPU residency. A candidate is loaded when
+  drafting some length, every draft accepted, costs less a token than decoding without it and
+  clears the breakeven acceptance floor; the server then drafts the length that pays as it
+  runs, down to none. A request picks from `speculative.n_min` (0 by default) to
+  `speculative.n_max` tokens a step; the two equal fix the length, so the drafts do not
+  depend on how long the steps take. A `--spec-*` or `--draft-model` option of yours leaves
+  speculative decoding to you, and nothing is measured.
 
 Without a measurement of the model's weight format, both pools take every
 allowed CPU but one.
