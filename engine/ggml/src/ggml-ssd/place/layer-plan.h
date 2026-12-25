@@ -426,6 +426,286 @@ struct ssd_place_result {
     bool in_place = false;         // the moves are computed in place from host memory (else copied first)
 };
 
+// Deterministic concurrent-ring stall and trailing-tail excess (us) for a streamed prefill layer
+// (reads > ring) at prefix `k` of `order` moved to the GPU.
+// Mirrors the executor's `ring`-slot async I/O state machine (cpu-sink.cpp: io_execute / io_issue /
+// io_reap): every contiguous empty slot starting at `io_next % ring` is submitted concurrently into
+// the drive (`empty -> reading -> ready`), all `active` in-flight reads share the drive's aggregate
+// throughput `1 / drive_us_per_mb` concurrently (processor sharing, rate `1 / active` per active
+// read), and `io_credit_wait` accrues whenever `active == 0 && io_next < R` until `io_next % ring`
+// is freed by its consumer. The CPU consumes its non-resident, non-GPU experts strictly in item
+// order (releasing each read's slot on CPU completion); the GPU consumes moved experts in `order`
+// order (releasing each read's slot on copy completion when copied, or compute completion in place).
+// Returns io_credit_wait + max(0, consumer_tail - fill), the deterministic queueing delay from
+// ordered per-expert heterogeneity beyond the one-read `fill` already included in ssd_prefill_time.
+struct ssd_place_stream_ring_scratch {
+    std::vector<uint8_t> on_gpu;
+    std::vector<size_t>  gpu_ssd;
+    std::vector<size_t>  gpu_ssd_pos;
+    std::vector<size_t>  cpu_ssd;
+    std::vector<size_t>  gpu_ssd_ord;
+    std::vector<size_t>  cpu_ssd_ord;
+    std::vector<size_t>  gpu_ssd_slot;
+    std::vector<size_t>  cpu_ssd_slot;
+    std::vector<size_t>  io_item;
+    std::vector<uint8_t> slot_state;   // 0: empty, 1: reading, 2: landed (awaiting pickup), 3: picked up
+    std::vector<double>  slot_done_w;
+    std::vector<size_t>  slot_ord;
+    std::vector<double>  slot_land;
+    std::vector<double>  slot_free_at;
+};
+
+inline double ssd_place_stream_ring_stall(
+        const ssd_place_item * items, size_t n,
+        const size_t * order, size_t k, size_t ring,
+        const double * cpu_cost, const double * gpu_cost, const double * copy_cost,
+        double resident_gpu, double link_busy, double drive_us_per_mb, double read_mb, double fill,
+        ssd_place_stream_ring_scratch & sc) {
+    if (ring == 0 || !(drive_us_per_mb > 0.0) || !(read_mb > 0.0)) { return 0.0; }
+
+    sc.on_gpu.assign(n, 0);
+    sc.gpu_ssd.clear();
+    sc.gpu_ssd_pos.clear();
+    sc.cpu_ssd.clear();
+    sc.gpu_ssd_ord.clear();
+    sc.cpu_ssd_ord.clear();
+    sc.gpu_ssd_slot.clear();
+    sc.cpu_ssd_slot.clear();
+    sc.io_item.clear();
+
+    if (k == 0) {
+        size_t ord_slot = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!items[i].resident && items[i].read) {
+                sc.cpu_ssd_ord.push_back(sc.io_item.size());
+                sc.cpu_ssd_slot.push_back(ord_slot);
+                if (++ord_slot == ring) { ord_slot = 0; }
+                sc.cpu_ssd.push_back(i);
+                sc.io_item.push_back(i);
+            }
+        }
+    } else {
+        for (size_t j = 0; j < k; ++j) { sc.on_gpu[order[j]] = 1; }
+        // Stream-merge GPU SSD reads (in order[0..k-1]) and CPU SSD reads (in 0..n-1) by predicted
+        // lane start time, matching ssd_place_layer's out.start[i] read issue order.
+        size_t gj = 0, ci = 0, ord_slot = 0;
+        double link = link_busy, gpu = 0.0, cpu = 0.0;
+        double g_start = INFINITY, c_start = INFINITY;
+        size_t g_item = 0, g_pos = 0, c_item = 0;
+        auto next_gpu_ssd = [&]() {
+            while (gj < k) {
+                const size_t i = order[gj];
+                const double d = copy_cost[i];
+                const double st = d > 0.0 ? link : gpu;
+                if (d > 0.0) { link += d; gpu = std::max(gpu, link); }
+                gpu += gpu_cost[i];
+                const size_t pos = gj++;
+                if (items[i].read) { g_item = i; g_pos = pos; g_start = st; return true; }
+            }
+            g_start = INFINITY;
+            return false;
+        };
+        auto next_cpu_ssd = [&]() {
+            while (ci < n) {
+                const size_t i = ci++;
+                if (items[i].resident || sc.on_gpu[i]) { continue; }
+                const double st = cpu;
+                if (items[i].routes > 0) { cpu += cpu_cost[i]; }
+                if (items[i].read) { c_item = i; c_start = st; return true; }
+            }
+            c_start = INFINITY;
+            return false;
+        };
+        bool has_g = next_gpu_ssd();
+        bool has_c = next_cpu_ssd();
+        while (has_g || has_c) {
+            const size_t ord = sc.io_item.size();
+            if (!has_c || (has_g && g_start <= c_start)) {
+                sc.gpu_ssd.push_back(g_item);
+                sc.gpu_ssd_pos.push_back(g_pos);
+                sc.gpu_ssd_ord.push_back(ord);
+                sc.gpu_ssd_slot.push_back(ord_slot);
+                sc.io_item.push_back(g_item);
+                has_g = next_gpu_ssd();
+            } else {
+                sc.cpu_ssd.push_back(c_item);
+                sc.cpu_ssd_ord.push_back(ord);
+                sc.cpu_ssd_slot.push_back(ord_slot);
+                sc.io_item.push_back(c_item);
+                has_c = next_cpu_ssd();
+            }
+            if (++ord_slot == ring) { ord_slot = 0; }
+        }
+    }
+
+    const size_t total_reads = sc.io_item.size();
+    uint8_t stack_state[16];
+    double  stack_done_w[16], stack_land[16], stack_free_at[16];
+    size_t  stack_ord[16];
+    uint8_t * s_state = stack_state;
+    double  * s_done_w = stack_done_w, * s_land = stack_land, * s_free_at = stack_free_at;
+    size_t  * s_ord = stack_ord;
+    if (ring > 16) {
+        sc.slot_state.assign(ring, 0);
+        sc.slot_done_w.assign(ring, 0.0);
+        sc.slot_ord.assign(ring, 0);
+        sc.slot_land.assign(ring, 0.0);
+        sc.slot_free_at.assign(ring, 0.0);
+        s_state = sc.slot_state.data();
+        s_done_w = sc.slot_done_w.data();
+        s_ord = sc.slot_ord.data();
+        s_land = sc.slot_land.data();
+        s_free_at = sc.slot_free_at.data();
+    } else {
+        for (size_t s = 0; s < ring; ++s) {
+            s_state[s] = 0; s_done_w[s] = 0.0; s_ord[s] = 0; s_land[s] = 0.0; s_free_at[s] = 0.0;
+        }
+    }
+
+    const uint8_t * on_gpu = sc.on_gpu.data();
+    const size_t * cpu_ssd = sc.cpu_ssd.data(), * cpu_ssd_ord = sc.cpu_ssd_ord.data(), * cpu_ssd_slot = sc.cpu_ssd_slot.data();
+    const size_t * gpu_ssd = sc.gpu_ssd.data(), * gpu_ssd_pos = sc.gpu_ssd_pos.data();
+    const size_t * gpu_ssd_ord = sc.gpu_ssd_ord.data(), * gpu_ssd_slot = sc.gpu_ssd_slot.data();
+    const size_t * io_item = sc.io_item.data();
+    const size_t cpu_ssd_n = sc.cpu_ssd.size(), gpu_ssd_n = sc.gpu_ssd.size();
+
+    double t = 0.0, work_clock = 0.0, io_credit_wait = 0.0;
+    double cpu_t = 0.0, gpu_t = resident_gpu, copy_t = link_busy;
+    double gpu_done[2] = { 0.0, 0.0 };
+    size_t gpu_count = 0, cpu_pos = 0, gpu_pos = 0;
+    size_t next_cpu_read = 0, next_gpu_read = 0;
+    size_t active = 0, io_next = 0, io_slot = 0;
+
+    auto advance_cpu_ram = [&](size_t until_idx) {
+        while (cpu_pos < until_idx) {
+            const auto & x = items[cpu_pos];
+            if (!x.resident && !on_gpu[cpu_pos] && x.routes > 0 && !x.read) {
+                cpu_t += cpu_cost[cpu_pos];
+            }
+            ++cpu_pos;
+        }
+    };
+    auto advance_gpu_ram = [&](size_t until_pos) {
+        while (gpu_pos < until_pos) {
+            const size_t idx = order[gpu_pos];
+            if (!items[idx].read) {
+                const double d = copy_cost[idx], c = gpu_cost[idx];
+                if (d > 0.0) {
+                    const double prev = gpu_count >= 2 ? gpu_done[gpu_count & 1] : 0.0;
+                    copy_t = std::max(copy_t, prev) + d;
+                    gpu_t = std::max(gpu_t, copy_t) + c;
+                } else {
+                    gpu_t += c;
+                }
+                gpu_done[gpu_count & 1] = gpu_t;
+                ++gpu_count;
+            }
+            ++gpu_pos;
+        }
+    };
+    auto try_advance_cpu = [&]() {
+        while (next_cpu_read < cpu_ssd_n) {
+            const size_t ord = cpu_ssd_ord[next_cpu_read];
+            const size_t s = cpu_ssd_slot[next_cpu_read];
+            if (s_state[s] != 2 || s_ord[s] != ord) { break; }
+            const size_t idx = cpu_ssd[next_cpu_read];
+            advance_cpu_ram(idx);
+            cpu_t = std::max(cpu_t, s_land[s]) + (items[idx].routes > 0 ? cpu_cost[idx] : 0.0);
+            cpu_pos = idx + 1;
+            s_free_at[s] = cpu_t;
+            s_state[s] = 3;
+            ++next_cpu_read;
+        }
+    };
+    auto try_advance_gpu = [&]() {
+        while (next_gpu_read < gpu_ssd_n) {
+            const size_t ord = gpu_ssd_ord[next_gpu_read];
+            const size_t s = gpu_ssd_slot[next_gpu_read];
+            if (s_state[s] != 2 || s_ord[s] != ord) { break; }
+            const size_t idx = gpu_ssd[next_gpu_read];
+            const size_t pos = gpu_ssd_pos[next_gpu_read];
+            advance_gpu_ram(pos);
+            const double d = copy_cost[idx], c = gpu_cost[idx];
+            const double land_t = s_land[s];
+            if (d > 0.0) {
+                const double prev = gpu_count >= 2 ? gpu_done[gpu_count & 1] : 0.0;
+                copy_t = std::max(std::max(copy_t, prev), land_t) + d;
+                s_free_at[s] = copy_t;
+                gpu_t = std::max(gpu_t, copy_t) + c;
+            } else {
+                gpu_t = std::max(gpu_t, land_t) + c;
+                s_free_at[s] = gpu_t;
+            }
+            s_state[s] = 3;
+            gpu_done[gpu_count & 1] = gpu_t;
+            ++gpu_count;
+            gpu_pos = pos + 1;
+            ++next_gpu_read;
+        }
+    };
+
+    while (io_next < total_reads || active > 0) {
+        for (size_t s = 0; s < ring; ++s) {
+            if (s_state[s] == 3 && s_free_at[s] <= t) { s_state[s] = 0; }
+        }
+        while (io_next < total_reads && s_state[io_slot] == 0) {
+            const size_t idx = io_item[io_next];
+            s_state[io_slot] = 1;
+            s_done_w[io_slot] = work_clock + items[idx].mb * drive_us_per_mb;
+            s_ord[io_slot] = io_next;
+            ++active;
+            ++io_next;
+            if (++io_slot == ring) { io_slot = 0; }
+        }
+        if (active == 0) {
+            if (io_next >= total_reads) { break; }
+            const double free_at = s_free_at[io_slot];
+            if (free_at > t) {
+                io_credit_wait += free_at - t;
+                t = free_at;
+            }
+            s_state[io_slot] = 0;
+            continue;
+        }
+
+        double min_w = INFINITY;
+        size_t s_min = 0;
+        for (size_t s = 0; s < ring; ++s) {
+            if (s_state[s] == 1 && s_done_w[s] < min_w) {
+                min_w = s_done_w[s];
+                s_min = s;
+            }
+        }
+        const double rem_w = min_w > work_clock ? min_w - work_clock : 0.0;
+        const double t_read = t + rem_w * double(active);
+        if (io_next < total_reads && s_state[io_slot] == 3 && s_free_at[io_slot] > t && s_free_at[io_slot] < t_read) {
+            const double t_free = s_free_at[io_slot];
+            work_clock += (t_free - t) / double(active);
+            t = t_free;
+            s_state[io_slot] = 0;
+            continue;
+        }
+
+        const double eps = std::max(min_w, 1.0) * 1e-9;
+        t = t_read;
+        work_clock = min_w;
+        for (size_t s = 0; s < ring; ++s) {
+            if (s_state[s] == 1 && (s == s_min || s_done_w[s] <= work_clock + eps)) {
+                s_state[s] = 2;
+                s_land[s] = t;
+                --active;
+            }
+        }
+        try_advance_cpu();
+        if (k > 0) { try_advance_gpu(); }
+    }
+
+    advance_cpu_ram(n);
+    if (k > 0) { advance_gpu_ram(k); }
+    const double tail_ex = std::max(0.0, std::max(cpu_t, gpu_t) - t - fill);
+    return io_credit_wait + tail_ex;
+}
+
 // Places a layer of `ntokens` tokens: its items in their read order, `ring` the reads the ring holds.
 inline ssd_place_result ssd_place_layer(const ssd_place_table & t, int ntokens, size_t ring,
         const ssd_place_item * items, size_t n, const ssd_place_limits & limits = ssd_place_limits()) {
@@ -576,10 +856,105 @@ inline ssd_place_result ssd_place_layer(const ssd_place_table & t, int ntokens, 
             const double d = copied(x);
             moves.push_back({ t.cpu(ntokens, x.routes), compute(x), d + x.routes * route_us, d });
         }
-        out.time_none = ssd_prefill_time(l, l.cpu, l.gpu, l.link, l.gpu_work);
-        k = ssd_prefill_best_prefix(l, moves.data(), moves.size(), &out.time);
         std::vector<double> cpu, gpu, link;
         ssd_prefill_prefix_lanes(l, moves.data(), moves.size(), cpu, gpu, link);
+        out.time_none = ssd_prefill_time(l, l.cpu, l.gpu, l.link, l.gpu_work);
+        const double lane0 = std::max(std::max(l.cpu, l.gpu), l.link);
+        bool use_ring_stall = false;
+        std::vector<double> item_cpu, item_gpu, item_copy;
+        ssd_place_stream_ring_scratch ring_sc;
+        if (r > 0.0 && read_mb > 0.0 && lane0 < l.drive) {
+            item_cpu.assign(n, 0.0);
+            for (size_t i = 0; i < n; ++i) {
+                if (!items[i].resident && items[i].routes > 0) {
+                    item_cpu[i] = t.cpu(ntokens, items[i].routes);
+                }
+            }
+            const double q_hom0 = ssd_prefill_coupled(l.drive, lane0, l.ring) - l.drive;
+            const double q_ring0 = ssd_place_stream_ring_stall(
+                items, n, order.data(), 0, ring,
+                item_cpu.data(), nullptr, nullptr,
+                l.gpu, t.link_busy_us, r, read_mb, l.fill, ring_sc);
+            if (q_ring0 > q_hom0) {
+                use_ring_stall = true;
+                out.time_none = l.fill + l.drive + q_ring0 + (l.gpu_work ? l.gpu_overhead : 0.0);
+                item_gpu.assign(n, 0.0);
+                item_copy.assign(n, 0.0);
+                for (size_t i : order) {
+                    item_gpu[i] = compute(items[i]);
+                    item_copy[i] = copied(items[i]);
+                }
+            }
+        }
+        if (use_ring_stall) {
+            auto eval_prefix = [&](size_t prefix) {
+                const double lane = std::max(std::max(cpu[prefix], gpu[prefix]), link[prefix]);
+                const bool gpu_work = prefix ? true : l.gpu_work;
+                double t_pred = ssd_prefill_time(l, cpu[prefix], gpu[prefix], link[prefix], gpu_work);
+                if (lane < l.drive) {
+                    const double q_ring = ssd_place_stream_ring_stall(
+                        items, n, order.data(), prefix, ring,
+                        item_cpu.data(), item_gpu.data(), item_copy.data(),
+                        l.gpu, t.link_busy_us, r, read_mb, l.fill, ring_sc);
+                    const double t_ring = l.fill + l.drive + q_ring + (gpu_work ? l.gpu_overhead : 0.0);
+                    if (t_ring > t_pred) { t_pred = t_ring; }
+                }
+                return t_pred;
+            };
+            // Exact branch-and-bound fast path: t(p) >= tc(p) for every prefix p, and t(0) is
+            // already known exactly (`out.time_none`). Using `suf_min[p] = min_{q>=p} tc[q]`,
+            // evaluate `p_min = argmin_{p>=1} tc[p]` first to tighten `ub`, then scan `p = 0..count`
+            // until `tp[p] <= min(ub, suf_min[p + 1]) + l.fill`, which proves `p <= stop` contains
+            // the answer. Finally check any `p > stop` only while some earlier `i < stop` remains
+            // alive (`tp[i] <= ub + l.fill`) and `tc[p] < tp[i_first] - l.fill`.
+            const size_t count = moves.size();
+            std::vector<double> tc(count + 1);
+            tc[0] = out.time_none;
+            size_t p_min = 0;
+            double best_tc = tc[0];
+            for (size_t prefix = 1; prefix <= count; ++prefix) {
+                tc[prefix] = ssd_prefill_time(l, cpu[prefix], gpu[prefix], link[prefix], true);
+                if (tc[prefix] < best_tc) { best_tc = tc[prefix]; p_min = prefix; }
+            }
+            std::vector<double> suf_min(count + 2, INFINITY);
+            for (size_t prefix = count + 1; prefix-- > 0;) {
+                suf_min[prefix] = std::min(tc[prefix], suf_min[prefix + 1]);
+            }
+            const double t_pmin = p_min == 0 ? out.time_none : eval_prefix(p_min);
+            double ub = std::min(out.time_none, t_pmin);
+            std::vector<double> tp(count + 1, INFINITY);
+            tp[0] = out.time_none;
+            tp[p_min] = t_pmin;
+            size_t stop = count;
+            for (size_t prefix = 0; prefix <= count; ++prefix) {
+                if (prefix != 0 && prefix != p_min) { tp[prefix] = eval_prefix(prefix); }
+                if (tp[prefix] < ub) { ub = tp[prefix]; }
+                const double lb = std::min(ub, suf_min[prefix + 1]);
+                if (tp[prefix] <= lb + l.fill) { stop = prefix; break; }
+            }
+            auto find_first_alive = [&]() -> size_t {
+                for (size_t i = 0; i < stop; ++i) {
+                    if (tp[i] <= ub + l.fill) { return i; }
+                }
+                return stop;
+            };
+            size_t first_alive = find_first_alive();
+            if (first_alive < stop) {
+                for (size_t prefix = stop + 1; prefix <= count; ++prefix) {
+                    if (prefix == p_min || tc[prefix] + l.fill >= tp[first_alive]) { continue; }
+                    const double val = eval_prefix(prefix);
+                    if (val < ub) {
+                        ub = val;
+                        first_alive = find_first_alive();
+                        if (first_alive == stop) { break; }
+                    }
+                }
+            }
+            k = first_alive;
+            out.time = tp[k];
+        } else {
+            k = ssd_prefill_best_prefix(l, moves.data(), moves.size(), &out.time);
+        }
         for (size_t j = 0; j < k; ++j) { out.gpu[order[j]] = 1; }
         out.cpu = cpu[k]; out.gpu_lane = gpu[k]; out.link = link[k];
         double sum = l.gpu;

@@ -743,14 +743,220 @@ static void test_place_m8_same() {
         double t_old = 0;
         const size_t k_old = ssd_prefill_best_prefix(l, moves.data(), moves.size(), &t_old);
         const auto r = ssd_place_layer(t, ntokens, 8, items.data(), n);
-        bool ok = !r.ring && r.moved.size() == k_old && near(r.time, t_old, 1e-9);
-        for (size_t j = 0; ok && j < k_old; ++j) { ok = r.moved[j] == c[j]; }
+        // Ordered ring-backpressure stall only refines drive-bound skewed layers; all lane-bound layers match M8 bit-for-bit.
+        bool ok = !r.ring && r.moved.size() <= c.size();
+        if (std::max(std::max(l.cpu, l.gpu), l.link) >= l.drive) {
+            ok = ok && r.moved.size() == k_old && near(r.time, t_old, 1e-9);
+        }
+        for (size_t j = 0; ok && j < r.moved.size(); ++j) { ok = r.moved[j] == c[j]; }
         same += ok;
         moved += k_old > 0;
         ++total;
     }
     check(same == total, "a streamed pass with a pageable ring: M8's evaluator, the copies pipelined");
     std::printf("m8 same: %zu of %zu random streamed layers (%zu move experts)\n", same, total, moved);
+}
+
+// Skewed drive-bound streamed layers: ordered FIFO ring backpressure and trailing heavy experts.
+// When total CPU time is below drive time (e.g. accelerated CPU prefill on a fast unified-memory GPU),
+// the homogeneous M/M/1/ring model predicts negligible queueing and leaves k = 0, exposing multi-ms ring
+// stalls on front-loaded hot experts and unhidden tails on trailing hot experts. The ordered ring model
+// keeps flat drive-bound layers at k = 0, offloads just the burst/tail experts on skewed layers, and does
+// not offload when a slow copy would worsen the ring stall.
+static void test_place_stream_skew() {
+    ssd_place_table t;
+    t.cpu_fixed_us = 164.0;
+    t.cpu_route_us = 26.1;
+    t.batched.device = { 0.0, 281.0, 2.63 };
+    t.batched.moved = { 0.0, 281.0, 2.63 };
+    t.in_place = true;
+    t.in_place_only = true;
+    t.token_us = 1.26;
+    t.drive_fixed_us = 0.0;
+    t.drive_us_per_mb = 1e3 / 13.5; // ~1.13 ms per 15.3 MB expert
+
+    const size_t n = 230;
+    const int ntokens = 537;
+    auto make_layer = [&](const std::vector<int> & routes) {
+        std::vector<ssd_place_item> items(n);
+        for (size_t i = 0; i < n; ++i) {
+            items[i].routes = routes[i];
+            items[i].mb = 15.3;
+            items[i].mb_early = 10.2;
+            items[i].read = true;
+            items[i].locked = true;
+            items[i].movable = true;
+        }
+        return items;
+    };
+
+    // 1. Flat drive-bound layer: total CPU (~145 ms) << drive (~261 ms), no burst exceeds the 8-slot ring.
+    std::vector<int> flat_routes(n);
+    for (size_t i = 0; i < n; ++i) { flat_routes[i] = 18 + int(i % 15) - 7; }
+    const auto flat_items = make_layer(flat_routes);
+    const auto flat = ssd_place_layer(t, ntokens, 8, flat_items.data(), flat_items.size());
+    check(!flat.ring && flat.moved.empty() && near(flat.time, flat.time_none, 1e-9),
+        "stream skew: flat drive-bound layer stays on CPU (0 unnecessary GPU moves)");
+
+    // 2. Front-loaded skewed drive-bound layer (first-touch routing order): hot experts stall the 8-slot ring.
+    std::vector<int> front_routes(n, 13);
+    const std::pair<size_t, int> front_hot[] = {
+        { 0, 280 }, { 1, 190 }, { 2, 160 }, { 4, 140 }, { 5, 120 }, { 7, 110 }, { 9, 95 }, { 12, 85 }
+    };
+    for (const auto & p : front_hot) { front_routes[p.first] = p.second; }
+    const auto front_items = make_layer(front_routes);
+    const auto front = ssd_place_layer(t, ntokens, 8, front_items.data(), front_items.size());
+    check(!front.ring && !front.moved.empty() && front.moved.size() <= 8,
+        "stream skew: front-loaded skewed layer moves just the burst-stalling hot experts");
+    check(front.moved[0] == 0 && front.time < front.time_none - 5000.0,
+        "stream skew: moving front-loaded hot experts cuts predicted ring stall by >5 ms");
+
+    // 3. Single front-loaded or mid-layer hot expert (under concurrent submission across all 8 ring slots):
+    //    moving that 1 expert eliminates the concurrent-ring credit wait.
+    std::vector<int> single_front_routes(n, 17);
+    for (size_t i = 0; i < 124; ++i) { single_front_routes[i] = 18; }
+    single_front_routes[0] = 280;
+    const auto single_front_items = make_layer(single_front_routes);
+    const auto single_front = ssd_place_layer(t, ntokens, 8, single_front_items.data(), single_front_items.size());
+    check(!single_front.ring && single_front.moved.size() == 1 && single_front.moved[0] == 0 &&
+        single_front.time < single_front.time_none - 4000.0,
+        "stream skew: single front hot expert under concurrent ring moves 1 expert");
+
+    std::vector<int> mid_routes(n, 17);
+    for (size_t i = 0; i < 100; ++i) { mid_routes[i] = 18; }
+    mid_routes[100] = 280;
+    const auto mid_items = make_layer(mid_routes);
+    const auto mid = ssd_place_layer(t, ntokens, 8, mid_items.data(), mid_items.size());
+    check(!mid.ring && mid.moved.size() == 1 && mid.moved[0] == 100 &&
+        mid.time < mid.time_none - 2000.0,
+        "stream skew: single mid-layer hot expert under concurrent ring moves 1 expert");
+
+    // 4. Tail-loaded skewed drive-bound layer: trailing hot experts protrude past one-read fill.
+    std::vector<int> tail_routes(n, 16);
+    tail_routes[n - 3] = 150;
+    tail_routes[n - 2] = 220;
+    tail_routes[n - 1] = 300;
+    const auto tail_items = make_layer(tail_routes);
+    const auto tail = ssd_place_layer(t, ntokens, 8, tail_items.data(), tail_items.size());
+    check(!tail.ring && !tail.moved.empty() && tail.moved.size() <= 5 && tail.moved[0] == n - 1,
+        "stream skew: tail-loaded skewed layer offloads trailing hot experts");
+    check(tail.time < tail.time_none - 5000.0,
+        "stream skew: moving trailing hot experts cuts predicted tail by >5 ms");
+
+    // 5. Discrete GPU whose copy exceeds the front-loaded CPU burst: moving even one expert worsens ring backpressure.
+    ssd_place_table slow_copy = t;
+    slow_copy.in_place = false;
+    slow_copy.in_place_only = false;
+    slow_copy.locked_us_per_mb = 1e3 / 0.5; // 30.6 ms copy > entire front CPU burst (~27 ms)
+    slow_copy.pageable_us_per_mb = slow_copy.locked_us_per_mb;
+    const auto slow = ssd_place_layer(slow_copy, ntokens, 8, front_items.data(), front_items.size());
+    check(!slow.ring && slow.moved.empty(),
+        "stream skew: slow copy that worsens ring backpressure keeps experts on CPU");
+
+    // 6. Randomized exactness: branch-and-bound fast path matches brute-force prefix evaluation bit-for-bit
+    //    across random ring depths, in-place and copied GPUs, mixed RAM/SSD items, and skewed routes.
+    {
+        uint64_t state = 20260417ull;
+        auto unit = [&] {
+            state = state * 6364136223846793005ull + 1442695040888963407ull;
+            return double(state >> 11) / double(1ull << 53);
+        };
+        size_t checked = 0, ring_triggered = 0, exact = 0;
+        for (int trial = 0; trial < 200; ++trial) {
+            ssd_place_table rt;
+            rt.cpu_fixed_us = 50.0 + 350.0 * unit();
+            rt.cpu_route_us = 5.0 + 35.0 * unit();
+            rt.batched.device = { 0.0, 50.0 + 700.0 * unit(), 0.2 + 4.5 * unit() };
+            rt.batched.moved = rt.batched.device;
+            rt.in_place = (trial % 2 == 0);
+            rt.in_place_only = rt.in_place;
+            rt.locked_us_per_mb = rt.in_place ? 0.0 : 10.0 + 180.0 * unit();
+            rt.overhead_fixed_us = 1200.0 * unit();
+            rt.token_us = 1.5 * unit();
+            rt.drive_us_per_mb = 80.0 + 220.0 * unit();
+            const size_t rn = 20 + size_t(unit() * 44.0);
+            const size_t rring = 2 + size_t(unit() * 11.0);
+            std::vector<ssd_place_item> its(rn);
+            size_t rreads = 0;
+            for (size_t i = 0; i < rn; ++i) {
+                its[i].mb = 4.0 + 8.0 * unit();
+                its[i].read = (i < rring + 2) || (unit() < 0.8);
+                its[i].locked = true;
+                its[i].movable = true;
+                its[i].routes = 1 + int(unit() * 25.0);
+                if (unit() < 0.1) { its[i].routes += 40 + int(unit() * 220.0); }
+                rreads += its[i].read;
+            }
+            if (rreads <= rring) { continue; }
+            const auto res = ssd_place_layer(rt, 256, rring, its.data(), rn);
+            // Reference brute-force prefix scan over all k = 0..order.size().
+            const double r = rt.drive_us_per_mb;
+            double read_mb = 0.0, first_mb = 0.0;
+            std::vector<double> ready(rn, 0.0);
+            for (size_t i = 0; i < rn; ++i) {
+                if (!its[i].read) { continue; }
+                read_mb += its[i].mb;
+                if (first_mb == 0.0) { first_mb = its[i].mb; }
+                ready[i] = read_mb * r;
+            }
+            std::vector<size_t> order;
+            for (size_t i = 0; i < rn; ++i) { order.push_back(i); }
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                if (its[a].routes != its[b].routes) { return its[a].routes > its[b].routes; }
+                return ready[a] < ready[b];
+            });
+            ssd_prefill_layer l = {};
+            for (size_t i = 0; i < rn; ++i) { l.cpu += rt.cpu(256, its[i].routes); }
+            l.drive = read_mb * r; l.fill = first_mb * r; l.ring = double(rring);
+            l.gpu_overhead = rt.overhead_fixed_us + 256.0 * rt.token_us;
+            std::vector<ssd_prefill_move> moves;
+            std::vector<double> ic(rn, 0.0), ig(rn, 0.0), id(rn, 0.0);
+            for (size_t i = 0; i < rn; ++i) { ic[i] = rt.cpu(256, its[i].routes); }
+            for (size_t i : order) {
+                const double d = rt.in_place ? 0.0 : its[i].mb * rt.locked_us_per_mb;
+                const double g = rt.batched.device.expert(its[i].routes);
+                ig[i] = g; id[i] = d;
+                moves.push_back({ ic[i], g, d, d });
+            }
+            std::vector<double> cpu, gpu, link;
+            ssd_prefill_prefix_lanes(l, moves.data(), moves.size(), cpu, gpu, link);
+            ssd_place_stream_ring_scratch sc;
+            const double q_hom0 = ssd_prefill_coupled(l.drive, l.cpu, l.ring) - l.drive;
+            const double q_ring0 = l.cpu < l.drive ? ssd_place_stream_ring_stall(
+                its.data(), rn, order.data(), 0, rring, ic.data(), nullptr, nullptr,
+                0.0, 0.0, r, read_mb, l.fill, sc) : 0.0;
+            size_t ref_k = 0;
+            double ref_t = 0.0;
+            if (l.cpu < l.drive && q_ring0 > q_hom0) {
+                ++ring_triggered;
+                ref_k = ssd_place_best_prefix(moves.size(), l.fill, [&](size_t p) {
+                    const double lane = std::max(std::max(cpu[p], gpu[p]), link[p]);
+                    const bool gw = p > 0;
+                    double tp = ssd_prefill_time(l, cpu[p], gpu[p], link[p], gw);
+                    if (lane < l.drive) {
+                        const double qr = ssd_place_stream_ring_stall(
+                            its.data(), rn, order.data(), p, rring, ic.data(), ig.data(), id.data(),
+                            0.0, 0.0, r, read_mb, l.fill, sc);
+                        const double tr = l.fill + l.drive + qr + (gw ? l.gpu_overhead : 0.0);
+                        if (tr > tp) { tp = tr; }
+                    }
+                    return tp;
+                }, &ref_t);
+            } else {
+                ref_k = ssd_prefill_best_prefix(l, moves.data(), moves.size(), &ref_t);
+            }
+            exact += res.moved.size() == ref_k && near(res.time, ref_t, 1e-9);
+            ++checked;
+        }
+        check(exact == checked && ring_triggered > 50,
+            "stream skew: branch-and-bound matches brute-force prefix scan bit-for-bit");
+        std::printf("stream skew b&b: %zu/%zu exact (%zu ring-stall triggered)\n", exact, checked, ring_triggered);
+    }
+
+    std::printf("stream skew: flat=%zu front=%zu (%.1f->%.1f ms) single=%zu mid=%zu tail=%zu (%.1f->%.1f ms) slow_copy=%zu\n",
+        flat.moved.size(), front.moved.size(), front.time_none / 1e3, front.time / 1e3,
+        single_front.moved.size(), mid.moved.size(),
+        tail.moved.size(), tail.time_none / 1e3, tail.time / 1e3, slow.moved.size());
 }
 
 // The lanes of a longer pass: a page-locked copy on the link alone, the GPU lane its compute (B3), the pipeline's fill
@@ -989,6 +1195,7 @@ int main() {
     test_place_one_token();
     test_place_decode_same();
     test_place_m8_same();
+    test_place_stream_skew();
     test_place_lanes();
     test_place_pending();
     test_place_decode_multi_row();
