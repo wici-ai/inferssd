@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 
 import pytest
+from test_draft_head import linux_launch
 from test_strategy_inputs import dense
 from test_typed_launch import model_file, setup
 
@@ -257,6 +258,7 @@ def _muse_glimmer_setup(
     return replace(inputs, profile=""), spec, host, adapter, out, str(draft_path), memory_gib * gib
 
 
+@linux_launch
 def test_muse_glimmer_auto_discovers_and_admits_dflash2_drafter(tmp_path):
     rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
     inputs, spec, _, adapter, out, draft_path, mem = _muse_glimmer_setup(
@@ -289,6 +291,7 @@ def test_muse_glimmer_auto_discovers_and_admits_dflash2_drafter(tmp_path):
     assert not any("routed experts homed natively on GPU" in note for note in notes)
 
 
+@linux_launch
 def test_muse_glimmer_rejects_drafter_that_breaks_full_discrete_gpu_residency(tmp_path):
     # Target GPU footprint is 13.75 GiB; with a 2 GiB drafter it is 15.75 GiB.
     # On 15.0 GiB free VRAM, plain fits resident while loaded spills -> must reject.
@@ -316,6 +319,7 @@ def test_muse_glimmer_rejects_drafter_that_breaks_full_discrete_gpu_residency(tm
     assert draft_path2 in result2.argv
 
 
+@linux_launch
 def test_muse_glimmer_rejects_drafter_breaking_unified_residency_or_homes_status(tmp_path):
     rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
     # Unified memory (GB10, 4 GiB headroom): 19 GiB available -> 15 GiB room:
@@ -353,14 +357,189 @@ def test_muse_glimmer_rejects_drafter_breaking_unified_residency_or_homes_status
     )
 
 
+@linux_launch
+def test_muse_glimmer_residency_check_honors_configured_memory_reserves(tmp_path):
+    rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
+
+    # Discrete GPU: 17 GiB free fits 15.75 GiB loaded with default reserve (0 MiB),
+    # but explicit vram.reserve_mib=2048 leaves 15 GiB usable -> must reject.
+    inputs, spec, _, adapter, out, draft_path, mem = _muse_glimmer_setup(
+        tmp_path / "vram-default",
+        free_vram_gib=17.0,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    admitted = resolved(inputs, spec, adapter, out, "linux", memory=mem)
+    assert admitted.code == 0 and draft_path in admitted.argv
+
+    inputs_r, spec_r, _, adapter_r, out_r, draft_path_r, mem_r = _muse_glimmer_setup(
+        tmp_path / "vram-reserve",
+        free_vram_gib=17.0,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    spec_r = replace(spec_r, overrides=(("vram.reserve_mib", "2048"),))
+    rejected = resolved(inputs_r, spec_r, adapter_r, out_r, "linux", memory=mem_r)
+    assert rejected.code == 0
+    assert "--spec-type" not in rejected.argv and draft_path_r not in rejected.argv
+    assert rejected.argv[rejected.argv.index("--ssd-vram-reserve-mib") + 1] == "2048"
+    receipt_r = json.loads(rejected.outputs[-1].text)
+    assert receipt_r["effective"]["values"]["vram.reserve_mib"] == 2048
+    notes = receipt_r["strategy"]["notes"]
+    assert any("15.00 GiB VRAM" in n and "breaks full GPU residency" in n for n in notes)
+
+    # Also verify a settings file override (written into settings.ssd) is honored identically.
+    inputs_f, spec_f, _, adapter_f, out_f, draft_path_f, mem_f = _muse_glimmer_setup(
+        tmp_path / "vram-reserve-file",
+        free_vram_gib=17.0,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    user_settings = tmp_path / "vram-reserve-file" / "user.ssd"
+    user_settings.write_text("inferssd-settings 1\nvram.reserve_mib = 2048\n")
+    rejected_f = resolved(
+        inputs_f,
+        replace(spec_f, settings_file=str(user_settings)),
+        adapter_f,
+        out_f,
+        "linux",
+        memory=mem_f,
+    )
+    assert rejected_f.code == 0
+    assert "--spec-type" not in rejected_f.argv and draft_path_f not in rejected_f.argv
+    settings_path_f = Path(rejected_f.argv[rejected_f.argv.index("--ssd-settings") + 1])
+    assert parse(settings_path_f.read_text(), platform="linux").at("vram.reserve_mib").value == 2048
+
+    # Unified memory (GB10): 21 GiB available with default 4096 MiB headroom leaves 17 GiB
+    # usable -> admits; explicit host.headroom_mib=6144 leaves 15 GiB usable -> must reject.
+    inputs_u, spec_u, _, adapter_u, out_u, draft_path_u, mem_u = _muse_glimmer_setup(
+        tmp_path / "uma-default",
+        machine_file="linux-arm-gb10.json",
+        free_vram_gib=21.0,
+        available_gib=21.0,
+        memory_gib=21,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    admitted_u = resolved(inputs_u, spec_u, adapter_u, out_u, "linux", memory=mem_u)
+    assert admitted_u.code == 0 and draft_path_u in admitted_u.argv
+
+    inputs_ur, spec_ur, _, adapter_ur, out_ur, draft_path_ur, mem_ur = _muse_glimmer_setup(
+        tmp_path / "uma-headroom",
+        machine_file="linux-arm-gb10.json",
+        free_vram_gib=21.0,
+        available_gib=21.0,
+        memory_gib=21,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    spec_ur = replace(spec_ur, overrides=(("host.headroom_mib", "6144"),))
+    rejected_u = resolved(inputs_ur, spec_ur, adapter_ur, out_ur, "linux", memory=mem_ur)
+    assert rejected_u.code == 0
+    assert "--spec-type" not in rejected_u.argv and draft_path_ur not in rejected_u.argv
+    assert rejected_u.argv[rejected_u.argv.index("--ssd-host-headroom-mib") + 1] == "6144"
+    receipt_u = json.loads(rejected_u.outputs[-1].text)
+    assert receipt_u["effective"]["values"]["host.headroom_mib"] == 6144
+    notes_u = receipt_u["strategy"]["notes"]
+    assert any(
+        "15.00 GiB unified memory" in n and "breaks full GPU residency" in n for n in notes_u
+    )
+
+
+@linux_launch
 def test_muse_glimmer_draft_model_off_suppresses_auto_discovery(tmp_path):
     rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
     inputs, spec, _, adapter, out, draft_path, mem = _muse_glimmer_setup(
-        tmp_path,
+        tmp_path / "auto",
         free_vram_gib=30,
         measured=_muse_glimmer_probe(rows, draft=2.5),
     )
-    result = resolved(inputs, replace(spec, draft_model="off"), adapter, out, "linux", memory=mem)
+    auto = resolved(inputs, spec, adapter, out, "linux", memory=mem)
+    assert auto.code == 0 and draft_path in auto.argv
+
+    inputs_off, spec_off, _, adapter_off, out_off, draft_path_off, mem_off = _muse_glimmer_setup(
+        tmp_path / "off",
+        free_vram_gib=30,
+        measured=_muse_glimmer_probe(rows, draft=2.5),
+    )
+    result = resolved(
+        inputs_off,
+        replace(spec_off, draft_model="off"),
+        adapter_off,
+        out_off,
+        "linux",
+        memory=mem_off,
+    )
     assert result.code == 0
-    assert draft_path not in result.argv
+    assert draft_path_off not in result.argv
     assert list(result.argv[-2:]) == ["--spec-type", "none"]
+
+
+def test_muse_glimmer_windows_discovery_and_launch(tmp_path):
+    """Cross-platform test exercising Windows ntpath discovery (including dflash\\ subdir)."""
+    from test_qwen4_dspark import companion_recorded
+
+    from inferssd.launch.types import Reply
+
+    rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
+    inputs, spec, host, adapter, out = setup(tmp_path, "windows", automatic=True)
+    model_dir = r"C:\models\muse-glimmer-1.5"
+    model_path = model_dir + r"\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    draft_dir = model_dir + r"\dflash"
+    draft_path = draft_dir + r"\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+
+    gib = 1 << 30
+    host["model_facts"] = {
+        "paths": [model_path],
+        "architecture": "muse-glimmer",
+        "dense_bytes": 15 * gib,
+        "dense_read_bytes": 14 * gib,
+        "layer_format_bytes": [["Q4_K", 14 * gib]],
+        "cuda_layer_bytes": [256 << 20] * 52 + [768 << 20],
+        "experts": None,
+    }
+    host["draft_model_facts"] = {
+        draft_path: companion_recorded(
+            draft_path,
+            kind="draft-dflash2",
+            block_size=16,
+            dense_bytes=2 * gib,
+            lookup_bytes=0,
+        )
+    }
+    host["engine_gpu_backends"] = ["Vulkan"]
+    machine_data = json.loads(
+        (Path(__file__).parent / "fixtures/machine/windows-x64-igpu.json").read_text()
+    )
+    host["machine_characteristics"] = json.dumps(machine_data)
+    host["model_drive_key"] = (
+        machine_data["storage"][0]["drive_key"] if machine_data["storage"] else None
+    )
+    host["runtime_facts"] = {
+        "cpus": [row["id"] for row in machine_data["cpu"]["logical"]],
+        "gpus": [],
+        "available_bytes": 64 * gib,
+    }
+    host["decode_probe"] = {draft_path: _muse_glimmer_probe(rows, draft=2.5)}
+
+    def windows_observe(query):
+        if query.name == "paired_drafts":
+            return Reply([[draft_path, 2 * gib]] if query.arguments == (draft_dir,) else [])
+        if query.name == "draft_heads":
+            return Reply([])
+        if query.name == "is_file" and query.arguments == (model_path,):
+            return Reply(True)
+        if query.name == "resolved_path" and query.arguments == (model_path,):
+            return Reply(model_path)
+        return adapter(query)
+
+    spec = replace(spec, model=model_path, settings_file=None, strategy=True)
+    result = resolved(
+        replace(inputs, profile=""), spec, windows_observe, out, "windows", memory=64 * gib
+    )
+    assert result.code == 0
+    argv = list(result.argv)
+    start = argv.index("--spec-type")
+    assert argv[start : start + 6] == [
+        "--spec-type",
+        "draft-dflash2",
+        "--spec-draft-model",
+        draft_path,
+        "--spec-draft-n-max",
+        "15",
+    ]

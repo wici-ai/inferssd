@@ -277,9 +277,8 @@ def plan(
             server_args=drafted.server_args + drafting_args,
             notes=drafted.notes + (f"draft head: {label}, drafts of up to {max_tokens} tokens",),
         )
-        measured = draft_head.measure(
-            planned(drafted, head=head, draft_is_expert_source=expert_source)
-        )
+        drafted_plan = planned(drafted, head=head, draft_is_expert_source=expert_source)
+        measured = draft_head.measure(drafted_plan)
         if isinstance(measured, str):
             rejections.append(f"draft head: {label} left out; its decode probe failed: {measured}")
             continue
@@ -362,7 +361,23 @@ def plan(
                     )
                     continue
             else:
-                pool, gpu_room = dense_gpu_residency_room(characteristics, runtime, platform)
+                eff_reserve = drafted_plan.settings.at("vram.reserve_mib")
+                eff_headroom = drafted_plan.settings.at("host.headroom_mib")
+                eff_budget = drafted_plan.settings.at("host.budget_mib")
+                pool, gpu_room = dense_gpu_residency_room(
+                    characteristics,
+                    runtime,
+                    platform,
+                    vram_reserve_mib=cast(int, eff_reserve.value)
+                    if eff_reserve.origin != "default"
+                    else None,
+                    host_headroom_mib=cast(int, eff_headroom.value)
+                    if eff_headroom.origin != "default"
+                    else None,
+                    host_budget_mib=cast(int, eff_budget.value)
+                    if eff_budget.origin != "default"
+                    else None,
+                )
                 if pool is not None:
                     plain_bytes = (
                         sum(model.cuda_layer_bytes) if model.cuda_layer_bytes else model.dense_bytes

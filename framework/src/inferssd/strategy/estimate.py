@@ -290,31 +290,48 @@ def _unified_gpu(
 
 
 def dense_gpu_residency_room(
-    c: Characteristics, runtime: RuntimeFacts, platform: str
+    c: Characteristics,
+    runtime: RuntimeFacts,
+    platform: str,
+    *,
+    vram_reserve_mib: Optional[int] = None,
+    host_headroom_mib: Optional[int] = None,
+    host_budget_mib: Optional[int] = None,
 ) -> tuple[Optional[str], int]:
     """Usable GPU memory room for checking whether a companion drafter breaks full GPU residency
     of a dense target model, and a short label for that memory pool; (None, 0) when no single
-    GPU with measurable capacity applies (CPU-only, multi-GPU, or discrete without live free)."""
+    GPU with measurable capacity applies (CPU-only, multi-GPU, or discrete without live free).
+
+    When the launch resolves explicit or strategy-derived memory reserves (`vram.reserve_mib`,
+    `host.headroom_mib`, `host.budget_mib`), pass those effective MiB limits so the admission
+    check matches the memory budget the engine will actually enforce.
+    """
     if not engine_gpu_backends(runtime.gpu_backends, c):
         return None, 0
-    gpu, gpu_room, _ = tier_gpu(c, runtime, 0)
-    if gpu is not None:
-        usable = tier_gpus(runtime, c)
-        if usable and usable[0].free_bytes is not None:
-            return "VRAM", gpu_room
-        return None, 0
     single = single_gpu(c, runtime)
+    usable = tier_gpus(runtime, c)
+    reserve_bytes = (
+        gpu_reserve_mib(usable) if vram_reserve_mib is None else vram_reserve_mib
+    ) << 20
+    if single is not None and not c["memory"]["unified"] and not single["integrated"]:
+        if usable and usable[0].free_bytes is not None:
+            room = max(0, min(usable[0].free_bytes, single["vram_total_bytes"]) - reserve_bytes)
+            return "VRAM", room
+        return None, 0
     if not (c["memory"]["unified"] or (single is not None and single["integrated"])):
         return None, 0
     available = host_memory_bytes(c, runtime)
-    room = max(
-        0,
-        available - headroom_bytes(c, runtime, platform) - shared_gpu_bytes(c, runtime, 0),
+    if host_budget_mib is not None and host_budget_mib > 0:
+        available = min(available, host_budget_mib << 20)
+    headroom = (
+        headroom_bytes(c, runtime, platform)
+        if host_headroom_mib is None
+        else host_headroom_mib << 20
     )
+    shared_reserve = reserve_bytes if c["memory"]["unified"] else 0
+    room = max(0, available - headroom - shared_reserve)
     if single is not None:
-        usable = tier_gpus(runtime, c)
         free = usable[0].free_bytes if usable else None
-        reserve_bytes = gpu_reserve_mib(usable) << 20
         vram_total = single["vram_total_bytes"]
         if free is not None and vram_total > 0:
             room = min(room, max(0, min(free, vram_total) - reserve_bytes))
