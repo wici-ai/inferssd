@@ -130,6 +130,31 @@ def test_ipv6_only_wildcard_and_unrelated_ipv4_listener_leave_loopback_free():
         assert NativeEffects("0.0.0.0").port_busy(port)
 
 
+@pytest.mark.skipif(not socket.has_ipv6, reason="needs IPv6")
+@pytest.mark.parametrize(
+    "listen_addr,v6only,expected_busy",
+    [
+        ("::1", 1, False),
+        ("::", 1, False),
+        ("::", 0, True),
+    ],
+)
+def test_ipv6_only_and_dual_stack_listeners_with_native_tables(listen_addr, v6only, expected_busy):
+    with socket.socket(socket.AF_INET6) as ipv6:
+        ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+        ipv6.bind((listen_addr, 0))
+        ipv6.listen(1)
+        port = ipv6.getsockname()[1]
+        assert (listen_addr, port, os.getpid()) in win32.tcp6_listeners()
+        assert NativeEffects("127.0.0.1", bind_address="127.0.0.1").port_busy(port) is expected_busy
+        assert NativeEffects("127.0.0.1", bind_address="0.0.0.0").port_busy(port) is expected_busy
+        if not expected_busy:
+            with socket.socket() as ipv4:
+                ipv4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                ipv4.bind(("127.0.0.1", port))
+                ipv4.listen(1)
+
+
 def test_system_memory_and_paging_file_counters():
     memory = win32.system_memory()
     assert 0 < memory["physical_available_bytes"] <= memory["physical_total_bytes"]
