@@ -1,6 +1,7 @@
 """A model without routed experts launches as a model with them does, without a model download."""
 
 import json
+import sys
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -439,6 +440,34 @@ def test_muse_glimmer_residency_check_honors_configured_memory_reserves(tmp_path
     assert any(
         "15.00 GiB unified memory" in n and "breaks full GPU residency" in n for n in notes_u
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a macOS launch: POSIX paths")
+@pytest.mark.parametrize("budget_mib", [None, 15 * 1024])
+def test_muse_glimmer_residency_honors_host_budget(tmp_path, budget_mib):
+    # With 512 MiB headroom, the 14.75 GiB pair fits the 16 GiB machine. A 15 GiB
+    # process budget leaves 14.5 GiB, enough for the 13.75 GiB target alone.
+    rows = [11.5] + [12.0 + 0.35 * i for i in range(15)]
+    inputs, spec, _, adapter, out, draft_path, mem = _muse_glimmer_setup(
+        tmp_path,
+        machine_file="macos-m5.json",
+        platform="darwin",
+        backends=("Metal",),
+        available_gib=16,
+        memory_gib=16,
+        companion_gib=1,
+        measured=_muse_glimmer_probe(rows),
+    )
+    if budget_mib is not None:
+        spec = replace(spec, overrides=(("host.budget_mib", str(budget_mib)),))
+    result = resolved(inputs, spec, adapter, out, "darwin", memory=mem)
+    assert result.code == 0
+    assert (draft_path in result.argv) == (budget_mib is None)
+    if budget_mib is not None:
+        notes = json.loads(result.outputs[-1].text)["strategy"]["notes"]
+        assert any(
+            "14.50 GiB unified memory" in n and "breaks full GPU residency" in n for n in notes
+        )
 
 
 @linux_launch
