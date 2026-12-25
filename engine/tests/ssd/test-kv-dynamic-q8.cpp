@@ -395,6 +395,7 @@ struct fake_fit_gpu {
     int    strict_alloc_refusals       = 0;
     bool   report_commit_granularity   = true;
     bool   report_admission_headroom = true;
+    bool   report_admission_includes_host = true;
     bool   has_last_buft_alloc_fail  = false;
     ggml_backend_alloc_failure_info last_buft_alloc_fail = {};
     bool   enable_ssd_vram_provider   = false;
@@ -1399,7 +1400,8 @@ struct fake_fit_gpu {
         if (self && std::strcmp(proc, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME) == 0) {
             return reinterpret_cast<void *>(&get_admission_headroom);
         }
-        if (self && std::strcmp(proc, GGML_BACKEND_DEV_ADMISSION_INCLUDES_HOST_PROC_NAME) == 0) {
+        if (self && self->report_admission_includes_host &&
+                std::strcmp(proc, GGML_BACKEND_DEV_ADMISSION_INCLUDES_HOST_PROC_NAME) == 0) {
             return reinterpret_cast<void *>(&dev_admission_includes_host);
         }
         if (self && self->enable_scratch_reserve && self->scratch_report_last_failure &&
@@ -6310,6 +6312,10 @@ bool test_vulkan_admission_and_vmm_rounding(
                     std::lock_guard<std::mutex> lk(igpu_d.alloc_mtx);
                     igpu_d.free_vram = 0;
                 }
+                igpu_d.report_admission_includes_host = false;
+                ok = require(kv_d->reclaimable_device_f16_bytes(&igpu_d.device) == 0,
+                             "10n-grow-shared-D: a shared backend without the optional proc still charges host staging") && ok;
+                igpu_d.report_admission_includes_host = true;
                 // Each 16,384-cell F16 layer is 64 MiB -> 34 MiB Q8_0 (30 MiB saved/layer, 80 KiB rot).
                 ok = require(kv_d->reclaimable_device_f16_bytes(&igpu_d.device) == 2 * 30 * MiB - 80 * KiB,
                              "10n-grow-shared-D: GPU-only UMA admission reports full Q8 savings at 0 MiB free") && ok;

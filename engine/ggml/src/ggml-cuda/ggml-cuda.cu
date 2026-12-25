@@ -8007,8 +8007,8 @@ static bool ggml_backend_cuda_dev_admission_includes_host(ggml_backend_dev_t dev
         return false;
     }
     const int device = static_cast<const ggml_backend_cuda_device_context *>(dev->context)->device;
-    // Unified-memory CUDA headroom tracks OS available memory, which plain CPU host staging
-    // draws from directly; discrete CUDA headroom tracks device VRAM only.
+    // On Linux, unified devices normally report MemAvailable. Keep charging host staging
+    // conservatively on unified devices when ggml_cuda_memory_info uses cudaMemGetInfo.
     return ggml_cuda_memory_is_unified(device);
 }
 
