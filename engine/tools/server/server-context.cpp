@@ -1798,8 +1798,9 @@ private:
                 return false;
             }
             slot.spec_adaptive = common_speculative_has_adaptive(slot.spec.get());
-            // Paired external drafters keep ascending 0..n_max warm-up; embedded MTP (pre-gated by
-            // decode-probe breakeven) warms {n_max, n_max - 1} first to cut cold CUDA graph captures.
+            // Paired external drafters warm ascending 0..n_max on narrow bounds (n_lens <= 4) and
+            // bracket wide bounds (n_lens > 4); embedded MTP (pre-gated by decode-probe breakeven)
+            // warms {n_max, n_max - 1} first to cut cold CUDA graph captures.
             slot.spec_adapt.warm_high_first = !require_paired;
 
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);

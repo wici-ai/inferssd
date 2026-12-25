@@ -201,6 +201,7 @@ struct common_speculative_adapt {
     std::vector<int>    probe_backoff; // exponential backoff exponent per length [0..max_backoff]
     std::vector<int>    probe_wait;    // probe slots to skip before re-probing this length again
     std::vector<int>    probe_gen;     // logical clock of last probe of this length
+    std::vector<int>    warm_tries;    // bracketed warm-up completion state per length (2 = done)
     int    held             = -1;      // the length running, and its steps left before the next choice
     int    hold             = 0;
     int    n_warm           = 0;       // lengths run so far for their first burst
@@ -214,6 +215,7 @@ struct common_speculative_adapt {
     bool   in_burst         = false;   // currently executing a warm-up or re-probe burst
     int    burst_len        = -1;      // length measured in the active burst
     bool   burst_is_reprobe = false;   // true iff the active burst is a re-probe (not warm-up)
+    bool   burst_is_bracket = false;   // true iff the active burst is a bracketed warm-up anchor
     int    burst_samples    = 0;       // clean timing samples collected inside the active burst
     int    probe_clock      = 0;       // logical counter stamped into probe_gen
     int    best_prev        = -1;      // previous best length seen in steady state

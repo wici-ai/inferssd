@@ -3458,16 +3458,51 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
         probe_backoff.resize(need, 0);
         probe_wait.resize(need, 0);
         probe_gen.resize(need, 0);
+        warm_tries.resize(need, 0);
     }
     const int n_lens = n_max - n_min + 1;
     if (hold > 0 && held >= 0) {
+        const int clamped = std::clamp(held, n_min, n_max);
+        if (in_burst && burst_is_bracket && clamped != held) {
+            // A transient cap (e.g. tail of turn) prevents running this warm-up anchor.
+            // End the burst cleanly without marking the anchor seen or stamping probe_gen
+            // so the anchor is measured once the full range returns.
+            in_burst         = false;
+            burst_is_bracket = false;
+            burst_len        = -1;
+            burst_samples    = 0;
+            hold             = 0;
+            return clamped;
+        }
         --hold;
-        return std::clamp(held, n_min, n_max);
+        return clamped;
     }
 
     // Finalize a completed burst; update exponential backoff only after re-probe bursts (never warm-up).
     if (in_burst) {
         in_burst = false;
+        if (burst_is_bracket && burst_len >= 0) {
+            if (warm_tries.size() <= size_t(burst_len)) {
+                warm_tries.resize(size_t(burst_len) + 1, 0);
+            }
+            if (probe_gen.size() <= size_t(burst_len)) {
+                probe_gen.resize(size_t(burst_len) + 1, 0);
+            }
+            const bool timed = size_t(burst_len) < t_len.size() && t_len[burst_len] > 0.0;
+            const bool had_feedback = size_t(burst_len) < cn_len.size() && cn_len[burst_len] > 0;
+            if (timed) {
+                probe_gen[burst_len]  = ++probe_clock;
+                warm_tries[burst_len] = 2;
+            } else if (!had_feedback) {
+                // Silent choose() caller without timing callbacks: mark done without polluting probe_gen.
+                warm_tries[burst_len] = 2;
+            } else {
+                // Feedback arrived without a valid timing sample (e.g. prompt/n-gram interrupt):
+                // allow one bounded retry while leaving probe_gen=0 so untimed widths are not
+                // pushed behind stamped widths for steady-state re-probing.
+                warm_tries[burst_len] = std::min(warm_tries[burst_len] + 1, 2);
+            }
+        }
         if (burst_is_reprobe && burst_len >= n_min && burst_len <= n_max) {
             const int    b   = best(n_min, n_max);
             const double r_b = rate_of(b);
@@ -3491,6 +3526,7 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
             }
         }
         burst_is_reprobe = false;
+        burst_is_bracket = false;
         burst_len        = -1;
         burst_samples    = 0;
     }
@@ -3540,25 +3576,24 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
             //   2. mid = n_min + (n_max - n_min) / 2
             //   3. n_min
             //   4. midpoint of the half containing best(n_min, n_max)
-            // Anchor selection checks t_len/probe_gen rather than raw n_warm indices so tail-of-turn
+            // Anchor selection checks t_len/warm_tries rather than raw n_warm indices so tail-of-turn
             // n_draft_cap shrinkage or later n_max growth cannot skip an unmeasured anchor. Stamping
-            // probe_gen on warmed points lets steady-state re-probes refine unwarmed widths outward
-            // from best() before revisiting already-warmed anchors.
+            // probe_gen only once an anchor records valid timing lets steady-state re-probes refine
+            // unwarmed widths outward from best() before revisiting measured anchors.
             const int mid = n_min + (n_max - n_min) / 2;
             const auto is_seen = [&](int n) {
                 return (size_t(n) < t_len.size() && t_len[n] > 0.0) ||
-                       (size_t(n) < probe_gen.size() && probe_gen[n] > 0);
+                       (size_t(n) < warm_tries.size() && warm_tries[n] >= 2);
             };
             bool hi_seen = false;
-            const int hi_limit = int(std::max(t_len.size(), probe_gen.size()));
+            const int hi_limit = int(std::max(t_len.size(), warm_tries.size()));
             for (int n = n_max; n < hi_limit; ++n) {
                 if (is_seen(n)) {
                     hi_seen = true;
                     break;
                 }
             }
-            int  next_warm  = -1;
-            bool final_step = false;
+            int next_warm = -1;
             if (!hi_seen) {
                 next_warm = n_max;
             } else if (!is_seen(mid)) {
@@ -3566,7 +3601,6 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
             } else if (!is_seen(n_min)) {
                 next_warm = n_min;
             } else {
-                final_step = true;
                 const int b = best(n_min, n_max);
                 int q = -1;
                 if (b < mid) {
@@ -3585,13 +3619,13 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
             if (next_warm < 0) {
                 n_warm = n_lens;
             } else {
-                n_warm           = final_step ? n_lens : std::min(n_warm + 1, n_lens - 1);
+                n_warm           = std::min(n_warm + 1, n_lens - 1);
                 held             = next_warm;
                 in_burst         = true;
                 burst_len        = held;
                 burst_is_reprobe = false;
+                burst_is_bracket = true;
                 burst_samples    = 0;
-                probe_gen[held]  = ++probe_clock;
                 if (size_t(held) < c_len.size()) {
                     c_len[held]  = 0;
                     cn_len[held] = 0;

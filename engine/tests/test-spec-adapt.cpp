@@ -1224,6 +1224,104 @@ int main() {
                     "silent choose() advances through 4 distinct bracket bursts without looping");
             require(!a.is_probing(0, 15), "silent choose() exits warm-up after 4 bursts");
         }
+
+        // 11. Two-turn capped burst + prompt interrupt (F1): a 32-token Turn 1 with full acceptance
+        //     emits 16 tokens at width 15 (leaving 15 -> cap 14), then 15 tokens at width 14, then
+        //     interrupt() before Turn 2. Width 15 must still be timed when Turn 2 resumes and win.
+        {
+            const auto cost_fn = [](int n) { return 11.3 + (n > 0 ? 2.4 + 0.35 * n : 0.0); };
+            common_speculative_adapt a;
+            a.warm_high_first = false;
+
+            // Turn 1: n_predict = 32 -> first sampled token leaves 31 tokens remaining.
+            int remain = 31;
+            std::vector<int> turn1_widths;
+            while (remain > 0) {
+                const int cap = std::min(15, remain - 1);
+                const int n = cap > 0 ? a.choose(0, cap) : 0;
+                turn1_widths.push_back(n);
+                const double ms = cost_fn(n);
+                if (n == 0) {
+                    a.on_plain(ms);
+                    remain -= 1;
+                } else {
+                    a.on_block(n, n, ms);
+                    remain -= (1 + n);
+                }
+            }
+            require(turn1_widths == std::vector<int>({15, 14}),
+                    "F1 turn 1 runs 15 then capped 14 across 31 remaining tokens");
+            require(a.c_len.size() <= 15 || a.c_len[15] == 0,
+                    "F1 turn 1 ended before collecting any timing sample at 15");
+            require(a.probe_gen.size() <= 15 || a.probe_gen[15] == 0,
+                    "F1 capped burst did not stamp probe_gen[15]");
+
+            // Prompt between turns interrupts timing state.
+            a.interrupt();
+
+            // Turn 2: long request on the same slot with full bounds 0..15.
+            std::vector<int> turn2_bursts;
+            int prev = -1;
+            for (int i = 0; i < 30 * common_speculative_adapt::burst && a.is_probing(0, 15); ++i) {
+                const int n = a.choose(0, 15);
+                if (a.in_burst && (turn2_bursts.empty() || n != prev)) {
+                    turn2_bursts.push_back(n);
+                    prev = n;
+                }
+                const double ms = cost_fn(n);
+                if (n == 0) {
+                    a.on_plain(ms);
+                } else {
+                    a.on_block(n, n, ms);
+                }
+            }
+            require(turn2_bursts == std::vector<int>({15, 7, 0, 11}),
+                    "F1 turn 2 measures unmeasured anchor 15 along with {7, 0, 11}");
+            require(a.c_len.size() > 15 && a.c_len[15] > 0,
+                    "F1 turn 2 recorded positive timing count at width 15");
+            require(a.best(0, 15) == 15 && a.choose(0, 15) == 15,
+                    "F1 turn 2 settles on optimal width 15");
+        }
+
+        // 12. Interrupted anchor with feedback retries once when timing resumes, and still terminates
+        //     in bounded steps if every single step is interrupted (e.g. interleaved n-gram hits).
+        {
+            const auto cost_fn = [](int n) { return 11.3 + (n > 0 ? 2.4 + 0.35 * n : 0.0); };
+            common_speculative_adapt a;
+            a.warm_high_first = false;
+            // Every step in burst 0 at width 15 is preceded by interrupt() -> cn_len[15]=3, c_len[15]=0.
+            for (int k = 0; k < common_speculative_adapt::burst; ++k) {
+                a.interrupt();
+                require(a.choose(0, 15) == 15, "interrupted burst 0 stays at 15");
+                a.on_block(15, 15, cost_fn(15));
+            }
+            require(a.c_len[15] == 0 && a.cn_len[15] == common_speculative_adapt::burst,
+                    "interrupted burst 0 collected feedback without timing");
+            // Once interrupts stop, width 15 retries and gets timed before moving to {7, 0, 11}.
+            for (int i = 0; i < 30 * common_speculative_adapt::burst && a.is_probing(0, 15); ++i) {
+                const int n = a.choose(0, 15);
+                const double ms = cost_fn(n);
+                if (n == 0) { a.on_plain(ms); } else { a.on_block(n, n, ms); }
+            }
+            require(a.c_len[15] > 0 && a.best(0, 15) == 15,
+                    "interrupted anchor retries once interrupts stop and settles on 15");
+
+            // Perpetual interrupts every step still exit warm-up in bounded steps without stamping probe_gen.
+            common_speculative_adapt b;
+            b.warm_high_first = false;
+            int steps = 0;
+            for (; steps < 20 * common_speculative_adapt::burst && b.is_probing(0, 15); ++steps) {
+                b.interrupt();
+                const int n = b.choose(0, 15);
+                if (!b.in_burst) { break; }
+                const double ms = cost_fn(n);
+                if (n == 0) { b.on_plain(ms); } else { b.on_block(n, n, ms); }
+            }
+            require(!b.is_probing(0, 15) && steps <= 9 * common_speculative_adapt::burst,
+                    "perpetual interrupts still exit bracketed warm-up in bounded steps");
+            require(b.probe_gen.size() > 15 && b.probe_gen[15] == 0,
+                    "untimed width under perpetual interrupts keeps probe_gen=0");
+        }
     }
 
     test_draft_mtp_p_min_and_fast_step();
