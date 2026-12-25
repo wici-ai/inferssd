@@ -294,7 +294,15 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_lazy(bool enable);
     bool prepare_speculative(uint32_t min_outputs);
+    bool dflash_can_use_device_taps(const llama_context * target) const;
+    void set_dflash_device_taps(bool enable);
+    int32_t decode_dflash_device_taps(
+            llama_context      * target,
+            const llama_batch  & batch_pos_seq,
+            const int32_t      * tap_lids,
+            size_t               n_taps);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -460,6 +468,11 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    bool has_any_layer_inp_enabled() const;
+    bool ensure_layer_inp_host(uint32_t n_tokens);
+    const ggml_tensor * get_layer_inp_device_tensor(uint32_t lid) const;
+    ggml_backend_t dflash_ingest_gpu_backend() const;
+    void invalidate_layer_inp_dev();
     // Async-copy enabled target layer inputs into the paired-drafter staging buffers.
     void extract_layer_inputs(const llm_graph_result * res, const llama_ubatch & ubatch, size_t token_offset);
 
@@ -706,6 +719,18 @@ private:
     std::vector<float> mtp_h;
     std::vector<llama_token> mtp_tokens;
 
+    // Lazy same-device target layer-input taps (avoid GPU->Host->CPU->GPU roundtrips for DFlash/DFlash2/DSpark)
+    bool embeddings_layer_inp_lazy = false;
+    bool layer_inp_dev_valid = false;
+    uint32_t layer_inp_dev_n_tokens = 0;
+    const llm_graph_result * layer_inp_dev_res = nullptr;
+    const ggml_cgraph * layer_inp_dev_gf = nullptr;
+
+    // Active device-tap ingest state on a DFlash/DFlash2/DSpark draft context
+    bool dflash_device_taps_active = false;
+    ggml_backend_t dflash_device_taps_backend = nullptr;
+    std::vector<const ggml_tensor *> dflash_device_taps_src;
+
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
 
@@ -835,6 +860,7 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+    ggml_backend_buffer_ptr buf_layer_inp_host;
 
     bool has_evaluated_once = false;
 

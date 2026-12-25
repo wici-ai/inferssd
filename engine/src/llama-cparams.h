@@ -48,6 +48,9 @@ struct llama_cparams {
     // Stage selected rows of borrowed target->tok_embd on host for own-output DFlash drafts
     // whose backends (e.g. --spec-draft-device none) cannot directly access the target's embedding buffer.
     bool dflash_stage_borrowed_tok_embd = false;
+    // Reserve and execute DFlash/DFlash2/DSpark ingest using same-device target layer tap tensors
+    // directly on the GPU instead of roundtripping through host memory.
+    bool dflash_device_taps = false;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer + 1], extract layer input embeddings
 

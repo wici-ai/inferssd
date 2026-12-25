@@ -205,6 +205,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
+    res &= params.dflash_device_taps == nullptr;
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
 
@@ -219,6 +220,26 @@ void llm_graph_input_mtp_h::set_input(const llama_ubatch * ubatch) {
 
 bool llm_graph_input_mtp_h::can_reuse(const llm_graph_params & params) {
     return h && h->ne[1] == params.ubatch.n_tokens && src == params.mtp_h;
+}
+
+void llm_graph_input_dflash_device_taps::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    GGML_ASSERT(src_taps != nullptr && src_taps->size() == taps.size());
+    for (size_t k = 0; k < taps.size(); ++k) {
+        const ggml_tensor * src = (*src_taps)[k];
+        ggml_tensor * dst = taps[k];
+        GGML_ASSERT(src != nullptr && dst != nullptr);
+        GGML_ASSERT(src->type == dst->type && src->ne[0] == dst->ne[0] && src->ne[1] == dst->ne[1]);
+        ggml_backend_tensor_copy(src, dst);
+    }
+}
+
+bool llm_graph_input_dflash_device_taps::can_reuse(const llm_graph_params & params) {
+    return params.dflash_device_taps != nullptr &&
+           !taps.empty() &&
+           taps[0]->ne[0] == n_embd &&
+           taps[0]->ne[1] == params.ubatch.n_tokens &&
+           src_taps == params.dflash_device_taps;
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {

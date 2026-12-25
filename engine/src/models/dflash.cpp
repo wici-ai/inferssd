@@ -485,15 +485,47 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
                 rope_type, n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
     };
 
-    if (ubatch.embd && !ubatch.token) {
+    if (params.dflash_device_taps != nullptr || (ubatch.embd && !ubatch.token)) {
         // Fuse the target's captured inputs; only the draft's own cache is updated.
         const int64_t width = hparams.n_embd_inp_enc();
-        auto features = std::make_unique<llm_graph_input_embd>(width);
-        features->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
-        ggml_set_input(features->embd);
+        ggml_tensor * input = nullptr;
+        if (params.dflash_device_taps != nullptr) {
+            const int64_t n_taps = width / n_embd;
+            GGML_ASSERT(n_taps > 0 && n_taps * n_embd == width);
+            GGML_ASSERT(params.dflash_device_taps_backend != nullptr);
+            auto dev_in = std::make_unique<llm_graph_input_dflash_device_taps>(params.dflash_device_taps, n_embd);
+            dev_in->taps.reserve((size_t) n_taps);
+            for (int64_t k = 0; k < n_taps; ++k) {
+                ggml_tensor * tap = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+                ggml_set_input(tap);
+                ggml_backend_sched_set_tensor_backend(sched, tap, params.dflash_device_taps_backend);
+                dev_in->taps.push_back(tap);
+            }
+            // Pairwise balanced concat along dim 0 reproduces [tap_0, ..., tap_{K-1}] per token on device.
+            std::vector<ggml_tensor *> level = dev_in->taps;
+            while (level.size() > 1) {
+                std::vector<ggml_tensor *> next;
+                next.reserve((level.size() + 1) / 2);
+                for (size_t i = 0; i < level.size(); i += 2) {
+                    if (i + 1 < level.size()) {
+                        next.push_back(ggml_concat(ctx0, level[i], level[i + 1], 0));
+                    } else {
+                        next.push_back(level[i]);
+                    }
+                }
+                level = std::move(next);
+            }
+            input = level[0];
+            res->add_input(std::move(dev_in));
+        } else {
+            auto features = std::make_unique<llm_graph_input_embd>(width);
+            features->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, width, n_tokens);
+            ggml_set_input(features->embd);
+            input = features->embd;
+            res->add_input(std::move(features));
+        }
 
         const bool per_layer_mix = hparams.dflash_context_mix && !model.fc;
-        auto * input = features->embd;
         const auto mix = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
             auto * mixed = ggml_reshape_2d(ctx0, build_lora_mm(weights, input), n_embd, n_tokens);
             return build_norm(mixed, norm, nullptr, LLM_NORM_RMS, il);
@@ -512,7 +544,6 @@ llm_build_dflash::llm_build_dflash(const llama_model & model, const llm_graph_pa
             fused = build_norm(build_lora_mm(model.fc, input, model.fc_s),
                     model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
         }
-        res->add_input(std::move(features));
 
         for (int il = 0; il < n_layer; ++il) {
             const auto & layer = model.layers[il];

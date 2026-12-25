@@ -248,6 +248,23 @@ public:
     const std::vector<float> * src;
 };
 
+// Device-resident target layer-input taps copied directly on GPU into a DFlash/DFlash2/DSpark
+// ingest graph without roundtripping through host memory.
+class llm_graph_input_dflash_device_taps : public llm_graph_input_i {
+public:
+    llm_graph_input_dflash_device_taps(const std::vector<const ggml_tensor *> * src_taps, int64_t n_embd)
+        : src_taps(src_taps), n_embd(n_embd) {}
+    virtual ~llm_graph_input_dflash_device_taps() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    std::vector<ggml_tensor *> taps; // K tensors of F32 [n_embd, n_tokens] on device
+    const std::vector<const ggml_tensor *> * src_taps = nullptr;
+    const int64_t n_embd = 0;
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {}
@@ -943,6 +960,10 @@ struct llm_graph_params {
     // compute greedy argmax on the backend instead of transferring MTP logits to the host
     bool mtp_argmax = false;
 
+    // device-resident target layer-input taps for same-device DFlash/DFlash2/DSpark ingest
+    const std::vector<const ggml_tensor *> * dflash_device_taps = nullptr;
+    ggml_backend_t dflash_device_taps_backend = nullptr;
+
     // measured place.costs bandwidth/latency terms for spilled-KV 1-token CPU decode gating
     llm_spilled_kv_cpu_decode_costs kv_cpu_decode_costs = {};
 
@@ -1029,6 +1050,8 @@ struct llm_graph_params {
             arch  == other.arch  &&
             gtype == other.gtype &&
             mtp_argmax == other.mtp_argmax &&
+            (dflash_device_taps != nullptr) == (other.dflash_device_taps != nullptr) &&
+            dflash_device_taps_backend == other.dflash_device_taps_backend &&
             kv_cpu_decode_costs == other.kv_cpu_decode_costs &&
             ple_reader == other.ple_reader &&
             n_ctx_reserve == other.n_ctx_reserve &&

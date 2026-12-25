@@ -132,6 +132,8 @@ LLAMA_API int32_t llama_decode_mtp_argmax(
 
 LLAMA_API void llama_set_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid, bool value);
+LLAMA_API void llama_set_embeddings_layer_inp_lazy(
+        struct llama_context * ctx, bool value);
 LLAMA_API float * llama_get_embeddings_layer_inp(
         struct llama_context * ctx, uint32_t lid);
 
@@ -139,6 +141,23 @@ LLAMA_API float * llama_get_embeddings_layer_inp(
 // the first request avoids deferred sched_reserve() calls and step-by-step output reserve growth.
 LLAMA_API bool llama_prepare_speculative(
         struct llama_context * ctx, uint32_t min_outputs);
+
+// True if DRAFT (a DFlash/DFlash2/DSpark context) and TARGET share a GPU device that can copy
+// target layer-input taps directly on-device without host roundtrips.
+LLAMA_API bool llama_dflash_can_use_device_taps(
+        const struct llama_context * draft, const struct llama_context * target);
+LLAMA_API void llama_set_dflash_device_taps(
+        struct llama_context * draft, bool value);
+
+// Ingest TARGET's latest single-ubatch layer-input taps directly on-device into DRAFT.
+// Returns 0 on success, -100 if device-tap fast path is not eligible for this batch (caller
+// should fall back to host llama_get_embeddings_layer_inp), or llama_decode error code otherwise.
+LLAMA_API int32_t llama_decode_dflash_device_taps(
+        struct llama_context * draft,
+        struct llama_context * target,
+        struct llama_batch     batch_pos_seq,
+        const int32_t        * tap_lids,
+        size_t                 n_taps);
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
