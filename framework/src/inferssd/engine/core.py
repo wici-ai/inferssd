@@ -52,34 +52,32 @@ def _bind_in_use(address: str, port: int, *, ignore_permission: bool = False) ->
         return False
 
 
-def _ipv6_can_overlap_ipv4(listener_address: str, bind_address: str) -> bool:
-    if listener_address == "::":
-        return True
+def _ipv6_mapped_overlaps_ipv4(listener_address: str, bind_address: str) -> bool:
     lower = listener_address.lower()
-    if lower.startswith("::ffff:"):
-        mapped = lower[7:]
-        return bind_address == "0.0.0.0" or mapped in (bind_address, "0.0.0.0")
-    return False
+    if not lower.startswith("::ffff:"):
+        return False
+    mapped = lower[7:]
+    return bind_address == "0.0.0.0" or mapped in (bind_address, "0.0.0.0")
 
 
 def _windows_port_busy(bind_address: str, port: int) -> bool:
     from inferssd.platform.windows import win32
 
+    # On Windows, dual-stack AF_INET6 (IPV6_V6ONLY=0) wildcard listeners also surface in
+    # GetExtendedTcpTable(AF_INET) as 0.0.0.0, whereas IPv6-only (IPV6_V6ONLY=1) listeners
+    # appear only in AF_INET6 and do not block IPv4 binds.
     if any(
         listener_port == port
         and (bind_address == "0.0.0.0" or listener_address in (bind_address, "0.0.0.0"))
         for listener_address, listener_port, _ in win32.tcp_listeners()
     ):
         return True
-    # MIB_TCP6ROW_OWNER_PID does not carry IPV6_V6ONLY; probe without SO_REUSEADDR only
-    # when a potentially dual-stack IPv6 listener is present so IPv6-only listeners stay free.
-    has_dual_stack_candidate = any(
-        listener_port == port and _ipv6_can_overlap_ipv4(listener_address, bind_address)
+    if any(
+        listener_port == port and _ipv6_mapped_overlaps_ipv4(listener_address, bind_address)
         for listener_address, listener_port, _ in win32.tcp6_listeners()
-    )
-    return bool(
-        win32.port_bind_blocked(bind_address, port, check_dual_stack=has_dual_stack_candidate)
-    )
+    ):
+        return True
+    return bool(win32.port_bind_blocked(bind_address, port))
 
 
 class NativeEffects:

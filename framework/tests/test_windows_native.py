@@ -145,7 +145,12 @@ def test_ipv6_only_and_dual_stack_listeners_with_native_tables(listen_addr, v6on
         ipv6.bind((listen_addr, 0))
         ipv6.listen(1)
         port = ipv6.getsockname()[1]
-        assert (listen_addr, port, os.getpid()) in win32.tcp6_listeners()
+        pid = os.getpid()
+        assert (listen_addr, port, pid) in win32.tcp6_listeners()
+        if v6only == 0:
+            assert ("0.0.0.0", port, pid) in win32.tcp_listeners()
+        else:
+            assert all(row_port != port for _, row_port, _ in win32.tcp_listeners())
         assert NativeEffects("127.0.0.1", bind_address="127.0.0.1").port_busy(port) is expected_busy
         assert NativeEffects("127.0.0.1", bind_address="0.0.0.0").port_busy(port) is expected_busy
         if not expected_busy:

@@ -798,30 +798,18 @@ def tcp6_listeners() -> list[tuple[str, int, int]]:
     return rows
 
 
-def port_bind_blocked(bind_address: str, port: int, *, check_dual_stack: bool = False) -> bool:
+def port_bind_blocked(bind_address: str, port: int) -> bool:
     """Whether binding IPv4 BIND_ADDRESS:PORT is rejected on Windows.
 
-    When CHECK_DUAL_STACK is set (a wildcard or IPv4-mapped IPv6 listener exists on PORT),
-    probe both the target IPv4 address and the IPv4 wildcard through listen() because
-    Winsock can defer wildcard dual-stack conflicts past bind() until listen(). Use
-    SO_REUSEADDR bind-only for the ordinary check so TIME_WAIT passes while excluded
-    ports and exclusive binds still report a conflict.
+    Uses SO_REUSEADDR so TIME_WAIT sockets pass while Hyper-V/WinNAT excluded port ranges
+    (WSAEACCES) and SO_EXCLUSIVEADDRUSE conflicts (WSAEACCES/WSAEADDRINUSE) report busy.
     """
-
-    def _probe(
-        address: str, *, reuse_addr: bool, exclusive: bool = False, listen: bool = False
-    ) -> bool:
+    addresses = ("0.0.0.0", "127.0.0.1") if bind_address == "0.0.0.0" else (bind_address,)
+    for address in addresses:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            if exclusive:
-                exclusive_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-                if exclusive_opt is not None:
-                    probe.setsockopt(socket.SOL_SOCKET, exclusive_opt, 1)
-            elif reuse_addr:
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind((address, port))
-                if listen:
-                    probe.listen(1)
             except OSError as error:
                 winerror = getattr(error, "winerror", None)
                 if error.errno in (errno.EADDRINUSE, errno.EACCES) or winerror in (
@@ -830,20 +818,4 @@ def port_bind_blocked(bind_address: str, port: int, *, check_dual_stack: bool = 
                 ):
                     return True
                 raise
-        return False
-
-    addresses = ("0.0.0.0", "127.0.0.1") if bind_address == "0.0.0.0" else (bind_address,)
-    if check_dual_stack:
-        for address in addresses:
-            if _probe(address, reuse_addr=False, exclusive=True, listen=True):
-                return True
-        # Winsock permits a specific bind, even an exclusive one, beside a same-user
-        # wildcard listener, and may defer wildcard-vs-dual-stack overlap until listen().
-        # A default wildcard bind+listen conflicts with a dual-stack wildcard listener
-        # while still permitting an unrelated specific IPv4 listener.
-        if bind_address != "0.0.0.0" and _probe("0.0.0.0", reuse_addr=False, listen=True):
-            return True
-    for address in addresses:
-        if _probe(address, reuse_addr=True):
-            return True
     return False
