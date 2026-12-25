@@ -411,4 +411,282 @@ inline void vk_for_each_2d_staging_chunk(
     }
 }
 
+// Validate a Vulkan preallocated scratch buffer against separate per-binding
+// (maxStorageBufferRange) and total buffer / memory allocation limits
+// (min(max_buffer_size, max_memory_allocation_size)).
+// Double-buffered users such as Top-K bind one half at a time (bind_bytes < alloc_bytes),
+// so a combined buffer exceeding maxStorageBufferRange is still valid when each binding
+// fits maxStorageBufferRange and the total allocation fits both buffer and memory limits.
+[[nodiscard]] inline bool vk_prealloc_fits_limits(
+        uint64_t alloc_bytes,
+        uint64_t bind_bytes,
+        uint64_t max_storage_buffer_range,
+        uint64_t max_buffer_size,
+        uint64_t max_memory_allocation_size) noexcept {
+    if (bind_bytes > 0 && bind_bytes > max_storage_buffer_range) {
+        return false;
+    }
+    const uint64_t max_total = std::min(max_buffer_size, max_memory_allocation_size);
+    if (alloc_bytes > max_total || alloc_bytes > uint64_t(SIZE_MAX)) {
+        return false;
+    }
+    return true;
+}
+
+constexpr size_t kVkMaxScratchBatch = 4;
+
+// Pending scratch allocation requirement (alloc_bytes already includes VkMemoryRequirements::size
+// driver allocation granularity) and candidate DEVICE_LOCAL heap bitmask.
+struct vk_scratch_alloc_req {
+    size_t   alloc_bytes       = 0;
+    uint32_t device_heap_mask  = 0;
+    bool     has_host_fallback = false;
+};
+
+struct vk_heap_budget_snapshot {
+    bool     measured         = false;
+    bool     is_primary       = false;
+    uint64_t eff_budget_bytes = 0;
+    uint64_t usage_bytes      = 0;
+};
+
+enum class vk_batch_admit_action {
+    admit,              // batch fits as-is, or cannot be pre-rejected (host fallback / unmeasured)
+    reclaim_and_check,  // check/reclaim primary_need_bytes on primary_heap_idx as one combined batch
+    reject_unmeasured,  // known memory pressure, but full KV-reclaimable shortfall cannot be measured
+    reject_no_mem_type, // at least one pending buffer has no matching memory type
+};
+
+struct vk_batch_admit_plan {
+    vk_batch_admit_action action             = vk_batch_admit_action::admit;
+    uint32_t              primary_heap_idx   = UINT32_MAX;
+    size_t                primary_need_bytes = 0;
+    bool                  deficit_exact      = false;
+};
+
+namespace detail {
+
+[[nodiscard]] inline size_t vk_saturating_add(size_t a, size_t b) noexcept {
+    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+
+// Search assignments of pending requests across candidate DEVICE_LOCAL heaps (n_reqs <= 4).
+// When check_all_heaps is true, returns true iff some assignment satisfies every heap's budget.
+// When check_all_heaps is false, requires every non-primary heap to fit its own budget and
+// writes the minimum total load placed on primary_heap_idx into out_min_primary.
+inline bool vk_search_heap_assignments(
+        const vk_scratch_alloc_req *    reqs,
+        size_t                          n_reqs,
+        size_t                          idx,
+        const vk_heap_budget_snapshot * heaps,
+        const uint32_t *                cand_heaps,
+        size_t                          n_cand,
+        uint32_t                        primary_heap_idx,
+        bool                            check_all_heaps,
+        size_t *                        loads,
+        bool &                          found_any,
+        size_t &                        min_primary) noexcept {
+    if (idx == n_reqs) {
+        if (check_all_heaps) {
+            return true;
+        }
+        size_t primary_load = 0;
+        for (size_t c = 0; c < n_cand; ++c) {
+            if (cand_heaps[c] == primary_heap_idx) {
+                primary_load = loads[c];
+                break;
+            }
+        }
+        if (!found_any || primary_load < min_primary) {
+            found_any   = true;
+            min_primary = primary_load;
+        }
+        return false;
+    }
+
+    const vk_scratch_alloc_req & r = reqs[idx];
+    if (r.alloc_bytes == 0) {
+        return vk_search_heap_assignments(
+            reqs, n_reqs, idx + 1, heaps, cand_heaps, n_cand,
+            primary_heap_idx, check_all_heaps, loads, found_any, min_primary);
+    }
+
+    for (size_t c = 0; c < n_cand; ++c) {
+        const uint32_t h = cand_heaps[c];
+        if ((r.device_heap_mask & (uint32_t(1) << h)) == 0) {
+            continue;
+        }
+        const size_t prev_load = loads[c];
+        const size_t next_load = vk_saturating_add(prev_load, r.alloc_bytes);
+        if (check_all_heaps || h != primary_heap_idx) {
+            if (vk_heap_budget_deficit(heaps[h].eff_budget_bytes, heaps[h].usage_bytes, next_load) > 0) {
+                continue;
+            }
+        }
+        loads[c] = next_load;
+        const bool done = vk_search_heap_assignments(
+            reqs, n_reqs, idx + 1, heaps, cand_heaps, n_cand,
+            primary_heap_idx, check_all_heaps, loads, found_any, min_primary);
+        loads[c] = prev_load;
+        if (done) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace detail
+
+// Plan batch DEVICE_LOCAL admission for up to kVkMaxScratchBatch pending scratch allocations
+// after releasing any replaced scratch buffers. Accounts for all pending allocations targeting
+// the same heap exactly once (including each buffer's VkMemoryRequirements::size granularity),
+// and marks deficit_exact = true ONLY when the primary heap shortfall is guaranteed to be the
+// exact full shortfall for the entire pending batch.
+[[nodiscard]] inline vk_batch_admit_plan vk_plan_scratch_batch_admission(
+        const vk_scratch_alloc_req *    reqs,
+        size_t                          n_reqs,
+        const vk_heap_budget_snapshot * heaps,
+        uint32_t                        n_heaps) noexcept {
+    vk_batch_admit_plan plan {};
+    if (n_reqs == 0 || !reqs) {
+        return plan;
+    }
+    if (n_reqs > kVkMaxScratchBatch) {
+        return plan;
+    }
+
+    size_t active_count = 0;
+    uint32_t all_heaps = 0;
+    for (size_t i = 0; i < n_reqs; ++i) {
+        if (reqs[i].alloc_bytes == 0) {
+            continue;
+        }
+        ++active_count;
+        if (reqs[i].device_heap_mask == 0 && !reqs[i].has_host_fallback) {
+            plan.action = vk_batch_admit_action::reject_no_mem_type;
+            return plan;
+        }
+        all_heaps |= reqs[i].device_heap_mask;
+    }
+    if (active_count == 0) {
+        return plan;
+    }
+
+    // If any pending allocation can fall back to non-DEVICE_LOCAL memory, do not reject
+    // on DEVICE_LOCAL heap budget up front.
+    for (size_t i = 0; i < n_reqs; ++i) {
+        if (reqs[i].alloc_bytes > 0 && reqs[i].has_host_fallback) {
+            return plan;
+        }
+    }
+
+    uint32_t cand_heaps[32] = {};
+    size_t n_cand = 0;
+    uint32_t primary_h = UINT32_MAX;
+    for (uint32_t h = 0; h < 32; ++h) {
+        if ((all_heaps & (uint32_t(1) << h)) == 0) {
+            continue;
+        }
+        if (h >= n_heaps || !heaps || !heaps[h].measured) {
+            // An unmeasured candidate heap may satisfy the batch; fall through to real
+            // allocation (which leaves has_deficit = false on failure).
+            return plan;
+        }
+        cand_heaps[n_cand++] = h;
+        if (heaps[h].is_primary && primary_h == UINT32_MAX) {
+            primary_h = h;
+        }
+    }
+    if (n_cand == 0) {
+        plan.action = vk_batch_admit_action::reject_no_mem_type;
+        return plan;
+    }
+
+    // Single candidate DEVICE_LOCAL heap: sum every pending buffer's aligned allocation size once.
+    if (n_cand == 1) {
+        const uint32_t h = cand_heaps[0];
+        size_t total_need = 0;
+        for (size_t i = 0; i < n_reqs; ++i) {
+            total_need = detail::vk_saturating_add(total_need, reqs[i].alloc_bytes);
+        }
+        plan.action             = vk_batch_admit_action::reclaim_and_check;
+        plan.primary_heap_idx   = h;
+        plan.primary_need_bytes = total_need;
+        // Only shortfalls on the primary heap can be satisfied by primary-heap KV compression.
+        plan.deficit_exact      = heaps[h].is_primary;
+        return plan;
+    }
+
+    // Multiple candidate DEVICE_LOCAL heaps (e.g. small host-visible BAR + primary VRAM):
+    // First check whether the whole batch already fits across candidate heaps without reclaim.
+    size_t loads[32] = {};
+    bool dummy_found = false;
+    size_t dummy_min = 0;
+    if (detail::vk_search_heap_assignments(
+            reqs, n_reqs, 0, heaps, cand_heaps, n_cand,
+            primary_h, /*check_all_heaps=*/true, loads, dummy_found, dummy_min)) {
+        return plan;
+    }
+
+    if (primary_h == UINT32_MAX) {
+        plan.action = vk_batch_admit_action::reject_unmeasured;
+        return plan;
+    }
+
+    // Check if any non-primary heap can hold at least one pending buffer and whether every
+    // pending buffer can live on the primary heap.
+    bool any_non_primary_usable = false;
+    bool all_allow_primary      = true;
+    size_t total_need           = 0;
+    for (size_t i = 0; i < n_reqs; ++i) {
+        if (reqs[i].alloc_bytes == 0) {
+            continue;
+        }
+        total_need = detail::vk_saturating_add(total_need, reqs[i].alloc_bytes);
+        if ((reqs[i].device_heap_mask & (uint32_t(1) << primary_h)) == 0) {
+            all_allow_primary = false;
+        }
+        for (size_t c = 0; c < n_cand; ++c) {
+            const uint32_t h = cand_heaps[c];
+            if (h == primary_h) {
+                continue;
+            }
+            if ((reqs[i].device_heap_mask & (uint32_t(1) << h)) != 0 &&
+                vk_heap_budget_deficit(heaps[h].eff_budget_bytes, heaps[h].usage_bytes, reqs[i].alloc_bytes) == 0) {
+                any_non_primary_usable = true;
+            }
+        }
+    }
+
+    // When no secondary heap can hold even a single pending buffer, the entire batch must
+    // reside on the primary heap, giving an exact full shortfall.
+    if (!any_non_primary_usable && all_allow_primary) {
+        plan.action             = vk_batch_admit_action::reclaim_and_check;
+        plan.primary_heap_idx   = primary_h;
+        plan.primary_need_bytes = total_need;
+        plan.deficit_exact      = true;
+        return plan;
+    }
+
+    // Otherwise find the minimum load that must reside on the primary heap when secondary
+    // heaps stay within their own budgets. Allow proactive elastic reclaim on primary_h,
+    // but leave deficit_exact = false since greedy multi-heap placement cannot guarantee
+    // that freeing only min_primary bytes suffices for KV compression.
+    bool found_any = false;
+    size_t min_primary = 0;
+    (void) detail::vk_search_heap_assignments(
+        reqs, n_reqs, 0, heaps, cand_heaps, n_cand,
+        primary_h, /*check_all_heaps=*/false, loads, found_any, min_primary);
+    if (!found_any) {
+        plan.action = vk_batch_admit_action::reject_unmeasured;
+        return plan;
+    }
+
+    plan.action             = vk_batch_admit_action::reclaim_and_check;
+    plan.primary_heap_idx   = primary_h;
+    plan.primary_need_bytes = min_primary;
+    plan.deficit_exact      = false;
+    return plan;
+}
+
 }} // namespace ssd::gpu

@@ -440,23 +440,234 @@ bool test_vulkan_unpinned_large_transfer(ggml_backend_t vk, ggml_backend_dev_t v
     return true;
 }
 
+bool test_vulkan_prealloc_admission_unit() {
+    constexpr size_t KiB = size_t(1) << 10;
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr size_t GiB = size_t(1) << 30;
+
+    // 1. Per-binding (maxStorageBufferRange) vs total buffer/memory allocation limits:
+    //    768 MiB per Top-K double-buffer half (1,536 MiB total) fits a 1 GiB binding limit
+    //    when both max_buffer_size and max_memory_allocation_size are 2 GiB, and fails when
+    //    either the per-binding limit or either total allocation limit is exceeded.
+    {
+        const uint64_t half  = 768ULL * MiB;
+        const uint64_t total = 2ULL * half;
+        if (!ssd::gpu::vk_prealloc_fits_limits(total, half, 1ULL * GiB, 2ULL * GiB, 2ULL * GiB)) {
+            std::fprintf(stderr, "prealloc_admission_unit: Top-K double buffer should fit 1 GiB range + 2 GiB alloc\n");
+            return false;
+        }
+        if (ssd::gpu::vk_prealloc_fits_limits(total, half, 1ULL * GiB, 2ULL * GiB, 1ULL * GiB)) {
+            std::fprintf(stderr, "prealloc_admission_unit: total > maxMemoryAllocationSize must be rejected\n");
+            return false;
+        }
+        if (ssd::gpu::vk_prealloc_fits_limits(total, half, 1ULL * GiB, 1ULL * GiB, 2ULL * GiB)) {
+            std::fprintf(stderr, "prealloc_admission_unit: total > maxBufferSize must be rejected\n");
+            return false;
+        }
+        if (ssd::gpu::vk_prealloc_fits_limits(total, half, 512ULL * MiB, 2ULL * GiB, 2ULL * GiB)) {
+            std::fprintf(stderr, "prealloc_admission_unit: binding > maxStorageBufferRange must be rejected\n");
+            return false;
+        }
+        if (ssd::gpu::vk_prealloc_fits_limits(total, total, 1ULL * GiB, 2ULL * GiB, 2ULL * GiB)) {
+            std::fprintf(stderr, "prealloc_admission_unit: single binding > maxStorageBufferRange must be rejected\n");
+            return false;
+        }
+        if (!ssd::gpu::vk_prealloc_fits_limits(total, 0, 512ULL * MiB, 2ULL * GiB, 2ULL * GiB)) {
+            std::fprintf(stderr, "prealloc_admission_unit: zero-binding single-pass allocation should fit total limit\n");
+            return false;
+        }
+    }
+
+    // 2. Single heap full shortfall across multiple pending buffers (512 KiB X + 512 KiB Y
+    //    with 128 KiB available): must account for both buffers once -> exact 896 KiB deficit,
+    //    not 384 KiB from X alone.
+    {
+        const ssd::gpu::vk_scratch_alloc_req reqs[2] = {
+            { 512 * KiB, 1u, false },
+            { 512 * KiB, 1u, false },
+        };
+        const ssd::gpu::vk_heap_budget_snapshot heaps[1] = {
+            { true, true, 128 * KiB, 0 },
+        };
+        const auto plan = ssd::gpu::vk_plan_scratch_batch_admission(reqs, 2, heaps, 1);
+        const size_t def = ssd::gpu::vk_heap_budget_deficit(heaps[0].eff_budget_bytes, heaps[0].usage_bytes, plan.primary_need_bytes);
+        if (plan.action != ssd::gpu::vk_batch_admit_action::reclaim_and_check ||
+            plan.primary_heap_idx != 0 || plan.primary_need_bytes != 1024 * KiB ||
+            !plan.deficit_exact || def != 896 * KiB) {
+            std::fprintf(stderr, "prealloc_admission_unit: single-heap pair shortfall failed (need=%zu def=%zu exact=%d)\n",
+                         plan.primary_need_bytes, def, int(plan.deficit_exact));
+            return false;
+        }
+    }
+
+    // 3. Driver allocation granularity (e.g. 64 KiB aligned RMS alongside X + Y) and pre-existing
+    //    heap overage must each be counted exactly once.
+    {
+        const ssd::gpu::vk_scratch_alloc_req reqs[3] = {
+            { 512 * KiB, 1u, false },
+            { 512 * KiB, 1u, false },
+            {  64 * KiB, 1u, false },
+        };
+        const ssd::gpu::vk_heap_budget_snapshot heaps[1] = {
+            { true, true, 1024 * MiB, 1056 * MiB }, // 32 MiB pre-existing overage
+        };
+        const auto plan = ssd::gpu::vk_plan_scratch_batch_admission(reqs, 3, heaps, 1);
+        const size_t def = ssd::gpu::vk_heap_budget_deficit(heaps[0].eff_budget_bytes, heaps[0].usage_bytes, plan.primary_need_bytes);
+        if (plan.action != ssd::gpu::vk_batch_admit_action::reclaim_and_check ||
+            plan.primary_need_bytes != 1088 * KiB || !plan.deficit_exact ||
+            def != 32 * MiB + 1088 * KiB) {
+            std::fprintf(stderr, "prealloc_admission_unit: granularity+overage shortfall failed (need=%zu def=%zu)\n",
+                         plan.primary_need_bytes, def);
+            return false;
+        }
+    }
+
+    // 4. Unmeasured heap or host fallback must not fabricate a measured deficit; non-primary
+    //    single heap must leave deficit_exact = false so primary-heap KV is not compressed.
+    {
+        const ssd::gpu::vk_scratch_alloc_req reqs[2] = {
+            { 512 * KiB, 1u, false },
+            { 512 * KiB, 1u, false },
+        };
+        const ssd::gpu::vk_heap_budget_snapshot unmeasured[1] = {
+            { false, true, 0, 0 },
+        };
+        if (ssd::gpu::vk_plan_scratch_batch_admission(reqs, 2, unmeasured, 1).action != ssd::gpu::vk_batch_admit_action::admit) {
+            std::fprintf(stderr, "prealloc_admission_unit: unmeasured heap must fall through to admit\n");
+            return false;
+        }
+        const ssd::gpu::vk_heap_budget_snapshot non_primary[1] = {
+            { true, false, 128 * KiB, 0 },
+        };
+        const auto np_plan = ssd::gpu::vk_plan_scratch_batch_admission(reqs, 2, non_primary, 1);
+        if (np_plan.action != ssd::gpu::vk_batch_admit_action::reclaim_and_check || np_plan.deficit_exact) {
+            std::fprintf(stderr, "prealloc_admission_unit: non-primary heap must leave deficit_exact=false\n");
+            return false;
+        }
+        const ssd::gpu::vk_scratch_alloc_req host_fb[2] = {
+            { 512 * KiB, 1u, true },
+            { 512 * KiB, 1u, true },
+        };
+        const ssd::gpu::vk_heap_budget_snapshot tight[1] = {
+            { true, true, 128 * KiB, 0 },
+        };
+        if (ssd::gpu::vk_plan_scratch_batch_admission(host_fb, 2, tight, 1).action != ssd::gpu::vk_batch_admit_action::admit) {
+            std::fprintf(stderr, "prealloc_admission_unit: host fallback must bypass strict DEVICE_LOCAL rejection\n");
+            return false;
+        }
+        const ssd::gpu::vk_scratch_alloc_req no_mem[1] = {
+            { 512 * KiB, 0u, false },
+        };
+        if (ssd::gpu::vk_plan_scratch_batch_admission(no_mem, 1, tight, 1).action != ssd::gpu::vk_batch_admit_action::reject_no_mem_type) {
+            std::fprintf(stderr, "prealloc_admission_unit: empty heap mask without fallback must reject_no_mem_type\n");
+            return false;
+        }
+    }
+
+    // 5. Multi-heap admission (primary VRAM + secondary BAR):
+    //    - fits across both heaps -> admit
+    //    - secondary heap cannot fit any buffer -> exact full deficit on primary heap
+    //    - secondary heap can fit one buffer while pair overflows -> reclaim primary, deficit_exact=false
+    {
+        const ssd::gpu::vk_scratch_alloc_req reqs[2] = {
+            { 512 * KiB, 0b11u, false },
+            { 512 * KiB, 0b11u, false },
+        };
+        const ssd::gpu::vk_heap_budget_snapshot both_fit[2] = {
+            { true, true,  600 * KiB, 0 },
+            { true, false, 600 * KiB, 0 },
+        };
+        if (ssd::gpu::vk_plan_scratch_batch_admission(reqs, 2, both_fit, 2).action != ssd::gpu::vk_batch_admit_action::admit) {
+            std::fprintf(stderr, "prealloc_admission_unit: multi-heap fit must admit\n");
+            return false;
+        }
+
+        const ssd::gpu::vk_heap_budget_snapshot sec_full[2] = {
+            { true, true,  128 * KiB, 0 },
+            { true, false,  64 * KiB, 0 },
+        };
+        const auto p_exact = ssd::gpu::vk_plan_scratch_batch_admission(reqs, 2, sec_full, 2);
+        const size_t def = ssd::gpu::vk_heap_budget_deficit(sec_full[0].eff_budget_bytes, sec_full[0].usage_bytes, p_exact.primary_need_bytes);
+        if (p_exact.action != ssd::gpu::vk_batch_admit_action::reclaim_and_check ||
+            p_exact.primary_heap_idx != 0 || p_exact.primary_need_bytes != 1024 * KiB ||
+            !p_exact.deficit_exact || def != 896 * KiB) {
+            std::fprintf(stderr, "prealloc_admission_unit: multi-heap full secondary must report exact primary deficit\n");
+            return false;
+        }
+
+        const ssd::gpu::vk_heap_budget_snapshot sec_partial[2] = {
+            { true, true,  128 * KiB, 0 },
+            { true, false, 600 * KiB, 0 },
+        };
+        const auto p_partial = ssd::gpu::vk_plan_scratch_batch_admission(reqs, 2, sec_partial, 2);
+        if (p_partial.action != ssd::gpu::vk_batch_admit_action::reclaim_and_check ||
+            p_partial.primary_heap_idx != 0 || p_partial.primary_need_bytes != 512 * KiB ||
+            p_partial.deficit_exact) {
+            std::fprintf(stderr, "prealloc_admission_unit: multi-heap partial secondary must keep deficit_exact=false\n");
+            return false;
+        }
+    }
+
+    std::printf("  PASS %-32s\n", "prealloc_admission_unit");
+    return true;
+}
+
 bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, ggml_backend_dev_t vk_dev) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(vk_dev);
-    using set_limit_fn = void (*)(size_t);
-    using get_sizes_fn = void (*)(ggml_backend_t, size_t *, size_t *, size_t *);
-    auto set_limit = reinterpret_cast<set_limit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_set_prealloc_limit"));
-    auto get_sizes = reinterpret_cast<get_sizes_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_get_prealloc_sizes"));
-    auto get_fail  = reinterpret_cast<ggml_backend_get_last_reserve_failure_fn>(
+    using set_limit_fn      = void (*)(size_t);
+    using set_max_range_fn  = void (*)(uint64_t);
+    using set_max_flops_fn  = uint64_t (*)(ggml_backend_t, uint64_t);
+    using get_sizes_fn      = void (*)(ggml_backend_t, size_t *, size_t *, size_t *, size_t *);
+    using get_alloc_size_fn = size_t (*)(ggml_backend_t, size_t);
+    using track_x_bind_fn   = uint64_t (*)(ggml_backend_t, bool);
+    using pool_hold_fn      = void (*)(ggml_backend_t, bool);
+    auto set_limit      = reinterpret_cast<set_limit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_set_prealloc_limit"));
+    auto set_max_range  = reinterpret_cast<set_max_range_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_set_max_storage_buffer_range"));
+    auto set_max_flops  = reinterpret_cast<set_max_flops_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_set_max_flops_per_submit"));
+    auto get_sizes      = reinterpret_cast<get_sizes_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_get_prealloc_sizes"));
+    auto get_alloc_size = reinterpret_cast<get_alloc_size_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_get_buffer_alloc_size"));
+    auto track_x_bind   = reinterpret_cast<track_x_bind_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_track_prealloc_x_bind"));
+    auto pool_hold      = reinterpret_cast<pool_hold_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_pool_hold"));
+    auto get_fail       = reinterpret_cast<ggml_backend_get_last_reserve_failure_fn>(
         ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME));
-    if (!set_limit || !get_sizes || !get_fail) {
+    if (!set_limit || !set_max_range || !set_max_flops || !get_sizes ||
+        !get_alloc_size || !track_x_bind || !pool_hold || !get_fail) {
         std::fprintf(stderr, "graph_reserve_prealloc: missing Vulkan reserve proc(s)\n");
         return false;
     }
 
-    struct limit_guard {
-        set_limit_fn fn;
-        ~limit_guard() { fn(0); }
-    } guard{ set_limit };
+    struct state_guard {
+        ggml_backend_t   backend;
+        set_limit_fn     limit_fn;
+        set_max_range_fn range_fn;
+        pool_hold_fn     hold_fn;
+        track_x_bind_fn  track_fn;
+        ~state_guard() {
+            limit_fn(0);
+            range_fn(0);
+            hold_fn(backend, false);
+            (void) track_fn(backend, false);
+        }
+    } guard{ vk, set_limit, set_max_range, pool_hold, track_x_bind };
+
+    auto fill_allocated_leaves = [](ggml_context * ctx, int32_t i32_val = 0) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr || !t->buffer) {
+                continue;
+            }
+            const size_t n = size_t(ggml_nelements(t));
+            if (t->type == GGML_TYPE_F32) {
+                std::vector<float> v(n, 0.125f);
+                ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
+            } else if (t->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> v(n, ggml_fp32_to_fp16(0.0f));
+                ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(ggml_fp16_t));
+            } else if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> v(n, i32_val);
+                ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(int32_t));
+            }
+        }
+    };
 
     // Build a graph whose op deterministically needs prealloc_x and prealloc_y on every Vulkan GPU
     // (large-column SOFT_MAX with ncols > 16384 allocates tmp_size in both prealloc_x and prealloc_y,
@@ -469,6 +680,12 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
         return gf;
     };
 
+    const size_t sz_64k    = size_t(64) * 256 * sizeof(float);
+    const size_t sz_512k   = size_t(64) * 2048 * sizeof(float);
+    const size_t alloc_64k  = get_alloc_size(vk, sz_64k);
+    const size_t alloc_512k = get_alloc_size(vk, sz_512k);
+    const size_t alloc_rms  = get_alloc_size(vk, 1024);
+
     ggml_backend_t backends[2] = { vk, cpu };
     ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 64, false, true);
     if (!sched) {
@@ -476,7 +693,8 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
         return false;
     }
 
-    // 1. Reserve a 256-row large-column softmax (needs 64 * 256 * 4 = 64 KiB in prealloc_x and prealloc_y).
+    // 1. Reserve a 256-row large-column softmax (needs 64 KiB each in prealloc_x and prealloc_y,
+    //    plus 1 KiB RMS partials).
     bool ok = true;
     {
         ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
@@ -487,23 +705,24 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
             std::fprintf(stderr, "graph_reserve_prealloc: unconstrained 256-row reserve failed\n");
             ok = false;
         } else {
-            size_t sx = 0, sy = 0, ssk = 0;
-            get_sizes(vk, &sx, &sy, &ssk);
-            const size_t expected = size_t(64) * 256 * sizeof(float);
-            if (sx < expected || sy < expected) {
-                std::fprintf(stderr, "graph_reserve_prealloc: expected prealloc >= %zu, got x=%zu y=%zu\n",
-                             expected, sx, sy);
+            size_t sx = 0, sy = 0, ssk = 0, srms = 0;
+            get_sizes(vk, &sx, &sy, &ssk, &srms);
+            if (sx < sz_64k || sy < sz_64k || srms == 0) {
+                std::fprintf(stderr, "graph_reserve_prealloc: expected prealloc >= %zu and rms > 0, got x=%zu y=%zu rms=%zu\n",
+                             sz_64k, sx, sy, srms);
                 ok = false;
             }
         }
         ggml_free(ctx);
     }
 
-    // 2. Under a tight 128 KiB scratch budget, growing to a 2048-row graph (512 KiB) must fail cleanly
-    //    inside ggml_backend_sched_reserve with structured scratch memory-pressure deficit
-    //    instead of succeeding and aborting inside graph_compute.
+    // 2. With RMS already held, growing to a 2048-row softmax (512 KiB each for X and Y) on a
+    //    single heap with 128 KiB available must report the exact combined shortfall of BOTH
+    //    pending buffers (alloc_512k + alloc_512k - 128 KiB = 896 KiB when granularity <= 512 KiB),
+    //    not 384 KiB from X alone.
     if (ok) {
         constexpr size_t tight_limit = size_t(128) << 10;
+        const size_t expected_deficit = (alloc_512k + alloc_512k) - tight_limit;
         ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
         ggml_context * ctx = ggml_init(p);
         ggml_cgraph * gf = build_large_softmax(ctx, 2048);
@@ -514,36 +733,42 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
         const bool has_vk_fail = get_fail(vk, &vk_fail);
         if (reserved ||
             info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH ||
-            !info.is_memory_pressure || info.host_pool || !info.has_deficit || info.deficit_bytes == 0 ||
-            !has_vk_fail || !vk_fail.is_memory_pressure || !vk_fail.has_deficit) {
+            !info.is_memory_pressure || info.host_pool || !info.has_deficit ||
+            info.deficit_bytes != expected_deficit ||
+            !has_vk_fail || !vk_fail.is_memory_pressure || vk_fail.host_pool ||
+            !vk_fail.has_deficit || vk_fail.deficit_bytes != expected_deficit) {
             std::fprintf(stderr,
-                "graph_reserve_prealloc: tight limit expected SCRATCH OOM failure (reserved=%d kind=%d mp=%d host=%d has_def=%d def=%zu vk=%d)\n",
+                "graph_reserve_prealloc: exact combined shortfall mismatch (reserved=%d kind=%d mp=%d host=%d has_def=%d sched_def=%zu vk_def=%zu expected=%zu)\n",
                 int(reserved), int(info.kind), int(info.is_memory_pressure), int(info.host_pool),
-                int(info.has_deficit), info.deficit_bytes, int(has_vk_fail));
+                int(info.has_deficit), info.deficit_bytes, vk_fail.deficit_bytes, expected_deficit);
             ok = false;
         }
         ggml_free(ctx);
     }
 
-    // 3. Refitting to a smaller 256-row graph (64 KiB <= 128 KiB limit) under the same tight limit
-    //    must succeed cleanly in reserve and compute without triggering any OOM.
+    // 3. Refitting to a 256-row softmax (alloc_64k + alloc_64k with RMS held) under an exact-fit
+    //    heap budget succeeds in reserve, alloc_graph, and compute without triggering OOM.
     if (ok) {
-        constexpr size_t tight_limit = size_t(128) << 10;
+        const size_t exact_pair_budget = alloc_64k + alloc_64k;
         ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
         ggml_context * ctx = ggml_init(p);
         ggml_cgraph * gf = build_large_softmax(ctx, 256);
-        set_limit(tight_limit);
+        set_limit(exact_pair_budget);
         if (!ggml_backend_sched_reserve(sched, gf)) {
-            std::fprintf(stderr, "graph_reserve_prealloc: refitted 256-row reserve failed under 128 KiB limit\n");
+            std::fprintf(stderr, "graph_reserve_prealloc: refitted 256-row reserve failed under exact %zu B budget\n",
+                         exact_pair_budget);
             ok = false;
         } else {
-            size_t sx = 0, sy = 0, ssk = 0;
-            get_sizes(vk, &sx, &sy, &ssk);
-            if (sx > tight_limit || sy > tight_limit || sx < size_t(64) * 256 * sizeof(float)) {
-                std::fprintf(stderr, "graph_reserve_prealloc: refitted prealloc out of bounds (x=%zu y=%zu)\n", sx, sy);
+            size_t sx = 0, sy = 0, ssk = 0, srms = 0;
+            get_sizes(vk, &sx, &sy, &ssk, &srms);
+            if (sx != sz_64k || sy != sz_64k) {
+                std::fprintf(stderr, "graph_reserve_prealloc: refitted prealloc mismatch (x=%zu y=%zu expected=%zu)\n",
+                             sx, sy, sz_64k);
+                ok = false;
+            } else if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                std::fprintf(stderr, "graph_reserve_prealloc: refitted alloc_graph failed\n");
                 ok = false;
             } else {
-                ggml_backend_sched_alloc_graph(sched, gf);
                 ggml_tensor * a = ggml_graph_node(gf, 0)->src[0];
                 std::vector<float> host_in(ggml_nelements(a), 0.25f);
                 ggml_backend_tensor_set(a, host_in.data(), 0, host_in.size() * sizeof(float));
@@ -579,8 +804,8 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
                 std::fprintf(stderr, "graph_reserve_prealloc: small-graph shrink reserve failed\n");
                 ok = false;
             } else {
-                size_t sx = 0, sy = 0, ssk = 0;
-                get_sizes(vk, &sx, &sy, &ssk);
+                size_t sx = 0, sy = 0, ssk = 0, srms = 0;
+                get_sizes(vk, &sx, &sy, &ssk, &srms);
                 if (sx != 0 || sy != 0) {
                     std::fprintf(stderr, "graph_reserve_prealloc: expected shrink to 0, got x=%zu y=%zu\n", sx, sy);
                     ok = false;
@@ -590,10 +815,125 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
         }
     }
 
-    // 5. LIGHTNING_INDEXER_SELECT (internally tiled indexer + nested Top-K):
-    //    must reserve nested Top-K scratch via the shared dispatcher, fail cleanly before
-    //    compute when budget is below the 64-row Top-K double buffer, and cause zero scratch
-    //    growth during graph_compute after a successful reserve.
+    // 5. Empty Vulkan split list (CPU-only graph with a fresh Vulkan backend registered):
+    //    must not allocate RMS or any scratch under a tight budget (< 1 KiB), must include
+    //    RMS allocation granularity when a Vulkan graph first needs RMS, and must preserve
+    //    pool_hold and release semantics across empty split lists.
+    if (ok) {
+        ggml_backend_t vk_fresh = ggml_backend_dev_init(vk_dev, nullptr);
+        if (!vk_fresh) {
+            std::fprintf(stderr, "graph_reserve_prealloc: failed to init fresh Vulkan backend\n");
+            ok = false;
+        } else {
+            ggml_backend_t fresh_backends[2] = { vk_fresh, cpu };
+            ggml_backend_sched_t sched_fresh = ggml_backend_sched_new(fresh_backends, nullptr, 2, 64, false, true);
+            if (!sched_fresh) {
+                std::fprintf(stderr, "graph_reserve_prealloc: failed to create fresh scheduler\n");
+                ok = false;
+            } else {
+                auto reserve_cpu_only = [&](size_t budget_bytes) -> bool {
+                    ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                    ggml_context * ctx = ggml_init(p);
+                    ggml_tensor * a   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+                    ggml_tensor * out = ggml_scale(ctx, a, 2.0f);
+                    ggml_cgraph * gf  = ggml_new_graph_custom(ctx, 16, false);
+                    ggml_build_forward_expand(gf, out);
+                    ggml_backend_sched_reset(sched_fresh);
+                    ggml_backend_sched_set_tensor_backend(sched_fresh, a, cpu);
+                    ggml_backend_sched_set_tensor_backend(sched_fresh, out, cpu);
+                    set_limit(budget_bytes);
+                    const bool r = ggml_backend_sched_reserve(sched_fresh, gf);
+                    ggml_free(ctx);
+                    return r;
+                };
+
+                // 5a. Fresh backend + CPU-only graph under 512 B budget (< 1 KiB RMS): must succeed with 0 scratch.
+                if (!reserve_cpu_only(512)) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: CPU-only graph failed on fresh Vulkan backend under 512 B budget\n");
+                    ok = false;
+                } else {
+                    size_t sx = 0, sy = 0, ssk = 0, srms = 0;
+                    get_sizes(vk_fresh, &sx, &sy, &ssk, &srms);
+                    if (sx != 0 || sy != 0 || ssk != 0 || srms != 0) {
+                        std::fprintf(stderr, "graph_reserve_prealloc: CPU-only graph allocated scratch (x=%zu y=%zu sk=%zu rms=%zu)\n",
+                                     sx, sy, ssk, srms);
+                        ok = false;
+                    }
+                }
+
+                // 5b. Fresh backend + Vulkan softmax with budget == alloc_64k + alloc_64k (no room for RMS):
+                //     must fail with exact deficit == alloc_rms (including RMS driver granularity).
+                if (ok) {
+                    ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                    ggml_context * ctx = ggml_init(p);
+                    ggml_cgraph * gf = build_large_softmax(ctx, 256);
+                    set_limit(alloc_64k + alloc_64k);
+                    const bool reserved = ggml_backend_sched_reserve(sched_fresh, gf);
+                    const auto info = ggml_backend_sched_get_reserve_failure_info(sched_fresh);
+                    struct ggml_backend_alloc_failure_info vk_fail = {};
+                    const bool has_vk_fail = get_fail(vk_fresh, &vk_fail);
+                    if (reserved ||
+                        info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH ||
+                        !info.is_memory_pressure || !info.has_deficit ||
+                        info.deficit_bytes != alloc_rms ||
+                        !has_vk_fail || !vk_fail.has_deficit || vk_fail.deficit_bytes != alloc_rms) {
+                        std::fprintf(stderr,
+                            "graph_reserve_prealloc: fresh backend RMS granularity deficit mismatch (reserved=%d sched_def=%zu vk_def=%zu expected=%zu)\n",
+                            int(reserved), info.deficit_bytes, vk_fail.deficit_bytes, alloc_rms);
+                        ok = false;
+                    }
+                    ggml_free(ctx);
+                }
+
+                // 5c. Hold and release behavior across empty split lists:
+                //     reserve Vulkan graph -> pool_hold=true + CPU-only keeps scratch ->
+                //     pool_hold=false + CPU-only releases all scratch (including RMS).
+                if (ok) {
+                    ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                    ggml_context * ctx = ggml_init(p);
+                    ggml_cgraph * gf = build_large_softmax(ctx, 256);
+                    set_limit(0);
+                    ok = ggml_backend_sched_reserve(sched_fresh, gf);
+                    ggml_free(ctx);
+                }
+                if (ok) {
+                    pool_hold(vk_fresh, true);
+                    if (!reserve_cpu_only(512)) {
+                        std::fprintf(stderr, "graph_reserve_prealloc: pool_hold CPU-only reserve failed\n");
+                        ok = false;
+                    } else {
+                        size_t sx = 0, sy = 0, ssk = 0, srms = 0;
+                        get_sizes(vk_fresh, &sx, &sy, &ssk, &srms);
+                        if (sx != sz_64k || sy != sz_64k || srms == 0) {
+                            std::fprintf(stderr, "graph_reserve_prealloc: pool_hold dropped scratch on empty split (x=%zu y=%zu rms=%zu)\n",
+                                         sx, sy, srms);
+                            ok = false;
+                        }
+                    }
+                    pool_hold(vk_fresh, false);
+                }
+                if (ok) {
+                    if (!reserve_cpu_only(512)) {
+                        std::fprintf(stderr, "graph_reserve_prealloc: release CPU-only reserve failed\n");
+                        ok = false;
+                    } else {
+                        size_t sx = 0, sy = 0, ssk = 0, srms = 0;
+                        get_sizes(vk_fresh, &sx, &sy, &ssk, &srms);
+                        if (sx != 0 || sy != 0 || ssk != 0 || srms != 0) {
+                            std::fprintf(stderr, "graph_reserve_prealloc: empty split without pool_hold kept scratch (x=%zu y=%zu sk=%zu rms=%zu)\n",
+                                         sx, sy, ssk, srms);
+                            ok = false;
+                        }
+                    }
+                }
+                ggml_backend_sched_free(sched_fresh);
+            }
+            ggml_backend_free(vk_fresh);
+        }
+    }
+
+    // 6. Unbound-tensor sizing (pointer-overflow clean) for LIGHTNING_INDEXER_SELECT (tiled
+    //    nested Top-K) plus multi-slice MUL_MAT and FLASH_ATTN_EXT row ranges.
     if (ok) {
         auto build_indexer_select = [](ggml_context * ctx) -> ggml_cgraph * {
             const int64_t hsk = 128, nh = 4, n_pool = 65, nb = 135;
@@ -613,29 +953,10 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
             return gf;
         };
 
-        // First: tight limit (4096 B) must fail during reserve before compute.
+        // 6a. Unconstrained reserve first to capture exact nested Top-K scratch size and verify
+        //     alloc_graph + compute with zero additional scratch growth.
+        size_t idx_sx = 0;
         {
-            ggml_init_params p { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
-            ggml_context * ctx = ggml_init(p);
-            ggml_cgraph * gf = build_indexer_select(ctx);
-            set_limit(4096);
-            const bool reserved = ggml_backend_sched_reserve(sched, gf);
-            const auto info = ggml_backend_sched_get_reserve_failure_info(sched);
-            if (reserved ||
-                info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH ||
-                !info.is_memory_pressure || !info.has_deficit || info.deficit_bytes == 0) {
-                std::fprintf(stderr,
-                    "graph_reserve_prealloc: indexer tight limit expected SCRATCH OOM (reserved=%d kind=%d mp=%d has_def=%d def=%zu)\n",
-                    int(reserved), int(info.kind), int(info.is_memory_pressure),
-                    int(info.has_deficit), info.deficit_bytes);
-                ok = false;
-            }
-            ggml_free(ctx);
-        }
-
-        // Second: unconstrained reserve must preallocate nested Top-K scratch and compute
-        // must execute with zero additional scratch growth.
-        if (ok) {
             set_limit(0);
             ggml_init_params p { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
             ggml_context * ctx = ggml_init(p);
@@ -644,13 +965,16 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
                 std::fprintf(stderr, "graph_reserve_prealloc: unconstrained indexer reserve failed\n");
                 ok = false;
             } else {
-                size_t sx0 = 0, sy0 = 0, ssk0 = 0;
-                get_sizes(vk, &sx0, &sy0, &ssk0);
+                size_t sx0 = 0, sy0 = 0, ssk0 = 0, srms0 = 0;
+                get_sizes(vk, &sx0, &sy0, &ssk0, &srms0);
+                idx_sx = sx0;
                 if (sx0 == 0) {
                     std::fprintf(stderr, "graph_reserve_prealloc: indexer reserve left prealloc_x=0\n");
                     ok = false;
+                } else if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: indexer alloc_graph failed\n");
+                    ok = false;
                 } else {
-                    ggml_backend_sched_alloc_graph(sched, gf);
                     ggml_tensor * out = ggml_graph_node(gf, 0);
                     for (int s = 0; s < 6; ++s) {
                         ggml_tensor * t = out->src[s];
@@ -664,8 +988,8 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
                         }
                     }
                     const ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
-                    size_t sx1 = 0, sy1 = 0, ssk1 = 0;
-                    get_sizes(vk, &sx1, &sy1, &ssk1);
+                    size_t sx1 = 0, sy1 = 0, ssk1 = 0, srms1 = 0;
+                    get_sizes(vk, &sx1, &sy1, &ssk1, &srms1);
                     if (st != GGML_STATUS_SUCCESS || sx1 != sx0 || sy1 != sy0 || ssk1 != ssk0) {
                         std::fprintf(stderr,
                             "graph_reserve_prealloc: indexer compute failed or grew scratch (st=%d x:%zu->%zu y:%zu->%zu sk:%zu->%zu)\n",
@@ -676,9 +1000,311 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
             }
             ggml_free(ctx);
         }
+
+        // 6b. Shrink to 0 (keeping RMS held), then test tight budget (4096 B < idx_sx) before compute.
+        if (ok) {
+            {
+                ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4);
+                ggml_tensor * out = ggml_soft_max(ctx, a);
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+                ggml_build_forward_expand(gf, out);
+                set_limit(0);
+                ok = ggml_backend_sched_reserve(sched, gf);
+                ggml_free(ctx);
+            }
+            if (ok) {
+                const size_t alloc_idx = get_alloc_size(vk, idx_sx);
+                const size_t idx_budget = alloc_idx > 4096 ? 4096 : (alloc_idx / 2);
+                const size_t expected_def = alloc_idx - idx_budget;
+                ggml_init_params p { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                ggml_cgraph * gf = build_indexer_select(ctx);
+                set_limit(idx_budget);
+                const bool reserved = ggml_backend_sched_reserve(sched, gf);
+                const auto info = ggml_backend_sched_get_reserve_failure_info(sched);
+                struct ggml_backend_alloc_failure_info vk_fail = {};
+                const bool has_vk_fail = get_fail(vk, &vk_fail);
+                if (reserved ||
+                    info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH ||
+                    !info.is_memory_pressure || !info.has_deficit || info.deficit_bytes != expected_def ||
+                    !has_vk_fail || !vk_fail.has_deficit || vk_fail.deficit_bytes != expected_def) {
+                    std::fprintf(stderr,
+                        "graph_reserve_prealloc: indexer tight limit exact deficit mismatch (reserved=%d sched_def=%zu vk_def=%zu expected=%zu)\n",
+                        int(reserved), info.deficit_bytes, vk_fail.deficit_bytes, expected_def);
+                    ok = false;
+                }
+                ggml_free(ctx);
+            }
+        }
+
+        // 6c. Multi-slice MUL_MAT (can_slice_n) and FLASH_ATTN_EXT (query row ranges) on unbound
+        //     tensors: verifies ggml_vk_row_range preserves null data across r0 > 0 without UB.
+        if (ok) {
+            set_limit(0);
+            const uint64_t prev_flops = set_max_flops(vk, 1000000ULL);
+            struct flops_guard {
+                ggml_backend_t   backend;
+                set_max_flops_fn fn;
+                uint64_t         prev;
+                ~flops_guard() {
+                    if (prev > 0) {
+                        (void) fn(backend, prev);
+                    }
+                }
+            } fguard{ vk, set_max_flops, prev_flops };
+
+            {
+                ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                ggml_tensor * a   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 256);
+                ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 256);
+                ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+                ggml_cgraph * gf  = ggml_new_graph_custom(ctx, 16, false);
+                ggml_build_forward_expand(gf, out);
+                if (!ggml_backend_sched_reserve(sched, gf)) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: multi-slice unbound MUL_MAT reserve failed\n");
+                    ok = false;
+                }
+                ggml_free(ctx);
+            }
+            if (ok) {
+                ggml_init_params p { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                ggml_tensor * q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 128, 2);
+                ggml_tensor * k    = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 64, 256, 2);
+                ggml_tensor * v    = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 64, 256, 2);
+                ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 128);
+                ggml_tensor * out  = ggml_flash_attn_ext(ctx, q, k, v, mask, 0.125f, 0.0f, 0.0f);
+                ggml_cgraph * gf   = ggml_new_graph_custom(ctx, 32, false);
+                ggml_build_forward_expand(gf, out);
+                if (!ggml_backend_sched_reserve(sched, gf)) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: multi-slice unbound FLASH_ATTN_EXT reserve failed\n");
+                    ok = false;
+                }
+                ggml_free(ctx);
+            }
+        }
+    }
+
+    // 7. Top-K double-buffer per-binding vs total allocation limit boundary and shared-X binding
+    //    ranges for sibling ops (ARGSORT, SOFT_MAX, non-contiguous MUL_MAT_VEC & MUL_MAT_VEC_ID).
+    if (ok) {
+        set_limit(0);
+        set_max_range(0);
+        auto build_topk = [](ggml_context * ctx) -> ggml_cgraph * {
+            ggml_tensor * a   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, 128);
+            ggml_tensor * out = ggml_top_k(ctx, a, 8);
+            ggml_cgraph * gf  = ggml_new_graph_custom(ctx, 16, false);
+            ggml_build_forward_expand(gf, out);
+            return gf;
+        };
+
+        size_t sx_topk = 0;
+        {
+            ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_cgraph * gf = build_topk(ctx);
+            if (!ggml_backend_sched_reserve(sched, gf)) {
+                std::fprintf(stderr, "graph_reserve_prealloc: unconstrained Top-K reserve failed\n");
+                ok = false;
+            } else {
+                size_t sy = 0, ssk = 0, srms = 0;
+                get_sizes(vk, &sx_topk, &sy, &ssk, &srms);
+                if (sx_topk == 0 || (sx_topk % 2) != 0) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: unexpected Top-K prealloc_x=%zu\n", sx_topk);
+                    ok = false;
+                }
+            }
+            ggml_free(ctx);
+        }
+
+        if (ok) {
+            const size_t dbl_sz    = sx_topk / 2;
+            const size_t eff_range = dbl_sz + dbl_sz / 2; // dbl_sz < eff_range < sx_topk
+
+            // 7a. Shrink scratch to 0, then reserve + compute Top-K under eff_range:
+            //     must admit 2 * dbl_sz total while binding only dbl_sz per descriptor.
+            {
+                ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4);
+                ggml_tensor * out = ggml_soft_max(ctx, a);
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+                ggml_build_forward_expand(gf, out);
+                ok = ggml_backend_sched_reserve(sched, gf);
+                ggml_free(ctx);
+            }
+            if (ok) {
+                set_max_range(eff_range);
+                (void) track_x_bind(vk, true);
+                ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                ggml_cgraph * gf = build_topk(ctx);
+                if (!ggml_backend_sched_reserve(sched, gf)) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: Top-K double buffer rejected at range=%zu (half=%zu total=%zu)\n",
+                                 eff_range, dbl_sz, sx_topk);
+                    ok = false;
+                } else if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                    std::fprintf(stderr, "graph_reserve_prealloc: Top-K alloc_graph failed\n");
+                    ok = false;
+                } else {
+                    fill_allocated_leaves(ctx);
+                    const ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
+                    const uint64_t max_bind = track_x_bind(vk, false);
+                    size_t sx = 0, sy = 0, ssk = 0, srms = 0;
+                    get_sizes(vk, &sx, &sy, &ssk, &srms);
+                    if (st != GGML_STATUS_SUCCESS || sx != sx_topk || max_bind != dbl_sz) {
+                        std::fprintf(stderr,
+                            "graph_reserve_prealloc: Top-K compute/bind mismatch (st=%d sx=%zu max_bind=%llu expected_bind=%zu)\n",
+                            int(st), sx, (unsigned long long) max_bind, dbl_sz);
+                        ok = false;
+                    }
+                }
+                ggml_free(ctx);
+            }
+
+            // 7b. Keep prealloc_x held at sx_topk (> eff_range) and verify other users of shared X
+            //     bind only their required range (<= eff_range, strictly < sx_topk).
+            if (ok) {
+                pool_hold(vk, true);
+                auto verify_shared_x_op = [&](const char * label, size_t expected_exact_bind,
+                                              const std::function<ggml_cgraph *(ggml_context *)> & build_fn) -> bool {
+                    ggml_init_params p { ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false), nullptr, true };
+                    ggml_context * ctx = ggml_init(p);
+                    ggml_cgraph * gf = build_fn(ctx);
+                    (void) track_x_bind(vk, true);
+                    bool step_ok = true;
+                    if (!ggml_backend_sched_reserve(sched, gf)) {
+                        std::fprintf(stderr, "graph_reserve_prealloc: shared-X %s reserve failed\n", label);
+                        step_ok = false;
+                    } else if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                        std::fprintf(stderr, "graph_reserve_prealloc: shared-X %s alloc_graph failed\n", label);
+                        step_ok = false;
+                    } else {
+                        fill_allocated_leaves(ctx, 0);
+                        const ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
+                        const uint64_t max_bind = track_x_bind(vk, false);
+                        size_t sx = 0, sy = 0, ssk = 0, srms = 0;
+                        get_sizes(vk, &sx, &sy, &ssk, &srms);
+                        const bool range_ok = (expected_exact_bind > 0)
+                            ? (max_bind == expected_exact_bind)
+                            : (max_bind > 0 && max_bind <= eff_range && max_bind < sx_topk);
+                        if (st != GGML_STATUS_SUCCESS || sx != sx_topk || !range_ok) {
+                            std::fprintf(stderr,
+                                "graph_reserve_prealloc: shared-X %s bound wrong range (st=%d sx=%zu max_bind=%llu expected=%zu limit=%zu)\n",
+                                label, int(st), sx, (unsigned long long) max_bind, expected_exact_bind, eff_range);
+                            step_ok = false;
+                        }
+                    }
+                    (void) track_x_bind(vk, false);
+                    ggml_free(ctx);
+                    return step_ok;
+                };
+
+                ok = ok && verify_shared_x_op("argsort_large", size_t(2048) * 4 * 2 * sizeof(int),
+                    [](ggml_context * ctx) {
+                        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+                        ggml_tensor * out = ggml_argsort(ctx, a, GGML_SORT_ORDER_DESC);
+                        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+                        ggml_build_forward_expand(gf, out);
+                        return gf;
+                    });
+                ok = ok && verify_shared_x_op("soft_max_large", size_t(64) * 16 * sizeof(float),
+                    [](ggml_context * ctx) {
+                        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32768, 16);
+                        ggml_tensor * out = ggml_soft_max(ctx, a);
+                        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+                        ggml_build_forward_expand(gf, out);
+                        return gf;
+                    });
+                ok = ok && verify_shared_x_op("mul_mat_vec_nc", 0,
+                    [](ggml_context * ctx) {
+                        ggml_tensor * a_in  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 80, 32);
+                        ggml_tensor * a_raw = ggml_scale(ctx, a_in, 1.0f);
+                        ggml_tensor * a     = ggml_view_2d(ctx, a_raw, 64, 32, 80 * sizeof(float), 0);
+                        ggml_tensor * b     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 1);
+                        ggml_tensor * out   = ggml_mul_mat(ctx, a, b);
+                        ggml_cgraph * gf    = ggml_new_graph_custom(ctx, 16, false);
+                        ggml_build_forward_expand(gf, out);
+                        return gf;
+                    });
+                ok = ok && verify_shared_x_op("mul_mat_vec_id_nc", 0,
+                    [](ggml_context * ctx) {
+                        ggml_tensor * a_in  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 80, 32, 2);
+                        ggml_tensor * a_raw = ggml_scale(ctx, a_in, 1.0f);
+                        ggml_tensor * a     = ggml_view_3d(ctx, a_raw, 64, 32, 2, 80 * sizeof(float), 80 * 32 * sizeof(float), 0);
+                        ggml_tensor * b     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 1);
+                        ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1);
+                        ggml_tensor * out   = ggml_mul_mat_id(ctx, a, b, ids);
+                        ggml_cgraph * gf    = ggml_new_graph_custom(ctx, 16, false);
+                        ggml_build_forward_expand(gf, out);
+                        return gf;
+                    });
+                ok = ok && verify_shared_x_op("mul_mat_nc", 0,
+                    [](ggml_context * ctx) {
+                        ggml_tensor * a_in  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 80, 32);
+                        ggml_tensor * a_raw = ggml_scale(ctx, a_in, 1.0f);
+                        ggml_tensor * a     = ggml_view_2d(ctx, a_raw, 64, 32, 80 * sizeof(float), 0);
+                        ggml_tensor * b     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 16);
+                        ggml_tensor * out   = ggml_mul_mat(ctx, a, b);
+                        ggml_cgraph * gf    = ggml_new_graph_custom(ctx, 16, false);
+                        ggml_build_forward_expand(gf, out);
+                        return gf;
+                    });
+                pool_hold(vk, false);
+            }
+
+            // 7c. Reject boundaries: Top-K single half > eff_range, and single-binding SOFT_MAX > eff_range,
+            //     must both report non-memory-pressure cap failure (has_deficit=false).
+            if (ok) {
+                set_max_range(dbl_sz - 1);
+                ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                ggml_cgraph * gf = build_topk(ctx);
+                const bool reserved = ggml_backend_sched_reserve(sched, gf);
+                const auto info = ggml_backend_sched_get_reserve_failure_info(sched);
+                struct ggml_backend_alloc_failure_info vk_fail = {};
+                const bool has_vk_fail = get_fail(vk, &vk_fail);
+                if (reserved ||
+                    info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH ||
+                    info.is_memory_pressure || info.has_deficit || info.deficit_bytes != 0 ||
+                    !has_vk_fail || vk_fail.is_memory_pressure || vk_fail.has_deficit) {
+                    std::fprintf(stderr,
+                        "graph_reserve_prealloc: Top-K half > range expected non-OOM cap failure (reserved=%d kind=%d mp=%d has_def=%d)\n",
+                        int(reserved), int(info.kind), int(info.is_memory_pressure), int(info.has_deficit));
+                    ok = false;
+                }
+                ggml_free(ctx);
+            }
+            if (ok) {
+                set_max_range(eff_range);
+                const int64_t big_rows = int64_t((eff_range / (64 * sizeof(float))) + 64);
+                ggml_init_params p { ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false), nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                ggml_cgraph * gf = build_large_softmax(ctx, big_rows);
+                const bool reserved = ggml_backend_sched_reserve(sched, gf);
+                const auto info = ggml_backend_sched_get_reserve_failure_info(sched);
+                struct ggml_backend_alloc_failure_info vk_fail = {};
+                const bool has_vk_fail = get_fail(vk, &vk_fail);
+                if (reserved ||
+                    info.kind != GGML_BACKEND_SCHED_RESERVE_FAIL_SCRATCH ||
+                    info.is_memory_pressure || info.has_deficit || info.deficit_bytes != 0 ||
+                    !has_vk_fail || vk_fail.is_memory_pressure || vk_fail.has_deficit) {
+                    std::fprintf(stderr,
+                        "graph_reserve_prealloc: single-binding softmax > range expected non-OOM cap failure (reserved=%d kind=%d mp=%d has_def=%d)\n",
+                        int(reserved), int(info.kind), int(info.is_memory_pressure), int(info.has_deficit));
+                    ok = false;
+                }
+                ggml_free(ctx);
+            }
+            set_max_range(0);
+        }
     }
 
     set_limit(0);
+    set_max_range(0);
     ggml_backend_sched_free(sched);
     if (ok) {
         std::printf("  PASS %-32s\n", "graph_reserve_prealloc");
@@ -689,7 +1315,7 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
 } // namespace
 
 int main() {
-    if (!test_sync_staging_chunking_unit()) {
+    if (!test_sync_staging_chunking_unit() || !test_vulkan_prealloc_admission_unit()) {
         std::printf("FAIL\n");
         return 1;
     }
