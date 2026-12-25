@@ -1322,6 +1322,75 @@ int main() {
             require(b.probe_gen.size() > 15 && b.probe_gen[15] == 0,
                     "untimed width under perpetual interrupts keeps probe_gen=0");
         }
+
+        // 13. Consecutive short capped turns (F2): repeated cap aborts must be bounded so warm-up
+        //     exits, steady-state selection runs, and untimed widths remain eligible on longer turns.
+        {
+            // 13a: 20 consecutive 32-token turns with full acceptance (remain=31 -> [15, 14] on first turns).
+            const auto cost_full = [](int n) { return 11.3 + (n > 0 ? 2.4 + 0.35 * n : 0.0); };
+            common_speculative_adapt a;
+            a.warm_high_first = false;
+            for (int turn = 0; turn < 20; ++turn) {
+                int remain = 31;
+                while (remain > 0) {
+                    const int cap = std::min(15, remain - 1);
+                    const int n = cap > 0 ? a.choose(0, cap) : 0;
+                    const double ms = cost_full(n);
+                    if (n == 0) {
+                        a.on_plain(ms);
+                        remain -= 1;
+                    } else {
+                        a.on_block(n, n, ms);
+                        remain -= (1 + n);
+                    }
+                }
+                a.interrupt();
+            }
+            require(a.n_warm >= 16 && a.n_best > 0,
+                    "F2 13a: repeated 32-token capped turns exit warm-up into steady state");
+            require(a.c_len.size() > 7 && a.c_len[7] > 0 && a.c_len[0] > 0,
+                    "F2 13a: midpoint 7 and minimum 0 are measured despite repeated caps at 15");
+            require(a.probe_gen.size() > 15 && a.probe_gen[15] == 0,
+                    "F2 13a: untimed width 15 keeps probe_gen=0 for steady-state re-probing");
+            // When a long turn later runs on the same controller, re-probing climbs to width 15 and selects it.
+            for (int step = 0; step < 16 * common_speculative_adapt::probe_every; ++step) {
+                const int n = a.choose(0, 15);
+                const double ms = cost_full(n);
+                if (n == 0) { a.on_plain(ms); } else { a.on_block(n, n, ms); }
+            }
+            require(a.c_len.size() > 15 && a.c_len[15] > 0 && a.best(0, 15) == 15,
+                    "F2 13a: longer subsequent turn measures width 15 and converges to 15");
+
+            // 13b: 16 consecutive 16-token turns with partial acceptance (ok=2, test 4 cost fn).
+            const auto cost_small = [](int n) { return 10.0 + (n > 0 ? 2.0 + 3.0 * n : 0.0); };
+            common_speculative_adapt b;
+            b.warm_high_first = false;
+            std::vector<int> turn16_widths;
+            for (int turn = 0; turn < 16; ++turn) {
+                int remain = 15;
+                std::vector<int> widths;
+                while (remain > 0) {
+                    const int cap = std::min(15, remain - 1);
+                    const int n = cap > 0 ? b.choose(0, cap) : 0;
+                    widths.push_back(n);
+                    const double ms = cost_small(n);
+                    if (n == 0) {
+                        b.on_plain(ms);
+                        remain -= 1;
+                    } else {
+                        const int acc = std::min(n, 2);
+                        b.on_block(n, acc, ms);
+                        remain -= (1 + acc);
+                    }
+                }
+                if (turn == 15) {
+                    turn16_widths = widths;
+                }
+                b.interrupt();
+            }
+            require(turn16_widths == std::vector<int>({2, 2, 2, 2, 2}),
+                    "F2 13b: turn 16 of 16-token ok=2 requests runs steady-state [2, 2, 2, 2, 2]");
+        }
     }
 
     test_draft_mtp_p_min_and_fast_step();

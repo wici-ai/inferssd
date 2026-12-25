@@ -3460,13 +3460,39 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
         probe_gen.resize(need, 0);
         warm_tries.resize(need, 0);
     }
+    const auto finish_bracket_burst = [&](bool aborted_by_cap) {
+        if (burst_len < 0) {
+            return;
+        }
+        if (warm_tries.size() <= size_t(burst_len)) {
+            warm_tries.resize(size_t(burst_len) + 1, 0);
+        }
+        if (probe_gen.size() <= size_t(burst_len)) {
+            probe_gen.resize(size_t(burst_len) + 1, 0);
+        }
+        const bool timed = size_t(burst_len) < t_len.size() && t_len[burst_len] > 0.0;
+        const bool had_feedback = size_t(burst_len) < cn_len.size() && cn_len[burst_len] > 0;
+        if (timed) {
+            probe_gen[burst_len]  = ++probe_clock;
+            warm_tries[burst_len] = 2;
+        } else if (!aborted_by_cap && !had_feedback) {
+            // Silent choose() caller without timing callbacks: mark done without polluting probe_gen.
+            warm_tries[burst_len] = 2;
+        } else {
+            // Capped or interrupted before recording a valid timing sample: allow one bounded retry
+            // so a single short turn recovers on a longer next turn while repeated short turns exit
+            // warm-up, and keep probe_gen=0 so untimed widths stay ahead for steady-state re-probing.
+            warm_tries[burst_len] = std::min(warm_tries[burst_len] + 1, 2);
+        }
+    };
     const int n_lens = n_max - n_min + 1;
     if (hold > 0 && held >= 0) {
         const int clamped = std::clamp(held, n_min, n_max);
         if (in_burst && burst_is_bracket && clamped != held) {
             // A transient cap (e.g. tail of turn) prevents running this warm-up anchor.
-            // End the burst cleanly without marking the anchor seen or stamping probe_gen
-            // so the anchor is measured once the full range returns.
+            // Account for the aborted attempt without stamping probe_gen so a single short
+            // turn retries on the next long turn while repeated short turns cannot loop.
+            finish_bracket_burst(/*aborted_by_cap=*/true);
             in_burst         = false;
             burst_is_bracket = false;
             burst_len        = -1;
@@ -3481,27 +3507,8 @@ int common_speculative_adapt::choose(int n_min, int n_max) {
     // Finalize a completed burst; update exponential backoff only after re-probe bursts (never warm-up).
     if (in_burst) {
         in_burst = false;
-        if (burst_is_bracket && burst_len >= 0) {
-            if (warm_tries.size() <= size_t(burst_len)) {
-                warm_tries.resize(size_t(burst_len) + 1, 0);
-            }
-            if (probe_gen.size() <= size_t(burst_len)) {
-                probe_gen.resize(size_t(burst_len) + 1, 0);
-            }
-            const bool timed = size_t(burst_len) < t_len.size() && t_len[burst_len] > 0.0;
-            const bool had_feedback = size_t(burst_len) < cn_len.size() && cn_len[burst_len] > 0;
-            if (timed) {
-                probe_gen[burst_len]  = ++probe_clock;
-                warm_tries[burst_len] = 2;
-            } else if (!had_feedback) {
-                // Silent choose() caller without timing callbacks: mark done without polluting probe_gen.
-                warm_tries[burst_len] = 2;
-            } else {
-                // Feedback arrived without a valid timing sample (e.g. prompt/n-gram interrupt):
-                // allow one bounded retry while leaving probe_gen=0 so untimed widths are not
-                // pushed behind stamped widths for steady-state re-probing.
-                warm_tries[burst_len] = std::min(warm_tries[burst_len] + 1, 2);
-            }
+        if (burst_is_bracket) {
+            finish_bracket_burst(/*aborted_by_cap=*/false);
         }
         if (burst_is_reprobe && burst_len >= n_min && burst_len <= n_max) {
             const int    b   = best(n_min, n_max);
