@@ -11391,7 +11391,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   70));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 16, 1}, 3072,   4, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0, 2051));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
-    // 512/512 MLA (V == K and V view of K) and separate-V controls across dense, range, sparse_idx, F16/Q8_0, ncols1={1,2,4}, ncols2=16, gqa={16,128}:
+    // 512/512 MLA (V == K and V view of K) and separate-V controls across dense, range, sparse_idx, F16/Q8_0, nb={1,2,4,24} (ncols2=16 for 1-2 query rows with sufficient tiles, ncols2=8 for >=3 rows), gqa={16,128}:
     for (int nb : { 1, 2, 4, 24 }) {
         test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512, nb, true, false, 0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0,  0, 0, 0, 0, 1));
     }
