@@ -511,7 +511,7 @@ static void test_hy_v4_flash_reasoning_effort() {
 
     // 4-effort GGUF template: max, high, low, no_think (default high).
     {
-        const fixture f(make_hy4_template("['max', 'high', 'low', 'no_think']"));
+        fixture f(make_hy4_template("['max', 'high', 'low', 'no_think']"));
         require(offers(f, true, {"max", "high", "low"}, "high"), "Hy4.1-flash 4-effort" + offer(f));
         const auto check = [&](const std::string & p, const std::string & effort, bool closed) {
             require(p.find("reasoning_effort:" + effort) != std::string::npos,
@@ -522,6 +522,7 @@ static void test_hy_v4_flash_reasoning_effort() {
         check(f.prompt(nullptr), "high", false);
         check(f.prompt("on"), "high", false);
         check(f.prompt("none"), "no_think", true);
+        check(f.prompt("no_think"), "no_think", true);
         check(f.prompt("minimal"), "low", false);
         check(f.prompt("low"), "low", false);
         check(f.prompt("medium"), "low", false);
@@ -529,6 +530,7 @@ static void test_hy_v4_flash_reasoning_effort() {
         check(f.prompt("xhigh"), "high", false);
         check(f.prompt("max"), "max", false);
         check(f.responses_prompt("none"), "no_think", true);
+        check(f.responses_prompt("no_think"), "no_think", true);
         check(f.responses_prompt("low"), "low", false);
         check(f.anthropic_prompt(nullptr, nullptr), "no_think", true);
         check(f.anthropic_prompt("disabled", "high"), "no_think", true);
@@ -549,6 +551,11 @@ static void test_hy_v4_flash_reasoning_effort() {
             "chat_template_kwargs": {"reasoning_effort": "no_think"}
         })");
         check(f.prompt_of(native_off), "no_think", true);
+
+        f.opt.chat_template_kwargs["reasoning_effort"] = "\"high\"";
+        check(f.prompt_of(kwarg_off), "no_think", true);
+        kwarg_off["chat_template_kwargs"]["reasoning_effort"] = "low";
+        check(f.prompt_of(kwarg_off), "low", false);
     }
 
     // 2-effort upstream template: no_think, high (default high).
@@ -559,6 +566,15 @@ static void test_hy_v4_flash_reasoning_effort() {
                 "Hy4.1-flash 2-effort: none must map to no_think");
         require(f.prompt("high") == f.prompt(nullptr) && string_ends_with(f.prompt("high"), "<think:6124c78e>"),
                 "Hy4.1-flash 2-effort: high must open thinking");
+    }
+
+    // A custom template without Hy4's switch mapping still needs its native choice in /props.
+    {
+        const fixture f(thinking_turns +
+            "{%- if add_generation_prompt -%}<|assistant|><think>"
+            "{%- if reasoning_effort == 'no_think' -%}</think>{%- endif -%}{%- endif -%}");
+        require(offers(f, false, {"no_think"}, ""), "native effort without a switch" + offer(f));
+        require(string_ends_with(f.prompt("no_think"), "<think></think>"), "native effort must still reach the template");
     }
 }
 

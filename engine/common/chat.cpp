@@ -312,7 +312,8 @@ std::optional<common_chat_reasoning> common_chat_templates_reasoning(const commo
 
     std::vector<std::string> prompts;
     for (const auto & effort : probe->compared) {
-        if (effort == "none" || effort == "no_think") {
+        // Only replace a native no_think choice with the switch where the renderer maps it back.
+        if (effort == "none" || (effort == "no_think" && inferssd::chat::is_hy_v4_template(tmpl.source()))) {
             if (!reasoning.can_turn_off) {
                 vars["reasoning_effort"] = effort;
                 const auto none_prompt = render(vars);

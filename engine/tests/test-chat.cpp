@@ -5186,8 +5186,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
-// What the chat template inferssd serve runs for each supported model offers for thinking: the template in the model's
-// GGUF, here DeepSeek-V4.1's in unsloth's and ISTA-DASLab's GGUFs, Muse's (its maker's) and Qwen3.6's.
 static void test_hy_v4_flash_chat() {
     printf("[%s]\n", __func__);
     const std::string src = R"JINJA({%- set HYTK = ':6124c78e' -%}
@@ -5301,6 +5299,7 @@ static void test_hy_v4_flash_chat() {
     assert_equals(true, media.prompt.find("media_marker") == std::string::npos);
 }
 
+// Check the thinking options detected from each model's chat template.
 static void test_template_reasoning() {
     printf("[%s]\n", __func__);
     struct expected {
