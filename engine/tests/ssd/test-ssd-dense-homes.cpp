@@ -456,8 +456,10 @@ void test_discrete_hold_pin_unpin_and_destructor() {
         require(!homes.pin_next(), "pin_next must reject silent fallback to non-matching pageable CPU buffer type");
         require(homes.pinned_bytes() == 0, "rejected fallback must leave pinned_bytes at 0");
         require(homes.generation() == 0, "rejected fallback must not bump generation");
-        require(fix.tensors[0]->buffer == fix.host_buf && fix.tensors[0]->data == fix.orig_data[0],
-                "rejected fallback must leave tensor pointers on original host buffer");
+        for (size_t i = 0; i < 4; ++i) {
+            require(fix.tensors[i]->buffer == fix.host_buf && fix.tensors[i]->data == fix.orig_data[i],
+                    "rejected fallback must leave tensor " + std::to_string(i) + " on original host buffer");
+        }
     }
 }
 
