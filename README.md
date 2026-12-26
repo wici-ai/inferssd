@@ -30,13 +30,16 @@ Tested models and their GGUF providers:
 <tbody>
 <tr><td>Gemma 4 E4B</td><td align="right">7.5B</td><td align="right">–</td><td><a href="https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf">Google</a></td></tr>
 <tr><td>Inkling-2-Mini</td><td align="right">26B</td><td align="right">3.4B</td><td><a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF">ISTA-DASLab</a></td></tr>
+<tr><td>Muse-Glimmer-1.5-30B</td><td align="right">30B</td><td align="right">–</td><td><a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF">Meta</a> · <a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/bartowski/Muse-Glimmer-1.5-30B-GGUF">Bartowski</a></td></tr>
 <tr><td>Qwen3.6-35B-A3B</td><td align="right">35B</td><td align="right">3B</td><td><a href="https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF">Unsloth</a></td></tr>
 <tr><td>Qwen4-35B-A3B</td><td align="right">35B</td><td align="right">3B</td><td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF">ISTA-DASLab</a></td></tr>
-<tr><td>NemoChonk-Nano-Preview</td><td align="right">95B</td><td align="right">6.7B</td><td><a href="https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF">ggml-org</a></td></tr>
+<tr><td>NemoChonk-Nano-Preview</td><td align="right">95B</td><td align="right">6.7B</td><td><a href="https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF">ggml-org</a></td></tr>
 <tr><td>Qwen3.8-Flash-Next</td><td align="right">125B</td><td align="right">6B</td><td><a href="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF">Bartowski</a></td></tr>
+<tr><td>Hy4.1-flash</td><td align="right">220B</td><td align="right">12B</td><td><a href="https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF">AngelSlim</a></td></tr>
 <tr><td>GLM-5.3-Flash</td><td align="right">320B</td><td align="right">18B</td><td><a href="https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF">Unsloth</a></td></tr>
 <tr><td>NemoChonk-Flash-Preview</td><td align="right">422B</td><td align="right">24B</td><td><a href="https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF">ggml-org</a></td></tr>
 <tr><td>DeepSeek-V4.1-Flash-1017</td><td align="right">763B</td><td align="right">8–16B</td><td><a href="https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF">mrfakename</a></td></tr>
+<tr><td>DeepSeek-V4.1-Flash-1214</td><td align="right">763B</td><td align="right">8–16B</td><td><a href="https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1214-GGUF">ggml-org</a> · <a href="https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-GGUF">mrfakename</a></td></tr>
 <tr><td>Muse-Spark-Open</td><td align="right">816B</td><td align="right">42B</td><td><a href="https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF">Unsloth</a></td></tr>
 <tr><td>Ergo</td><td align="right">1.1T</td><td align="right">55B</td><td><a href="https://huggingface.co/ggml-org/Ergo-GGUF">ggml-org</a></td></tr>
 </tbody>
@@ -78,9 +81,9 @@ inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
 ```
 
-`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M) and `google/gemma-4-E4B-it-qat-q4_0-gguf`.
+`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `AngelSlim/Hy4.1-flash-GGUF` (Q4_K_M), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M), `meta-models/Muse-Glimmer-1.5-30B-GGUF` (INT4-Q4_K) and `google/gemma-4-E4B-it-qat-q4_0-gguf`.
 
-To load a [model](#models) with `-m`, download all shards of one quantization to the same folder and pass the first shard. For ISTA-DASLab's Qwen4 and DeepSeek builds, follow the provider's instructions to link or copy the shared embedding file under the final shard name (`-00002-of-00002.gguf` for Qwen4, `-00006-of-00006.gguf` for DeepSeek).
+To load a [model](#models) with `-m`, download all shards of one quantization to the same folder and pass the first shard. For ISTA-DASLab's Qwen4 and DeepSeek builds, follow the provider's instructions for the shared embedding file (pass it with `--ple`, or link or copy it under the final shard name where required: `-00002-of-00002.gguf` for Qwen4, `-00006-of-00006.gguf` for DeepSeek-V4.1-Flash-1017).
 
 For example, to run Unsloth's DeepSeek UD-IQ1_S:
 
