@@ -34,26 +34,26 @@ ICONS = {
     "Qwen": "qwen",
 }
 
-# The two rows under the logo, each text with its width. The images fix the widths, so the rows look
-# the same in whichever font the reader has.
-LINKS = [  # file, icon, text at 14px
-    ("link-download", "download", "Download app", 96),
-    ("link-download-zh-CN", "download", "下载应用", 56),
-    ("link-website", "home", "Website", 53),
-    ("link-website-zh-CN", "home", "官网", 28),
-    ("link-blog", "book", "Blog", 31),
-    ("link-blog-zh-CN", "book", "博客", 28),
-    ("link-discord", "discord", "Discord", 52),
-    ("link-slack", "slack", "Slack", 37),
-    ("link-license", "law", "Apache-2.0", 75),
-    ("link-language", "globe", "简体中文", 56),
-    ("link-language-zh-CN", "globe", "English", 51),
+# The two rows under the logo, in 16px like the README's own text, and the width of each text. The
+# images fix the widths, so the rows look the same in whichever font the reader has.
+LINKS = [  # file, icon, text
+    ("links/download", "download", "Download app", 109),
+    ("links/download-zh-CN", "download", "下载应用", 64),
+    ("links/website", "home", "Website", 61),
+    ("links/website-zh-CN", "home", "官网", 32),
+    ("links/blog", "book", "Blog", 36),
+    ("links/blog-zh-CN", "book", "博客", 32),
+    ("links/discord", "discord", "Discord", 60),
+    ("links/slack", "slack", "Slack", 42),
+    ("links/license", "law", "Apache-2.0", 85),
+    ("links/language", "globe", "简体中文", 64),
+    ("links/language-zh-CN", "globe", "English", 58),
 ]
-PLATFORMS = [  # file, icon, name and backends at 13px
-    ("platform-macos", "apple", ("macOS", 45), ("Metal", 32)),
-    ("platform-windows", "windows", ("Windows", 57), ("CUDA · Vulkan", 87)),
-    ("platform-linux", "linux", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
-    ("platform-freebsd", "freebsd", ("FreeBSD", 55), ("Vulkan", 39)),
+PLATFORMS = [  # file, icon, name and backends
+    ("platforms/macos", "apple", ("macOS", 55), ("Metal", 39)),
+    ("platforms/windows", "windows", ("Windows", 70), ("CUDA · Vulkan", 107)),
+    ("platforms/linux", "linux", ("Linux", 43), ("CUDA · ROCm · Vulkan", 170)),
+    ("platforms/freebsd", "freebsd", ("FreeBSD", 68), ("Vulkan", 48)),
 ]
 PAD = 6  # on each side of a link; with the space between images, links are 16px apart
 
@@ -124,7 +124,7 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     ]
     for x, label, key in ((LEFT, legend[0], "total"), (LEFT + 142, legend[1], "active")):
         out.append(rect(x, 10, 12, 12, color[key]))
-        out.append(text(x + 18, 21, color["muted"], escape(label), ' font-size="13"'))
+        out.append(text(x + 18, 21, color["muted"], escape(label), ""))
     for i, (name, total, active) in enumerate(rows):
         y = TOP + i * ROW
         width = billions(total) * scale
@@ -143,7 +143,8 @@ def strip(width: int, body: list[str], color: str) -> str:
     """One image of the two rows under the logo."""
     head = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24"'
-        f' viewBox="0 0 {width} 24" font-family="{FONTS}" fill="{color}" color="{color}">'
+        f' viewBox="0 0 {width} 24" font-size="16" font-family="{FONTS}"'
+        f' fill="{color}" color="{color}">'
     )
     return "\n".join([head, *body, "</svg>", ""])
 
@@ -153,7 +154,7 @@ def link(icon: str, name: str, length: int, color: dict[str, str]) -> str:
     body = [
         symbol(icon),
         f'<use href="#{icon}" x="{PAD}" y="4" width="16" height="16"/>',
-        text(PAD + 22, 17, accent, name, f'{fit(length)} font-size="14" font-weight="600"'),
+        text(PAD + 22, 17.6, accent, name, f'{fit(length)} font-weight="600"'),
     ]
     return strip(PAD + 22 + length + PAD, body, accent)
 
@@ -165,21 +166,15 @@ def platform(
     left = 0 if first else 8
     x = left + 22
     end = x + name[1] + 7 + backends[1]
-    bold = f'{fit(name[1])} font-size="13" font-weight="600"'
+    bold = f'{fit(name[1])} font-weight="600"'
     body = [
         symbol(icon),
         f'<use href="#{icon}" x="{left}" y="4" width="16" height="16"/>',
-        text(x, 16.5, color["text"], name[0], bold),
-        text(
-            end - backends[1],
-            16.5,
-            color["muted"],
-            backends[0],
-            f'{fit(backends[1])} font-size="13"',
-        ),
+        text(x, 17.6, color["text"], name[0], bold),
+        text(end - backends[1], 17.6, color["muted"], backends[0], fit(backends[1])),
     ]
     if not last:
-        body.append(f'<rect x="{end + 12}" y="5" width="1" height="14" fill="{color["line"]}"/>')
+        body.append(f'<rect x="{end + 12}" y="4" width="1" height="16" fill="{color["line"]}"/>')
     return strip(end if last else end + 13, body, color["muted"])
 
 

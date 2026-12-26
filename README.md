@@ -10,18 +10,18 @@
 </p>
 
 <p align="center">
-  <a href="https://wici.ai/wici-infer#app-download"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link-download-dark.svg"><img src="docs/assets/readme/link-download-light.svg" alt="Download app"></picture></a>
-  <a href="https://wici.ai/inferssd"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link-website-dark.svg"><img src="docs/assets/readme/link-website-light.svg" alt="Website"></picture></a>
-  <a href="https://wici.ai/research"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link-blog-dark.svg"><img src="docs/assets/readme/link-blog-light.svg" alt="Blog"></picture></a>
-  <a href="https://discord.gg/wici"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link-discord-dark.svg"><img src="docs/assets/readme/link-discord-light.svg" alt="Discord"></picture></a>
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link-slack-dark.svg"><img src="docs/assets/readme/link-slack-light.svg" alt="Slack"></picture></a>
-  <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link-license-dark.svg"><img src="docs/assets/readme/link-license-light.svg" alt="Apache-2.0"></picture></a>
-  <a href="docs/README.zh-CN.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link-language-dark.svg"><img src="docs/assets/readme/link-language-light.svg" alt="简体中文"></picture></a>
+  <a href="https://wici.ai/wici-infer#app-download"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/download-dark.svg"><img src="docs/assets/readme/links/download-light.svg" alt="Download app"></picture></a>
+  <a href="https://wici.ai/inferssd"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/website-dark.svg"><img src="docs/assets/readme/links/website-light.svg" alt="Website"></picture></a>
+  <a href="https://wici.ai/research"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/blog-dark.svg"><img src="docs/assets/readme/links/blog-light.svg" alt="Blog"></picture></a>
+  <a href="https://discord.gg/wici"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/discord-dark.svg"><img src="docs/assets/readme/links/discord-light.svg" alt="Discord"></picture></a>
+  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/slack-dark.svg"><img src="docs/assets/readme/links/slack-light.svg" alt="Slack"></picture></a>
+  <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/license-dark.svg"><img src="docs/assets/readme/links/license-light.svg" alt="Apache-2.0"></picture></a>
+  <a href="docs/README.zh-CN.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/language-dark.svg"><img src="docs/assets/readme/links/language-light.svg" alt="简体中文"></picture></a>
   <br>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platform-macos-dark.svg"><img src="docs/assets/readme/platform-macos-light.svg" alt="macOS (Metal)"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platform-windows-dark.svg"><img src="docs/assets/readme/platform-windows-light.svg" alt="Windows (CUDA, Vulkan)"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platform-linux-dark.svg"><img src="docs/assets/readme/platform-linux-light.svg" alt="Linux (CUDA, ROCm, Vulkan)"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platform-freebsd-dark.svg"><img src="docs/assets/readme/platform-freebsd-light.svg" alt="FreeBSD (Vulkan)"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platforms/macos-dark.svg"><img src="docs/assets/readme/platforms/macos-light.svg" alt="macOS (Metal)"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platforms/windows-dark.svg"><img src="docs/assets/readme/platforms/windows-light.svg" alt="Windows (CUDA, Vulkan)"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platforms/linux-dark.svg"><img src="docs/assets/readme/platforms/linux-light.svg" alt="Linux (CUDA, ROCm, Vulkan)"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platforms/freebsd-dark.svg"><img src="docs/assets/readme/platforms/freebsd-light.svg" alt="FreeBSD (Vulkan)"></picture>
 </p>
 
 **Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files. Chat in the terminal or browser, or connect coding agents such as Claude Code and Codex through its OpenAI- and Anthropic-compatible APIs.
