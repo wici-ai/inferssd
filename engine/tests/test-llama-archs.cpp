@@ -7012,6 +7012,7 @@ static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed
         { LLM_ARCH_GLM5_NEXT,   true,  true,  true },
         { LLM_ARCH_GLM5_NEXT,   true,  false, true }, // single-stream tiled + 2-stream equal-seq fallback
         { LLM_ARCH_HY_V4_FLASH, true,  true,  true },
+        { LLM_ARCH_HY_V4_FLASH, true,  false, true }, // multi-sequence auto-enables unified KV cache
         { LLM_ARCH_HY_V4_FLASH, false, true,  true },
     };
 
