@@ -135,13 +135,33 @@ static inline bool ggml_cuda_flash_attn_sparse_can_gather_kv(
     if ((int64_t) n_kv_max * K->ne[2] > INT32_MAX || (!V_is_K_view && (int64_t) n_kv_max * V->ne[2] > INT32_MAX)) {
         return false;
     }
-    return gathered_kv * 2 <= K->ne[1];
+    if (gathered_kv * 2 > K->ne[1]) {
+        return false;
+    }
+    // Require enough skipped K/V conversion work to amortize indexed gather and index remap.
+    // Contiguous Q8_0 uses a fast shared-memory half2 converter (dequantize_block_q8_0_f16),
+    // so Q8_0 needs >= 6M saved elements (12 MiB F16) to win cleanly across Blackwell/Ampere;
+    // the remaining types win from >= 512K saved elements (1 MiB F16).
+    const int64_t saved_rows = K->ne[1] - gathered_kv;
+    const int64_t row_el     = K->ne[0] * K->ne[2] + (V_is_K_view ? 0 : V->ne[0] * V->ne[2]);
+    const bool    has_q8_0   = K->type == GGML_TYPE_Q8_0 || (!V_is_K_view && V->type == GGML_TYPE_Q8_0);
+    const int64_t min_saved  = has_q8_0 ? (6LL << 20) : (512LL << 10);
+    if (row_el <= 0 || K->ne[3] <= 0) {
+        return false;
+    }
+    if (row_el >= min_saved || K->ne[3] >= min_saved) {
+        return saved_rows > 0;
+    }
+    const int64_t batch_row_el = row_el * K->ne[3];
+    return saved_rows >= (min_saved + batch_row_el - 1) / batch_row_el;
 }
 
 void ggml_cuda_flash_attn_sparse_gather_to_fp16(
-        const ggml_tensor * KV,
+        const ggml_tensor * K,
+        const ggml_tensor * V,
         const int32_t     * sp_buf,
-        half              * dst,
+        half              * dst_K,
+        half              * dst_V,
         int64_t             ne01,
         int64_t             mask_ne3,
         int32_t             n_kv_max,
@@ -418,14 +438,15 @@ void launch_fattn_sparse_mma(
             }
         } else {
             K_f16_gather.alloc(k_el);
-            ggml_cuda_flash_attn_sparse_gather_to_fp16(
-                    K, sp_buf.ptr, K_f16_gather.ptr, Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
             nb11   = K->ne[0] * sizeof(half);
             nb12   = (size_t) gathered_kv * nb11;
             nb13   = (size_t) K->ne[2] * nb12;
             K_data = (const char *) K_f16_gather.ptr;
 
             if (V_is_K_view) {
+                ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                        K, nullptr, sp_buf.ptr, K_f16_gather.ptr, nullptr,
+                        Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
                 V_data = K_data;
                 nb21   = nb11;
                 nb22   = nb12;
@@ -433,8 +454,18 @@ void launch_fattn_sparse_mma(
             } else {
                 const size_t v_el = (size_t) V->ne[0] * (size_t) gathered_kv * (size_t) V->ne[2] * (size_t) V->ne[3];
                 V_f16_gather.alloc(v_el);
-                ggml_cuda_flash_attn_sparse_gather_to_fp16(
-                        V, sp_buf.ptr, V_f16_gather.ptr, Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                if (K->type == V->type && K->ne[0] == V->ne[0] && K->ne[2] == V->ne[2]) {
+                    ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                            K, V, sp_buf.ptr, K_f16_gather.ptr, V_f16_gather.ptr,
+                            Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                } else {
+                    ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                            K, nullptr, sp_buf.ptr, K_f16_gather.ptr, nullptr,
+                            Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                    ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                            V, nullptr, sp_buf.ptr, V_f16_gather.ptr, nullptr,
+                            Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                }
                 nb21   = V->ne[0] * sizeof(half);
                 nb22   = (size_t) gathered_kv * nb21;
                 nb23   = (size_t) V->ne[2] * nb22;

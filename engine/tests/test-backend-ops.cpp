@@ -11372,20 +11372,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   70));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   70));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   70));
-    // Sparse gather-dequant coverage (Q->ne[1] * n_kv_max * 2 <= K->ne[1]) across Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/BF16/F32, D=64/128/256/576, V_is_K_view, dense-sparse, multi-stream broadcast, and fallback MHA:
-    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  8, 1}, 1024,   2, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_Q4_0, {0, 2, 1, 3},    0, 0,   64));
-    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  8, 1}, 1024,   2, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   64));
+    // Sparse gather-dequant coverage (half-cache + saved-element thresholds) across Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/BF16/F32, D=64/128/256/576, V_is_K_view, dense-sparse, multi-stream broadcast, and fallback MHA:
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {  8, 1}, 2048,   2, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_Q4_0, {0, 2, 1, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {  8, 1}, 8192,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   64));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  8, 1}, 1024,   2, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_Q4_1, {0, 2, 1, 3},    0, 0,   64));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  8, 1}, 1024,   2, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_Q5_0, {0, 2, 1, 3},    0, 0,   64));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  8, 1}, 1024,   2, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_Q5_1, {0, 2, 1, 3},    0, 0,   64));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1}, 2048,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   64));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1}, 2048,   4, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1}, 8192,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   64));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1}, 8192,   4, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   64));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1}, 2048,   1, true, false, 0.0f,  0.0f, GGML_PREC_DEFAULT, GGML_TYPE_Q4_0, {0, 2, 1, 3},    0, 0,   64));
-    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 3}, 1024,   2, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,  -48));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  4, 3}, 2560,   2, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,  -48));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1}, 1024,   2, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_BF16, {0, 1, 2, 3},    0, 0,   64));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {  1, 1}, 1024,   2, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F32,  {0, 1, 2, 3},    0, 0,   64));
-    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1}, 2048,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,  128));
-    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1}, 2048,   2, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},  128, 0,    0));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},12288,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,  128));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},12288,   2, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},  128, 0,    0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 16, 1}, 3072,   4, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0, 2051));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));

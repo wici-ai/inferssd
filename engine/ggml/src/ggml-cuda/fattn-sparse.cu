@@ -446,11 +446,17 @@ struct gather_dequant_q8_0 {
         uint2 * y4 = (uint2 *) y2;
         for (int ib_local = bl; ib_local < nblocks; ib_local += blocks_per_step) {
             const block_q8_0 & b = x[ibx0 + ib_local];
-            const float d = __half2float(b.d);
             int8_t qs4[4];
             memcpy(qs4, b.qs + 4 * sub, sizeof(qs4));
+#if defined(GGML_USE_HIP) || __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+            const half2 d2 = __half2half2(b.d);
+            const half2 h0 = __hmul2(make_half2(qs4[0], qs4[1]), d2);
+            const half2 h1 = __hmul2(make_half2(qs4[2], qs4[3]), d2);
+#else
+            const float d = __half2float(b.d);
             const half2 h0 = __float22half2_rn(make_float2(qs4[0] * d, qs4[1] * d));
             const half2 h1 = __float22half2_rn(make_float2(qs4[2] * d, qs4[3] * d));
+#endif
             uint2 packed;
             memcpy(&packed.x, &h0, sizeof(h0));
             memcpy(&packed.y, &h1, sizeof(h1));
@@ -459,20 +465,25 @@ struct gather_dequant_q8_0 {
     }
 };
 
-template <int qk, typename dequant_op, int subwarp_size>
+template <int qk, typename dequant_op, int subwarp_size, bool paired_v>
 static __global__ void flash_attn_sparse_gather_dequant_f16_kernel(
-        const void    * __restrict__ vx,
+        const void    * __restrict__ vx_k,
+        const void    * __restrict__ vx_v,
         const int32_t * __restrict__ sp_buf,
-        half          * __restrict__ y,
+        half          * __restrict__ y_k,
+        half          * __restrict__ y_v,
         const int64_t ne00,
         const int64_t ne01,
         const int64_t ne12,
         const int64_t ne13,
         const uint3   fd_ne12,
         const int64_t mask_ne3,
-        const int64_t s01,
-        const int64_t s02,
-        const int64_t s03,
+        const int64_t ks01,
+        const int64_t ks02,
+        const int64_t ks03,
+        const int64_t vs01,
+        const int64_t vs02,
+        const int64_t vs03,
         const int32_t n_kv_max,
         const int32_t sp_stride,
         const int32_t count_ints) {
@@ -495,68 +506,114 @@ static __global__ void flash_attn_sparse_gather_dequant_f16_kernel(
                 const int64_t j      = dm.x;
                 const int64_t i12    = dm.y;
                 const int32_t src_kv = row_idx[j];
-                const int64_t ibx0   = i13 * s03 + i12 * s02 + int64_t(src_kv) * s01;
                 const int64_t dst_kv = i1 * (int64_t) n_kv_max + j;
-                half2 * y2           = (half2 *) (y + ((i13 * ne12 + i12) * gathered_kv + dst_kv) * ne00);
-                dequant_op::apply(vx, ibx0, y2, nblocks, lane_id, subwarp_size);
+                const int64_t y_off  = ((i13 * ne12 + i12) * gathered_kv + dst_kv) * ne00;
+                const int64_t ibk0   = i13 * ks03 + i12 * ks02 + int64_t(src_kv) * ks01;
+                dequant_op::apply(vx_k, ibk0, (half2 *) (y_k + y_off), nblocks, lane_id, subwarp_size);
+                if constexpr (paired_v) {
+                    const int64_t ibv0 = i13 * vs03 + i12 * vs02 + int64_t(src_kv) * vs01;
+                    dequant_op::apply(vx_v, ibv0, (half2 *) (y_v + y_off), nblocks, lane_id, subwarp_size);
+                }
             }
         }
     }
 }
 
-template <int qk, typename dequant_op>
-static void launch_sparse_gather_dequant_f16(
-        const ggml_tensor * KV,
+template <int qk, typename dequant_op, bool paired_v>
+static void launch_sparse_gather_dequant_f16_impl(
+        const ggml_tensor * K,
+        const ggml_tensor * V,
         const int32_t     * sp_buf,
-        half              * dst,
+        half              * dst_K,
+        half              * dst_V,
         int64_t             ne01,
         int64_t             mask_ne3,
-        int64_t             s01,
-        int64_t             s02,
-        int64_t             s03,
+        int64_t             ks01,
+        int64_t             ks02,
+        int64_t             ks03,
+        int64_t             vs01,
+        int64_t             vs02,
+        int64_t             vs03,
         int32_t             n_kv_max,
         int32_t             sp_stride,
         int32_t             count_ints,
         uint3               fd_ne12,
         cudaStream_t        stream) {
-    const int64_t nblocks  = KV->ne[0] / qk;
-    const int64_t max_work = int64_t(n_kv_max) * KV->ne[2];
+    const int64_t nblocks  = K->ne[0] / qk;
+    const int64_t max_work = int64_t(n_kv_max) * K->ne[2];
     const unsigned grid_y  = (unsigned) std::min<int64_t>(ne01, 65535);
-    const unsigned grid_z  = (unsigned) std::min<int64_t>(KV->ne[3], 65535);
+    const unsigned grid_z  = (unsigned) std::min<int64_t>(K->ne[3], 65535);
     const dim3 block_dim(256, 1, 1);
+    const void * vx_v = paired_v ? V->data : nullptr;
 
     if (nblocks <= 1) {
         const unsigned grid_x = (unsigned) std::min<int64_t>((max_work + 31) / 32, 65535);
-        flash_attn_sparse_gather_dequant_f16_kernel<qk, dequant_op, 8><<<dim3(grid_x, grid_y, grid_z), block_dim, 0, stream>>>(
-            KV->data, sp_buf, dst, KV->ne[0], ne01, KV->ne[2], KV->ne[3], fd_ne12, mask_ne3,
-            s01, s02, s03, n_kv_max, sp_stride, count_ints);
+        flash_attn_sparse_gather_dequant_f16_kernel<qk, dequant_op, 8, paired_v><<<dim3(grid_x, grid_y, grid_z), block_dim, 0, stream>>>(
+            K->data, vx_v, sp_buf, dst_K, dst_V, K->ne[0], ne01, K->ne[2], K->ne[3], fd_ne12, mask_ne3,
+            ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints);
     } else if (nblocks == 2) {
         const unsigned grid_x = (unsigned) std::min<int64_t>((max_work + 15) / 16, 65535);
-        flash_attn_sparse_gather_dequant_f16_kernel<qk, dequant_op, 16><<<dim3(grid_x, grid_y, grid_z), block_dim, 0, stream>>>(
-            KV->data, sp_buf, dst, KV->ne[0], ne01, KV->ne[2], KV->ne[3], fd_ne12, mask_ne3,
-            s01, s02, s03, n_kv_max, sp_stride, count_ints);
+        flash_attn_sparse_gather_dequant_f16_kernel<qk, dequant_op, 16, paired_v><<<dim3(grid_x, grid_y, grid_z), block_dim, 0, stream>>>(
+            K->data, vx_v, sp_buf, dst_K, dst_V, K->ne[0], ne01, K->ne[2], K->ne[3], fd_ne12, mask_ne3,
+            ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints);
     } else {
         const unsigned grid_x = (unsigned) std::min<int64_t>((max_work + 7) / 8, 65535);
-        flash_attn_sparse_gather_dequant_f16_kernel<qk, dequant_op, 32><<<dim3(grid_x, grid_y, grid_z), block_dim, 0, stream>>>(
-            KV->data, sp_buf, dst, KV->ne[0], ne01, KV->ne[2], KV->ne[3], fd_ne12, mask_ne3,
-            s01, s02, s03, n_kv_max, sp_stride, count_ints);
+        flash_attn_sparse_gather_dequant_f16_kernel<qk, dequant_op, 32, paired_v><<<dim3(grid_x, grid_y, grid_z), block_dim, 0, stream>>>(
+            K->data, vx_v, sp_buf, dst_K, dst_V, K->ne[0], ne01, K->ne[2], K->ne[3], fd_ne12, mask_ne3,
+            ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints);
     }
 }
 
-template <typename src_t>
+template <int qk, typename dequant_op>
+static void launch_sparse_gather_dequant_f16(
+        const ggml_tensor * K,
+        const ggml_tensor * V,
+        const int32_t     * sp_buf,
+        half              * dst_K,
+        half              * dst_V,
+        int64_t             ne01,
+        int64_t             mask_ne3,
+        int64_t             ks01,
+        int64_t             ks02,
+        int64_t             ks03,
+        int64_t             vs01,
+        int64_t             vs02,
+        int64_t             vs03,
+        int32_t             n_kv_max,
+        int32_t             sp_stride,
+        int32_t             count_ints,
+        uint3               fd_ne12,
+        cudaStream_t        stream) {
+    if (V != nullptr) {
+        launch_sparse_gather_dequant_f16_impl<qk, dequant_op, true>(
+            K, V, sp_buf, dst_K, dst_V, ne01, mask_ne3, ks01, ks02, ks03, vs01, vs02, vs03,
+            n_kv_max, sp_stride, count_ints, fd_ne12, stream);
+    } else {
+        launch_sparse_gather_dequant_f16_impl<qk, dequant_op, false>(
+            K, nullptr, sp_buf, dst_K, nullptr, ne01, mask_ne3, ks01, ks02, ks03, 0, 0, 0,
+            n_kv_max, sp_stride, count_ints, fd_ne12, stream);
+    }
+}
+
+template <typename src_t, bool paired_v>
 static __global__ void flash_attn_sparse_gather_cast_f16_kernel(
-        const src_t   * __restrict__ vx,
+        const src_t   * __restrict__ vx_k,
+        const src_t   * __restrict__ vx_v,
         const int32_t * __restrict__ sp_buf,
-        half          * __restrict__ y,
+        half          * __restrict__ y_k,
+        half          * __restrict__ y_v,
         const int64_t ne00,
         const int64_t ne01,
         const int64_t ne12,
         const int64_t ne13,
         const uint3   fd_ne12,
         const int64_t mask_ne3,
-        const int64_t s01,
-        const int64_t s02,
-        const int64_t s03,
+        const int64_t ks01,
+        const int64_t ks02,
+        const int64_t ks03,
+        const int64_t vs01,
+        const int64_t vs02,
+        const int64_t vs03,
         const int32_t n_kv_max,
         const int32_t sp_stride,
         const int32_t count_ints) {
@@ -580,13 +637,23 @@ static __global__ void flash_attn_sparse_gather_cast_f16_kernel(
                 const int64_t j      = dm.x;
                 const int64_t i12    = dm.y;
                 const int32_t src_kv = row_idx[j];
-                const src_t * x_row  = vx + i13 * s03 + i12 * s02 + int64_t(src_kv) * s01;
                 const int64_t dst_kv = i1 * (int64_t) n_kv_max + j;
-                half2 * y2           = (half2 *) (y + ((i13 * ne12 + i12) * gathered_kv + dst_kv) * ne00);
+                const int64_t y_off  = ((i13 * ne12 + i12) * gathered_kv + dst_kv) * ne00;
+                const src_t * xk_row = vx_k + i13 * ks03 + i12 * ks02 + int64_t(src_kv) * ks01;
+                half2 * yk2          = (half2 *) (y_k + y_off);
                 for (int64_t i2 = lane_id; i2 < ne00_2; i2 += subwarp_size) {
-                    y2[i2] = __float22half2_rn(make_float2(
-                        ggml_cuda_cast<float>(x_row[2 * i2 + 0]),
-                        ggml_cuda_cast<float>(x_row[2 * i2 + 1])));
+                    yk2[i2] = __float22half2_rn(make_float2(
+                        ggml_cuda_cast<float>(xk_row[2 * i2 + 0]),
+                        ggml_cuda_cast<float>(xk_row[2 * i2 + 1])));
+                }
+                if constexpr (paired_v) {
+                    const src_t * xv_row = vx_v + i13 * vs03 + i12 * vs02 + int64_t(src_kv) * vs01;
+                    half2 * yv2          = (half2 *) (y_v + y_off);
+                    for (int64_t i2 = lane_id; i2 < ne00_2; i2 += subwarp_size) {
+                        yv2[i2] = __float22half2_rn(make_float2(
+                            ggml_cuda_cast<float>(xv_row[2 * i2 + 0]),
+                            ggml_cuda_cast<float>(xv_row[2 * i2 + 1])));
+                    }
                 }
             }
         }
@@ -615,64 +682,83 @@ static __global__ void flash_attn_sparse_remap_indices_kernel(
 }
 
 void ggml_cuda_flash_attn_sparse_gather_to_fp16(
-        const ggml_tensor * KV,
+        const ggml_tensor * K,
+        const ggml_tensor * V,
         const int32_t     * sp_buf,
-        half              * dst,
+        half              * dst_K,
+        half              * dst_V,
         int64_t             ne01,
         int64_t             mask_ne3,
         int32_t             n_kv_max,
         int32_t             sp_stride,
         int32_t             count_ints,
         cudaStream_t        stream) {
-    const size_t  ts  = ggml_type_size(KV->type);
-    const int64_t s01 = (int64_t) (KV->nb[1] / ts);
-    const int64_t s02 = (int64_t) (KV->nb[2] / ts);
-    const int64_t s03 = (int64_t) (KV->nb[3] / ts);
+    const size_t  ts   = ggml_type_size(K->type);
+    const int64_t ks01 = (int64_t) (K->nb[1] / ts);
+    const int64_t ks02 = (int64_t) (K->nb[2] / ts);
+    const int64_t ks03 = (int64_t) (K->nb[3] / ts);
+    const int64_t vs01 = V ? (int64_t) (V->nb[1] / ts) : 0;
+    const int64_t vs02 = V ? (int64_t) (V->nb[2] / ts) : 0;
+    const int64_t vs03 = V ? (int64_t) (V->nb[3] / ts) : 0;
 
-    const uint3 fd_ne12 = init_fastdiv_values((uint32_t) KV->ne[2]);
+    const uint3 fd_ne12 = init_fastdiv_values((uint32_t) K->ne[2]);
 
-    if (KV->type == GGML_TYPE_F32 || KV->type == GGML_TYPE_BF16) {
-        const int64_t max_work = int64_t(n_kv_max) * KV->ne[2];
+    if (K->type == GGML_TYPE_F32 || K->type == GGML_TYPE_BF16) {
+        const int64_t max_work = int64_t(n_kv_max) * K->ne[2];
         const unsigned grid_x  = (unsigned) std::min<int64_t>((max_work + 7) / 8, 65535);
         const unsigned grid_y  = (unsigned) std::min<int64_t>(ne01, 65535);
-        const unsigned grid_z  = (unsigned) std::min<int64_t>(KV->ne[3], 65535);
+        const unsigned grid_z  = (unsigned) std::min<int64_t>(K->ne[3], 65535);
         const dim3 blocks_num(grid_x, grid_y, grid_z);
         const dim3 block_dim(256, 1, 1);
-        if (KV->type == GGML_TYPE_F32) {
-            flash_attn_sparse_gather_cast_f16_kernel<float><<<blocks_num, block_dim, 0, stream>>>(
-                (const float *) KV->data, sp_buf, dst,
-                KV->ne[0], ne01, KV->ne[2], KV->ne[3], fd_ne12, mask_ne3,
-                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+        if (K->type == GGML_TYPE_F32) {
+            if (V != nullptr) {
+                flash_attn_sparse_gather_cast_f16_kernel<float, true><<<blocks_num, block_dim, 0, stream>>>(
+                    (const float *) K->data, (const float *) V->data, sp_buf, dst_K, dst_V,
+                    K->ne[0], ne01, K->ne[2], K->ne[3], fd_ne12, mask_ne3,
+                    ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints);
+            } else {
+                flash_attn_sparse_gather_cast_f16_kernel<float, false><<<blocks_num, block_dim, 0, stream>>>(
+                    (const float *) K->data, nullptr, sp_buf, dst_K, nullptr,
+                    K->ne[0], ne01, K->ne[2], K->ne[3], fd_ne12, mask_ne3,
+                    ks01, ks02, ks03, 0, 0, 0, n_kv_max, sp_stride, count_ints);
+            }
         } else {
-            flash_attn_sparse_gather_cast_f16_kernel<nv_bfloat16><<<blocks_num, block_dim, 0, stream>>>(
-                (const nv_bfloat16 *) KV->data, sp_buf, dst,
-                KV->ne[0], ne01, KV->ne[2], KV->ne[3], fd_ne12, mask_ne3,
-                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+            if (V != nullptr) {
+                flash_attn_sparse_gather_cast_f16_kernel<nv_bfloat16, true><<<blocks_num, block_dim, 0, stream>>>(
+                    (const nv_bfloat16 *) K->data, (const nv_bfloat16 *) V->data, sp_buf, dst_K, dst_V,
+                    K->ne[0], ne01, K->ne[2], K->ne[3], fd_ne12, mask_ne3,
+                    ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints);
+            } else {
+                flash_attn_sparse_gather_cast_f16_kernel<nv_bfloat16, false><<<blocks_num, block_dim, 0, stream>>>(
+                    (const nv_bfloat16 *) K->data, nullptr, sp_buf, dst_K, nullptr,
+                    K->ne[0], ne01, K->ne[2], K->ne[3], fd_ne12, mask_ne3,
+                    ks01, ks02, ks03, 0, 0, 0, n_kv_max, sp_stride, count_ints);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
 
-    switch (KV->type) {
+    switch (K->type) {
         case GGML_TYPE_Q4_0:
             launch_sparse_gather_dequant_f16<QK4_0, gather_dequant_q4_0>(
-                KV, sp_buf, dst, ne01, mask_ne3, s01, s02, s03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
+                K, V, sp_buf, dst_K, dst_V, ne01, mask_ne3, ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
             break;
         case GGML_TYPE_Q4_1:
             launch_sparse_gather_dequant_f16<QK4_1, gather_dequant_q4_1>(
-                KV, sp_buf, dst, ne01, mask_ne3, s01, s02, s03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
+                K, V, sp_buf, dst_K, dst_V, ne01, mask_ne3, ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
             break;
         case GGML_TYPE_Q5_0:
             launch_sparse_gather_dequant_f16<QK5_0, gather_dequant_q5_0>(
-                KV, sp_buf, dst, ne01, mask_ne3, s01, s02, s03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
+                K, V, sp_buf, dst_K, dst_V, ne01, mask_ne3, ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
             break;
         case GGML_TYPE_Q5_1:
             launch_sparse_gather_dequant_f16<QK5_1, gather_dequant_q5_1>(
-                KV, sp_buf, dst, ne01, mask_ne3, s01, s02, s03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
+                K, V, sp_buf, dst_K, dst_V, ne01, mask_ne3, ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
             break;
         case GGML_TYPE_Q8_0:
             launch_sparse_gather_dequant_f16<QK8_0, gather_dequant_q8_0>(
-                KV, sp_buf, dst, ne01, mask_ne3, s01, s02, s03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
+                K, V, sp_buf, dst_K, dst_V, ne01, mask_ne3, ks01, ks02, ks03, vs01, vs02, vs03, n_kv_max, sp_stride, count_ints, fd_ne12, stream);
             break;
         default:
             GGML_ABORT("unsupported type for sparse KV gather-dequant");
@@ -984,14 +1070,15 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
             }
         } else {
             K_f16_gather.alloc(k_el);
-            ggml_cuda_flash_attn_sparse_gather_to_fp16(
-                    K, sp_buf.ptr, K_f16_gather.ptr, Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
             nb11   = K->ne[0] * sizeof(half);
             nb12   = (size_t) gathered_kv * nb11;
             nb13   = (size_t) K->ne[2] * nb12;
             K_data = (const char *) K_f16_gather.ptr;
 
             if (V_is_K_view) {
+                ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                        K, nullptr, sp_buf.ptr, K_f16_gather.ptr, nullptr,
+                        Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
                 V_data = K_data;
                 nb21   = nb11;
                 nb22   = nb12;
@@ -999,8 +1086,18 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
             } else {
                 const size_t v_el = (size_t) V->ne[0] * (size_t) gathered_kv * (size_t) V->ne[2] * (size_t) V->ne[3];
                 V_f16_gather.alloc(v_el);
-                ggml_cuda_flash_attn_sparse_gather_to_fp16(
-                        V, sp_buf.ptr, V_f16_gather.ptr, Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                if (K->type == V->type && K->ne[0] == V->ne[0] && K->ne[2] == V->ne[2]) {
+                    ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                            K, V, sp_buf.ptr, K_f16_gather.ptr, V_f16_gather.ptr,
+                            Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                } else {
+                    ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                            K, nullptr, sp_buf.ptr, K_f16_gather.ptr, nullptr,
+                            Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                    ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                            V, nullptr, sp_buf.ptr, V_f16_gather.ptr, nullptr,
+                            Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                }
                 nb21   = V->ne[0] * sizeof(half);
                 nb22   = (size_t) gathered_kv * nb21;
                 nb23   = (size_t) V->ne[2] * nb22;

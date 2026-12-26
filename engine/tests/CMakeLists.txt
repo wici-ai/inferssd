@@ -1957,8 +1957,11 @@ inferssd_ci_test(test-recurrent-rollback-replay test-recurrent-rollback-replay)
 llama_build_and_test(test-mmq-moe-fast.cpp)
 inferssd_ci_test(test-mmq-moe-fast test-mmq-moe-fast)
 
-llama_build_and_test(test-cuda-fattn-sparse-gather.cpp)
-inferssd_ci_test(test-cuda-fattn-sparse-gather test-cuda-fattn-sparse-gather)
+# Run explicitly on an owned CUDA or HIP GPU, outside CTest.
+#   cmake --build <build-dir> --target test-cuda-fattn-sparse-gather && <build-dir>/bin/test-cuda-fattn-sparse-gather
+if (GGML_CUDA OR GGML_HIP)
+    llama_build(test-cuda-fattn-sparse-gather.cpp)
+endif()
 
 llama_build(export-graph-ops.cpp)
 target_include_directories(export-graph-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
