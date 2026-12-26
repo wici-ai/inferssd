@@ -7309,10 +7309,16 @@ static void slots_tests(fixture_inputs & inputs, int threads, int depth) {
         configure_cache(sink.get(), budget, { 1, 2 }, 6);
         int32_t at[2];
         char error[512] = {};
-        for (const auto & bad : { make_rows(1, 2, { 1, 20 }), make_rows(3, 2, { 1, 2 }) }) {
+        for (const auto & bad : { make_rows(1, 2, { 1, f.experts }), make_rows(1, 2, { 1, f.experts + 3 }),
+                make_rows(3, 2, { 1, 2 }) }) {
             begin_cache(sink.get(), 55, 1);
             require(!ssd_cpu_sink_resolve_rows(sink.get(), bad.layer, bad.ids.data(), 2, 1, at, nullptr, error, sizeof(error)) && error[0],
                 "slots_refused: a step the sink cannot serve");
+            if (bad.layer == 1) {
+                const std::string expected = "invalid CPU sink expert id (at=1, id=" + std::to_string(bad.ids[1]) +
+                    "/" + std::to_string(f.experts) + ")";
+                require(std::strstr(error, expected.c_str()), std::string("slots_refused: invalid expert lacks context: ") + error);
+            }
             begin_cache(sink.get(), 0, 0, false);
         }
         std::printf("case=slots_refused status=PASS\n");
