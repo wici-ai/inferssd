@@ -52,6 +52,11 @@ static constexpr __device__ bool mmvq_supports_hoisted_ncols(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ2_XXS:
             return true;
         default:
             return false;
@@ -66,6 +71,16 @@ static __device__ __forceinline__ void vec_dot_q_cuda_ncols(
         vec_dot_q4_K_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
     } else if constexpr (type == GGML_TYPE_Q5_K) {
         vec_dot_q5_K_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_Q6_K) {
+        vec_dot_q6_K_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        vec_dot_q8_0_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_MXFP4) {
+        vec_dot_mxfp4_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        vec_dot_iq4_xs_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        vec_dot_iq2_xxs_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
     }
 }
 

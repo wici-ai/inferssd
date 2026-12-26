@@ -1174,77 +1174,60 @@ template <int mmq_y, bool need_check, bool check_k = false> static __device__ __
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
     constexpr int blocks_per_iter = MMQ_ITER_K / QK_MXFP4;
-    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR_MXFP4);
-    constexpr int nrows = warp_size / threads_per_row;
-    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
-    const int kbx  = txi / QI_MXFP4;
-    const int kqsx = txi % QI_MXFP4;
-    const int k0 = kbx * (2 * QI_MXFP4) + kqsx;
+    constexpr int rows_per_warp   = warp_size / blocks_per_iter;
+    const int kbx         = threadIdx.x % blocks_per_iter;
+    const int row_in_warp = threadIdx.x / blocks_per_iter;
+    const int k0          = kbx * (2 * QI_MXFP4);
 
     if (!check_k || kbx < kbx_max) {
 #pragma unroll
-        for (int i0 = 0; i0 < mmq_y; i0 += nrows*nwarps) {
-            int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+        for (int i0 = 0; i0 < mmq_y; i0 += nwarps * rows_per_warp) {
+            int i = i0 + threadIdx.y * rows_per_warp + row_in_warp;
 
-            if (need_check) {
+            if constexpr (need_check) {
                 i = min(i, i_max);
             }
 
             const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbx;
-            const int aux_q4 = get_int_b1(bxi->qs, kqsx);
-            const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+            uint32_t qs[4];
+            uint8_t  e;
+            load_mxfp4_block<false>(bxi, qs, e);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*MMQ_MMA_TILE_X_K_Q8_1 + k0 + 0]        = v.x;
-            x_qs[i*MMQ_MMA_TILE_X_K_Q8_1 + k0 + QI_MXFP4] = v.y;
+            const int2 v0 = get_int_from_table_16(int(qs[0]), kvalues_mxfp4);
+            const int2 v1 = get_int_from_table_16(int(qs[1]), kvalues_mxfp4);
+            const int2 v2 = get_int_from_table_16(int(qs[2]), kvalues_mxfp4);
+            const int2 v3 = get_int_from_table_16(int(qs[3]), kvalues_mxfp4);
+            int * dst_qs  = x_qs + i*MMQ_MMA_TILE_X_K_Q8_1 + k0;
+            *reinterpret_cast<int4 *>(dst_qs + 0)        = make_int4(v0.x, v1.x, v2.x, v3.x);
+            *reinterpret_cast<int4 *>(dst_qs + QI_MXFP4) = make_int4(v0.y, v1.y, v2.y, v3.y);
+            x_df[i*MMQ_MMA_TILE_X_K_Q8_1 + kbx] = ggml_cuda_e8m0_to_fp32(e)*0.5f;
 #else
-            x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0]        = v.x;
-            x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + QI_MXFP4] = v.y;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)  || defined(AMD_WMMA_AVAILABLE)
+#pragma unroll
+            for (int kqsx = 0; kqsx < QI_MXFP4; ++kqsx) {
+                const int2 v = get_int_from_table_16(int(qs[kqsx]), kvalues_mxfp4);
+                x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + kqsx + 0]        = v.x;
+                x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + kqsx + QI_MXFP4] = v.y;
+            }
+            x_df[i*(MMQ_TILE_NE_K/QI_MXFP4) + i/QI_MXFP4 + kbx] = ggml_cuda_e8m0_to_fp32(e)*0.5f;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         }
     } else if (kbx < blocks_per_iter / 2 || kbx_max > blocks_per_iter / 2) {
 #pragma unroll
-        for (int i0 = 0; i0 < mmq_y; i0 += nrows*nwarps) {
-            const int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*MMQ_MMA_TILE_X_K_Q8_1 + k0 + 0]        = 0;
-            x_qs[i*MMQ_MMA_TILE_X_K_Q8_1 + k0 + QI_MXFP4] = 0;
-#else
-            x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0]        = 0;
-            x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + QI_MXFP4] = 0;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)  || defined(AMD_WMMA_AVAILABLE)
-        }
-    }
-
-    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI_MXFP4;
-    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
-    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
-
-    if (!check_k || kbxd < kbx_max) {
-#pragma unroll
         for (int i0 = 0; i0 < mmq_y; i0 += nwarps * rows_per_warp) {
-            int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-
-            if (need_check) {
-                i = min(i, i_max);
+            const int i = i0 + threadIdx.y * rows_per_warp + row_in_warp;
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            int * dst_qs = x_qs + i*MMQ_MMA_TILE_X_K_Q8_1 + k0;
+            *reinterpret_cast<int4 *>(dst_qs + 0)        = make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4 *>(dst_qs + QI_MXFP4) = make_int4(0, 0, 0, 0);
+            x_df[i*MMQ_MMA_TILE_X_K_Q8_1 + kbx] = 0.0f;
+#else
+#pragma unroll
+            for (int kqsx = 0; kqsx < QI_MXFP4; ++kqsx) {
+                x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + kqsx + 0]        = 0;
+                x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + kqsx + QI_MXFP4] = 0;
             }
-
-            const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbxd;
-
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_df[i*MMQ_MMA_TILE_X_K_Q8_1                 + kbxd] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
-#else
-            x_df[i*(MMQ_TILE_NE_K/QI_MXFP4) + i/QI_MXFP4 + kbxd] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-        }
-    } else if (kbxd < blocks_per_iter / 2 || kbx_max > blocks_per_iter / 2) {
-#pragma unroll
-        for (int i0 = 0; i0 < mmq_y; i0 += nwarps * rows_per_warp) {
-            const int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_df[i*MMQ_MMA_TILE_X_K_Q8_1                 + kbxd] = 0.0f;
-#else
-            x_df[i*(MMQ_TILE_NE_K/QI_MXFP4) + i/QI_MXFP4 + kbxd] = 0.0f;
+            x_df[i*(MMQ_TILE_NE_K/QI_MXFP4) + i/QI_MXFP4 + kbx] = 0.0f;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         }
     }
@@ -1284,27 +1267,32 @@ static __device__ __forceinline__ void load_tiles_mxfp4_fp4(const char * __restr
             }
 
             const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i * stride + kbx;
+            uint32_t qs[4];
+            uint8_t  e;
+            load_mxfp4_block<false>(bxi, qs, e);
 
             // quantize_mxfp4_mmq permutes nibbles to match the quantized format
-            memcpy(x_qs + i * MMQ_MMA_TILE_X_K_FP4 + k0, bxi->qs, 16);
+            *reinterpret_cast<uint4 *>(x_qs + i * MMQ_MMA_TILE_X_K_FP4 + k0) = make_uint4(qs[0], qs[1], qs[2], qs[3]);
 
             // Load E8M0 scales: pack 2 consecutive scales into one uint32
-            if (kbx % 2 == 0) {
-                uint32_t e = bxi->e;
-                if (load_sc1) {
-                    e |= ((bxi + 1)->e << 8);
+            if constexpr (!check_k) {
+                const uint32_t e_next = __shfl_xor_sync(0xFFFFFFFFu, uint32_t(e), 1, warp_size);
+                if (kbx % 2 == 0) {
+                    x_sc[i * MMQ_MMA_TILE_X_K_FP4 + kbx / 2] = uint32_t(e) | (e_next << 8);
                 }
-                x_sc[i * MMQ_MMA_TILE_X_K_FP4 + kbx / 2] = e;
+            } else if (kbx % 2 == 0) {
+                uint32_t e_pack = e;
+                if (load_sc1) {
+                    e_pack |= (uint32_t((bxi + 1)->e) << 8);
+                }
+                x_sc[i * MMQ_MMA_TILE_X_K_FP4 + kbx / 2] = e_pack;
             }
         }
     } else if (kbx < threads_per_row / 2 || kbx_max > threads_per_row / 2) {
 #pragma unroll
         for (int i0 = 0; i0 < mmq_y; i0 += rows_per_warp * nwarps) {
             const int i = i0 + threadIdx.y * rows_per_warp + row_in_warp;
-            x_qs[i * MMQ_MMA_TILE_X_K_FP4 + k0 + 0] = 0;
-            x_qs[i * MMQ_MMA_TILE_X_K_FP4 + k0 + 1] = 0;
-            x_qs[i * MMQ_MMA_TILE_X_K_FP4 + k0 + 2] = 0;
-            x_qs[i * MMQ_MMA_TILE_X_K_FP4 + k0 + 3] = 0;
+            *reinterpret_cast<uint4 *>(x_qs + i * MMQ_MMA_TILE_X_K_FP4 + k0) = make_uint4(0u, 0u, 0u, 0u);
             if (kbx % 2 == 0) {
                 x_sc[i * MMQ_MMA_TILE_X_K_FP4 + kbx / 2] = 0;
             }

@@ -336,25 +336,94 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
 #define VDR_MXFP4_Q8_1_MMVQ 4
 #define VDR_MXFP4_Q8_1_MMQ  4
 
+template <bool stream = false, typename T>
+static __device__ __forceinline__ T ggml_cuda_ld_mxfp4_aligned(const void * ptr) {
+    const T * typed = reinterpret_cast<const T *>(ptr);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__)
+    if constexpr (stream) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+        return __ldcs(typed);
+#endif
+    }
+#if __CUDA_ARCH__ >= 350
+    return __ldg(typed);
+#else
+    return *typed;
+#endif
+#else
+    return ggml_cuda_ld_weight<stream>(typed);
+#endif
+}
+
+// Zero-OOB, branchless 4-residue aligned loader for 17-byte block_mxfp4 (1-byte aligned).
+// Reads strictly within [bq4, bq4 + 17) using 6 naturally aligned loads
+// (3x 32-bit, 2x 16-bit, 1x 8-bit) uniformly across all 4 address residues,
+// avoiding warp divergence and reconvergence barriers.
+template <bool stream = false>
+static __device__ __forceinline__ void load_mxfp4_block(
+    const block_mxfp4 * __restrict__ bq4, uint32_t (&qs)[4], uint8_t & e) {
+
+    const uint8_t * p     = reinterpret_cast<const uint8_t *>(bq4);
+    const uint32_t  rem   = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) & 3u);
+    const uint32_t  pad   = (4u - rem) & 3u;
+    const uint8_t * b4    = p + pad;
+    const bool      is_03 = ((rem + 1u) & 2u) == 0u;
+
+    const uint32_t off_u1 = is_03 ? (pad + 14u) : (rem & 1u);
+    const uint32_t off_b8 = (rem & 1u) ? 0u : 16u;
+
+    const uint32_t w0     = ggml_cuda_ld_mxfp4_aligned<stream, uint32_t>(b4 + 0);
+    const uint32_t w1     = ggml_cuda_ld_mxfp4_aligned<stream, uint32_t>(b4 + 4);
+    const uint32_t w2     = ggml_cuda_ld_mxfp4_aligned<stream, uint32_t>(b4 + 8);
+    const uint32_t u0     = ggml_cuda_ld_mxfp4_aligned<stream, uint16_t>(b4 + 12);
+    const uint32_t u1     = ggml_cuda_ld_mxfp4_aligned<stream, uint16_t>(p + off_u1);
+    const uint8_t  extra8 = ggml_cuda_ld_mxfp4_aligned<stream, uint8_t>(p + off_b8);
+
+    const uint32_t w3  = u0 | (u1 << 16);
+    const uint32_t a0  = is_03 ? w0 : (u1 << 16);
+    const uint32_t a1  = is_03 ? w1 : w0;
+    const uint32_t a2  = is_03 ? w2 : w1;
+    const uint32_t a3  = is_03 ? w3 : w2;
+    const uint32_t a4  = is_03 ? uint32_t(extra8) : (u0 | (uint32_t(extra8) << 16));
+    const uint32_t rsh = ((rem + 1u) & 3u) << 3;
+
+    e = (rem & 1u) ? extra8 : uint8_t(rem == 0u ? w0 : u1);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__)
+    qs[0] = __funnelshift_r(a0, a1, rsh);
+    qs[1] = __funnelshift_r(a1, a2, rsh);
+    qs[2] = __funnelshift_r(a2, a3, rsh);
+    qs[3] = __funnelshift_r(a3, a4, rsh);
+#else
+    qs[0] = static_cast<uint32_t>(((uint64_t(a1) << 32) | uint64_t(a0)) >> rsh);
+    qs[1] = static_cast<uint32_t>(((uint64_t(a2) << 32) | uint64_t(a1)) >> rsh);
+    qs[2] = static_cast<uint32_t>(((uint64_t(a3) << 32) | uint64_t(a2)) >> rsh);
+    qs[3] = static_cast<uint32_t>(((uint64_t(a4) << 32) | uint64_t(a3)) >> rsh);
+#endif
+}
+
 template <bool stream = false>
 static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
 
+    uint32_t qs[4];
+    uint8_t  e;
+    load_mxfp4_block<stream>(bq4, qs, e);
+
     const int * q8 = (const int *) bq8_1->qs + iqs;
 
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
-        const int aux_q4 = get_int_b1<stream>(bq4->qs, iqs + l);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+        const int2 v = get_int_from_table_16(int(qs[l]), kvalues_mxfp4);
 
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
 
-    const float d = ggml_cuda_e8m0_to_fp32(ggml_cuda_ld_weight<stream>(&bq4->e)) * 0.5f * __low2float(bq8_1->ds);
+    const float d = ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(bq8_1->ds);
     return d * sumi;
 }
 
@@ -1561,5 +1630,207 @@ static __device__ __forceinline__ void vec_dot_q5_K_q8_1_ncols(
         }
 
         acc[j] += dm5f.x*sumf_d - dm5f.y*sumf_m;
+    }
+}
+
+template <int ncols_dst, bool stream = false>
+static __device__ __forceinline__ void vec_dot_q6_K_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
+    const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
+
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+
+    const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift     = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+    const int q8_off       = iqs % QI8_1;
+
+    const int vl = get_int_b2<stream>(bq6_K->ql, iqs);
+    const int vh = get_int_b2<stream>(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+
+    const int8_t * scales = bq6_K->scales + scale_offset;
+    const float    d      = __half2float(ggml_cuda_ld_weight<false>(&bq6_K->d));
+
+    int vi[QR6_K];
+    int sc[QR6_K];
+#pragma unroll
+    for (int r = 0; r < QR6_K; ++r) {
+        sc[r] = ggml_cuda_ld_weight<stream>(&scales[4*r]);
+        const int vil = (vl >> (4*r)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4*r)) << 4) & 0x30303030;
+        vi[r] = __vsubss4((vil | vih), 0x20202020);
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_offset;
+        float sumf = 0.0f;
+#pragma unroll
+        for (int r = 0; r < QR6_K; ++r) {
+            const int   u  = get_int_b4(bq8_1[2*r].qs, q8_off);
+            const float d8 = __low2float(bq8_1[2*r].ds);
+            sumf += d8 * (ggml_cuda_dp4a(vi[r], u, 0) * sc[r]);
+        }
+        acc[j] += d * sumf;
+    }
+}
+
+template <int ncols_dst, bool stream = false>
+static __device__ __forceinline__ void vec_dot_q8_0_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
+    const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
+
+    const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
+
+    // Evict-first 16-bit loads help at ncols <= 4 where L1 thrashing dominates, while at ncols > 4
+    // cached loads avoid splitting adjacent unaligned 2-byte reads across L1 sectors.
+    constexpr bool use_stream = stream && (ncols_dst <= 4);
+    const int   v0   = get_int_b2<use_stream>(bq8_0->qs, iqs + 0);
+    const int   v1   = get_int_b2<use_stream>(bq8_0->qs, iqs + 1);
+    const float d8_0 = __half2float(ggml_cuda_ld_weight<false>(&bq8_0->d));
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby];
+        const int u0   = get_int_b4(bq8_1->qs, iqs + 0);
+        const int u1   = get_int_b4(bq8_1->qs, iqs + 1);
+        const int sumi = ggml_cuda_dp4a(v1, u1, ggml_cuda_dp4a(v0, u0, 0));
+        acc[j] += (d8_0 * __low2float(bq8_1->ds)) * float(sumi);
+    }
+}
+
+template <int ncols_dst, bool stream = false>
+static __device__ __forceinline__ void vec_dot_mxfp4_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
+    const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
+
+    const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+
+    uint32_t qs[4];
+    uint8_t  e;
+    load_mxfp4_block<stream>(bq4, qs, e);
+
+    int2 v[VDR_MXFP4_Q8_1_MMVQ];
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        v[l] = get_int_from_table_16(int(qs[l]), kvalues_mxfp4);
+    }
+    const float dw = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby];
+        const int * q8 = (const int *) bq8_1->qs + iqs;
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+            sumi = ggml_cuda_dp4a(v[l].x, q8[l + 0], sumi);
+            sumi = ggml_cuda_dp4a(v[l].y, q8[l + 4], sumi);
+        }
+        acc[j] += (dw * __low2float(bq8_1->ds)) * float(sumi);
+    }
+}
+
+template <int ncols_dst, bool stream = false>
+static __device__ __forceinline__ void vec_dot_iq4_xs_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
+    const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
+
+    const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
+    const int bq8_sub = iqs / 4;
+
+    const int aux_q4[4] = {
+        get_int_b4<stream>(bq4->qs, iqs + 0),
+        get_int_b4<stream>(bq4->qs, iqs + 1),
+        get_int_b4<stream>(bq4->qs, iqs + 2),
+        get_int_b4<stream>(bq4->qs, iqs + 3),
+    };
+    constexpr bool stream_sc = stream && (ncols_dst <= 4);
+    const int   ls   = ((ggml_cuda_ld_weight<stream_sc>(&bq4->scales_l[iqs/8]) >> (iqs & 0x04)) & 0x0F)
+                     | (((ggml_cuda_ld_weight<stream_sc>(&bq4->scales_h) >> (iqs/2)) & 0x03) << 4);
+    const float d_ls = __half2float(ggml_cuda_ld_weight<stream_sc>(&bq4->d)) * float(ls - 32);
+
+    if constexpr (ncols_dst <= 4) {
+        // Keep only one unpacked int2 live at a time to stay below register occupancy cliffs at ncols <= 4.
+        int sumi[ncols_dst] = {0};
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int2 v = get_int_from_table_16(aux_q4[l], kvalues_iq4nl);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
+                sumi[j] = ggml_cuda_dp4a(v.x, get_int_b4(bq8_1->qs, l + 0), sumi[j]);
+                sumi[j] = ggml_cuda_dp4a(v.y, get_int_b4(bq8_1->qs, l + 4), sumi[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
+            acc[j] += (d_ls * __low2float(bq8_1->ds)) * float(sumi[j]);
+        }
+    } else {
+        // For ncols > 4, unpack all 4 words upfront to avoid holding sumi[ncols_dst] live.
+        int2 v[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            v[l] = get_int_from_table_16(aux_q4[l], kvalues_iq4nl);
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                sumi = ggml_cuda_dp4a(v[l].x, get_int_b4(bq8_1->qs, l + 0), sumi);
+                sumi = ggml_cuda_dp4a(v[l].y, get_int_b4(bq8_1->qs, l + 4), sumi);
+            }
+            acc[j] += (d_ls * __low2float(bq8_1->ds)) * float(sumi);
+        }
+    }
+}
+
+template <int ncols_dst, bool stream = false>
+static __device__ __forceinline__ void vec_dot_iq2_xxs_q8_1_ncols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int kby,
+    const uint32_t stride_col_y, const int kbx, const int iqs, float (&acc)[ncols_dst]) {
+
+    const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
+    const int bq8_sub = iqs / 2;
+
+    constexpr bool use_stream = stream && (ncols_dst > 2);
+    const uint32_t q2    = uint32_t(get_int_b2<use_stream>(bq2->qs, iqs));
+    const uint32_t aux32 = uint32_t(get_int_b2<use_stream>(bq2->qs, iqs + 1));
+
+    int sumi[ncols_dst] = {0};
+#pragma unroll
+    for (int k0 = 0; k0 < 8; k0 += 2) {
+        const uint32_t idx   = (q2 >> (4 * k0)) & 0xFFu;
+        const uint2 grid_pos = ((const uint2 *) iq2xxs_grid)[idx];
+        const uint32_t signs = unpack_ksigns(uint8_t(aux32 >> (7 * k0 / 2)));
+
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        const int grid0  = __vsub4(grid_pos.x ^ signs0, signs0);
+
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        const int grid1  = __vsub4(grid_pos.y ^ signs1, signs1);
+
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
+            const int u0 = get_int_b4(bq8_1->qs, k0 + 0);
+            const int u1 = get_int_b4(bq8_1->qs, k0 + 1);
+            sumi[j] = ggml_cuda_dp4a(grid0, u0, sumi[j]);
+            sumi[j] = ggml_cuda_dp4a(grid1, u1, sumi[j]);
+        }
+    }
+
+    const float d  = __half2float(ggml_cuda_ld_weight<false>(&bq2->d));
+    const int   ls = int(aux32 >> 27) | 1; // (scale * 2 + 1)
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
+        const int s = (sumi[j] * ls) / 8;
+        acc[j] += (d * __low2float(bq8_1->ds)) * float(s);
     }
 }
