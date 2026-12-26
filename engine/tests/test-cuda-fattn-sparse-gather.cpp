@@ -1,8 +1,7 @@
-// Regression tests for CUDA/HIP sparse FlashAttention gather-dequant head-offset boundaries:
-// verifies that gathered F16 K/V tensors with head offsets exceeding INT32_MAX (both when nb12
-// fits in int32_t but nb12 * z_KV overflows, and when nb12 itself exceeds INT32_MAX) execute
-// without illegal memory access and produce accurate outputs across all heads on both MMA and
-// fallback sparse paths.
+// Regression tests for CUDA/HIP sparse FlashAttention gather buffers larger than INT32_MAX bytes.
+// With [D, gathered_kv, heads, streams], these shapes overflowed the 32-bit head stride or its
+// product with the head index. The head-inner layout keeps the head stride small and uses
+// 64-bit row offsets. Check the results across all heads on the MMA and fallback paths.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -130,7 +129,7 @@ static bool run_gather_offset_case(
     std::vector<float> out_h((size_t) ggml_nelements(out));
     ggml_backend_tensor_get(out, out_h.data(), 0, out_h.size() * sizeof(float));
 
-    // Check first, middle, and last query across every single head (including heads past INT32_MAX).
+    // Check every head at the first, middle, and last queries, including row offsets past INT32_MAX bytes.
     float max_err = 0.0f;
     const int64_t check_qs[3] = { 0, n_q / 2, n_q - 1 };
     for (int qi = 0; qi < 3; ++qi) {
@@ -188,16 +187,16 @@ int main() {
 
     bool ok = true;
 
-    // 1. Stride nb12 fits in int32_t (327680 * 512 = 167772160), product nb12 * z_KV overflows INT32_MAX at z_KV >= 13
+    // 1. The former nb12 fit in int32_t (327680 * 512 = 167772160), but nb12 * z_KV overflowed at z_KV >= 13
     //    (packed permuted Q4_0 K with V_is_K_view: ~4.2 GiB VRAM, exercises sparse MMA).
     ok &= run_gather_offset_case(gpu, 256, 16, 8, 655360, 160, 2048, true,
                                  "mma-product-overflow-v-is-k");
 
-    // 2. Same nb12 * z_KV > INT32_MAX boundary on sparse fallback MHA kernel (gqa == 1, ~4.2 GiB VRAM).
+    // 2. Same shape on the sparse fallback MHA kernel (gqa == 1, ~4.2 GiB VRAM).
     ok &= run_gather_offset_case(gpu, 256, 16, 1, 655360, 160, 2048, true,
                                  "fallback-product-overflow-v-is-k");
 
-    // 3. Stride nb12 itself exceeds INT32_MAX (4198400 * 512 = 2149580800 > INT32_MAX, ~6.8 GiB VRAM).
+    // 3. The former nb12 itself exceeded INT32_MAX (4198400 * 512 = 2149580800, ~6.8 GiB VRAM).
     if (free_gib >= 9.0) {
         ok &= run_gather_offset_case(gpu, 256, 2, 8, 8396800, 2050, 2048, true,
                                      "mma-stride-overflow-v-is-k");
