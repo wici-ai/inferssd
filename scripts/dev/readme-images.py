@@ -49,14 +49,13 @@ LINKS = [  # file, icon, text at 14px
     ("language", "globe", "简体中文", 56),
     ("language-zh-CN", "globe", "English", 51),
 ]
-PLATFORMS = [  # file, icon, name at 13px, backends
-    ("macos", "apple", "macOS", 45, ["Metal"]),
-    ("windows", "windows", "Windows", 57, ["CUDA", "Vulkan"]),
-    ("linux", "linux", "Linux", 35, ["CUDA", "ROCm", "Vulkan"]),
-    ("freebsd", "freebsd", "FreeBSD", 55, ["Vulkan"]),
+PLATFORMS = [  # file, name and backends at 13px
+    ("macos", ("macOS", 45), ("Metal", 32)),
+    ("windows", ("Windows", 57), ("CUDA · Vulkan", 87)),
+    ("linux", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
+    ("freebsd", ("FreeBSD", 55), ("Vulkan", 39)),
 ]
-BACKENDS = {"CUDA": 31, "Metal": 27, "ROCm": 34, "Vulkan": 33}  # widths at 11px
-PAD = 6  # on each side of an image; with the space between images, items are 16px apart
+PAD = 6  # on each side of a link; with the space between images, links are 16px apart
 
 # GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
 THEMES = {
@@ -65,14 +64,14 @@ THEMES = {
         "muted": "#59636e",
         "total": "#c8dcf5",
         "active": "#0969da",
-        "tag": "#eff1f3",
+        "line": "#d1d9e0",
     },
     "dark": {
         "text": "#e6edf3",
         "muted": "#9198a1",
         "total": "#30415a",
         "active": "#4493f8",
-        "tag": "#262c36",
+        "line": "#3d444d",
     },
 }
 
@@ -140,38 +139,51 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     return "\n".join([*out, "</svg>", ""])
 
 
-def label(
-    icon: str, name: str, length: int, size: int, ink: str, tint: str, tags: list, color: dict
-) -> str:
-    """An icon and a name, followed by a small tag for each backend."""
-    x = PAD + 22
-    out = [
-        symbol(icon),
-        f'<use href="#{icon}" x="{PAD}" y="4" width="16" height="16"/>',
-        text(x, 12 + size * 0.35, ink, name, f'{fit(length)} font-size="{size}" font-weight="600"'),
-    ]
-    x += length + 3
-    for tag in tags:
-        out.append(
-            f'<rect x="{x + 3}" y="3.5" width="{BACKENDS[tag] + 10}" height="17" rx="4"'
-            f' fill="{color["tag"]}"/>'
-        )
-        out.append(text(x + 8, 16, color["muted"], tag, f'{fit(BACKENDS[tag])} font-size="11"'))
-        x += BACKENDS[tag] + 13
-    width = x - (0 if tags else 3) + PAD
+def strip(width: int, body: list[str], color: str) -> str:
+    """One image of the two rows under the logo."""
     head = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24"'
-        f' viewBox="0 0 {width} 24" font-family="{FONTS}" fill="{tint}" color="{tint}">'
+        f' viewBox="0 0 {width} 24" font-family="{FONTS}" fill="{color}" color="{color}">'
     )
-    return "\n".join([head, *out, "</svg>", ""])
+    return "\n".join([head, *body, "</svg>", ""])
+
+
+def link(icon: str, name: str, length: int, color: dict[str, str]) -> str:
+    accent = color["active"]
+    body = [
+        symbol(icon),
+        f'<use href="#{icon}" x="{PAD}" y="4" width="16" height="16"/>',
+        text(PAD + 22, 17, accent, name, f'{fit(length)} font-size="14" font-weight="600"'),
+    ]
+    return strip(PAD + 22 + length + PAD, body, accent)
+
+
+def platform(name: tuple, backends: tuple, first: bool, last: bool, color: dict[str, str]) -> str:
+    """A platform and its backends, with a line after it unless it is the last."""
+    x = 0 if first else 8
+    end = x + name[1] + 7 + backends[1]
+    bold = f'{fit(name[1])} font-size="13" font-weight="600"'
+    body = [
+        text(x, 16.5, color["text"], name[0], bold),
+        text(
+            end - backends[1],
+            16.5,
+            color["muted"],
+            backends[0],
+            f'{fit(backends[1])} font-size="13"',
+        ),
+    ]
+    if not last:
+        body.append(f'<rect x="{end + 12}" y="5" width="1" height="14" fill="{color["line"]}"/>')
+    return strip(end if last else end + 13, body, color["text"])
 
 
 def main() -> None:
     for theme, color in THEMES.items():
-        accent, ink, muted = color["active"], color["text"], color["muted"]
-        images = {f: label(i, n, w, 14, accent, accent, [], color) for f, i, n, w in LINKS}
-        for file, icon, name, length, tags in PLATFORMS:
-            images[file] = label(icon, name, length, 13, ink, muted, tags, color)
+        images = {file: link(icon, name, length, color) for file, icon, name, length in LINKS}
+        for i, (file, name, backends) in enumerate(PLATFORMS):
+            last = i == len(PLATFORMS) - 1
+            images[file] = platform(name, backends, i == 0, last, color)
         for file, image in images.items():
             (OUT / f"{file}-{theme}.svg").write_bytes(image.encode())
     for readme, prefix, legend in READMES:
