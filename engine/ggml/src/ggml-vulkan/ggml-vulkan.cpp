@@ -10998,14 +10998,15 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
                 workgroups_y /= gqa_ratio;
             }
         }
-    } else if (N <= 8 && qk_ratio > 1 &&
+    } else if (n_rows_all <= 8 && qk_ratio > 1 &&
                qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // Grouped query attention: fold up to max_gqa Q heads per KV head into the row
-        // dimension of each workgroup. For partial grouping (qk_ratio > max_gqa, e.g.
-        // MLA with 128 Q heads per KV head), require best_gqa > N so grouping strictly
-        // reduces total KV tile reads vs. batching queries across Br rows.
+        // dimension of each workgroup. Decision is based on n_rows_all (not the local range
+        // row count) so row-range dispatches with a short final tail keep identical kernels.
+        // For partial grouping (qk_ratio > max_gqa, e.g. MLA with 128 Q heads per KV head),
+        // require best_gqa > n_rows_all so grouping strictly reduces total KV tile reads.
         const uint32_t best_gqa = best_gqa_divisor(qk_ratio, max_gqa);
-        if (best_gqa > 1 && (best_gqa == qk_ratio || best_gqa > N)) {
+        if (best_gqa > 1 && (best_gqa == qk_ratio || best_gqa > n_rows_all)) {
             gqa_ratio = best_gqa;
             N = gqa_ratio;
             workgroups_y /= gqa_ratio;
@@ -11020,7 +11021,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     while (gqa_ratio > 1 && gqa_ratio > tuning_params.block_rows) {
         workgroups_y = (uint32_t) neq2;
         uint32_t next_gqa = best_gqa_divisor(qk_ratio, tuning_params.block_rows);
-        if (!use_sparse && next_gqa < qk_ratio && next_gqa <= (uint32_t) neq1) {
+        if (!use_sparse && next_gqa < qk_ratio && next_gqa <= n_rows_all) {
             next_gqa = 1;
         }
         gqa_ratio = next_gqa;
@@ -11038,6 +11039,8 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     GGML_ASSERT(!use_sparse || gqa_ratio > 1 || tuning_params.block_rows == 1);
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
+    // Under GQA grouping, the shader steps Q rows by head stride (nbq2) rather than token stride (nbq1).
+    const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
     uint32_t v_stride = (uint32_t)(nbv1 / ggml_type_size(v->type));
 
@@ -11054,7 +11057,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     bool aligned = !use_sparse &&
                    (KV % alignment) == 0 &&
                    // the "aligned" shader variant will forcibly align strides, for performance
-                   (q_stride & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
+                   (q_stride_eff & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
 
     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
