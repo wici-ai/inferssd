@@ -24,6 +24,10 @@
 #include "ggml-cuda.h"
 #include "ggml-ssd/platform/file.h"
 
+#ifndef GGML_USE_HIP
+#include <cuda_runtime_api.h>
+#endif
+
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
@@ -285,9 +289,18 @@ void run() {
         ? reinterpret_cast<ggml_backend_graph_captures_t>(
             ggml_backend_reg_get_proc_address(gpu_reg, GGML_BACKEND_GRAPH_CAPTURES_PROC_NAME))
         : nullptr;
-    const bool graphs_enabled = get_graph_captures != nullptr &&
+    bool graphs_enabled = get_graph_captures != nullptr &&
         std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr;
-    const uint64_t captures_before = get_graph_captures ? get_graph_captures(gpu) : 0;
+#ifndef GGML_USE_HIP
+    // ggml_cuda_graph_set_enabled disables graphs on pre-Ampere NVIDIA GPUs.
+    if (graphs_enabled) {
+        int major = 0;
+        require(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess,
+                "cannot query CUDA compute capability");
+        graphs_enabled = major >= 8;
+    }
+#endif
+    uint64_t streamed_captures = 0;
     for (int iter = 0; iter < 3; ++iter) {
         for (int n_tokens : { 1, 2, 3, 4, 8, 16, 32 }) {
             std::vector<float> x(size_t(K) * n_tokens);
@@ -295,22 +308,23 @@ void run() {
                 v = normal(rng);
             }
             const std::vector<float> ref = run_graph(sched, ref_w, r, n_tokens, x);
+            const uint64_t before = get_graph_captures ? get_graph_captures(gpu) : 0;
             for (int pass = 0; pass < 4; ++pass) {
                 const std::vector<float> got = run_graph(sched, filed, r, n_tokens, x);
                 require(std::memcmp(got.data(), ref.data(), sizeof(float) * got.size()) == 0,
                         "capture-overlap drive product differs at iter=" + std::to_string(iter) +
                         " tokens=" + std::to_string(n_tokens) + " pass=" + std::to_string(pass));
             }
+            if (get_graph_captures) {
+                streamed_captures += get_graph_captures(gpu) - before;
+            }
         }
     }
-    const uint64_t captures_after = get_graph_captures ? get_graph_captures(gpu) : 0;
     if (graphs_enabled) {
-        require(captures_after > captures_before,
-                "capture-overlap loop recorded zero device graph captures (" +
-                std::to_string(captures_before) + " -> " + std::to_string(captures_after) + ")");
+        require(streamed_captures > 0, "capture-overlap loop recorded zero streamed device graph captures");
     }
     std::printf("drive_capture_overlap_ok captures=%llu\n",
-                (unsigned long long) (captures_after - captures_before));
+                (unsigned long long) streamed_captures);
     // the file cut inside the last matrix: its read comes back short, and the graph fails
     require(ftruncate(data.fd, off_t(offset[n_host - 1] + nbytes / 2)) == 0, "truncate failed");
     {
