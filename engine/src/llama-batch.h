@@ -111,6 +111,10 @@ public:
     // sequence-set-wise split - each ubatch contains a single sequence-set
     llama_ubatch split_seq(uint32_t n_ubatch);
 
+    // exact sequence-set split - each ubatch keeps sequence membership strictly constant
+    // and never jumps past an overlapping sequence set
+    llama_ubatch split_seq_exact(uint32_t n_ubatch);
+
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);

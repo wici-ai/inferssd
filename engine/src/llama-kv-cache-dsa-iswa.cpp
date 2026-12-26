@@ -289,7 +289,7 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
         while (true) {
             // fork: split_equal takes 2 args in this tree (no n_keep_tail parameter)
             auto ubatch = (mem_mtp_h && embd_all)
-                ? balloc.split_seq(n_ubatch)
+                ? balloc.split_seq_exact(n_ubatch)
                 : balloc.split_equal(n_ubatch, !unified);
 
             if (ubatch.n_tokens == 0) {
@@ -304,34 +304,45 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
             break;
         }
 
-        // Preserve each sequence's verification block in one ubatch when rollback planes are enabled:
+        // Preserve each sequence's exclusive verification block in one ubatch when rollback planes are enabled:
         // unequal sequence lengths under split_equal can peel off early rows and overwrite rollback history.
-        if (mem_mtp_h && !embd_all && mem_mtp_h->n_rs_seq > 0 && ubatches.size() > 1) {
+        const uint32_t max_rollback = (mem_mtp_h && n_ubatch > 0)
+            ? std::min<uint32_t>(mem_mtp_h->n_rs_seq, n_ubatch - 1)
+            : 0;
+        if (mem_mtp_h && !embd_all && max_rollback > 0 && ubatches.size() > 1) {
             std::unordered_map<llama_seq_id, uint32_t> total_toks;
             std::unordered_map<llama_seq_id, uint32_t> last_toks;
             for (const auto & ub : ubatches) {
                 for (uint32_t s = 0; s < ub.n_seqs; ++s) {
                     const uint32_t i = s * ub.n_seq_tokens;
-                    for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
-                        const llama_seq_id seq_id = ub.seq_id[i][j];
+                    if (ub.n_seq_id[i] == 1) {
+                        const llama_seq_id seq_id = ub.seq_id[i][0];
                         total_toks[seq_id] += ub.n_seq_tokens;
                         last_toks[seq_id]   = ub.n_seq_tokens;
+                    } else {
+                        // A shared prefix row cannot be rolled back; reset any earlier count for its sequences.
+                        for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
+                            const llama_seq_id seq_id = ub.seq_id[i][j];
+                            total_toks[seq_id] = 0;
+                            last_toks[seq_id]  = 0;
+                        }
                     }
                 }
             }
             bool split_rollback = false;
             for (const auto & [seq_id, total] : total_toks) {
-                const uint32_t need = std::min<uint32_t>(total, 1u + mem_mtp_h->n_rs_seq);
+                const uint32_t need = std::min<uint32_t>(total, 1u + max_rollback);
                 if (need >= 2 && last_toks[seq_id] < need) {
                     split_rollback = true;
                     break;
                 }
             }
             if (split_rollback) {
+                const auto saved_out_ids = balloc.get_out_ids();
                 balloc.split_reset();
                 std::vector<llama_ubatch> seq_ubatches;
                 while (true) {
-                    auto ub = balloc.split_seq(n_ubatch);
+                    auto ub = balloc.split_seq_exact(n_ubatch);
                     if (ub.n_tokens == 0) {
                         break;
                     }
@@ -339,6 +350,8 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
                 }
                 if (balloc.get_n_used() == balloc.get_n_tokens() && mem_mtp_h->prepare(seq_ubatches)) {
                     ubatches = std::move(seq_ubatches);
+                } else {
+                    balloc.get_out_ids() = saved_out_ids;
                 }
             }
         }
