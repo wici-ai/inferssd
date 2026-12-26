@@ -1279,23 +1279,31 @@ struct reasoning_choice {
 // takes the template's highest that does not exceed it, or its least if all of them do. "on" uses the default.
 // A model that does not think runs without thinking whatever is asked.
 static reasoning_choice resolve_reasoning_effort(const server_chat_params & opt, const std::string & effort,
-                                                 const json & request_kwargs) {
+                                                 const json & request_kwargs, bool has_tools) {
     const auto & reasoning = opt.reasoning;
     if (!reasoning) {
         return {false, ""};
     }
     const auto & offered = reasoning->efforts;
+    const auto hy_off = [&](const std::string & value) {
+        return value == "no_think" &&
+               inferssd::chat::is_hy_v4_template(inferssd::chat::select_template(opt.tmpls.get(), has_tools).source());
+    };
     // A request's native effort already names the template mode. In particular, Qwen4's
     // native low enables thinking even though the client-facing low switches it off.
     const auto native = request_kwargs.find("reasoning_effort");
     if (native != request_kwargs.end() && native->is_string()) {
         const auto & value = native->get_ref<const std::string &>();
-        if (reasoning->can_turn_off && value == "off") {
+        if (reasoning->can_turn_off && (value == "off" || value == "none" || hy_off(value))) {
             return {false, value};
         }
         if (std::find(offered.begin(), offered.end(), value) != offered.end()) {
             return {true, value};
         }
+    }
+    // Older /props responses offered no_think as a top-level effort. Keep those requests working.
+    if (reasoning->can_turn_off && hy_off(effort)) {
+        return {false, ""};
     }
     if (reasoning->can_turn_off && (effort == "minimal" || effort == "low")) {
         // Switch-only templates have no light mode. Qwen4's native low still opens <think>,
@@ -1797,6 +1805,13 @@ json oaicompat_chat_params_parse(
     // merge the template args provided from command line with the args provided in the user request
     auto chat_template_kwargs_object = json_value(body, "chat_template_kwargs", json::object());
     inputs.chat_template_kwargs = opt.chat_template_kwargs;
+    // Hy4 ignores the switch itself. Clear an inherited effort before merging the request's own kwargs
+    // so an explicit switch can turn thinking off even without a top-level reasoning_effort.
+    if (inputs.chat_template_kwargs.count("reasoning_effort") && chat_template_kwargs_object.contains("enable_thinking") &&
+            chat_template_kwargs_object.at("enable_thinking") == false && opt.use_jinja &&
+            inferssd::chat::is_hy_v4_template(inferssd::chat::select_template(opt.tmpls.get(), has_tools).source())) {
+        inputs.chat_template_kwargs.erase("reasoning_effort");
+    }
     for (const auto & item : chat_template_kwargs_object.items()) {
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
@@ -1811,7 +1826,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("\"reasoning_effort\" must be a string");
         }
         const std::string      asked  = effort.get<std::string>();
-        const reasoning_choice choice = resolve_reasoning_effort(opt, asked, chat_template_kwargs_object);
+        const reasoning_choice choice = resolve_reasoning_effort(opt, asked, chat_template_kwargs_object, has_tools);
         const std::string used = !choice.think         ? std::string("thinking off") :
                                  choice.effort.empty() ? std::string("the template's default") :
                                                          "\"" + choice.effort + "\"";

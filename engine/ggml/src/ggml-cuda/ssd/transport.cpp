@@ -1,6 +1,7 @@
 #include "ggml-ssd/gpu/transport.h"
 #include "host/arbiter.h"
 #include "stream/transport-core.h"
+#include "backend-functions.h"
 #include "ggml-cuda.h"
 #include "gpu-runtime.h"
 
@@ -161,7 +162,7 @@ bool cuda_copy_host_async(void * p, size_t item_index, const ssd::gpu::stream_it
         int64_t wait_release_item, uint64_t, uint64_t * out_ready_token) noexcept {
     auto & ctx = *static_cast<cuda_transport_ctx *>(p);
     if (wait_release_item >= 0 &&
-            cudaStreamWaitEvent(ctx.copy, ctx.items[size_t(wait_release_item)].released, 0) != cudaSuccess) {
+            ggml_cuda_stream_wait_event_capture_safe(ctx.copy, ctx.items[size_t(wait_release_item)].released) != cudaSuccess) {
         return false;
     }
     if (cudaMemcpyAsync(item.device, item.host, item.bytes, cudaMemcpyHostToDevice, ctx.copy) != cudaSuccess ||
@@ -180,7 +181,7 @@ bool cuda_copy_stage_chunk(void * p, size_t, const ssd::gpu::stream_item & item,
         uint64_t *, uint64_t * out_slot_token) noexcept {
     auto & ctx = *static_cast<cuda_transport_ctx *>(p);
     if (first_chunk && wait_release_item >= 0 &&
-            cudaStreamWaitEvent(ctx.copy, ctx.items[size_t(wait_release_item)].released, 0) != cudaSuccess) {
+            ggml_cuda_stream_wait_event_capture_safe(ctx.copy, ctx.items[size_t(wait_release_item)].released) != cudaSuccess) {
         return false;
     }
     if (cudaMemcpyAsync(static_cast<char *>(item.device) + dst_offset_in_item,

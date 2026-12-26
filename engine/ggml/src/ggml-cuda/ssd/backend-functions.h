@@ -24,4 +24,8 @@ size_t ggml_cuda_moe_stream_mm_device_bytes(void *);
 cudaError_t ggml_cuda_malloc_reclaiming(void ** ptr, size_t size, int device);
 // Structured admission failure from the calling thread's most recent failed ggml_cuda_malloc_reclaiming().
 bool ggml_cuda_malloc_reclaiming_last_failure(bool * is_memory_pressure, bool * has_deficit, size_t * deficit_bytes);
+// Enqueues a stream wait on `event` without colliding with an active HIP graph capture on the
+// event's originating stream (ROCm returns hipErrorStreamCaptureIsolation / 905 if another thread
+// calls hipStreamWaitEvent while the event's stream is capturing, even in Relaxed capture mode).
+cudaError_t ggml_cuda_stream_wait_event_capture_safe(cudaStream_t stream, cudaEvent_t event);
 }

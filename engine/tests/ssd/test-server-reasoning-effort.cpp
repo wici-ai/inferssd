@@ -488,6 +488,96 @@ static void test_qwen4_reasoning_effort_normalization() {
             "system-only prompt with add_generation_prompt=false must omit directive for prefix probing");
 }
 
+static void test_hy_v4_flash_reasoning_effort() {
+    const auto make_hy4_template = [](const std::string & allowed) {
+        return std::string(R"JINJA({%- set HYTK = ':6124c78e' -%}
+{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}
+{%- elif reasoning_effort not in )JINJA") + allowed + R"JINJA( -%}{{- raise_exception('bad effort') -}}{%- endif -%}
+{{- '<｜hy_start' ~ HYTK ~ '｜>system<｜hy_middle' ~ HYTK ~ '｜><｜reasoning_mode' ~ HYTK ~ '｜>reasoning_effort:' ~ reasoning_effort ~ '<｜hy_end' ~ HYTK ~ '｜>' -}}
+{%- for m in messages -%}
+    {{- '<｜hy_start' ~ HYTK ~ '｜>' ~ m.role ~ '<｜hy_middle' ~ HYTK ~ '｜>' -}}
+    {%- if m.role == 'assistant' -%}
+        {{- '<think' ~ HYTK ~ '>' ~ (m.reasoning_content if m.reasoning_content is defined and m.reasoning_content and reasoning_effort != 'no_think' else '') ~ '</think' ~ HYTK ~ '>' ~ m.content -}}
+    {%- else -%}
+        {{- m.content -}}
+    {%- endif -%}
+    {{- '<｜hy_end' ~ HYTK ~ '｜>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<｜hy_start' ~ HYTK ~ '｜>assistant<｜hy_middle' ~ HYTK ~ '｜><think' ~ HYTK ~ '>' -}}
+    {%- if reasoning_effort == 'no_think' -%}{{- '</think' ~ HYTK ~ '>' -}}{%- endif -%}
+{%- endif -%})JINJA";
+    };
+
+    // 4-effort GGUF template: max, high, low, no_think (default high).
+    {
+        fixture f(make_hy4_template("['max', 'high', 'low', 'no_think']"));
+        require(offers(f, true, {"max", "high", "low"}, "high"), "Hy4.1-flash 4-effort" + offer(f));
+        const auto check = [&](const std::string & p, const std::string & effort, bool closed) {
+            require(p.find("reasoning_effort:" + effort) != std::string::npos,
+                    "expected reasoning_effort:" + effort + " in:\n" + p);
+            require(string_ends_with(p, closed ? "<think:6124c78e></think:6124c78e>" : "<think:6124c78e>"),
+                    "unexpected think opener in:\n" + p);
+        };
+        check(f.prompt(nullptr), "high", false);
+        check(f.prompt("on"), "high", false);
+        check(f.prompt("none"), "no_think", true);
+        check(f.prompt("no_think"), "no_think", true);
+        check(f.prompt("minimal"), "low", false);
+        check(f.prompt("low"), "low", false);
+        check(f.prompt("medium"), "low", false);
+        check(f.prompt("high"), "high", false);
+        check(f.prompt("xhigh"), "high", false);
+        check(f.prompt("max"), "max", false);
+        check(f.responses_prompt("none"), "no_think", true);
+        check(f.responses_prompt("no_think"), "no_think", true);
+        check(f.responses_prompt("low"), "low", false);
+        check(f.anthropic_prompt(nullptr, nullptr), "no_think", true);
+        check(f.anthropic_prompt("disabled", "high"), "no_think", true);
+        check(f.anthropic_prompt("adaptive", nullptr), "high", false);
+        check(f.anthropic_prompt("adaptive", "low"), "low", false);
+        check(f.anthropic_prompt("adaptive", "max"), "max", false);
+
+        // THINKING_OFF via chat_template_kwargs (enable_thinking=false) and native reasoning_effort='no_think'.
+        json kwarg_off = json::parse(R"({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false}
+        })");
+        check(f.prompt_of(kwarg_off), "no_think", true);
+
+        json native_off = json::parse(R"({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"reasoning_effort": "no_think"}
+        })");
+        check(f.prompt_of(native_off), "no_think", true);
+
+        f.opt.chat_template_kwargs["reasoning_effort"] = "\"high\"";
+        check(f.prompt_of(kwarg_off), "no_think", true);
+        kwarg_off["chat_template_kwargs"]["reasoning_effort"] = "low";
+        check(f.prompt_of(kwarg_off), "low", false);
+    }
+
+    // 2-effort upstream template: no_think, high (default high).
+    {
+        const fixture f(make_hy4_template("['no_think', 'high']"));
+        require(offers(f, true, {"high"}, "high"), "Hy4.1-flash 2-effort" + offer(f));
+        require(string_ends_with(f.prompt("none"), "<think:6124c78e></think:6124c78e>"),
+                "Hy4.1-flash 2-effort: none must map to no_think");
+        require(f.prompt("high") == f.prompt(nullptr) && string_ends_with(f.prompt("high"), "<think:6124c78e>"),
+                "Hy4.1-flash 2-effort: high must open thinking");
+    }
+
+    // A custom template without Hy4's switch mapping still needs its native choice in /props.
+    {
+        const fixture f(thinking_turns +
+            "{%- if add_generation_prompt -%}<|assistant|><think>"
+            "{%- if reasoning_effort == 'no_think' -%}</think>{%- endif -%}{%- endif -%}");
+        require(offers(f, false, {"no_think"}, ""), "native effort without a switch" + offer(f));
+        require(string_ends_with(f.prompt("no_think"), "<think></think>"), "native effort must still reach the template");
+    }
+}
+
 int main(int argc, char **) {
     try {
         require(argc == 1, "usage: test-server-reasoning-effort");
@@ -499,6 +589,7 @@ int main(int argc, char **) {
         test_anthropic();
         test_model_templates();
         test_qwen4_reasoning_effort_normalization();
+        test_hy_v4_flash_reasoning_effort();
         std::puts("reasoning effort: PASS (no model loaded)");
     } catch (const std::exception & e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }

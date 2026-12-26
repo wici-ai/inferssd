@@ -131,7 +131,11 @@ direct_io_status upload_direct_spans_to_device(
 } // namespace
 
 bool llama_ssd_device_streams(ggml_backend_dev_t dev) {
-    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+    if (!dev) {
+        return false;
+    }
+    const auto dev_type = ggml_backend_dev_type(dev);
+    if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return false;
     }
     const auto registry = ggml_backend_dev_backend_reg(dev);
@@ -377,6 +381,12 @@ bool llama_dense_homes::pin_next() {
     }
     ggml_backend_buffer_t pinned = ggml_backend_buft_alloc_buffer(buft, bytes);
     if (!pinned) {
+        return false;
+    }
+    if (ggml_backend_buffer_get_type(pinned) != buft) {
+        // Reject silent fallback to pageable CPU memory (e.g. ROCm/CUDA host allocator hitting
+        // TTM or pinned-memory limits) so layers stay on Direct I/O instead of duplicating in RAM.
+        ggml_backend_buffer_free(pinned);
         return false;
     }
     ggml_backend_buffer_set_usage(pinned, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);

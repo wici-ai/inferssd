@@ -33,6 +33,7 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <filesystem>
 #include <mutex>
@@ -5411,6 +5412,7 @@ private:
             metrics.on_decoded(slots);
 
             if (ret == 2 && decode_cancel.triggered.load(std::memory_order_acquire)) {
+                auto * mem = llama_get_memory(ctx);
                 for (server_slot * s : decode_cancel.batch_slots) {
                     if (s->is_processing()) {
                         SLT_INF(*s, "%s", "aborted in-flight decode after client cancellation\n");
@@ -5420,8 +5422,62 @@ private:
                         if (s->state == SLOT_STATE_DONE_PROMPT) {
                             s->state = SLOT_STATE_PROCESSING_PROMPT;
                         }
+
+                        const bool can_preserve_prompt =
+                            s->task && s->task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            !s->task->is_child() && !s->task->side_job_ready_ms;
+
+                        llama_pos abort_pos_min = std::numeric_limits<llama_pos>::max();
+                        for (int32_t k = 0; k < remaining_batch.n_tokens; ++k) {
+                            for (int32_t j = 0; j < remaining_batch.n_seq_id[k]; ++j) {
+                                if (remaining_batch.seq_id[k][j] == s->id) {
+                                    abort_pos_min = std::min(abort_pos_min, remaining_batch.pos[k]);
+                                }
+                            }
+                        }
+
                         s->release();
-                        s->prompt_clear(false);
+
+                        bool preserved = false;
+                        if (can_preserve_prompt && mem && !s->prompt.tokens.empty() &&
+                                abort_pos_min != std::numeric_limits<llama_pos>::max() &&
+                                abort_pos_min > 0) {
+                            const size_t n_keep = s->prompt.tokens.size_up_to_pos(abort_pos_min);
+                            if (n_keep > 0) {
+                                const llama_pos expected_pos_max = s->prompt.tokens.pos_next(n_keep) - 1;
+                                const bool rm_ok = llama_memory_seq_rm(mem, s->id, abort_pos_min, -1);
+                                const llama_pos mem_pos_min = llama_memory_seq_pos_min(mem, s->id);
+                                const llama_pos mem_pos_max = llama_memory_seq_pos_max(mem, s->id);
+                                const bool swa_ok = n_swa <= 0 ||
+                                    llama_model_swa_covers(model, mem_pos_min, expected_pos_max + 1);
+                                if (rm_ok && mem_pos_min >= 0 && mem_pos_max == expected_pos_max && swa_ok) {
+                                    s->prompt.tokens.keep_first(n_keep);
+                                    if (s->prompt.rows_in_place()) {
+                                        s->prompt.n_in_place = -1;
+                                    }
+                                    for (auto it = s->prompt.checkpoints.begin(); it != s->prompt.checkpoints.end();) {
+                                        if (it->pos_max > expected_pos_max || it->n_tokens > (int64_t) n_keep) {
+                                            llama_ssd_host_note_memory_change(ctx);
+                                            it = s->prompt.checkpoints.erase(it);
+                                        } else {
+                                            ++it;
+                                        }
+                                    }
+                                    drop_lost_kept_checkpoints(*s);
+                                    s->invalidate_prompt_stage();
+                                    if (s->can_speculate()) {
+                                        s->clear_spec();
+                                    }
+                                    SLT_INF(*s, "preserved decoded prompt prefix of %zu tokens after in-flight cancellation (pos = [%d, %d])\n",
+                                            n_keep, mem_pos_min, mem_pos_max);
+                                    preserved = true;
+                                }
+                            }
+                        }
+
+                        if (!preserved) {
+                            s->prompt_clear(false);
+                        }
                     }
                 }
                 break;

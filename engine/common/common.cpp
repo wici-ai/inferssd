@@ -1317,6 +1317,7 @@ common_init_result::common_init_result(
         return;
     }
 
+    params.kv_unified = llama_kv_unified(lctx);
     pimpl->context.reset(lctx);
 }
 

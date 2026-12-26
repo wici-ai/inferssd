@@ -148,7 +148,7 @@ jobs:
       - name: Configure
         run: cmake --preset linux-vulkan -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
       - name: Build
-        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server test-vulkan-vram-tier
+        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server test-vulkan-vram-tier test-ssd-dense-stream-vulkan
 
   windows-cuda-compile:
     if: github.repository == 'wici-ai/inferssd' && !inputs.prewarm-only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)

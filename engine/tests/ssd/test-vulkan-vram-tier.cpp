@@ -183,6 +183,20 @@ int main() {
                 ggml_backend_t check_be = ggml_backend_dev_init(cand, nullptr);
                 if (check_be) {
                     const int ord = p->device_ordinal(check_be);
+                    if (dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                        if (p->residency != nullptr) {
+                            ggml_backend_free(check_be);
+                            fail("Vulkan IGPU provider must not expose discrete residency tier");
+                        }
+                        if (p->transport != nullptr) {
+                            if (!p->attach_services || !p->stream || p->stream(check_be) != check_be) {
+                                ggml_backend_free(check_be);
+                                fail("Vulkan IGPU dense transport provider missing attach_services or stream");
+                            }
+                            std::printf("VULKAN_IGPU_TRANSPORT_CHECK_PASS dev=%s ord=%d\n",
+                                ggml_backend_dev_description(cand), ord);
+                        }
+                    }
                     ggml_backend_free(check_be);
                     if (ord >= 0) {
                         const bool want_unified = dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU;

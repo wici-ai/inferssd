@@ -53,6 +53,11 @@ static std::atomic<uint64_t> ssd_cpu_sink_context_epoch { 1 };
 
 }
 
+// Pooled indexer keys gather from one KV stream, so multi-sequence hy_v4_flash needs a unified cache.
+static bool llama_needs_kv_unified(const llama_model & model, uint32_t n_seq_max) {
+    return model.arch == LLM_ARCH_HY_V4_FLASH && n_seq_max > 1;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -151,8 +156,9 @@ llama_context::llama_context(
     // wasted, unless the RoPE is scaled to stretch the trained context. Sequences with caches of their own hold one
     // each; sequences that share a cache (kv_unified) may hold it between them, and theirs is left as asked.
     const uint32_t n_seq_ctx = std::max<uint32_t>(1, params.n_seq_max);
+    const bool effective_kv_unified = params.kv_unified || llama_needs_kv_unified(model, n_seq_ctx);
     const uint64_t n_ctx_max = uint64_t(hparams.n_ctx_train)*n_seq_ctx;
-    if (hparams.n_ctx_train > 0 && cparams.n_ctx > n_ctx_max && (n_seq_ctx == 1 || !params.kv_unified) &&
+    if (hparams.n_ctx_train > 0 && cparams.n_ctx > n_ctx_max && (n_seq_ctx == 1 || !effective_kv_unified) &&
             params.rope_freq_scale == 0.0f && params.yarn_orig_ctx == 0) {
         LLAMA_LOG_INFO("%s: n_ctx = %u is past the model's trained context, using n_ctx_train = %u a sequence\n",
                 __func__, cparams.n_ctx, hparams.n_ctx_train);
@@ -327,8 +333,7 @@ llama_context::llama_context(
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
-    // Pooled indexer keys gather from one KV stream, so multi-sequence hy_v4_flash needs a unified cache.
-    if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
+    if (!cparams.kv_unified && llama_needs_kv_unified(model, cparams.n_seq_max)) {
         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
         cparams.kv_unified = true;
     }
@@ -1589,7 +1594,7 @@ uint32_t llama_ssd_fit_probe_n_ctx(
     };
     llama_cparams cparams = {};
     cparams.n_seq_max   = std::max<uint32_t>(1u, params->n_seq_max);
-    cparams.kv_unified  = params->kv_unified;
+    cparams.kv_unified  = params->kv_unified || llama_needs_kv_unified(*model, cparams.n_seq_max);
     cparams.offload_kqv = params->offload_kqv;
     cparams.causal_attn = (params->attention_type == LLAMA_ATTENTION_TYPE_UNSPECIFIED)
         ? model->hparams.causal_attn
@@ -11378,6 +11383,10 @@ bool llama_ssd_state_admits_before_replace(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->n_rs_seq();
+}
+
+bool llama_kv_unified(const llama_context * ctx) {
+    return ctx->get_cparams().kv_unified;
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {

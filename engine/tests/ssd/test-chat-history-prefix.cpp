@@ -116,6 +116,58 @@ int main() {
                                              {{"preserve_thinking", "false"}});
         require(contains(dropped, "<|im_start|>assistant\nLet me look.") && !contains(dropped, "The user wants"),
                 "Qwen3.6: preserve_thinking=false did not drop the earlier turn's think block:\n" + dropped);
+
+        // Hy4.1-flash defaults preserved_thinking to false when tools are absent; keep_history_stable defaults it
+        // to true so multi-turn chat without tools keeps earlier reasoning in place for prompt prefix reuse.
+        const std::string hy4_src = R"JINJA({%- set HYTK = ':6124c78e' -%}
+{%- if not preserved_thinking is defined -%}
+    {%- set preserved_thinking = true if tools else false -%}
+{%- endif -%}
+{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}{%- endif -%}
+{%- set ns = namespace(last_user_index=-1) -%}
+{%- for m in messages -%}{%- if m.role == 'user' -%}{%- set ns.last_user_index = loop.index0 -%}{%- endif -%}{%- endfor -%}
+{%- for m in messages -%}
+    {{- '<｜hy_start' ~ HYTK ~ '｜>' ~ m.role ~ '<｜hy_middle' ~ HYTK ~ '｜>' -}}
+    {%- if m.role == 'assistant' -%}
+        {%- set r = m.reasoning_content if m.reasoning_content is defined and m.reasoning_content else '' -%}
+        {%- if reasoning_effort != 'no_think' and (preserved_thinking or loop.index0 > ns.last_user_index) and r -%}
+            {{- '<think' ~ HYTK ~ '>' ~ r ~ '</think' ~ HYTK ~ '>' ~ m.content -}}
+        {%- else -%}
+            {{- '<think' ~ HYTK ~ '></think' ~ HYTK ~ '>' ~ m.content -}}
+        {%- endif -%}
+    {%- else -%}
+        {{- m.content -}}
+    {%- endif -%}
+    {{- '<｜hy_end' ~ HYTK ~ '｜>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<｜hy_start' ~ HYTK ~ '｜>assistant<｜hy_middle' ~ HYTK ~ '｜><think' ~ HYTK ~ '>' -}}
+    {%- if reasoning_effort == 'no_think' -%}{{- '</think' ~ HYTK ~ '>' -}}{%- endif -%}
+{%- endif -%})JINJA";
+        common_chat_templates_ptr hy4_tmpls(common_chat_templates_init(/* model= */ nullptr, hy4_src));
+        const auto hy4_prompt = [&](const json & messages, bool gen, const std::map<std::string, std::string> & kwargs = {}) {
+            common_chat_templates_inputs in;
+            in.messages              = common_chat_msgs_parse_oaicompat(messages);
+            in.add_generation_prompt = gen;
+            in.enable_thinking       = true;
+            in.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
+            in.chat_template_kwargs  = kwargs;
+            return common_chat_templates_apply(hy4_tmpls.get(), in).prompt;
+        };
+        const json hy4_turn1 = json::parse(R"([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "reasoning_content": "Thinking step 1.", "content": "Hello!"}
+        ])");
+        json hy4_turn2 = hy4_turn1;
+        hy4_turn2.push_back({{"role", "user"}, {"content", "Follow-up"}});
+        const std::string p1 = hy4_prompt(hy4_turn1, false);
+        const std::string p2 = hy4_prompt(hy4_turn2, true);
+        require(contains(p1, "Thinking step 1."), "Hy4: turn 1 did not render reasoning_content:\n" + p1);
+        require(p2.compare(0, p1.size(), p1) == 0,
+                "Hy4: new user message changed earlier turn without tools\n--- before ---\n" + p1 + "\n--- after ---\n" + p2);
+        const std::string p2_drop = hy4_prompt(hy4_turn2, true, {{"preserved_thinking", "false"}});
+        require(!contains(p2_drop, "Thinking step 1."),
+                "Hy4: explicit preserved_thinking=false did not drop earlier reasoning:\n" + p2_drop);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "test-chat-history-prefix: %s\n", error.what());
         return 1;

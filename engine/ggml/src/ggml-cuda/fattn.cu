@@ -117,6 +117,34 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
         }
     }
 
+    if constexpr (DKQ == 512 && DV == 512) {
+        // ncols2=16 improves 1- and 2-row 512/512 MLA decode by halving KV reads, but for
+        // Q->ne[1] >= 3 it either drops CUDA occupancy (4x16 uses ncols=64, 256 thr, occ=1 vs
+        // 4x8 ncols=32, 128 thr, occ=2) or underperforms 4x8 on RDNA4 (both capped at ncols=32).
+        // On CUDA, require >= 2 output tiles and enough KV tiles relative to dev.nsm:
+        //  - Q->ne[1] == 1: 1x16 lowers per-block warp parallelism vs 1x8 (np=1 vs np=2), so
+        //    require 4 blocks/SM (total_tiles >= 4 * nsm).
+        //  - Q->ne[1] == 2: 2x16 doubles threads/block vs 2x8 (128 vs 64) and halves tiles, so
+        //    require total_tiles * 3 >= nsm (avoids short-KV underfill on 82-SM Ampere while
+        //    retaining the win on 48-SM GB10 and longer KV).
+        if (use_gqa_opt && gqa_ratio % 16 == 0 && Q->ne[1] <= 2) {
+            if (amd_wmma_available(cc)) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16>(ctx, dst);
+                return;
+            }
+            const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+            const int64_t ntiles_dst_16 = (Q->ne[2] / 16) * Q->ne[3];
+            const int64_t kv_tiles      = K->ne[1] / 32;
+            const int64_t total_tiles   = ntiles_dst_16 * kv_tiles;
+            if (ntiles_dst_16 >= 2 &&
+                (Q->ne[1] == 2 ? total_tiles * 3 >= (int64_t) dev.nsm
+                               : total_tiles     >= 4 * (int64_t) dev.nsm)) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16>(ctx, dst);
+                return;
+            }
+        }
+    }
+
     if (use_gqa_opt && gqa_ratio > 4) {
         ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8>(ctx, dst);
         return;
@@ -571,15 +599,20 @@ static best_fattn_kernel ggml_cuda_select_fattn_kernel(const int device, const g
             }
         }
         int gqa_ratio_eff = 1;
-        const int ncols2_max = Q->ne[0] == 576 ? 16 : 8;
+        const int ncols2_max = (Q->ne[0] == 576 || Q->ne[0] == 512) ? 16 : 8;
         while (gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
             gqa_ratio_eff *= 2;
         }
         if (Q->ne[1] * gqa_ratio_eff <= 8) {
             return BEST_FATTN_KERNEL_TILE; // AMD WMMA is only faster if the full tile width of 16 can be utilized.
         }
-        if (Q->ne[0] == 576 && int64_t(Q->ne[1]) * gqa_ratio * K->ne[1] * K->ne[2] * Q->ne[3] < 393216) {
+        const int64_t scores = int64_t(Q->ne[1]) * gqa_ratio * K->ne[1] * K->ne[2] * Q->ne[3];
+        if (Q->ne[0] == 576 && scores < 393216) {
             return BEST_FATTN_KERNEL_TILE; // Below ~384K score elements, tile avoids stream-k fixup startup overhead.
+        }
+        if (Q->ne[0] == 512 && Q->ne[1] <= 2 && gqa_ratio % 4 == 0 &&
+            scores < (Q->ne[1] == 1 ? 393216 : 196608)) {
+            return BEST_FATTN_KERNEL_TILE; // Small single/pair-row 512/512 decode avoids stream-k fixup overhead; multi-row (N>=3) and non-div4 GQA stay on MMA.
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }
@@ -658,7 +691,7 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
 
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool V_is_K_view = ggml_cuda_fattn_v_is_k_view(K, V);
 
     bool mma_aligned = max_bias == 0.0f;
     for (const ggml_tensor * t : {Q, K, V}) {
