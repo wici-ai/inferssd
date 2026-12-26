@@ -20430,9 +20430,54 @@ static bool ggml_backend_vk_dev_admission_includes_host(ggml_backend_dev_t dev) 
     return false;
 }
 
+static bool ggml_vk_has_coherent_host_visible_storage(const vk_device & dev) {
+    if (!dev) {
+        return false;
+    }
+    const vk::PhysicalDeviceMemoryProperties mem_props = dev->physical_device.getMemoryProperties();
+    const vk::MemoryPropertyFlags need =
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if ((mem_props.memoryTypes[i].propertyFlags & need) == need) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void * ggml_vk_uma_backend_stream(ggml_backend_t backend) {
+    return backend && ggml_backend_is_vk(backend) ? static_cast<void *>(backend) : nullptr;
+}
+
+static const ssd::gpu::provider_v1 * ggml_backend_vk_uma_ssd_provider_v1() {
+    static const ssd::gpu::provider_v1 provider = []() {
+        ssd::gpu::provider_v1 p = *ssd::gpu::graph_lane_provider();
+        p.transport       = ssd::gpu::vulkan_uma_dense_transport_v2();
+        p.attach_services = ssd::gpu::vk_dense_stream_attach_services;
+        p.stream          = ggml_vk_uma_backend_stream;
+        return p;
+    }();
+    return &provider;
+}
+
 static const ssd::gpu::provider_v1 * ggml_backend_vk_ssd_dev_provider_v1(ggml_backend_dev_t dev) {
-    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+    if (!dev) {
         return ssd::gpu::graph_lane_provider();
+    }
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        bool can_stream_uma_dense = false;
+        if (dev->context) {
+            const auto * dev_ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+            try {
+                const vk_device & vk_dev = ggml_vk_get_device(dev_ctx->device);
+                can_stream_uma_dense = vk_dev && vk_dev->uma && vk_dev->support_async &&
+                    vk_dev->properties.deviceType != vk::PhysicalDeviceType::eCpu &&
+                    ggml_vk_has_coherent_host_visible_storage(vk_dev);
+            } catch (...) {
+                can_stream_uma_dense = false;
+            }
+        }
+        return can_stream_uma_dense ? ggml_backend_vk_uma_ssd_provider_v1() : ssd::gpu::graph_lane_provider();
     }
     bool can_stream_dense = false;
     if (dev->context) {
@@ -20869,15 +20914,18 @@ static void ggml_vk_async_transfer_destroy(ggml_vk_async_transfer & t) noexcept 
     }
 }
 
-static bool ggml_vk_async_transfer_init(ggml_vk_async_transfer & t, const vk_device & dev) {
+static bool ggml_vk_async_transfer_init(ggml_vk_async_transfer & t, const vk_device & dev,
+        bool uma_host_direct = false) {
     t.device     = dev;
-    t.copy_queue = &dev->transfer_queue;
+    t.copy_queue = uma_host_direct ? nullptr : &dev->transfer_queue;
     try {
         vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
         vk::SemaphoreCreateInfo sci{};
         sci.setPNext(&tci);
         t.release_sem = dev->device.createSemaphore(sci);
-        t.ready_sem   = dev->device.createSemaphore(sci);
+        if (!uma_host_direct) {
+            t.ready_sem = dev->device.createSemaphore(sci);
+        }
 
         vk::CommandPoolCreateInfo rel_pci(
             vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
@@ -20898,14 +20946,16 @@ static bool ggml_vk_async_transfer_init(ggml_vk_async_transfer & t, const vk_dev
             {});
         t.release_noop_cmd.end();
 
-        vk::CommandPoolCreateInfo cpy_pci(
-            vk::CommandPoolCreateFlagBits::eTransient | vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
-            t.copy_queue->queue_family_index);
-        t.copy_cmd_pool = dev->device.createCommandPool(cpy_pci);
-        auto cpy_cmds = dev->device.allocateCommandBuffers({
-            t.copy_cmd_pool, vk::CommandBufferLevel::ePrimary, ggml_vk_async_transfer::kCopyCmdBufs });
-        for (uint32_t i = 0; i < ggml_vk_async_transfer::kCopyCmdBufs; ++i) {
-            t.copy_cmd_bufs[i] = cpy_cmds[i];
+        if (!uma_host_direct) {
+            vk::CommandPoolCreateInfo cpy_pci(
+                vk::CommandPoolCreateFlagBits::eTransient | vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+                t.copy_queue->queue_family_index);
+            t.copy_cmd_pool = dev->device.createCommandPool(cpy_pci);
+            auto cpy_cmds = dev->device.allocateCommandBuffers({
+                t.copy_cmd_pool, vk::CommandBufferLevel::ePrimary, ggml_vk_async_transfer::kCopyCmdBufs });
+            for (uint32_t i = 0; i < ggml_vk_async_transfer::kCopyCmdBufs; ++i) {
+                t.copy_cmd_bufs[i] = cpy_cmds[i];
+            }
         }
         return true;
     } catch (const vk::SystemError &) {
@@ -20924,9 +20974,22 @@ static uint64_t ggml_vk_async_transfer_record_release(ggml_vk_async_transfer & t
     }
     try {
         ggml_vk_submit_transfer_ctx(ctx);
+        if (!ctx->compute_ctx.expired()) {
+            vk_context check_ctx = ctx->compute_ctx.lock();
+            if (!check_ctx->out_memcpys.empty()) {
+                check_ctx.reset();
+                ggml_vk_synchronize(ctx);
+            }
+        }
         const uint64_t tok = t.release_val + 1;
+        const bool wait_xfer = ctx->device->async_use_transfer_queue &&
+            ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value;
         if (!ctx->compute_ctx.expired()) {
             vk_context compute_ctx = ctx->compute_ctx.lock();
+            if (wait_xfer) {
+                compute_ctx->s->wait_semaphores.push_back(ctx->transfer_semaphore);
+                ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+            }
             bool updated = false;
             for (auto & sig : compute_ctx->s->signal_semaphores) {
                 if (sig.s == t.release_sem) {
@@ -20939,17 +21002,35 @@ static uint64_t ggml_vk_async_transfer_record_release(ggml_vk_async_transfer & t
                 compute_ctx->s->signal_semaphores.push_back({ t.release_sem, tok });
             }
             ggml_vk_ctx_end(compute_ctx);
+            for (auto & cpy : compute_ctx->in_memcpys) {
+                memcpy(cpy.dst, cpy.src, cpy.n);
+            }
+            compute_ctx->in_memcpys.clear();
+            for (auto & mset : compute_ctx->memsets) {
+                memset(mset.dst, mset.val, mset.n);
+            }
+            compute_ctx->memsets.clear();
             ggml_vk_submit(compute_ctx, {});
             t.release_val = tok;
             ctx->submit_pending = true;
             ctx->compute_ctx.reset();
         } else {
-            vk::TimelineSemaphoreSubmitInfo tl_info(0, nullptr, 1, &tok);
-            vk::SubmitInfo si(0, nullptr, nullptr, 1, &t.release_noop_cmd, 1, &t.release_sem);
+            vk::PipelineStageFlags wait_stage = ctx->device->transfer_queue.stage_flags;
+            vk::TimelineSemaphoreSubmitInfo tl_info(
+                wait_xfer ? 1u : 0u, wait_xfer ? &ctx->transfer_semaphore.value : nullptr,
+                1u, &tok);
+            vk::SubmitInfo si(
+                wait_xfer ? 1u : 0u, wait_xfer ? &ctx->transfer_semaphore.s : nullptr,
+                wait_xfer ? &wait_stage : nullptr,
+                1u, &t.release_noop_cmd,
+                1u, &t.release_sem);
             si.setPNext(&tl_info);
             {
                 std::lock_guard<std::mutex> guard(queue_mutex);
                 t.device->compute_queue.queue.submit({ si }, nullptr);
+            }
+            if (wait_xfer) {
+                ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
             }
             t.release_val = tok;
             ctx->submit_pending = true;
@@ -21620,10 +21701,12 @@ struct vk_dense_stream {
     ggml_vk_async_transfer xfer;
     std::mutex release_mtx;
     std::mutex copy_mtx;
+    bool      uma_host_direct = false;
 
-    // Staging slots for Direct I/O drive reads and unpinned host memory transfers.
-    // Backed by aligned OS RAM imported via VK_EXT_external_memory_host when available
-    // (zero-copy NVMe -> RAM -> GPU DMA), or a coherent Vulkan bounce buffer otherwise.
+    // Staging slots for Direct I/O drive reads and (on discrete Vulkan) unpinned host transfers.
+    // Discrete GPUs back these with VK_EXT_external_memory_host (zero-copy NVMe -> RAM -> GPU DMA)
+    // or a coherent Vulkan bounce buffer; UMA iGPUs use 1x aligned OS RAM and copy directly into
+    // the persistently mapped HOST_COHERENT ring buffer.
     void *    stage_host_raw  = nullptr;
     vk_buffer stage_buf;
     bool      stage_zero_copy = false;
@@ -21686,11 +21769,59 @@ vk_dense_stream * vk_dense_stream_create(int device) noexcept {
     if (!s) {
         return nullptr;
     }
-    if (!ggml_vk_async_transfer_init(s->xfer, dev)) {
+    if (!ggml_vk_async_transfer_init(s->xfer, dev, /*uma_host_direct=*/false)) {
         delete s;
         return nullptr;
     }
     return s;
+}
+
+vk_dense_stream * vk_dense_stream_create_uma(ggml_backend_dev_t dev) noexcept {
+    if (!dev || !dev->context ||
+            ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU ||
+            ggml_backend_dev_backend_reg(dev) != ggml_backend_vk_reg()) {
+        return nullptr;
+    }
+    const auto * dev_ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
+    vk_device vk_dev;
+    try {
+        vk_dev = ggml_vk_get_device(dev_ctx->device);
+    } catch (...) {
+        return nullptr;
+    }
+    if (!vk_dev || !vk_dev->uma || !vk_dev->support_async ||
+            vk_dev->properties.deviceType == vk::PhysicalDeviceType::eCpu ||
+            !ggml_vk_has_coherent_host_visible_storage(vk_dev)) {
+        return nullptr;
+    }
+    auto * s = new (std::nothrow) vk_dense_stream();
+    if (!s) {
+        return nullptr;
+    }
+    s->uma_host_direct = true;
+    if (!ggml_vk_async_transfer_init(s->xfer, vk_dev, /*uma_host_direct=*/true)) {
+        delete s;
+        return nullptr;
+    }
+    return s;
+}
+
+bool vk_dense_stream_buffer_is_host_direct(vk_dense_stream * s,
+        ggml_backend_buffer_t buf, uint64_t offset, size_t bytes) noexcept {
+    if (!s || !s->uma_host_direct || !s->xfer.device || !buf || !ggml_backend_buffer_is_vk(buf)) {
+        return false;
+    }
+    auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(buf->context);
+    if (!buf_ctx || !buf_ctx->dev_buffer || buf_ctx->dev_buffer->device != s->xfer.device) {
+        return false;
+    }
+    const vk_buffer & dev_buf = buf_ctx->dev_buffer;
+    const vk::MemoryPropertyFlags need =
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    if (!dev_buf->ptr || (dev_buf->memory_property_flags & need) != need) {
+        return false;
+    }
+    return offset <= dev_buf->size && bytes <= dev_buf->size - offset;
 }
 
 bool vk_dense_stream_wait_all(vk_dense_stream * s) noexcept {
@@ -21819,7 +21950,7 @@ bool vk_dense_stream_stage_alloc(vk_dense_stream * s, ssd::host::context_client 
     if (!s || !s->xfer.device || !host || n_slots == 0 || slot_bytes == 0 || !out_slot_ptrs) {
         return false;
     }
-    if (s->stage_buf) {
+    if (s->stage_buf || s->stage_host_raw) {
         vk_dense_stream_stage_free(s);
     }
     const bool try_import = s->xfer.device->external_memory_host &&
@@ -21990,6 +22121,143 @@ ggml_backend_buffer_t vk_dense_stream_alloc_ring_buffer(ggml_backend_t compute_b
         return nullptr;
     }
     return ggml_backend_vk_alloc_buffer_impl(buft, bytes, /*concurrent_transfer=*/true);
+}
+
+ggml_backend_buffer_t vk_dense_stream_alloc_uma_ring_buffer(ggml_backend_t compute_backend, size_t bytes) noexcept {
+    if (!compute_backend || !ggml_backend_is_vk(compute_backend) || bytes == 0) {
+        return nullptr;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(compute_backend->context);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(compute_backend);
+    if (!ctx || !ctx->device || !ctx->device->uma || !buft || !buft->context ||
+            buft->iface.alloc_buffer != ggml_backend_vk_buffer_type_alloc_buffer) {
+        return nullptr;
+    }
+    if (bytes > ctx->device->max_buffer_size) {
+        return nullptr;
+    }
+    auto * buft_ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
+    const std::vector<vk::MemoryPropertyFlags> uma_ring_flags = {
+        vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
+            vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+        vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
+            vk::MemoryPropertyFlagBits::eHostCoherent,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+            vk::MemoryPropertyFlagBits::eHostCached,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+    };
+    vk_buffer dev_buffer;
+    try {
+        dev_buffer = ggml_vk_create_buffer(ctx->device, bytes, uma_ring_flags, nullptr,
+            /*strict_budget=*/true, /*concurrent_transfer=*/false);
+    } catch (...) {
+        return nullptr;
+    }
+    const vk::MemoryPropertyFlags need =
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    if (!dev_buffer || !dev_buffer->ptr || (dev_buffer->memory_property_flags & need) != need) {
+        if (dev_buffer) {
+            ggml_vk_destroy_buffer(dev_buffer);
+        }
+        return nullptr;
+    }
+    auto * bufctx = new (std::nothrow) ggml_backend_vk_buffer_context(
+        ctx->device, std::move(dev_buffer), buft_ctx->name);
+    if (!bufctx) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, bytes);
+    if (!buffer) {
+        delete bufctx;
+    }
+    return buffer;
+}
+
+bool vk_dense_stream_stage_alloc_uma(vk_dense_stream * s, ssd::host::context_client * host,
+        size_t n_slots, size_t slot_bytes, size_t align, void ** out_slot_ptrs) noexcept {
+    if (!s || !s->uma_host_direct || !s->xfer.device || !host ||
+            n_slots == 0 || slot_bytes == 0 || !out_slot_ptrs) {
+        return false;
+    }
+    if (s->stage_buf || s->stage_host_raw) {
+        vk_dense_stream_stage_free(s);
+    }
+    const size_t eff_align = std::max<size_t>(align, 4096);
+    if (slot_bytes > SIZE_MAX - (eff_align - 1)) {
+        return false;
+    }
+    const size_t stride = (slot_bytes + eff_align - 1) / eff_align * eff_align;
+    if (stride > SIZE_MAX / n_slots) {
+        return false;
+    }
+    const size_t total = stride * n_slots;
+
+    auto ticket = ssd::gpu::stream_transport_admit_stage(host, total);
+    if (!ticket) {
+        return false;
+    }
+
+    void * raw = nullptr;
+#if defined(_WIN32)
+    raw = _aligned_malloc(total, eff_align);
+#else
+    if (posix_memalign(&raw, eff_align, total) != 0) {
+        raw = nullptr;
+    }
+#endif
+    if (!raw) {
+        return false;
+    }
+    std::memset(raw, 0, total);
+    ticket.commit();
+
+    s->stage_host_raw  = raw;
+    s->stage_zero_copy = false;
+    s->stage_n_slots   = n_slots;
+    s->stage_stride    = stride;
+    for (size_t i = 0; i < n_slots; ++i) {
+        out_slot_ptrs[i] = static_cast<char *>(raw) + i * stride;
+    }
+    return true;
+}
+
+bool vk_dense_stream_copy_host_direct(vk_dense_stream * s,
+        const void * src_host,
+        ggml_backend_buffer_t dst_buf,
+        uint64_t dst_offset,
+        size_t bytes,
+        uint64_t wait_release_val) noexcept {
+    if ((bytes > 0 && !src_host) ||
+            !vk_dense_stream_buffer_is_host_direct(s, dst_buf, dst_offset, bytes)) {
+        return false;
+    }
+    if (wait_release_val != 0 &&
+            !ggml_vk_async_wait_sem(s->xfer.device, s->xfer.release_sem, wait_release_val)) {
+        return false;
+    }
+    if (bytes > 0) {
+        auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(dst_buf->context);
+        std::memcpy(static_cast<char *>(buf_ctx->dev_buffer->ptr) + static_cast<size_t>(dst_offset),
+                    src_host, bytes);
+    }
+    return true;
+}
+
+bool vk_dense_stream_copy_stage_direct(vk_dense_stream * s,
+        size_t slot_idx,
+        size_t slot_offset,
+        ggml_backend_buffer_t dst_buf,
+        uint64_t dst_offset,
+        size_t bytes,
+        uint64_t wait_release_val) noexcept {
+    if (!s || !s->uma_host_direct || !s->stage_host_raw ||
+            slot_idx >= s->stage_n_slots ||
+            slot_offset > s->stage_stride ||
+            bytes > s->stage_stride - slot_offset) {
+        return false;
+    }
+    const char * src = static_cast<const char *>(s->stage_host_raw) + slot_idx * s->stage_stride + slot_offset;
+    return vk_dense_stream_copy_host_direct(s, src, dst_buf, dst_offset, bytes, wait_release_val);
 }
 
 }} // namespace ssd::gpu

@@ -53,10 +53,11 @@ void require(bool ok, const std::string & msg) {
 }
 
 struct fake_fit_device {
-    std::string name;
-    size_t      free_vram  = 0;
-    size_t      total_vram = 0;
-    bool        streams    = false;
+    std::string               name;
+    size_t                    free_vram  = 0;
+    size_t                    total_vram = 0;
+    bool                      streams    = false;
+    enum ggml_backend_dev_type type      = GGML_BACKEND_DEVICE_TYPE_GPU;
 
     ggml_backend_buffer_type buft   = {};
     ggml_backend_reg         reg    = {};
@@ -78,7 +79,7 @@ struct fake_fit_device {
     static const char * buft_name(ggml_backend_buffer_type_t b) { return from_buft(b)->name.c_str(); }
     static const char * dev_name(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
     static const char * dev_desc(ggml_backend_dev_t dev) { return from_dev(dev)->name.c_str(); }
-    static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+    static enum ggml_backend_dev_type dev_type(ggml_backend_dev_t dev) { return from_dev(dev)->type; }
     static void dev_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
         auto * self = from_dev(dev);
         *free  = self->free_vram;
@@ -137,8 +138,10 @@ struct fake_fit_device {
         return nullptr;
     }
 
-    fake_fit_device(std::string dev_name_in, size_t free_bytes, size_t total_bytes, bool streams_in)
-        : name(std::move(dev_name_in)), free_vram(free_bytes), total_vram(total_bytes), streams(streams_in) {
+    fake_fit_device(std::string dev_name_in, size_t free_bytes, size_t total_bytes, bool streams_in,
+                    enum ggml_backend_dev_type type_in = GGML_BACKEND_DEVICE_TYPE_GPU)
+        : name(std::move(dev_name_in)), free_vram(free_bytes), total_vram(total_bytes),
+          streams(streams_in), type(type_in) {
         cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
 
@@ -766,6 +769,72 @@ int main() {
         llama_token toks[4] = { 1, 2, 3, 4 };
         llama_batch batch = llama_batch_get_one(toks, 4);
         require(llama_decode(ctx.get(), batch) == 0, "Case 9: llama_decode must succeed on fitted -fa off context");
+    }
+
+    // Case 10: Streaming IGPU (Vulkan UMA / Metal iGPU with provider->transport != nullptr) must be
+    // recognized by llama_ssd_device_streams() and keep all layers eligible under common_fit_params()
+    // when non-homed weights + initial KV fit, whereas a non-streaming IGPU must offload layers.
+    {
+        fake_fit_device stream_igpu("FakeStreamIGPU", 1200 * MiB, 1536 * MiB,
+                                    /*streams=*/true, GGML_BACKEND_DEVICE_TYPE_IGPU);
+        fake_fit_device non_stream_igpu("FakeNonStreamIGPU", 1200 * MiB, 1536 * MiB,
+                                        /*streams=*/false, GGML_BACKEND_DEVICE_TYPE_IGPU);
+        require(llama_ssd_device_streams(&stream_igpu.device),
+                "Case 10: streaming IGPU must report llama_ssd_device_streams() == true");
+        require(!llama_ssd_device_streams(&non_stream_igpu.device),
+                "Case 10: non-streaming IGPU must report llama_ssd_device_streams() == false");
+
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "0",
+            "-np", "1",
+        });
+        params.devices = { &stream_igpu.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 10: streaming IGPU fit must succeed when non-homed weights + initial KV fit");
+        require(mparams.n_gpu_layers == -1,
+                "Case 10: streaming IGPU must keep n_gpu_layers == -1 (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+        require(cparams.n_ctx == 0,
+                "Case 10: streaming IGPU must preserve elastic n_ctx == 0");
+
+        common_params ctrl = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "-ngl", "auto",
+            "-c", "0",
+            "-np", "1",
+        });
+        ctrl.devices = { &non_stream_igpu.device, nullptr };
+        auto ctrl_mp = common_model_params_to_llama(ctrl);
+        auto ctrl_cp = common_context_params_to_llama(ctrl);
+        const auto ctrl_st = common_fit_params(
+            ctrl.model.get_paths(), &ctrl_mp, &ctrl_cp,
+            ctrl.tensor_split,
+            ctrl.tensor_buft_overrides.data(),
+            ctrl.fit_params_target.data(),
+            ctrl.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, ctrl.model.mtp_path);
+        require(ctrl_st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 10 control: non-streaming IGPU fit must succeed");
+        require(ctrl_mp.n_gpu_layers > 0 && ctrl_mp.n_gpu_layers < int32_t(N_LAYER + 1),
+                "Case 10 control: non-streaming IGPU at 1200 MiB must offload layers (got ngl=" +
+                std::to_string(ctrl_mp.n_gpu_layers) + ")");
     }
 
     llama_backend_free();

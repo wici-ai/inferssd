@@ -3113,4 +3113,12 @@ const provider_v1 * graph_lane_provider() {
     return &provider;
 }
 
+ggml_backend_dev_t graph_lane_device(int ordinal) noexcept {
+    std::lock_guard<std::mutex> lock(devices_mutex);
+    if (ordinal < 0 || size_t(ordinal) >= devices.size()) {
+        return nullptr;
+    }
+    return devices[size_t(ordinal)];
+}
+
 }} // namespace ssd::gpu
