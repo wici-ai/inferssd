@@ -327,7 +327,7 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
 #endif
 
 
-void * ggml_aligned_malloc(size_t size) {
+static void * ggml_aligned_malloc_err(size_t size, int * out_err, unsigned long * out_win_err) {
 #if defined(__s390x__)
     const int alignment = 256;
 #else
@@ -335,10 +335,24 @@ void * ggml_aligned_malloc(size_t size) {
 #endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
-    return _aligned_malloc(size, alignment);
+    void * ptr = _aligned_malloc(size, alignment);
+    if (ptr == NULL) {
+        if (out_win_err != NULL) {
+            *out_win_err = (unsigned long) GetLastError();
+        }
+        if (out_err != NULL) {
+            *out_err = errno;
+        }
+    }
+    return ptr;
 #else
+    GGML_UNUSED(out_win_err);
     if (size == 0) {
-        GGML_LOG_WARN("Behavior may be unexpected when allocating 0 bytes for ggml_aligned_malloc!\n");
+        if (out_err != NULL) {
+            *out_err = 0;
+        } else {
+            GGML_LOG_WARN("Behavior may be unexpected when allocating 0 bytes for ggml_aligned_malloc!\n");
+        }
         return NULL;
     }
     void * aligned_memory = NULL;
@@ -366,6 +380,11 @@ void * ggml_aligned_malloc(size_t size) {
     int result = posix_memalign(&aligned_memory, alignment, size);
   #endif
     if (result != 0) {
+        if (out_err != NULL) {
+            // ggml_init reports this synchronously. A log callback can allocate before we get there.
+            *out_err = result;
+            return NULL;
+        }
         // Handle allocation failure
         const char *error_desc = "unknown allocation error";
         switch (result) {
@@ -376,7 +395,7 @@ void * ggml_aligned_malloc(size_t size) {
                 error_desc = "insufficient memory";
                 break;
         }
-        GGML_LOG_ERROR("%s: %s (attempted to allocate %6.2f MB)\n", __func__, error_desc, size/(1024.0*1024.0));
+        GGML_LOG_ERROR("ggml_aligned_malloc: %s (attempted to allocate %6.2f MB)\n", error_desc, size/(1024.0*1024.0));
         return NULL;
     }
 #if defined(__linux__) && !defined(GGML_USE_CPU_HBM) && !defined(TARGET_OS_OSX)
@@ -406,6 +425,10 @@ void * ggml_aligned_malloc(size_t size) {
 #endif
     return aligned_memory;
 #endif
+}
+
+void * ggml_aligned_malloc(size_t size) {
+    return ggml_aligned_malloc_err(size, NULL, NULL);
 }
 
 void ggml_aligned_free(void * ptr, size_t size) {
@@ -1653,6 +1676,32 @@ static inline bool ggml_can_repeat_rows(const struct ggml_tensor * t0, const str
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Report ggml_init allocation failures synchronously through ggml_abort so details
+// are delivered without heap allocation or waiting on an asynchronous log thread.
+GGML_NORETURN static void ggml_init_abort_alloc_failure(
+        const char * file, int line, const char * expr,
+        const char * what, size_t bytes, bool no_alloc, int err, unsigned long win_err) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        ggml_abort(file, line,
+            "GGML_ASSERT(%s) failed: ggml_init %s alloc failed (%zu B, no_alloc=%d, errno=%d, win32_err=%lu, avail_phys=%.1f MiB, avail_pagefile=%.1f MiB)",
+            expr, what, bytes, (int) no_alloc, err, win_err,
+            (double) ms.ullAvailPhys / (1024.0 * 1024.0),
+            (double) ms.ullAvailPageFile / (1024.0 * 1024.0));
+    }
+    ggml_abort(file, line,
+        "GGML_ASSERT(%s) failed: ggml_init %s alloc failed (%zu B, no_alloc=%d, errno=%d, win32_err=%lu)",
+        expr, what, bytes, (int) no_alloc, err, win_err);
+#else
+    GGML_UNUSED(win_err);
+    ggml_abort(file, line,
+        "GGML_ASSERT(%s) failed: ggml_init %s alloc failed (%zu B, no_alloc=%d, errno=%d)",
+        expr, what, bytes, (int) no_alloc, err);
+#endif
+}
+
 struct ggml_context * ggml_init(struct ggml_init_params params) {
     static bool is_first_call = true;
 
@@ -1667,18 +1716,33 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
 
     ggml_critical_section_end();
 
-    struct ggml_context * ctx = GGML_MALLOC(sizeof(struct ggml_context));
+    struct ggml_context * ctx = (struct ggml_context *) malloc(sizeof(struct ggml_context));
+    if (ctx == NULL) {
+#if defined(_WIN32)
+        const unsigned long win_err = (unsigned long) GetLastError();
+#else
+        const unsigned long win_err = 0;
+#endif
+        const int err = errno;
+        ggml_init_abort_alloc_failure(__FILE__, __LINE__, "ctx != NULL", "ggml_context",
+            sizeof(struct ggml_context), params.no_alloc, err, win_err);
+    }
 
     // allow to call ggml_init with 0 size
     if (params.mem_size == 0) {
         params.mem_size = GGML_MEM_ALIGN;
     }
 
-    const size_t mem_size = params.mem_buffer ? params.mem_size : GGML_PAD(params.mem_size, GGML_MEM_ALIGN);
+    const size_t  mem_size      = params.mem_buffer ? params.mem_size : GGML_PAD(params.mem_size, GGML_MEM_ALIGN);
+    int           alloc_err     = 0;
+    unsigned long alloc_win_err = 0;
+    void *        mem_buffer    = params.mem_buffer
+        ? params.mem_buffer
+        : ggml_aligned_malloc_err(mem_size, &alloc_err, &alloc_win_err);
 
     *ctx = (struct ggml_context) {
         /*.mem_size           =*/ mem_size,
-        /*.mem_buffer         =*/ params.mem_buffer ? params.mem_buffer : ggml_aligned_malloc(mem_size),
+        /*.mem_buffer         =*/ mem_buffer,
         /*.mem_buffer_owned   =*/ params.mem_buffer ? false : true,
         /*.no_alloc           =*/ params.no_alloc,
         /*.n_objects          =*/ 0,
@@ -1691,7 +1755,10 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.extra_slabs_tail   =*/ NULL,
     };
 
-    GGML_ASSERT(ctx->mem_buffer != NULL);
+    if (ctx->mem_buffer == NULL) {
+        ggml_init_abort_alloc_failure(__FILE__, __LINE__, "ctx->mem_buffer != NULL", "mem_buffer",
+            mem_size, params.no_alloc, alloc_err, alloc_win_err);
+    }
 
     GGML_ASSERT_ALIGNED(ctx->mem_buffer);
 
