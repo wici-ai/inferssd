@@ -24,29 +24,34 @@
 
 ## 模型
 
-测试过的模型及其 GGUF 文件提供方：
+测试过的模型，按参数量排列：
 
-<table>
-<thead>
-<tr><th width="290" align="left">模型</th><th width="105" align="right">参数量</th><th width="105" align="right">激活参数</th><th width="338" align="left">GGUF 提供方</th></tr>
-</thead>
-<tbody>
-<tr><td>Gemma 4 E4B</td><td align="right">7.5B</td><td align="right">–</td><td><a href="https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf">Google</a></td></tr>
-<tr><td>Inkling-2-Mini</td><td align="right">26B</td><td align="right">3.4B</td><td><a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF">ISTA-DASLab</a></td></tr>
-<tr><td>Muse-Glimmer-1.5-30B</td><td align="right">30B</td><td align="right">–</td><td><a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF">Meta</a> · <a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/bartowski/Muse-Glimmer-1.5-30B-GGUF">Bartowski</a></td></tr>
-<tr><td>Qwen3.6-35B-A3B</td><td align="right">35B</td><td align="right">3B</td><td><a href="https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF">Unsloth</a></td></tr>
-<tr><td>Qwen4-35B-A3B</td><td align="right">35B</td><td align="right">3B</td><td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF">ISTA-DASLab</a></td></tr>
-<tr><td>NemoChonk-Nano-Preview</td><td align="right">95B</td><td align="right">6.7B</td><td><a href="https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF">ggml-org</a></td></tr>
-<tr><td>Qwen3.8-Flash-Next</td><td align="right">125B</td><td align="right">6B</td><td><a href="https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF">Bartowski</a></td></tr>
-<tr><td>Hy4.1-flash</td><td align="right">220B</td><td align="right">12B</td><td><a href="https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF">AngelSlim</a></td></tr>
-<tr><td>GLM-5.3-Flash</td><td align="right">320B</td><td align="right">18B</td><td><a href="https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF">Unsloth</a></td></tr>
-<tr><td>NemoChonk-Flash-Preview</td><td align="right">422B</td><td align="right">24B</td><td><a href="https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF">ggml-org</a></td></tr>
-<tr><td>DeepSeek-V4.1-Flash-1017</td><td align="right">763B</td><td align="right">8–16B</td><td><a href="https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF">mrfakename</a></td></tr>
-<tr><td>DeepSeek-V4.1-Flash-1214</td><td align="right">763B</td><td align="right">8–16B</td><td><a href="https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF">Unsloth</a> · <a href="https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF">ISTA-DASLab</a> · <a href="https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1214-GGUF">ggml-org</a> · <a href="https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-GGUF">mrfakename</a></td></tr>
-<tr><td>Muse-Spark-Open</td><td align="right">816B</td><td align="right">42B</td><td><a href="https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF">Unsloth</a></td></tr>
-<tr><td>Ergo</td><td align="right">1.1T</td><td align="right">55B</td><td><a href="https://huggingface.co/ggml-org/Ergo-GGUF">ggml-org</a></td></tr>
-</tbody>
-</table>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/models-zh-CN-dark.svg">
+  <img src="assets/models-zh-CN-light.svg" width="838" alt="各测试模型总参数量和激活参数量的条形图">
+</picture>
+
+<details>
+<summary><b>GGUF 下载</b></summary>
+
+<!-- After editing this list, run scripts/dev/readme-models-chart.py to redraw the chart. -->
+
+- **Ergo**（1.1T，激活 55B）：[ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF)
+- **Muse-Spark-Open**（816B，激活 42B）：[Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF)
+- **DeepSeek-V4.1-Flash-1017**（763B，激活 8–16B）：[Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) · [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF)
+- **DeepSeek-V4.1-Flash-1214**（763B，激活 8–16B）：[Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) · [ggml-org](https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1214-GGUF) · [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-GGUF)
+- **NemoChonk-Flash-Preview**（422B，激活 24B）：[ggml-org](https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF)
+- **GLM-5.3-Flash**（320B，激活 18B）：[Unsloth](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)
+- **Hy4.1-flash**（220B，激活 12B）：[AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF)
+- **Qwen3.8-Flash-Next**（125B，激活 6B）：[Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) · [Bartowski](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF)
+- **NemoChonk-Nano-Preview**（95B，激活 6.7B）：[Unsloth](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) · [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+- **Qwen3.6-35B-A3B**（35B，激活 3B）：[Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF)
+- **Qwen4-35B-A3B**（35B，激活 3B）：[Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+- **Muse-Glimmer-1.5-30B**（30B）：[Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) · [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Bartowski](https://huggingface.co/bartowski/Muse-Glimmer-1.5-30B-GGUF)
+- **Inkling-2-Mini**（26B，激活 3.4B）：[Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+- **Gemma 4 E4B**（7.5B）：[Google](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf)
+
+</details>
 
 Qwen4 和 Qwen3.8 的参数量不含 n-gram 嵌入表（分别为 20B 和 51B 参数）和多词元预测头。
 

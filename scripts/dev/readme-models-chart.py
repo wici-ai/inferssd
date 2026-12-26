@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Draw the README model charts from the GGUF download lists in README.md and docs/README.zh-CN.md.
+
+Edit the lists, keep them largest first, and run this script without arguments.
+"""
+
+import re
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+ROOT = Path(__file__).resolve().parents[2]
+ASSETS = ROOT / "docs/assets"
+
+# README, chart file prefix, legend
+READMES = [
+    ("README.md", "models", ("Total parameters", "Active per token")),
+    ("docs/README.zh-CN.md", "models-zh-CN", ("总参数量", "每个词元激活的参数")),
+]
+
+# GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
+THEMES = {
+    "light": {"text": "#1f2328", "muted": "#59636e", "total": "#c8dcf5", "active": "#0969da"},
+    "dark": {"text": "#e6edf3", "muted": "#9198a1", "total": "#30415a", "active": "#4493f8"},
+}
+
+# - **Name** (1.1T, 55B active): links; the Chinese list uses full-width punctuation.
+ENTRY = re.compile(r"^- \*\*(.+?)\*\* ?[(（]([\d.]+[BT])(?:[,，] ?([^)）]+))?[)）]", re.M)
+
+# The chart is as wide as GitHub's README column.
+WIDTH, LEFT, BAR, ROW, TOP = 838, 212, 470, 28, 44
+FONTS = "-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif"
+
+
+def billions(count: str) -> float:
+    """The last parameter count in the text, so a range counts as its upper end."""
+    value, unit = re.findall(r"([\d.]+)([BT])", count)[-1]
+    return float(value) * (1000 if unit == "T" else 1)
+
+
+def models(readme: str) -> list[tuple[str, str, str]]:
+    """(name, total, active) per bar; dated releases of one model share a bar."""
+    entries = ENTRY.findall(readme)
+    return list(dict.fromkeys((re.sub(r"-\d{4}$", "", name), *counts) for name, *counts in entries))
+
+
+def rect(x: float, y: float, width: float, height: float, fill: str) -> str:
+    return f'<rect x="{x}" y="{y}" width="{width:.1f}" height="{height}" rx="2" fill="{fill}"/>'
+
+
+def text(x: float, y: float, fill: str, content: str, extra: str = "") -> str:
+    return f'<text x="{x:.1f}" y="{y}" fill="{fill}"{extra}>{content}</text>'
+
+
+def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict[str, str]) -> str:
+    scale = BAR / max(billions(total) for _, total, _ in rows)
+    height = TOP + ROW * len(rows)
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}"'
+        f' viewBox="0 0 {WIDTH} {height}" font-size="14" font-family="{FONTS}">'
+    ]
+    for x, label, key in ((LEFT, legend[0], "total"), (LEFT + 142, legend[1], "active")):
+        out.append(rect(x, 10, 12, 12, color[key]))
+        out.append(text(x + 18, 21, color["muted"], escape(label), ' font-size="13"'))
+    for i, (name, total, active) in enumerate(rows):
+        y = TOP + i * ROW
+        width = billions(total) * scale
+        label = total
+        out.append(text(LEFT - 12, y + 15, color["text"], escape(name), ' text-anchor="end"'))
+        out.append(rect(LEFT, y + 2, width, 17, color["total"]))
+        if active:
+            out.append(rect(LEFT, y + 2, billions(active) * scale, 17, color["active"]))
+            label += f'<tspan fill="{color["muted"]}"> · {escape(active)}</tspan>'
+        out.append(text(LEFT + width + 8, y + 15, color["text"], label))
+    return "\n".join([*out, "</svg>", ""])
+
+
+def main() -> None:
+    for readme, prefix, legend in READMES:
+        rows = models((ROOT / readme).read_text(encoding="utf-8"))
+        for theme, color in THEMES.items():
+            path = ASSETS / f"{prefix}-{theme}.svg"
+            path.write_bytes(chart(rows, legend, color).encode())
+            print(f"{path.relative_to(ROOT)}: {len(rows)} models")
+
+
+if __name__ == "__main__":
+    main()

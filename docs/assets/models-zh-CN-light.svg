@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="838" height="408" viewBox="0 0 838 408" font-size="14" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif">
+<rect x="212" y="10" width="12.0" height="12" rx="2" fill="#c8dcf5"/>
+<text x="230.0" y="21" fill="#59636e" font-size="13">总参数量</text>
+<rect x="354" y="10" width="12.0" height="12" rx="2" fill="#0969da"/>
+<text x="372.0" y="21" fill="#59636e" font-size="13">每个词元激活的参数</text>
+<text x="200.0" y="59" fill="#1f2328" text-anchor="end">Ergo</text>
+<rect x="212" y="46" width="470.0" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="46" width="23.5" height="17" rx="2" fill="#0969da"/>
+<text x="690.0" y="59" fill="#1f2328">1.1T<tspan fill="#59636e"> · 激活 55B</tspan></text>
+<text x="200.0" y="87" fill="#1f2328" text-anchor="end">Muse-Spark-Open</text>
+<rect x="212" y="74" width="348.7" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="74" width="17.9" height="17" rx="2" fill="#0969da"/>
+<text x="568.7" y="87" fill="#1f2328">816B<tspan fill="#59636e"> · 激活 42B</tspan></text>
+<text x="200.0" y="115" fill="#1f2328" text-anchor="end">DeepSeek-V4.1-Flash</text>
+<rect x="212" y="102" width="326.0" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="102" width="6.8" height="17" rx="2" fill="#0969da"/>
+<text x="546.0" y="115" fill="#1f2328">763B<tspan fill="#59636e"> · 激活 8–16B</tspan></text>
+<text x="200.0" y="143" fill="#1f2328" text-anchor="end">NemoChonk-Flash-Preview</text>
+<rect x="212" y="130" width="180.3" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="130" width="10.3" height="17" rx="2" fill="#0969da"/>
+<text x="400.3" y="143" fill="#1f2328">422B<tspan fill="#59636e"> · 激活 24B</tspan></text>
+<text x="200.0" y="171" fill="#1f2328" text-anchor="end">GLM-5.3-Flash</text>
+<rect x="212" y="158" width="136.7" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="158" width="7.7" height="17" rx="2" fill="#0969da"/>
+<text x="356.7" y="171" fill="#1f2328">320B<tspan fill="#59636e"> · 激活 18B</tspan></text>
+<text x="200.0" y="199" fill="#1f2328" text-anchor="end">Hy4.1-flash</text>
+<rect x="212" y="186" width="94.0" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="186" width="5.1" height="17" rx="2" fill="#0969da"/>
+<text x="314.0" y="199" fill="#1f2328">220B<tspan fill="#59636e"> · 激活 12B</tspan></text>
+<text x="200.0" y="227" fill="#1f2328" text-anchor="end">Qwen3.8-Flash-Next</text>
+<rect x="212" y="214" width="53.4" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="214" width="2.6" height="17" rx="2" fill="#0969da"/>
+<text x="273.4" y="227" fill="#1f2328">125B<tspan fill="#59636e"> · 激活 6B</tspan></text>
+<text x="200.0" y="255" fill="#1f2328" text-anchor="end">NemoChonk-Nano-Preview</text>
+<rect x="212" y="242" width="40.6" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="242" width="2.9" height="17" rx="2" fill="#0969da"/>
+<text x="260.6" y="255" fill="#1f2328">95B<tspan fill="#59636e"> · 激活 6.7B</tspan></text>
+<text x="200.0" y="283" fill="#1f2328" text-anchor="end">Qwen3.6-35B-A3B</text>
+<rect x="212" y="270" width="15.0" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="270" width="1.3" height="17" rx="2" fill="#0969da"/>
+<text x="235.0" y="283" fill="#1f2328">35B<tspan fill="#59636e"> · 激活 3B</tspan></text>
+<text x="200.0" y="311" fill="#1f2328" text-anchor="end">Qwen4-35B-A3B</text>
+<rect x="212" y="298" width="15.0" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="298" width="1.3" height="17" rx="2" fill="#0969da"/>
+<text x="235.0" y="311" fill="#1f2328">35B<tspan fill="#59636e"> · 激活 3B</tspan></text>
+<text x="200.0" y="339" fill="#1f2328" text-anchor="end">Muse-Glimmer-1.5-30B</text>
+<rect x="212" y="326" width="12.8" height="17" rx="2" fill="#c8dcf5"/>
+<text x="232.8" y="339" fill="#1f2328">30B</text>
+<text x="200.0" y="367" fill="#1f2328" text-anchor="end">Inkling-2-Mini</text>
+<rect x="212" y="354" width="11.1" height="17" rx="2" fill="#c8dcf5"/>
+<rect x="212" y="354" width="1.5" height="17" rx="2" fill="#0969da"/>
+<text x="231.1" y="367" fill="#1f2328">26B<tspan fill="#59636e"> · 激活 3.4B</tspan></text>
+<text x="200.0" y="395" fill="#1f2328" text-anchor="end">Gemma 4 E4B</text>
+<rect x="212" y="382" width="3.2" height="17" rx="2" fill="#c8dcf5"/>
+<text x="223.2" y="395" fill="#1f2328">7.5B</text>
+</svg>
