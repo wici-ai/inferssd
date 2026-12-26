@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <random>
@@ -283,7 +284,6 @@ static void test_in_flight_cancel_preserves_cache(const fs::path & work) {
         bool                    released = false;
         int                     target_graphs = 1; // pause on the Nth armed graph call
         int                     seen_graphs   = 0;
-        const ggml_tensor *     last_seen     = nullptr;
 
         void arm(int nth_graph = 1) {
             std::lock_guard<std::mutex> lock(mutex);
@@ -292,7 +292,6 @@ static void test_in_flight_cancel_preserves_cache(const fs::path & work) {
             released      = false;
             target_graphs = nth_graph;
             seen_graphs   = 0;
-            last_seen     = nullptr;
         }
 
         bool wait_paused() {
@@ -335,7 +334,7 @@ static void test_in_flight_cancel_preserves_cache(const fs::path & work) {
     };
 
     auto run_cancel_case = [&](int n_batch, int prompt_len, int pause_nth_graph,
-                               int expected_min_cached, const char * label) {
+                               int expected_cached, const char * label) {
         inflight_gate gate;
         common_params params;
         params.model.path = model.string();
@@ -409,7 +408,8 @@ static void test_in_flight_cancel_preserves_cache(const fs::path & work) {
         auto reader_a2 = server.get_response_reader();
         {
             llama_tokens prompt_a2 = prompt_a;
-            prompt_a2.insert(prompt_a2.end(), 4, 3 + 'z');
+            // Match even the sampled token in the aborted generation batch so an extra cached row is visible.
+            prompt_a2.insert(prompt_a2.end(), 4, base_token);
             server_task task(SERVER_TASK_TYPE_COMPLETION);
             task.id = reader_a2.get_new_id();
             task.tokens = server_tokens(prompt_a2, false);
@@ -422,9 +422,9 @@ static void test_in_flight_cancel_preserves_cache(const fs::path & work) {
         const auto res_a2 = receive(reader_a2);
         const auto * cmpl_a2 = dynamic_cast<const server_task_result_cmpl_final *>(res_a2.get());
         require(cmpl_a2 && cmpl_a2->tokens.size() == 1, label);
-        if (cmpl_a2->n_prompt_tokens_cache < expected_min_cached || cmpl_a2->tokens.front() != base_token) {
-            std::fprintf(stderr, "[%s] Cached tokens: %d (expected >= %d), first token: %d (expected %d)\n",
-                         label, cmpl_a2->n_prompt_tokens_cache, expected_min_cached,
+        if (cmpl_a2->n_prompt_tokens_cache != expected_cached || cmpl_a2->tokens.front() != base_token) {
+            std::fprintf(stderr, "[%s] Cached tokens: %d (expected %d), first token: %d (expected %d)\n",
+                         label, cmpl_a2->n_prompt_tokens_cache, expected_cached,
                          cmpl_a2->tokens.front(), base_token);
             throw std::runtime_error(label);
         }
@@ -432,12 +432,12 @@ static void test_in_flight_cancel_preserves_cache(const fs::path & work) {
 
     // Case 1: One-pass prefill (graph 1) + mid-generation in-flight abort (graph 2, mirrors concurrent_cancel_and_cache).
     run_cancel_case(/*n_batch=*/256, /*prompt_len=*/prefix_tokens, /*pause_nth_graph=*/2,
-                    /*expected_min_cached=*/prefix_tokens,
+                    /*expected_cached=*/prefix_tokens,
                     "mid-generation in-flight cancel lost prompt cache");
 
     // Case 2: Chunked prefill + mid-prefill in-flight abort on chunk 3 preserves chunks 1-2 (128 tokens).
     run_cancel_case(/*n_batch=*/64, /*prompt_len=*/256, /*pause_nth_graph=*/3,
-                    /*expected_min_cached=*/128,
+                    /*expected_cached=*/128,
                     "mid-prefill in-flight cancel lost completed prefill chunks");
 }
 

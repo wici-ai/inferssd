@@ -33,6 +33,7 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <filesystem>
 #include <mutex>
@@ -5385,8 +5386,8 @@ private:
                                     llama_model_swa_covers(model, mem_pos_min, expected_pos_max + 1);
                                 if (rm_ok && mem_pos_min >= 0 && mem_pos_max == expected_pos_max && swa_ok) {
                                     s->prompt.tokens.keep_first(n_keep);
-                                    if (!s->prompt.rows_in_place() && s->prompt.n_in_place > (int64_t) n_keep) {
-                                        s->prompt.n_in_place = (int64_t) n_keep;
+                                    if (s->prompt.rows_in_place()) {
+                                        s->prompt.n_in_place = -1;
                                     }
                                     for (auto it = s->prompt.checkpoints.begin(); it != s->prompt.checkpoints.end();) {
                                         if (it->pos_max > expected_pos_max || it->n_tokens > (int64_t) n_keep) {
