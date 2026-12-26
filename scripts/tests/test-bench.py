@@ -3,6 +3,7 @@
 
 import contextlib
 import copy
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
@@ -452,6 +453,64 @@ class RunTests(unittest.TestCase):
             lc = bench.parse_log_counters(log_path)
             self.assertEqual(lc["ssd_cpu_sink_total"]["calls"], "10")
             self.assertEqual(lc["ssd_vram_tier.destroy"]["hits"], "42")
+
+    def test_parse_log_counters_captures_vulkan_summaries_and_ignores_diagnostics(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(bench.parse_log_counters(root / "absent.log"), {"missing": True})
+
+            log_path = root / "server.log"
+            log_path.write_text(
+                "2026-12-17 13:18:25.195 I [ssd_host_ledger] unified=0 reserve=512 cgroup=-\n"
+                "2026-12-17 13:18:25.200 I [ssd_vram_tier] event=threads cpus=8 first_cpu=0\n"
+                "2026-12-17 13:18:25.411 I [ssd_vk_vram] reason=allocated device=0 rebar=1 slots=21 blocks=1 hits=0\n"
+                "[ssd_vk_vram] reason=phase_release device=0 rebar=1 slots=10 hits=50\n"
+                "[ssd_vk_vram] reason=phase_release device=0 rebar=1 slots=0 hits=99\n"
+                "2026-12-17 13:19:26.477 I [ssd_cpu_sink_total] calls=10 read_bytes=1000\n"
+                "2026-12-17 13:19:26.477 I [ssd_cpu_sink_cache] reason=before_destroy hits=5\n"
+                "[ssd_vram_tier] reason=destroy hits=42\n"
+                "2026-12-17 13:19:26.648 I [ssd_vk_vram] reason=destroy device=0 rebar=1 slots=0 blocks=0 "
+                "hits=71704 cpu_requests=16736 uploads=2329 upload_bytes=4545454080 prefill_layers=40\n"
+                "2026-12-17 13:19:26.649 W [ssd_vk_vram] format=IQ2_XXS is not supported by Vulkan device; "
+                "layers using this format will fall back to CPU/RAM\n"
+                "[ssd_vk_vram] format=IQ2_XXS unsupported; reason=no_shader\n"
+                "2026-12-17 13:19:26.650 E [ssd_vk_vram] destroy error: Vulkan device lost\n"
+                "2026-12-17 13:19:26.651 E [ssd_vk_vram] destroy error: vkResult=-4 reason=lost\n"
+                "[ssd_vk_vram] event=set_homed_layers status=fail error=busy\n"
+                "[ssd_vk_vram] event=release_storage status=fail error=busy\n"
+                "[ssd_vk_vram] event=release_tier status=skip reason=busy\n"
+                "[ssd_vk_vram] device=0 hits=1\n"
+                "[ssd_vk_vram] reason= device=0\n"
+                "[ssd_vk_vram] =bad reason=destroy hits=0\n",
+                encoding="utf-8",
+            )
+            lc = bench.parse_log_counters(log_path)
+            vk_keys = {k for k in lc if k.startswith("ssd_vk_vram")}
+            self.assertEqual(
+                vk_keys,
+                {"ssd_vk_vram.allocated", "ssd_vk_vram.phase_release", "ssd_vk_vram.destroy"},
+            )
+            self.assertEqual(lc["ssd_vk_vram.allocated"]["slots"], "21")
+            self.assertEqual(lc["ssd_vk_vram.phase_release"]["hits"], "99")
+            self.assertEqual(lc["ssd_vk_vram.destroy"]["device"], "0")
+            self.assertEqual(lc["ssd_vk_vram.destroy"]["rebar"], "1")
+            self.assertEqual(lc["ssd_vk_vram.destroy"]["hits"], "71704")
+            self.assertEqual(lc["ssd_vk_vram.destroy"]["uploads"], "2329")
+            self.assertEqual(lc["ssd_vk_vram.destroy"]["upload_bytes"], "4545454080")
+            self.assertEqual(lc["ssd_vk_vram.destroy"]["prefill_layers"], "40")
+            # Pre-existing tags keep their exact behavior.
+            self.assertEqual(lc["ssd_host_ledger"]["unified"], "0")
+            self.assertEqual(lc["ssd_vram_tier"]["event"], "threads")
+            self.assertEqual(lc["ssd_vram_tier.destroy"]["hits"], "42")
+            self.assertEqual(lc["ssd_cpu_sink_total"]["calls"], "10")
+            self.assertEqual(lc["ssd_cpu_sink_cache.before_destroy"]["hits"], "5")
+
+            gz_dir = root / "compressed"
+            gz_dir.mkdir()
+            with gzip.open(gz_dir / "server.log.gz", "wt", encoding="utf-8") as f:
+                f.write("2026-12-17 13:19:26.648 I [ssd_vk_vram] reason=destroy device=0 hits=123\n")
+            lc_gz = bench.parse_log_counters(gz_dir / "server.log")
+            self.assertEqual(lc_gz["ssd_vk_vram.destroy"]["hits"], "123")
 
     def test_launch_decisions_ignore_the_strategy_notes(self):
         strategy = {"inputs": {"platform": "linux"},
