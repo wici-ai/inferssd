@@ -2,10 +2,10 @@
 
 Each model's facts are ``model_facts_json`` of the engine's facts of its shards
 (``inferssd-server --ssd-model-facts``) at the revision named, so a speed
-estimate needs no download. ``lookup_bytes`` counts
-the dense tensors a token reads one row of rather than whole: the token
-embeddings, DeepSeek-V4.1's engram tables and the per-layer embeddings in Qwen and Gemma
-(Gemma's token embeddings are also its output projection, read whole).
+estimate needs no download. ``lookup_bytes`` counts tensors accessed by row,
+including token embeddings, DeepSeek-V4.1's engram tables and the per-layer
+embeddings in Qwen, Gemma and Hy4.1-flash. Gemma reads its token embeddings
+in full as its output projection, so they are excluded.
 """
 
 from __future__ import annotations

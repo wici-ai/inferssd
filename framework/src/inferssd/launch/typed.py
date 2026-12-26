@@ -45,8 +45,7 @@ from inferssd.strategy.inputs import (
 )
 from inferssd.strategy.launch import DraftCandidate, DraftHead, Planned, plan
 
-# The architectures whose NextN block the engine drafts with (MTP), from a head file published
-# with the model.
+# Architectures that support MTP drafting with an embedded NextN block or a separate head file.
 DRAFT_ARCHITECTURES = frozenset({"hy_v4_flash", "nemochonk", "qwen4exp"})
 # The architectures with target hidden-state taps for companion paired drafters
 # (DSpark / DFlash2 / DFlash).
