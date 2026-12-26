@@ -710,8 +710,8 @@ static void gdn_replay_prune_locked(gdn_replay_device_tracker & tr) {
 
 } // namespace
 
-// Owned per ggml_backend_cuda_context; lazily allocated via ggml_cuda_malloc_reclaiming
-// and released by ggml_cuda_gdn_replay_free_ctx() before context destruction.
+// Each backend allocates its slots at preparation or first replay and releases
+// them through ggml_cuda_gdn_replay_free_ctx() before context destruction.
 struct ggml_cuda_gdn_replay_ctx_state {
     std::mutex            mtx;
     int                   device            = -1;

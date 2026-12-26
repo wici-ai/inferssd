@@ -242,7 +242,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 bool llama_memory_recurrent::bind_backend(ggml_backend_t backend) {
     if (replay_mode && backend && ggml_backend_get_device(backend) == replay_dev) {
         replay_backend = backend;
-        if (replay_prepare_fn && !replay_prepare_fn(backend)) {
+        if (!hparams.no_alloc && replay_prepare_fn && !replay_prepare_fn(backend)) {
             LLAMA_LOG_ERROR("%s: failed to prepare GDN 1-plane replay descriptors on %s\n",
                     __func__, ggml_backend_name(backend));
             return false;
