@@ -2,36 +2,45 @@
 
 <p align="center">
   <a href="https://wici.ai">
-    <img src="docs/assets/wicissdinfer.png" width="600" alt="InferSSD">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wicissdinfer-dark.png">
+      <img src="docs/assets/wicissdinfer.png" width="600" alt="InferSSD">
+    </picture>
   </a>
 </p>
 
 <p align="center">
-  <a href="https://wici.ai/wici-infer#app-download"><b>Download app</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/inferssd"><b>Website</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/research"><b>Blog</b></a> &nbsp;·&nbsp;
-  <a href="https://discord.gg/wici"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><b>Slack</b></a> &nbsp;·&nbsp;
-  <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
-  <a href="docs/README.zh-CN.md">简体中文</a>
+  <a href="https://wici.ai/wici-infer#app-download"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/download-dark.svg"><img src="docs/assets/readme/download-light.svg" alt="Download app"></picture></a>
+  <a href="https://wici.ai/inferssd"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/website-dark.svg"><img src="docs/assets/readme/website-light.svg" alt="Website"></picture></a>
+  <a href="https://wici.ai/research"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/blog-dark.svg"><img src="docs/assets/readme/blog-light.svg" alt="Blog"></picture></a>
+  <a href="https://discord.gg/wici"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/discord-dark.svg"><img src="docs/assets/readme/discord-light.svg" alt="Discord"></picture></a>
+  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/slack-dark.svg"><img src="docs/assets/readme/slack-light.svg" alt="Slack"></picture></a>
 </p>
-<p align="center">macOS (Metal) &nbsp;·&nbsp; Windows 10/11 (CUDA · Vulkan) &nbsp;·&nbsp; Linux (CUDA · ROCm · Vulkan) &nbsp;·&nbsp; FreeBSD (Vulkan)</p>
 
-**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files, with browser chat and an OpenAI-compatible API.
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/macos-dark.svg"><img src="docs/assets/readme/macos-light.svg" alt="macOS (Metal)"></picture> &nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/windows-dark.svg"><img src="docs/assets/readme/windows-light.svg" alt="Windows 10/11 (CUDA, Vulkan)"></picture> &nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/linux-dark.svg"><img src="docs/assets/readme/linux-light.svg" alt="Linux (CUDA, ROCm, Vulkan)"></picture> &nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/freebsd-dark.svg"><img src="docs/assets/readme/freebsd-light.svg" alt="FreeBSD (Vulkan)"></picture>
+</p>
+
+<p align="center">English &nbsp;·&nbsp; <a href="docs/README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="LICENSE">Apache-2.0</a></p>
+
+**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files. Chat in the terminal or browser, or connect coding agents such as Claude Code and Codex through its OpenAI- and Anthropic-compatible APIs.
 
 ## Models
 
 Tested models by size:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/models-dark.svg">
-  <img src="docs/assets/models-light.svg" width="838" alt="Bar chart of total and active parameters for each tested model">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/models-dark.svg">
+  <img src="docs/assets/readme/models-light.svg" width="838" alt="Bar chart of total and active parameters for each tested model">
 </picture>
 
 <details>
 <summary><b>Recommended GGUF downloads</b></summary>
 
-<!-- After editing this list, run scripts/dev/readme-models-chart.py to redraw the chart. -->
+<!-- After editing this list, run scripts/dev/readme-images.py to redraw the chart. -->
 
 - **Ergo** (1.1T, 55B active): [ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF)
 - **Muse-Spark-Open** (816B, 42B active): [Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF)
@@ -78,10 +87,10 @@ Then start a model:
 
 ```sh
 # Chat in your terminal
-inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
 
-# Or start the web UI and an OpenAI-compatible API at http://127.0.0.1:8080
-inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+# Or start the web UI and the APIs at http://127.0.0.1:8080
+inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 ```
 
 `-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `AngelSlim/Hy4.1-flash-GGUF` (Q4_K_M), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M), `meta-models/Muse-Glimmer-1.5-30B-GGUF` (INT4-Q4_K) and `google/gemma-4-E4B-it-qat-q4_0-gguf`.
@@ -95,7 +104,7 @@ hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local
 inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf
 ```
 
-With `serve`, open `http://127.0.0.1:8080` in your browser, or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Add `--host 0.0.0.0` to reach it from other devices on your network; the API has no authentication, so anyone who can reach the port can use it.
+With `serve`, open `http://127.0.0.1:8080` in your browser, point an OpenAI-compatible client at `http://127.0.0.1:8080/v1`, or point an Anthropic-compatible one at `http://127.0.0.1:8080`. Add `--host 0.0.0.0` to reach it from other devices on your network; the API has no authentication, so anyone who can reach the port can use it.
 
 The first `-hf` run downloads the model files to `~/.local/share/inferssd/models` (`%LOCALAPPDATA%\inferssd\models` on Windows) and measures your machine. Use `--model-dir /path/on/ssd` to choose the drive. There is no memory setting to choose: InferSSD uses the memory available. Stop with **Ctrl+C**, or `/exit` in chat.
 

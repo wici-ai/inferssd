@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Draw the README model charts from the GGUF download lists in README.md and docs/README.zh-CN.md.
+"""Draw the images of README.md and docs/README.zh-CN.md into docs/assets/readme.
 
-Edit the lists, keep them largest first, and run this script without arguments. A new model family
-also needs an icon in docs/assets/model-icons and an entry in ICONS.
+The model charts come from the GGUF download lists in the two files: edit the lists, keep them
+largest first, and run this script without arguments. A new model family also needs an icon in
+docs/assets/icons and an entry in ICONS. The link buttons and platform labels come from LABELS.
 """
 
 import re
@@ -10,7 +11,8 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[2]
-ASSETS = ROOT / "docs/assets"
+ICON_DIR = ROOT / "docs/assets/icons"
+OUT = ROOT / "docs/assets/readme"
 
 # README, chart file prefix, legend
 READMES = [
@@ -31,10 +33,43 @@ ICONS = {
     "Qwen": "qwen",
 }
 
-# GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
+# file, icon, style, label and note, each text with its width at 13px. The widths are fixed in the
+# image, so a label fits its button in whichever font the reader has.
+LABELS = [
+    ("download", "download", "primary", ("Download app", 89), None),
+    ("download-zh-CN", "download", "primary", ("下载应用", 52), None),
+    ("website", "globe", "button", ("Website", 50), None),
+    ("website-zh-CN", "globe", "button", ("官网", 26), None),
+    ("blog", "rss", "button", ("Blog", 29), None),
+    ("blog-zh-CN", "rss", "button", ("博客", 26), None),
+    ("discord", "discord", "button", ("Discord", 48), None),
+    ("slack", "slack", "button", ("Slack", 34), None),
+    ("macos", "apple", "plain", ("macOS", 45), ("Metal", 32)),
+    ("windows", "windows", "plain", ("Windows 10/11", 92), ("CUDA · Vulkan", 87)),
+    ("linux", "linux", "plain", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
+    ("freebsd", "freebsd", "plain", ("FreeBSD", 55), ("Vulkan", 39)),
+]
+
+# GitHub's text, accent and button colors for each theme; the bar is a tint of the accent.
 THEMES = {
-    "light": {"text": "#1f2328", "muted": "#59636e", "total": "#c8dcf5", "active": "#0969da"},
-    "dark": {"text": "#e6edf3", "muted": "#9198a1", "total": "#30415a", "active": "#4493f8"},
+    "light": {
+        "text": "#1f2328",
+        "muted": "#59636e",
+        "total": "#c8dcf5",
+        "active": "#0969da",
+        "button": "#f6f8fa",
+        "border": "#d1d9e0",
+        "primary": "#0969da",
+    },
+    "dark": {
+        "text": "#e6edf3",
+        "muted": "#9198a1",
+        "total": "#30415a",
+        "active": "#4493f8",
+        "button": "#212830",
+        "border": "#3d444d",
+        "primary": "#1f6feb",
+    },
 }
 
 # - **Name** (1.1T, 55B active): links; the Chinese list uses full-width punctuation.
@@ -58,7 +93,7 @@ def models(readme: str) -> list[tuple[str, str, str]]:
 
 
 def symbol(icon: str) -> str:
-    svg = (ASSETS / "model-icons" / f"{icon}.svg").read_text(encoding="utf-8").strip()
+    svg = (ICON_DIR / f"{icon}.svg").read_text(encoding="utf-8").strip()
     return svg.replace("<svg", f'<symbol id="{icon}"', 1).replace("</svg>", "</symbol>")
 
 
@@ -97,11 +132,43 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     return "\n".join([*out, "</svg>", ""])
 
 
+def label(icon: str, style: str, name: tuple, note: "tuple | None", color: dict[str, str]) -> str:
+    """An icon and its text, in a button when it is a link."""
+    pad, height = (0, 22) if style == "plain" else (12, 32)
+    ink = "#ffffff" if style == "primary" else color["text"]
+    middle = height / 2
+    width = pad + 16 + 7 + name[1] + (6 + note[1] if note else 0) + pad
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"'
+        f' viewBox="0 0 {width} {height}" font-size="13" font-family="{FONTS}"'
+        f' fill="{ink}" color="{ink}">',
+        symbol(icon),
+    ]
+    if style != "plain":
+        border = color["primary" if style == "primary" else "border"]
+        out.append(
+            f'<rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="6"'
+            f' fill="{color[style]}" stroke="{border}"/>'
+        )
+    out.append(f'<use href="#{icon}" x="{pad}" y="{middle - 8}" width="16" height="16"/>')
+    fit = ' textLength="{}" lengthAdjust="spacingAndGlyphs"'
+    x, y = pad + 23, middle + 4.5
+    out.append(text(x, y, ink, name[0], fit.format(name[1]) + ' font-weight="600"'))
+    if note:
+        out.append(text(x + name[1] + 6, y, color["muted"], note[0], fit.format(note[1])))
+    return "\n".join([*out, "</svg>", ""])
+
+
 def main() -> None:
+    for file, icon, style, name, note in LABELS:
+        for theme, color in THEMES.items():
+            (OUT / f"{file}-{theme}.svg").write_bytes(
+                label(icon, style, name, note, color).encode()
+            )
     for readme, prefix, legend in READMES:
         rows = models((ROOT / readme).read_text(encoding="utf-8"))
         for theme, color in THEMES.items():
-            path = ASSETS / f"{prefix}-{theme}.svg"
+            path = OUT / f"{prefix}-{theme}.svg"
             path.write_bytes(chart(rows, legend, color).encode())
             print(f"{path.relative_to(ROOT)}: {len(rows)} models")
 

@@ -3,38 +3,47 @@
 
 <p align="center">
   <a href="https://wici.ai">
-    <img src="assets/wicissdinfer.png" width="600" alt="InferSSD">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/wicissdinfer-dark.png">
+      <img src="assets/wicissdinfer.png" width="600" alt="InferSSD">
+    </picture>
   </a>
 </p>
 
 <p align="center">
-  <a href="https://wici.ai/wici-infer#app-download"><b>下载应用</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/inferssd"><b>官网</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/research"><b>博客</b></a> &nbsp;·&nbsp;
-  <a href="https://discord.gg/wici"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><b>Slack</b></a> &nbsp;·&nbsp;
-  <a href="../LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
-  <a href="../README.md">English</a>
+  <a href="https://wici.ai/wici-infer#app-download"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/download-zh-CN-dark.svg"><img src="assets/readme/download-zh-CN-light.svg" alt="下载应用"></picture></a>
+  <a href="https://wici.ai/inferssd"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/website-zh-CN-dark.svg"><img src="assets/readme/website-zh-CN-light.svg" alt="官网"></picture></a>
+  <a href="https://wici.ai/research"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/blog-zh-CN-dark.svg"><img src="assets/readme/blog-zh-CN-light.svg" alt="博客"></picture></a>
+  <a href="https://discord.gg/wici"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/discord-dark.svg"><img src="assets/readme/discord-light.svg" alt="Discord"></picture></a>
+  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/slack-dark.svg"><img src="assets/readme/slack-light.svg" alt="Slack"></picture></a>
 </p>
-<p align="center">macOS（Metal） &nbsp;·&nbsp; Windows 10/11（CUDA · Vulkan） &nbsp;·&nbsp; Linux（CUDA · ROCm · Vulkan） &nbsp;·&nbsp; FreeBSD（Vulkan）</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/macos-dark.svg"><img src="assets/readme/macos-light.svg" alt="macOS（Metal）"></picture> &nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/windows-dark.svg"><img src="assets/readme/windows-light.svg" alt="Windows 10/11（CUDA、Vulkan）"></picture> &nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/linux-dark.svg"><img src="assets/readme/linux-light.svg" alt="Linux（CUDA、ROCm、Vulkan）"></picture> &nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/freebsd-dark.svg"><img src="assets/readme/freebsd-light.svg" alt="FreeBSD（Vulkan）"></picture>
+</p>
+
+<p align="center"><a href="../README.md">English</a> &nbsp;·&nbsp; 简体中文 &nbsp;·&nbsp; <a href="../LICENSE">Apache-2.0</a></p>
 
 本文译自英文 README，内容以[英文版](../README.md)为准。
 
-**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，提供浏览器聊天界面和 OpenAI 兼容的 API。
+**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，可以在终端或浏览器中聊天，也可以通过 OpenAI 和 Anthropic 兼容的 API 接入 Claude Code、Codex 等编程助手。
 
 ## 模型
 
 测试过的模型，按参数量排列：
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/models-zh-CN-dark.svg">
-  <img src="assets/models-zh-CN-light.svg" width="838" alt="各测试模型总参数量和激活参数量的条形图">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/models-zh-CN-dark.svg">
+  <img src="assets/readme/models-zh-CN-light.svg" width="838" alt="各测试模型总参数量和激活参数量的条形图">
 </picture>
 
 <details>
 <summary><b>推荐的 GGUF 下载</b></summary>
 
-<!-- After editing this list, run scripts/dev/readme-models-chart.py to redraw the chart. -->
+<!-- After editing this list, run scripts/dev/readme-images.py to redraw the chart. -->
 
 - **Ergo**（1.1T，激活 55B）：[ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF)
 - **Muse-Spark-Open**（816B，激活 42B）：[Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF)
@@ -81,10 +90,10 @@ irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | i
 
 ```sh
 # 在终端里聊天
-inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
 
-# 或者启动网页界面和 OpenAI 兼容的 API，地址是 http://127.0.0.1:8080
-inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+# 或者启动网页界面和 API，地址是 http://127.0.0.1:8080
+inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 ```
 
 `-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`AngelSlim/Hy4.1-flash-GGUF`（Q4_K_M）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）、`unsloth/Qwen4-35B-A3B-GGUF`（UD-Q4_K_M）、`meta-models/Muse-Glimmer-1.5-30B-GGUF`（INT4-Q4_K）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。
@@ -98,7 +107,7 @@ hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF --include "UD-IQ1_S/*" --local
 inferssd serve -m ~/models/deepseek/UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf
 ```
 
-使用 `serve` 时，在浏览器中打开 `http://127.0.0.1:8080`，或者让任何 OpenAI 兼容的客户端连接 `http://127.0.0.1:8080/v1`。加上 `--host 0.0.0.0` 可以让局域网中的其他设备访问；API 没有身份验证，任何能访问这个端口的人都可以使用它。
+使用 `serve` 时，在浏览器中打开 `http://127.0.0.1:8080`，也可以让 OpenAI 兼容的客户端连接 `http://127.0.0.1:8080/v1`，或让 Anthropic 兼容的客户端连接 `http://127.0.0.1:8080`。加上 `--host 0.0.0.0` 可以让局域网中的其他设备访问；API 没有身份验证，任何能访问这个端口的人都可以使用它。
 
 第一次用 `-hf` 运行时，会把模型文件下载到 `~/.local/share/inferssd/models`（Windows 上是 `%LOCALAPPDATA%\inferssd\models`），并测量你的机器。用 `--model-dir /path/on/ssd` 选择硬盘。内存不需要设置，InferSSD 会使用当前可用的内存。按 **Ctrl+C** 停止，聊天时也可以输入 `/exit`。
 

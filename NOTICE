@@ -285,17 +285,26 @@ copies carried LGPL-2.1-or-later notices and the fdlibm copies carried Sun
 Microsystems notices. That component is not part of this source tree. This
 note acknowledges its origin and does not relicense it.
 
-Model icons
------------
+README icons
+------------
 
-The icons in docs/assets/model-icons/, also drawn in docs/assets/models-*.svg,
-identify the publishers of the listed models and are trademarks of their
-owners. The DeepSeek, Google, Meta, Mistral, Qwen, Tencent and Z.ai files come
-from LobeHub Icons (https://github.com/lobehub/lobe-icons, package
-@lobehub/icons-static-svg 1.107.0), Copyright (c) 2023 LobeHub; the MIT
-permission notice in engine/LICENSE applies. The Amazon file comes from Simple
-Icons 11.15.0 (https://github.com/simple-icons/simple-icons, CC0-1.0). The
-Thinking Machines file is redrawn from the icon of https://thinkingmachines.ai.
+The icons in docs/assets/icons/, also drawn in docs/assets/readme/, name the
+publishers of the listed models, the supported platforms and the community
+links. The brand icons are trademarks of their owners. The files come from:
+
+- LobeHub Icons (https://github.com/lobehub/lobe-icons, package
+  @lobehub/icons-static-svg 1.107.0): deepseek, google, meta, mistral, qwen,
+  tencent and zai. Copyright (c) 2023 LobeHub. The MIT permission notice in
+  engine/LICENSE applies.
+- Octicons (https://github.com/primer/octicons, package @primer/octicons
+  19.44.0): download, globe and rss. Copyright (c) 2026 GitHub Inc. The MIT
+  permission notice in engine/LICENSE applies.
+- SVG Logos (https://github.com/gilbarbara/logos, package
+  @iconify-json/logos 1.2.21, CC0-1.0): apple, discord, freebsd, linux, slack
+  and windows.
+- Simple Icons 11.15.0 (https://github.com/simple-icons/simple-icons,
+  CC0-1.0): amazon.
+- thinkingmachines is redrawn from the icon of https://thinkingmachines.ai.
 
 Local Assistant artwork
 -----------------------
