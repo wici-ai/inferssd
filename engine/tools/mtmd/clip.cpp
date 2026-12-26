@@ -1590,11 +1590,13 @@ struct clip_model_loader {
                             throw std::runtime_error(string_format("%s: spatial_merge_size must be > 0\n", __func__));
                         }
                         // HF processor defaults, overridden by GGUF keys and then any user token limits
-                        hparams.set_limit_image_tokens(4, 4096);
+                        const int32_t cell = hparams.patch_size * hparams.n_merge;
+                        hparams.image_min_pixels = 4 * cell * cell;
+                        hparams.image_max_pixels = 4096 * cell * cell;
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
-                        hparams.set_limit_image_tokens();
                         hparams.set_warmup_n_tokens(16*16);
+                        hparams.set_limit_hy_v4_flash_tokens();
                     } break;
                 case PROJECTOR_TYPE_INKLING2V:
                     {

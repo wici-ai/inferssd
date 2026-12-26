@@ -102,6 +102,13 @@ struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
     bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
 };
 
+// Hy4.1-flash: dynamic smart_resize with explicit token limits applied to the full (w + 1) * h image chunk
+struct mtmd_image_preprocessor_hy_v4_flash : mtmd_image_preprocessor {
+    mtmd_image_preprocessor_hy_v4_flash(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
+    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & original_size);
+    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+};
+
 // GLM 5.3 flash, similar to dyn_size, but each edge is aligned up to patch_size*n_merge, and max budget is met by a search over the height with the width scaled proportionally
 // a canvas that still misses a limit takes the aligned grid within both
 struct mtmd_image_preprocessor_glm5v : mtmd_image_preprocessor {

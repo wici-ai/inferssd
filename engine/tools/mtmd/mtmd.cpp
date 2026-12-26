@@ -221,8 +221,15 @@ struct mtmd_context {
         };
 
         auto res = clip_init(mmproj_fname, ctx_clip_params);
-        ctx_v = res.ctx_v;
-        ctx_a = res.ctx_a;
+        struct clip_ctx_deleter {
+            void operator()(clip_ctx * ctx) const {
+                clip_free(ctx);
+            }
+        };
+        std::unique_ptr<clip_ctx, clip_ctx_deleter> guard_v(res.ctx_v);
+        std::unique_ptr<clip_ctx, clip_ctx_deleter> guard_a(res.ctx_a);
+        ctx_v = guard_v.get();
+        ctx_a = guard_a.get();
         if (!ctx_v && !ctx_a) {
             throw std::runtime_error(string_format("Failed to load CLIP model from %s\n", mmproj_fname));
         }
@@ -253,6 +260,8 @@ struct mtmd_context {
         if (ctx_a) {
             init_audio();
         }
+        guard_v.release();
+        guard_a.release();
     }
 
     void init_vision() {
@@ -519,7 +528,7 @@ struct mtmd_context {
                     if (img_end.empty()) {
                         img_end = "<｜hy_image▁end:opensource｜>";
                     }
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_hy_v4_flash>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_INKLING2V:
                 {

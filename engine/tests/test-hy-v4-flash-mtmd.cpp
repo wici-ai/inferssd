@@ -241,15 +241,72 @@ void verify_variant(const fs::path & tmp, const fs::path & mmproj_path, const st
         require(mtmd_encode_chunk(mctx.get(), c1) == 0, "mtmd_encode_chunk failed");
         const float * embd = mtmd_get_output_embd(mctx.get());
         require(embd != nullptr, "mtmd_get_output_embd returned null");
-        const size_t n_vals = mtmd_input_chunk_get_n_tokens(c1) * 32;
-        bool has_nonzero = false;
-        for (size_t i = 0; i < n_vals; ++i) {
-            require(std::isfinite(embd[i]), "non-finite embedding output");
-            if (embd[i] != 0.0f) {
-                has_nonzero = true;
+        constexpr int proj_dim = 32;
+        bool has_spatial_nonzero = false;
+        bool has_spatial_distinct_from_newline = false;
+        for (int row = 0; row < expect_ny; ++row) {
+            for (int col = 0; col < expect_nx; ++col) {
+                const float * vec = embd + static_cast<size_t>(row * expect_nx + col) * proj_dim;
+                const bool is_newline = (col == expect_nx - 1);
+                for (int d = 0; d < proj_dim; ++d) {
+                    require(std::isfinite(vec[d]), "non-finite embedding output");
+                    if (is_newline) {
+                        require(std::fabs(vec[d] - 0.25f) < 1e-4f, "newline token must equal v.image_newline");
+                    } else {
+                        if (std::fabs(vec[d]) > 1e-6f) {
+                            has_spatial_nonzero = true;
+                        }
+                        if (std::fabs(vec[d] - 0.25f) > 1e-3f) {
+                            has_spatial_distinct_from_newline = true;
+                        }
+                    }
+                }
             }
         }
-        require(has_nonzero, "expected non-zero vision embeddings");
+        require(has_spatial_nonzero && has_spatial_distinct_from_newline,
+                "expected finite non-zero spatial patch embeddings distinct from v.image_newline");
+    }
+
+    // Explicit --image-max-tokens must cap the full (ow + 1) * oh chunk including row newlines:
+    // on 24x16 (patch=4, merge=2 -> 3x2 grid = 8 tokens), image_max_tokens=6 must yield <= 6 tokens.
+    {
+        mtmd_context_params cp_cap = mtmd_context_params_default();
+        cp_cap.use_gpu = false;
+        cp_cap.n_threads = 2;
+        cp_cap.warmup = false;
+        cp_cap.image_max_tokens = 6;
+        std::unique_ptr<mtmd_context, decltype(&mtmd_free)> mctx_cap(
+            mtmd_init_from_file(mmproj_path.string().c_str(), model.get(), cp_cap), mtmd_free);
+        require(mctx_cap != nullptr, "mtmd_init_from_file with image_max_tokens=6 failed");
+
+        std::vector<uint8_t> rgb(24 * 16 * 3, 180);
+        std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)> bmp(
+            mtmd_bitmap_init(24, 16, rgb.data()), mtmd_bitmap_free);
+        std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)> chunks(
+            mtmd_input_chunks_init(), mtmd_input_chunks_free);
+        const mtmd_input_text text = { mtmd_default_marker(), false, true };
+        const mtmd_bitmap * bitmaps[] = { bmp.get() };
+        require(mtmd_tokenize(mctx_cap.get(), chunks.get(), &text, bitmaps, 1) == 0,
+                "mtmd_tokenize with image_max_tokens=6 failed");
+        const auto * c1 = mtmd_input_chunks_get(chunks.get(), 1);
+        const size_t n_toks = mtmd_input_chunk_get_n_tokens(c1);
+        require(n_toks == 6, "expected 6 tokens (2x2 grid + 2 newlines) under image_max_tokens=6, got " + std::to_string(n_toks));
+        require(mtmd_encode_chunk(mctx_cap.get(), c1) == 0, "mtmd_encode_chunk with image_max_tokens=6 failed");
+    }
+
+    // Impossible token bounds must fail cleanly at load time.
+    {
+        mtmd_context_params cp_bad = mtmd_context_params_default();
+        cp_bad.use_gpu = false;
+        cp_bad.warmup = false;
+        cp_bad.image_max_tokens = 1; // smallest 1x1 grid with newline takes 2 tokens
+        require(mtmd_init_from_file(mmproj_path.string().c_str(), model.get(), cp_bad) == nullptr,
+                "image_max_tokens=1 must be rejected for hy_v4_flash");
+
+        cp_bad.image_min_tokens = 12;
+        cp_bad.image_max_tokens = 8;
+        require(mtmd_init_from_file(mmproj_path.string().c_str(), model.get(), cp_bad) == nullptr,
+                "image_min_tokens > image_max_tokens must be rejected for hy_v4_flash");
     }
 }
 

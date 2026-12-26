@@ -994,6 +994,170 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
 }
 
 //
+// mtmd_image_preprocessor_hy_v4_flash
+//
+
+clip_image_size mtmd_image_preprocessor_hy_v4_flash::get_target_size(const clip_hparams & hparams, const clip_image_size & original_size) {
+    GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
+    const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    const int cell = hparams.patch_size * cur_merge;
+    GGML_ASSERT(cell > 0 && original_size.width > 0 && original_size.height > 0);
+
+    // Without explicit --image-*-tokens overrides, preserve exact GGUF pixel defaults.
+    if (hparams.hy_min_n_token <= 0 && hparams.hy_max_n_token <= 0) {
+        return img_tool::calc_size_preserved_ratio(
+            original_size, cell, hparams.image_min_pixels, hparams.image_max_pixels);
+    }
+
+    const int64_t cell_area = static_cast<int64_t>(cell) * cell;
+    const int64_t min_tok   = hparams.hy_min_n_token > 0 ? hparams.hy_min_n_token : 2;
+    const int64_t max_cells = hparams.hy_max_n_token > 0 ? 0 : std::max<int64_t>(1, hparams.image_max_pixels / cell_area);
+    const int64_t max_tok   = hparams.hy_max_n_token > 0 ? hparams.hy_max_n_token : (2 * max_cells);
+    const int64_t min_cells = hparams.hy_min_n_token > 0 ? 1 : std::max<int64_t>(1, (hparams.image_min_pixels + cell_area - 1) / cell_area);
+
+    auto chunk_tokens = [](int64_t w, int64_t h) -> int64_t {
+        return (w + 1) * h;
+    };
+    auto fits = [&](int64_t w, int64_t h) -> bool {
+        if (w < 1 || h < 1) {
+            return false;
+        }
+        const int64_t t = chunk_tokens(w, h);
+        if (t < min_tok || t > max_tok) {
+            return false;
+        }
+        if (max_cells > 0 && w * h > max_cells) {
+            return false;
+        }
+        return true;
+    };
+
+    const double aspect = static_cast<double>(original_size.width) / static_cast<double>(original_size.height);
+
+    // Start from the natural aligned grid (applying GGUF pixel defaults for any unoverridden side).
+    int64_t w = std::max<int64_t>(1, static_cast<int64_t>(std::round(static_cast<double>(original_size.width)  / cell)));
+    int64_t h = std::max<int64_t>(1, static_cast<int64_t>(std::round(static_cast<double>(original_size.height) / cell)));
+    if (hparams.hy_min_n_token <= 0 && w * h < min_cells) {
+        const double beta = std::sqrt(static_cast<double>(min_cells * cell_area) / (static_cast<double>(original_size.width) * original_size.height));
+        w = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(original_size.width  * beta / cell)));
+        h = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(original_size.height * beta / cell)));
+    }
+    if (hparams.hy_max_n_token <= 0 && w * h > max_cells) {
+        const double beta = std::sqrt((static_cast<double>(original_size.width) * original_size.height) / static_cast<double>(max_cells * cell_area));
+        w = std::max<int64_t>(1, static_cast<int64_t>(std::floor(original_size.width  / beta / cell)));
+        h = std::max<int64_t>(1, static_cast<int64_t>(std::floor(original_size.height / beta / cell)));
+    }
+
+    if (fits(w, h)) {
+        return { static_cast<int>(w * cell), static_cast<int>(h * cell) };
+    }
+
+    // Solve (aspect * h + 1) * h = target_tok for continuous (w, h) preserving aspect ratio.
+    auto solve_for_tokens = [&](int64_t target_tok, bool prefer_upper) -> std::pair<int64_t, int64_t> {
+        const double h_f = (-1.0 + std::sqrt(1.0 + 4.0 * aspect * static_cast<double>(target_tok))) / (2.0 * aspect);
+        const double w_f = aspect * h_f;
+        int64_t best_w = 0;
+        int64_t best_h = 0;
+        double best_err = std::numeric_limits<double>::infinity();
+        int64_t best_tok = prefer_upper ? std::numeric_limits<int64_t>::max() : -1;
+
+        const int64_t h_lo = std::max<int64_t>(1, static_cast<int64_t>(std::floor(h_f)));
+        const int64_t h_hi = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(h_f)));
+        const int64_t w_lo = std::max<int64_t>(1, static_cast<int64_t>(std::floor(w_f)));
+        const int64_t w_hi = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(w_f)));
+
+        auto consider = [&](int64_t cw, int64_t ch) {
+            if (!fits(cw, ch)) {
+                return;
+            }
+            const int64_t tok = chunk_tokens(cw, ch);
+            const double err = std::fabs(std::log(static_cast<double>(cw) / static_cast<double>(ch)) - std::log(aspect));
+            const bool closer_tok = prefer_upper ? (tok < best_tok) : (tok > best_tok);
+            if (best_w == 0 || (prefer_upper ? (tok < best_tok || (tok == best_tok && err < best_err))
+                                             : (tok > best_tok || (tok == best_tok && err < best_err)))) {
+                (void) closer_tok;
+                best_w = cw;
+                best_h = ch;
+                best_err = err;
+                best_tok = tok;
+            }
+        };
+
+        for (int64_t ch : { h_lo, h_hi, std::max<int64_t>(1, target_tok / 2) }) {
+            for (int64_t cw : { w_lo, w_hi }) {
+                consider(cw, ch);
+            }
+            // Also check the exact boundary width for this row count.
+            const int64_t w_at_max = std::min(max_tok / ch - 1, max_cells > 0 ? max_cells / ch : std::numeric_limits<int64_t>::max());
+            const int64_t w_at_min = std::max<int64_t>(1, (min_tok + ch - 1) / ch - 1);
+            if (w_at_max >= 1) {
+                consider(w_at_max, ch);
+            }
+            consider(w_at_min, ch);
+        }
+        return { best_w, best_h };
+    };
+
+    const int64_t cur_tok = chunk_tokens(w, h);
+    if (cur_tok > max_tok || (max_cells > 0 && w * h > max_cells)) {
+        auto [sw, sh] = solve_for_tokens(max_tok, /* prefer_upper = */ false);
+        if (sw > 0 && sh > 0) {
+            return { static_cast<int>(sw * cell), static_cast<int>(sh * cell) };
+        }
+    } else if (cur_tok < min_tok) {
+        auto [sw, sh] = solve_for_tokens(min_tok, /* prefer_upper = */ true);
+        if (sw > 0 && sh > 0) {
+            return { static_cast<int>(sw * cell), static_cast<int>(sh * cell) };
+        }
+    }
+
+    // Fallback: search all feasible grids in [min_tok, max_tok] (and w * h <= max_cells) for the closest aspect ratio.
+    int64_t best_w = 0;
+    int64_t best_h = 0;
+    double best_err = std::numeric_limits<double>::infinity();
+    int64_t best_tok = -1;
+    const int64_t h_limit = max_cells > 0 ? std::min(max_tok / 2, max_cells) : (max_tok / 2);
+    for (int64_t ch = 1; ch <= h_limit; ++ch) {
+        int64_t w_max = max_tok / ch - 1;
+        if (max_cells > 0) {
+            w_max = std::min(w_max, max_cells / ch);
+        }
+        const int64_t w_min = std::max<int64_t>(1, (min_tok + ch - 1) / ch - 1);
+        if (w_min > w_max) {
+            continue;
+        }
+        const double ideal = aspect * static_cast<double>(ch);
+        for (double cand : { std::floor(ideal), std::ceil(ideal) }) {
+            const int64_t cw = std::max(w_min, std::min(w_max, static_cast<int64_t>(cand)));
+            const double err = std::fabs(std::log(static_cast<double>(cw) / static_cast<double>(ch)) - std::log(aspect));
+            const int64_t tok = chunk_tokens(cw, ch);
+            if (err + 1e-12 < best_err || (std::fabs(err - best_err) <= 1e-12 && tok > best_tok)) {
+                best_err = err;
+                best_tok = tok;
+                best_w = cw;
+                best_h = ch;
+            }
+        }
+    }
+    GGML_ASSERT(best_w >= 1 && best_h >= 1 && fits(best_w, best_h));
+    return { static_cast<int>(best_w * cell), static_cast<int>(best_h * cell) };
+}
+
+bool mtmd_image_preprocessor_hy_v4_flash::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    clip_image_u8 resized_image;
+    const clip_image_size original_size{img.nx, img.ny};
+    const clip_image_size target_size = get_target_size(hparams, original_size);
+    img_tool::resize(img, resized_image, target_size,
+                        hparams.image_resize_algo,
+                        hparams.image_resize_pad,
+                        hparams.image_pad_color);
+    clip_image_f32_ptr img_f32(clip_image_f32_init());
+    img_u8_to_f32(resized_image, *img_f32, hparams.image_mean, hparams.image_std);
+    output.entries.push_back(std::move(img_f32));
+    return true;
+}
+
+//
 // mtmd_image_preprocessor_glm5v
 //
 
