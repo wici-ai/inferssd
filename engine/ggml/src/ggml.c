@@ -377,6 +377,7 @@ void * ggml_aligned_malloc(size_t size) {
                 break;
         }
         GGML_LOG_ERROR("%s: %s (attempted to allocate %6.2f MB)\n", __func__, error_desc, size/(1024.0*1024.0));
+        errno = result;
         return NULL;
     }
 #if defined(__linux__) && !defined(GGML_USE_CPU_HBM) && !defined(TARGET_OS_OSX)
@@ -1653,6 +1654,29 @@ static inline bool ggml_can_repeat_rows(const struct ggml_tensor * t0, const str
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Keep each diagnostic log line under ggml_log_internal_v's 128-byte stack buffer
+// so reporting an OOM failure does not trigger another heap allocation.
+static void ggml_log_init_alloc_failure(const char * what, size_t bytes, bool no_alloc) {
+    const int err = errno;
+#if defined(_WIN32)
+    const DWORD win_err = GetLastError();
+#endif
+    GGML_LOG_ERROR("ggml_init: %s alloc failed (%zu B, no_alloc=%d, errno=%d)\n",
+        what, bytes, (int) no_alloc, err);
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        GGML_LOG_ERROR("ggml_init: win32_err=%lu avail_phys=%.1f MiB avail_pagefile=%.1f MiB\n",
+            (unsigned long) win_err,
+            (double) ms.ullAvailPhys / (1024.0 * 1024.0),
+            (double) ms.ullAvailPageFile / (1024.0 * 1024.0));
+    } else {
+        GGML_LOG_ERROR("ggml_init: win32_err=%lu\n", (unsigned long) win_err);
+    }
+#endif
+}
+
 struct ggml_context * ggml_init(struct ggml_init_params params) {
     static bool is_first_call = true;
 
@@ -1668,6 +1692,10 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
     ggml_critical_section_end();
 
     struct ggml_context * ctx = GGML_MALLOC(sizeof(struct ggml_context));
+    if (ctx == NULL) {
+        ggml_log_init_alloc_failure("ggml_context", sizeof(struct ggml_context), params.no_alloc);
+        GGML_ASSERT(ctx != NULL);
+    }
 
     // allow to call ggml_init with 0 size
     if (params.mem_size == 0) {
@@ -1691,6 +1719,9 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.extra_slabs_tail   =*/ NULL,
     };
 
+    if (ctx->mem_buffer == NULL) {
+        ggml_log_init_alloc_failure("mem_buffer", mem_size, params.no_alloc);
+    }
     GGML_ASSERT(ctx->mem_buffer != NULL);
 
     GGML_ASSERT_ALIGNED(ctx->mem_buffer);
