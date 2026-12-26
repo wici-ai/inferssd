@@ -11,11 +11,13 @@
 </p>
 
 <p align="center">
-  <a href="https://wici.ai/wici-infer#app-download"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/download-zh-CN-dark.svg"><img src="assets/readme/download-zh-CN-light.svg" alt="下载应用"></picture></a>
-  <a href="https://wici.ai/inferssd"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/website-zh-CN-dark.svg"><img src="assets/readme/website-zh-CN-light.svg" alt="官网"></picture></a>
-  <a href="https://wici.ai/research"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/blog-zh-CN-dark.svg"><img src="assets/readme/blog-zh-CN-light.svg" alt="博客"></picture></a>
-  <a href="https://discord.gg/wici"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/discord-dark.svg"><img src="assets/readme/discord-light.svg" alt="Discord"></picture></a>
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/slack-dark.svg"><img src="assets/readme/slack-light.svg" alt="Slack"></picture></a>
+  <a href="https://wici.ai/wici-infer#app-download"><b>下载应用</b></a> &nbsp;·&nbsp;
+  <a href="https://wici.ai/inferssd"><b>官网</b></a> &nbsp;·&nbsp;
+  <a href="https://wici.ai/research"><b>博客</b></a> &nbsp;·&nbsp;
+  <a href="https://discord.gg/wici"><img src="assets/icons/discord.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;<b>Discord</b></a> &nbsp;·&nbsp;
+  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><img src="assets/icons/slack.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;<b>Slack</b></a> &nbsp;·&nbsp;
+  <a href="../LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
+  <a href="../README.md">English</a>
 </p>
 
 <p align="center">
@@ -24,8 +26,6 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/linux-dark.svg"><img src="assets/readme/linux-light.svg" alt="Linux（CUDA、ROCm、Vulkan）"></picture> &nbsp;&nbsp;
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/freebsd-dark.svg"><img src="assets/readme/freebsd-light.svg" alt="FreeBSD（Vulkan）"></picture>
 </p>
-
-<p align="center"><a href="../README.md">English</a> &nbsp;·&nbsp; 简体中文 &nbsp;·&nbsp; <a href="../LICENSE">Apache-2.0</a></p>
 
 本文译自英文 README，内容以[英文版](../README.md)为准。
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="208" height="22" viewBox="0 0 208 22" font-size="13" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif" fill="#1f2328" color="#1f2328">
 <symbol id="windows" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg"><path fill="#0078d4" d="M0 0h121.329v121.329H0zm134.671 0H256v121.329H134.671zM0 134.671h121.329V256H0zm134.671 0H256V256H134.671z"/></symbol>
-<use href="#windows" x="0" y="3.0" width="16" height="16"/>
+<use href="#windows" y="3" width="16" height="16"/>
 <text x="23.0" y="15.5" fill="#1f2328" textLength="92" lengthAdjust="spacingAndGlyphs" font-weight="600">Windows 10/11</text>
 <text x="121.0" y="15.5" fill="#59636e" textLength="87" lengthAdjust="spacingAndGlyphs">CUDA · Vulkan</text>
 </svg>

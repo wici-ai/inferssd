@@ -10,11 +10,13 @@
 </p>
 
 <p align="center">
-  <a href="https://wici.ai/wici-infer#app-download"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/download-dark.svg"><img src="docs/assets/readme/download-light.svg" alt="Download app"></picture></a>
-  <a href="https://wici.ai/inferssd"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/website-dark.svg"><img src="docs/assets/readme/website-light.svg" alt="Website"></picture></a>
-  <a href="https://wici.ai/research"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/blog-dark.svg"><img src="docs/assets/readme/blog-light.svg" alt="Blog"></picture></a>
-  <a href="https://discord.gg/wici"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/discord-dark.svg"><img src="docs/assets/readme/discord-light.svg" alt="Discord"></picture></a>
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/slack-dark.svg"><img src="docs/assets/readme/slack-light.svg" alt="Slack"></picture></a>
+  <a href="https://wici.ai/wici-infer#app-download"><b>Download app</b></a> &nbsp;·&nbsp;
+  <a href="https://wici.ai/inferssd"><b>Website</b></a> &nbsp;·&nbsp;
+  <a href="https://wici.ai/research"><b>Blog</b></a> &nbsp;·&nbsp;
+  <a href="https://discord.gg/wici"><img src="docs/assets/icons/discord.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;<b>Discord</b></a> &nbsp;·&nbsp;
+  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><img src="docs/assets/icons/slack.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;<b>Slack</b></a> &nbsp;·&nbsp;
+  <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
+  <a href="docs/README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
@@ -23,8 +25,6 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/linux-dark.svg"><img src="docs/assets/readme/linux-light.svg" alt="Linux (CUDA, ROCm, Vulkan)"></picture> &nbsp;&nbsp;
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/freebsd-dark.svg"><img src="docs/assets/readme/freebsd-light.svg" alt="FreeBSD (Vulkan)"></picture>
 </p>
-
-<p align="center">English &nbsp;·&nbsp; <a href="docs/README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="LICENSE">Apache-2.0</a></p>
 
 **Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files. Chat in the terminal or browser, or connect coding agents such as Claude Code and Codex through its OpenAI- and Anthropic-compatible APIs.
 

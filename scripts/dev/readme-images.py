@@ -3,7 +3,7 @@
 
 The model charts come from the GGUF download lists in the two files: edit the lists, keep them
 largest first, and run this script without arguments. A new model family also needs an icon in
-docs/assets/icons and an entry in ICONS. The link buttons and platform labels come from LABELS.
+docs/assets/icons and an entry in ICONS. The platform labels come from PLATFORMS.
 """
 
 import re
@@ -33,43 +33,19 @@ ICONS = {
     "Qwen": "qwen",
 }
 
-# file, icon, style, label and note, each text with its width at 13px. The widths are fixed in the
-# image, so a label fits its button in whichever font the reader has.
-LABELS = [
-    ("download", "download", "primary", ("Download app", 89), None),
-    ("download-zh-CN", "download", "primary", ("下载应用", 52), None),
-    ("website", "globe", "button", ("Website", 50), None),
-    ("website-zh-CN", "globe", "button", ("官网", 26), None),
-    ("blog", "rss", "button", ("Blog", 29), None),
-    ("blog-zh-CN", "rss", "button", ("博客", 26), None),
-    ("discord", "discord", "button", ("Discord", 48), None),
-    ("slack", "slack", "button", ("Slack", 34), None),
-    ("macos", "apple", "plain", ("macOS", 45), ("Metal", 32)),
-    ("windows", "windows", "plain", ("Windows 10/11", 92), ("CUDA · Vulkan", 87)),
-    ("linux", "linux", "plain", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
-    ("freebsd", "freebsd", "plain", ("FreeBSD", 55), ("Vulkan", 39)),
+# file, icon, name and backends, each text with its width at 13px. The image fixes the widths, so a
+# label looks the same in whichever font the reader has.
+PLATFORMS = [
+    ("macos", "apple", ("macOS", 45), ("Metal", 32)),
+    ("windows", "windows", ("Windows 10/11", 92), ("CUDA · Vulkan", 87)),
+    ("linux", "linux", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
+    ("freebsd", "freebsd", ("FreeBSD", 55), ("Vulkan", 39)),
 ]
 
-# GitHub's text, accent and button colors for each theme; the bar is a tint of the accent.
+# GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
 THEMES = {
-    "light": {
-        "text": "#1f2328",
-        "muted": "#59636e",
-        "total": "#c8dcf5",
-        "active": "#0969da",
-        "button": "#f6f8fa",
-        "border": "#d1d9e0",
-        "primary": "#0969da",
-    },
-    "dark": {
-        "text": "#e6edf3",
-        "muted": "#9198a1",
-        "total": "#30415a",
-        "active": "#4493f8",
-        "button": "#212830",
-        "border": "#3d444d",
-        "primary": "#1f6feb",
-    },
+    "light": {"text": "#1f2328", "muted": "#59636e", "total": "#c8dcf5", "active": "#0969da"},
+    "dark": {"text": "#e6edf3", "muted": "#9198a1", "total": "#30415a", "active": "#4493f8"},
 }
 
 # - **Name** (1.1T, 55B active): links; the Chinese list uses full-width punctuation.
@@ -132,39 +108,26 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     return "\n".join([*out, "</svg>", ""])
 
 
-def label(icon: str, style: str, name: tuple, note: "tuple | None", color: dict[str, str]) -> str:
-    """An icon and its text, in a button when it is a link."""
-    pad, height = (0, 22) if style == "plain" else (12, 32)
-    ink = "#ffffff" if style == "primary" else color["text"]
-    middle = height / 2
-    width = pad + 16 + 7 + name[1] + (6 + note[1] if note else 0) + pad
-    out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"'
-        f' viewBox="0 0 {width} {height}" font-size="13" font-family="{FONTS}"'
-        f' fill="{ink}" color="{ink}">',
-        symbol(icon),
-    ]
-    if style != "plain":
-        border = color["primary" if style == "primary" else "border"]
-        out.append(
-            f'<rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="6"'
-            f' fill="{color[style]}" stroke="{border}"/>'
-        )
-    out.append(f'<use href="#{icon}" x="{pad}" y="{middle - 8}" width="16" height="16"/>')
+def platform(icon: str, name: tuple, backends: tuple, color: dict[str, str]) -> str:
+    width = 23 + name[1] + 6 + backends[1]
     fit = ' textLength="{}" lengthAdjust="spacingAndGlyphs"'
-    x, y = pad + 23, middle + 4.5
-    out.append(text(x, y, ink, name[0], fit.format(name[1]) + ' font-weight="600"'))
-    if note:
-        out.append(text(x + name[1] + 6, y, color["muted"], note[0], fit.format(note[1])))
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="22"'
+        f' viewBox="0 0 {width} 22" font-size="13" font-family="{FONTS}"'
+        f' fill="{color["text"]}" color="{color["text"]}">',
+        symbol(icon),
+        f'<use href="#{icon}" y="3" width="16" height="16"/>',
+        text(23, 15.5, color["text"], name[0], fit.format(name[1]) + ' font-weight="600"'),
+        text(29 + name[1], 15.5, color["muted"], backends[0], fit.format(backends[1])),
+    ]
     return "\n".join([*out, "</svg>", ""])
 
 
 def main() -> None:
-    for file, icon, style, name, note in LABELS:
+    for file, icon, name, backends in PLATFORMS:
         for theme, color in THEMES.items():
-            (OUT / f"{file}-{theme}.svg").write_bytes(
-                label(icon, style, name, note, color).encode()
-            )
+            image = platform(icon, name, backends, color)
+            (OUT / f"{file}-{theme}.svg").write_bytes(image.encode())
     for readme, prefix, legend in READMES:
         rows = models((ROOT / readme).read_text(encoding="utf-8"))
         for theme, color in THEMES.items():
