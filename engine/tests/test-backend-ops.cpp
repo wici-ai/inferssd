@@ -8009,6 +8009,7 @@ struct test_flash_attn_ext : public test_case {
     const int32_t sparse_prefix; // 0 = off, >0 = prefix_max with I32 [1, nb, 1, nr3], <0 = broadcast [-sparse_prefix, nb, 1, 1]
     const int32_t rel_pos_extent; // 0 = off, >0 = monotonic kv_pos, <0 = wrapped + empty sentinel kv_pos (extent = abs)
     const int32_t sinks_mode;     // 0 = 1D [H], 1 = 3D [H, nb, nr3], 2 = 2D broadcast stream [H, nb, 1], 3 = 3D broadcast query [H, 1, nr3]
+    const int32_t v_is_k_mode;    // 0 = default (view for 576/512, separate otherwise), 1 = V view of K, 2 = V == K directly
 
     std::string vars() override {
         std::string s = VARS_TO_STR13(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV, permute);
@@ -8030,6 +8031,9 @@ struct test_flash_attn_ext : public test_case {
         if (sinks_mode != 0) {
             s += ",sinks_mode=" + std::to_string(sinks_mode);
         }
+        if (v_is_k_mode != 0) {
+            s += ",v_is_k_mode=" + std::to_string(v_is_k_mode);
+        }
         return s;
     }
 
@@ -8047,8 +8051,8 @@ struct test_flash_attn_ext : public test_case {
     test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                         bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
                         ggml_type type_KV = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3}, int32_t n_kv_max = 0, int32_t range_mask = 0,
-                        int32_t sparse_idx = 0, int32_t sparse_prefix = 0, int32_t rel_pos_extent = 0, int32_t sinks_mode = 0)
-        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec), type_KV(type_KV), permute(permute), n_kv_max(n_kv_max), range_mask(range_mask), sparse_idx(sparse_idx), sparse_prefix(sparse_prefix), rel_pos_extent(rel_pos_extent), sinks_mode(sinks_mode) {}
+                        int32_t sparse_idx = 0, int32_t sparse_prefix = 0, int32_t rel_pos_extent = 0, int32_t sinks_mode = 0, int32_t v_is_k_mode = 0)
+        : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec), type_KV(type_KV), permute(permute), n_kv_max(n_kv_max), range_mask(range_mask), sparse_idx(sparse_idx), sparse_prefix(sparse_prefix), rel_pos_extent(rel_pos_extent), sinks_mode(sinks_mode), v_is_k_mode(v_is_k_mode) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_KV));
@@ -8076,23 +8080,25 @@ struct test_flash_attn_ext : public test_case {
         ggml_tensor * q = create_permuted(GGML_TYPE_F32, hsk_padded, nb, nh*nr23[0], nr23[1], false);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = create_permuted(type_KV,       hsk_padded, kv, nh,         nr23[1], true); // the K tensor is usually a view of the K cache
+        ggml_tensor * k = create_permuted(type_KV,       hsk_padded, kv, nh,         nr23[1], v_is_k_mode != 2); // the K tensor is usually a view of the K cache
         ggml_set_name(k, "k");
 
         ggml_tensor * v = nullptr;
-        if (hsk_padded == 576 && hsv_padded == 512) {
-            // TODO: this branch should become a separate test case parameter instead of hardcoding this for these head shapes
-
+        if (v_is_k_mode == 2) {
+            GGML_ASSERT(hsk_padded == hsv_padded);
+            v = k;
+        } else if (v_is_k_mode == 1 || (hsk_padded == 576 && hsv_padded == 512)) {
             // in this branch, the V cache is sub-view of the K cache. this is used by some MLA-based models
             // for more info:
             //   - https://github.com/ggml-org/llama.cpp/pull/13435
             //   - https://github.com/ggml-org/llama.cpp/pull/18953#issuecomment-3774948392
             //   - https://github.com/ggml-org/llama.cpp/pull/18986
             v = ggml_view_4d(ctx, k, hsv_padded, kv, nh, nr23[1], k->nb[1], k->nb[2], k->nb[3], 0);
+            ggml_set_name(v, "v");
         } else {
             v = create_permuted(type_KV,       hsv_padded, kv, nh,         nr23[1], true); // the V tensor is usually a view of the V cache
+            ggml_set_name(v, "v");
         }
-        ggml_set_name(v, "v");
 
         ggml_tensor * m = nullptr;
         if (mask) {
@@ -11374,6 +11380,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {  8, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3},    0, 0,   70));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 16, 1}, 3072,   4, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0, 2051));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
+    // 512/512 MLA (V == K and V view of K) and separate-V controls across dense, range, sparse_idx, F16/Q8_0, ncols1={1,2,4}, ncols2=16, gqa={16,128}:
+    for (int nb : { 1, 2, 4, 24 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512, nb, true, false, 0.0f,  0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0,  0, 0, 0, 0, 1));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0,  0, 0, 0, 0, 0));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,   4, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0,  0, 0, 0, 0, 0));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {128, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0,  0, 0, 0, 0, 2));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {128, 1},  512,   4, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0,  0, 0, 0, 0, 2));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 1, 2, 3}, 0, 0,  0, 0, 0, 0, 2));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 1, 2, 3}, 0, 0,  0, 0, 0, 0, 2));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,   4, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_Q8_0, {0, 2, 1, 3}, 0, 0,  0, 0, 0, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1,  0, 0, 0, 0, 2));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,   1, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0, 64, 0, 0, 0, 2));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 16, 1},  512,  24, true, false, 0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0, 64, 0, 0, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {128, 1}, 1024,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 0,130, 0, 0, 0, 2));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 16, 1},  512,  24, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,   64));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, 1024,   1, true, true,  0.0f,  0.0f, GGML_PREC_F32,     GGML_TYPE_F16,  {0, 2, 1, 3},    0, 0,  130));

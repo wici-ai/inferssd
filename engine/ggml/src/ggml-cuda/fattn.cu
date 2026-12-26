@@ -117,6 +117,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
         }
     }
 
+    if constexpr (DKQ == 512 && DV == 512) {
+        if (use_gqa_opt && gqa_ratio % 16 == 0) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16>(ctx, dst);
+            return;
+        }
+    }
+
     if (use_gqa_opt && gqa_ratio > 4) {
         ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8>(ctx, dst);
         return;
@@ -571,14 +578,14 @@ static best_fattn_kernel ggml_cuda_select_fattn_kernel(const int device, const g
             }
         }
         int gqa_ratio_eff = 1;
-        const int ncols2_max = Q->ne[0] == 576 ? 16 : 8;
+        const int ncols2_max = (Q->ne[0] == 576 || Q->ne[0] == 512) ? 16 : 8;
         while (gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
             gqa_ratio_eff *= 2;
         }
         if (Q->ne[1] * gqa_ratio_eff <= 8) {
             return BEST_FATTN_KERNEL_TILE; // AMD WMMA is only faster if the full tile width of 16 can be utilized.
         }
-        if (Q->ne[0] == 576 && int64_t(Q->ne[1]) * gqa_ratio * K->ne[1] * K->ne[2] * Q->ne[3] < 393216) {
+        if ((Q->ne[0] == 576 || Q->ne[0] == 512) && int64_t(Q->ne[1]) * gqa_ratio * K->ne[1] * K->ne[2] * Q->ne[3] < 393216) {
             return BEST_FATTN_KERNEL_TILE; // Below ~384K score elements, tile avoids stream-k fixup startup overhead.
         }
         return BEST_FATTN_KERNEL_MMA_F16;
@@ -658,7 +665,7 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
 
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool V_is_K_view = ggml_cuda_fattn_v_is_k_view(K, V);
 
     bool mma_aligned = max_bias == 0.0f;
     for (const ggml_tensor * t : {Q, K, V}) {

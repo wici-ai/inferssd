@@ -559,7 +559,7 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
     const ggml_tensor * sinks = dst->src[4];
     ggml_tensor * KQV = dst;
 
-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool V_is_K_view = ggml_cuda_fattn_v_is_k_view(K, V);
 
     const bool is_sparse_idx = mask && ggml_flash_attn_ext_get_mask_mode(dst) == GGML_FLASH_ATTN_MASK_SPARSE_IDX;
     GGML_ASSERT(Q->type == GGML_TYPE_F32);
