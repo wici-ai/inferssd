@@ -7012,6 +7012,7 @@ static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed
         { LLM_ARCH_GLM5_NEXT,   true,  true,  true },
         { LLM_ARCH_GLM5_NEXT,   true,  false, true }, // single-stream tiled + 2-stream equal-seq fallback
         { LLM_ARCH_HY_V4_FLASH, true,  true,  true },
+        { LLM_ARCH_HY_V4_FLASH, true,  false, true }, // multi-sequence auto-enables unified KV cache
         { LLM_ARCH_HY_V4_FLASH, false, true,  true },
     };
 
@@ -7061,6 +7062,9 @@ static int test_kpool_tiled_select(const llm_arch target_arch, const size_t seed
 
             llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
             GGML_ASSERT(ctx != nullptr);
+            if (tc.arch == LLM_ARCH_HY_V4_FLASH) {
+                GGML_ASSERT(llama_kv_unified(ctx.get()));
+            }
 
             const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
             const auto toks = get_tokens(48, n_vocab, seed + (tc.select_tail ? 1 : 2));

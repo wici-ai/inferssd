@@ -36,33 +36,11 @@ static void require(bool condition, const char * message) {
     }
 }
 
-// Uniform attention makes the first output depend on values stored during prefill.
-// The logits choose A for the base model and B with the active value adapter.
-static void write_model(const fs::path & path, bool long_rope = false, bool gemma2_swa = false) {
-    const int n_layer = gemma2_swa ? 2 : 1;
-    const std::string arch = gemma2_swa ? "gemma2" : "llama";
-    const auto key = [&](const char * name) { return arch + "." + name; };
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
-    std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
-    require(weights && model, "could not create prompt-cache model fixture");
-    gguf_set_val_str(model.get(), "general.architecture", arch.c_str());
-    gguf_set_val_str(model.get(), "tokenizer.ggml.model", "llama");
-    gguf_set_val_u32(model.get(), key("context_length").c_str(), long_rope ? 1024 : 512);
-    gguf_set_val_u32(model.get(), key("embedding_length").c_str(), width);
-    gguf_set_val_u32(model.get(), key("block_count").c_str(), n_layer);
-    gguf_set_val_u32(model.get(), key("feed_forward_length").c_str(), width);
-    gguf_set_val_u32(model.get(), key("attention.head_count").c_str(), 1);
-    gguf_set_val_f32(model.get(), key("attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
-    if (gemma2_swa) {
-        gguf_set_val_u32(model.get(), "gemma2.attention.sliding_window", 16);
-    }
-    if (long_rope) {
-        gguf_set_val_str(model.get(), "llama.rope.scaling.type", "longrope");
-        gguf_set_val_u32(model.get(), "llama.rope.scaling.original_context_length", 256);
-    }
-    gguf_set_val_u32(model.get(), "tokenizer.ggml.unknown_token_id", 0);
-    gguf_set_val_u32(model.get(), "tokenizer.ggml.bos_token_id", 1);
-    gguf_set_val_u32(model.get(), "tokenizer.ggml.eos_token_id", 2);
+static void write_tokenizer(gguf_context * model) {
+    gguf_set_val_str(model, "tokenizer.ggml.model", "llama");
+    gguf_set_val_u32(model, "tokenizer.ggml.unknown_token_id", 0);
+    gguf_set_val_u32(model, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(model, "tokenizer.ggml.eos_token_id", 2);
 
     std::vector<std::string> words = { "<unk>", "<s>", "</s>" };
     for (unsigned i = 0; i < 256; ++i) {
@@ -80,9 +58,35 @@ static void write_model(const fs::path & path, bool long_rope = false, bool gemm
     types[1] = types[2] = 3;
     types[merged_token] = 1;
     const std::vector<float> scores(vocab_size, 0.0f);
-    gguf_set_arr_str(model.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
-    gguf_set_arr_data(model.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_arr_data(model.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_str(model, "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(model, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_data(model, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+}
+
+// Uniform attention makes the first output depend on values stored during prefill.
+// The logits choose A for the base model and B with the active value adapter.
+static void write_model(const fs::path & path, bool long_rope = false, bool gemma2_swa = false) {
+    const int n_layer = gemma2_swa ? 2 : 1;
+    const std::string arch = gemma2_swa ? "gemma2" : "llama";
+    const auto key = [&](const char * name) { return arch + "." + name; };
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
+    require(weights && model, "could not create prompt-cache model fixture");
+    gguf_set_val_str(model.get(), "general.architecture", arch.c_str());
+    gguf_set_val_u32(model.get(), key("context_length").c_str(), long_rope ? 1024 : 512);
+    gguf_set_val_u32(model.get(), key("embedding_length").c_str(), width);
+    gguf_set_val_u32(model.get(), key("block_count").c_str(), n_layer);
+    gguf_set_val_u32(model.get(), key("feed_forward_length").c_str(), width);
+    gguf_set_val_u32(model.get(), key("attention.head_count").c_str(), 1);
+    gguf_set_val_f32(model.get(), key("attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    if (gemma2_swa) {
+        gguf_set_val_u32(model.get(), "gemma2.attention.sliding_window", 16);
+    }
+    if (long_rope) {
+        gguf_set_val_str(model.get(), "llama.rope.scaling.type", "longrope");
+        gguf_set_val_u32(model.get(), "llama.rope.scaling.original_context_length", 256);
+    }
+    write_tokenizer(model.get());
 
     const auto add = [&](const std::string & name, int rows = 0, float value = 0.0f) {
         auto * tensor = rows ? ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, width, rows) :
@@ -147,6 +151,160 @@ static void write_model(const fs::path & path, bool long_rope = false, bool gemm
         add(block + "ffn_up.weight", width);
     }
     require(gguf_write_to_file(model.get(), path.string().c_str(), false), "could not write prompt-cache model fixture");
+}
+
+// Minimal 2-layer hy_v4_flash fixture (layer 0 DSA pooled indexer + dense lead, layer 1 SWA + MoE)
+// used to check that multi-slot servers without explicit -kvu propagate the effective unified KV mode.
+static void write_hy_v4_flash_model(const fs::path & path) {
+    constexpr uint32_t n_ctx        = 1024;
+    constexpr uint32_t n_embd       = 32;
+    constexpr uint32_t n_layer      = 2;
+    constexpr uint32_t n_ff         = 32;
+    constexpr uint32_t n_ff_exp     = 16;
+    constexpr uint32_t n_expert     = 2;
+    constexpr uint32_t n_exp_used   = 1;
+    constexpr uint32_t n_exp_shared = 1;
+    constexpr uint32_t n_latent     = 16;
+    constexpr uint32_t n_head       = 1;
+    constexpr uint32_t n_lora_q     = 32;
+    constexpr uint32_t n_lora_kv    = 512;
+    constexpr uint32_t n_k_mla      = 192;
+    constexpr uint32_t n_v_mla      = 128;
+    constexpr uint32_t n_rot        = 64;
+    constexpr uint32_t n_k_nope     = n_k_mla - n_rot;
+    constexpr uint32_t hc           = 2;
+    constexpr uint32_t n_idx        = 96;
+    constexpr uint32_t n_idx_head   = 1;
+    constexpr uint32_t kpool        = 4;
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({16u << 20, nullptr, false}), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
+    require(weights && model, "could not create hy_v4_flash model fixture");
+
+    gguf_set_val_str(model.get(), "general.architecture", "hy_v4_flash");
+    gguf_set_val_u32(model.get(), "hy_v4_flash.vocab_size", vocab_size);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.context_length", n_ctx);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.embedding_length", n_embd);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.block_count", n_layer);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.leading_dense_block_count", 1);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.feed_forward_length", n_ff);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_count", n_expert);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_used_count", n_exp_used);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_shared_count", n_exp_shared);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_latent_length", n_latent);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.expert_weights_scale", 1.0f);
+    gguf_set_val_bool(model.get(), "hy_v4_flash.expert_weights_norm", true);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_gating_func", 2);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.head_count", n_head);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.head_count_kv", 1);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.key_length", n_lora_kv + n_rot);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.value_length", n_lora_kv);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.rope.dimension_count", n_rot);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.key_length_mla", n_k_mla);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.value_length_mla", n_v_mla);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.q_lora_rank", n_lora_q);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.kv_lora_rank", n_lora_kv);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.hyper_connection.count", hc);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.hyper_connection.epsilon", 1e-6f);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.hyper_connection.magnitude", 2.0f);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.sliding_window", 64);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.rope.freq_base_swa", 10000.0f);
+    const uint32_t swa_pat[n_layer] = { 0, 1 };
+    const uint32_t idx_types[n_layer] = { 1, 0 };
+    gguf_set_arr_data(model.get(), "hy_v4_flash.attention.sliding_window_pattern", GGUF_TYPE_UINT32, swa_pat, n_layer);
+    gguf_set_arr_data(model.get(), "hy_v4_flash.attention.indexer.types", GGUF_TYPE_UINT32, idx_types, n_layer);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.indexer.top_k", 8);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.indexer.head_count", n_idx_head);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.indexer.key_length", n_idx);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.indexer.kpool", kpool);
+    gguf_set_val_bool(model.get(), "hy_v4_flash.attention.indexer.kpool_select_tail", true);
+
+    write_tokenizer(model.get());
+
+    const auto add_t = [&](const std::string & name, ggml_tensor * t, float val) {
+        ggml_set_name(t, name.c_str());
+        float * data = static_cast<float *>(t->data);
+        std::fill(data, data + ggml_nelements(t), val);
+        gguf_add_tensor(model.get(), t);
+        return data;
+    };
+    const auto add1 = [&](const std::string & name, int64_t n0, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, n0), val);
+    };
+    const auto add2 = [&](const std::string & name, int64_t n0, int64_t n1, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, n0, n1), val);
+    };
+    const auto add3 = [&](const std::string & name, int64_t n0, int64_t n1, int64_t n2, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_3d(weights.get(), GGML_TYPE_F32, n0, n1, n2), val);
+    };
+
+    float * embd = add2("token_embd.weight", n_embd, vocab_size, 0.02f);
+    for (int i = 0; i < vocab_size; ++i) {
+        embd[i * n_embd + (i % n_embd)] = 0.25f;
+    }
+    add1("output_norm.weight", n_embd, 1.0f);
+    float * out_w = add2("output.weight", n_embd, vocab_size, 0.0f);
+    out_w[base_token * n_embd] = 1.0f;
+    add2("output_hc_fn.weight", hc * n_embd, hc, 0.01f);
+    add1("output_hc_base.weight", hc, 0.5f);
+    add1("output_hc_scale.weight", 1, 0.1f);
+
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        const auto block = "blk." + std::to_string(i) + ".";
+        add1(block + "attn_norm.weight", n_embd, 1.0f);
+        add1(block + "attn_sinks.weight", n_head, 0.0f);
+        add2(block + "attn_q_a.weight", n_embd, n_lora_q, 0.01f);
+        add1(block + "attn_q_a_norm.weight", n_lora_q, 1.0f);
+        add2(block + "attn_q_b.weight", n_lora_q, n_head * n_k_mla, 0.01f);
+        add2(block + "attn_kv_a_mqa.weight", n_embd, n_lora_kv + n_rot, 0.01f);
+        add1(block + "attn_kv_a_norm.weight", n_lora_kv, 1.0f);
+        add3(block + "attn_k_b.weight", n_k_nope, n_lora_kv, n_head, 0.01f);
+        add3(block + "attn_v_b.weight", n_lora_kv, n_v_mla, n_head, 0.01f);
+        add2(block + "attn_output.weight", n_head * n_v_mla, n_embd, 0.01f);
+        add2(block + "attn_gate.weight", n_embd, n_head * n_v_mla, 0.01f);
+        add1(block + "post_attention_norm.weight", n_embd, 1.0f);
+
+        add2(block + "hc_attn_fn.weight", hc * n_embd, 2 * hc, 0.01f);
+        add1(block + "hc_attn_base.weight", 2 * hc, 0.25f);
+        add1(block + "hc_attn_scale.weight", 2, 0.1f);
+        add2(block + "hc_ffn_fn.weight", hc * n_embd, 2 * hc, 0.01f);
+        add1(block + "hc_ffn_base.weight", 2 * hc, 0.25f);
+        add1(block + "hc_ffn_scale.weight", 2, 0.1f);
+
+        add1(block + "ffn_norm.weight", n_embd, 1.0f);
+        add1(block + "post_ffw_norm.weight", n_embd, 1.0f);
+
+        if (idx_types[i]) {
+            add2(block + "indexer.attn_k.weight", n_embd, n_idx, 0.01f);
+            add1(block + "indexer.k_norm.weight", n_idx, 1.0f);
+            add2(block + "indexer_compressor_value.weight", n_idx, n_idx, 0.01f);
+            add2(block + "indexer_compressor_gate.weight", n_idx, n_idx, 0.01f);
+            add2(block + "indexer_compressor_ape.weight", n_idx, kpool, 0.01f);
+            add1(block + "indexer_compressor_norm.weight", n_idx, 1.0f);
+            add2(block + "indexer.attn_q_b.weight", n_lora_q, n_idx * n_idx_head, 0.01f);
+            add2(block + "indexer.proj.weight", n_embd, n_idx_head, 0.01f);
+        }
+
+        if (i == 0) {
+            add2(block + "ffn_gate.weight", n_embd, n_ff, 0.01f);
+            add2(block + "ffn_down.weight", n_ff, n_embd, 0.01f);
+            add2(block + "ffn_up.weight", n_embd, n_ff, 0.01f);
+        } else {
+            add2(block + "ffn_gate_inp.weight", n_embd, n_expert, 0.01f);
+            add2(block + "ffn_routed_down.weight", n_embd, n_latent, 0.01f);
+            add2(block + "ffn_routed_up.weight", n_latent, n_embd, 0.01f);
+            add3(block + "ffn_gate_exps.weight", n_latent, n_ff_exp, n_expert, 0.01f);
+            add3(block + "ffn_up_exps.weight", n_latent, n_ff_exp, n_expert, 0.01f);
+            add3(block + "ffn_down_exps.weight", n_ff_exp, n_latent, n_expert, 0.01f);
+            add2(block + "ffn_gate_shexp.weight", n_embd, n_ff_exp * n_exp_shared, 0.01f);
+            add2(block + "ffn_down_shexp.weight", n_ff_exp * n_exp_shared, n_embd, 0.01f);
+            add2(block + "ffn_up_shexp.weight", n_embd, n_ff_exp * n_exp_shared, 0.01f);
+        }
+    }
+
+    require(gguf_write_to_file(model.get(), path.string().c_str(), false), "could not write hy_v4_flash model fixture");
 }
 
 // A rank-one update sends the first input component to the second value component.
@@ -1990,6 +2148,40 @@ static void test_restart(const fs::path & work) {
             "different adapter weights with the same scale must match a cold run");
 }
 
+static void test_hy_v4_flash_multi_slot_unified_kv(const fs::path & work) {
+    const fs::path model = work / "hy_v4_flash.gguf";
+    write_hy_v4_flash_model(model);
+
+    llama_tokens prompt0(600, 3 + 'a');
+    llama_tokens prompt1(600, 3 + 'b');
+
+    auto run = [&](bool explicit_kvu) {
+        common_params params;
+        params.model.path    = model.string();
+        params.n_gpu_layers  = 0;
+        params.n_ctx         = 1024;
+        params.n_batch       = 256;
+        params.n_ubatch      = 256;
+        params.n_parallel    = 2;
+        params.kv_unified    = explicit_kvu;
+        params.cache_ram_mib = 0;
+        params.fit_params    = false;
+        params.warmup        = false;
+        params.cpuparams.n_threads = 2;
+        params.cpuparams_batch.n_threads = 2;
+
+        server_run run_ctx(params);
+        const auto r0 = first_token(run_ctx.server, prompt0, {}, /* id_slot */ 0, /* id_adapter */ 0, /* n_shared */ 0);
+        const auto r1 = first_token(run_ctx.server, prompt1, {}, /* id_slot */ 1, /* id_adapter */ 0, /* n_shared */ 0);
+        return std::pair<llama_token, llama_token>{ r0.token, r1.token };
+    };
+
+    const auto implicit = run(/* explicit_kvu */ false);
+    const auto explicit_res = run(/* explicit_kvu */ true);
+    require(implicit == explicit_res,
+            "multi-slot hy_v4_flash without -kvu must reclaim idle slots and match explicit -kvu");
+}
+
 int main() {
     const auto work = fs::temp_directory_path() / ("inferssd-prefix-restart-" + std::to_string(std::random_device{}()));
     try {
@@ -2001,6 +2193,7 @@ int main() {
         ggml_backend_load_all();
         llama_backend_init();
         test_restart(work);
+        test_hy_v4_flash_multi_slot_unified_kv(work);
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
