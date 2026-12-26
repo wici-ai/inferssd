@@ -19,7 +19,7 @@
   <a href="docs/README.zh-CN.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/language-dark.svg"><img src="docs/assets/readme/links/language-light.svg" alt="简体中文"></picture></a>
 </p>
 
-**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files. Chat in the terminal or browser, or connect coding agents such as Claude Code and Codex through its OpenAI- and Anthropic-compatible APIs. InferSSD supports macOS (Metal), Windows (CUDA, Vulkan), Linux (CUDA, ROCm, Vulkan) and FreeBSD (Vulkan).
+**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files. Chat in the terminal or browser, or connect coding agents such as Claude Code and Codex through its OpenAI- and Anthropic-compatible APIs. InferSSD supports <img src="docs/assets/icons/apple.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;macOS (Metal), <img src="docs/assets/icons/windows.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;Windows (CUDA, Vulkan), <img src="docs/assets/icons/linux.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;Linux (CUDA, ROCm, Vulkan) and <img src="docs/assets/icons/freebsd.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;FreeBSD (Vulkan).
 
 ## Models
 

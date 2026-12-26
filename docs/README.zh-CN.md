@@ -22,7 +22,7 @@
 
 本文译自英文 README，内容以[英文版](../README.md)为准。
 
-**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，可以在终端或浏览器中聊天，也可以通过 OpenAI 和 Anthropic 兼容的 API 接入 Claude Code、Codex 等编程助手。InferSSD 支持 macOS（Metal）、Windows（CUDA、Vulkan）、Linux（CUDA、ROCm、Vulkan）和 FreeBSD（Vulkan）。
+**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，可以在终端或浏览器中聊天，也可以通过 OpenAI 和 Anthropic 兼容的 API 接入 Claude Code、Codex 等编程助手。InferSSD 支持 <img src="assets/icons/apple.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;macOS（Metal）、<img src="assets/icons/windows.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;Windows（CUDA、Vulkan）、<img src="assets/icons/linux.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;Linux（CUDA、ROCm、Vulkan）和 <img src="assets/icons/freebsd.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;FreeBSD（Vulkan）。
 
 ## 模型
 
