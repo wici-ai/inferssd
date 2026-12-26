@@ -1454,9 +1454,17 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float dA[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*MMQ_MMA_TILE_X_K_Q8_0 + k0, MMQ_MMA_TILE_X_K_Q8_0);
+            if constexpr (mmq_x > ntx*tile_C::J) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                    dA[n][l] = x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + k0/QI8_0];
+                }
+            }
         }
 
 #pragma unroll
@@ -1479,9 +1487,14 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    const float dA = x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + k0/QI8_0];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA*dB;
+                    float dA_val;
+                    if constexpr (mmq_x > ntx*tile_C::J) {
+                        dA_val = dA[n][l];
+                    } else {
+                        const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                        dA_val = x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + k0/QI8_0];
+                    }
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA_val*dB;
                 }
             }
         }
@@ -3949,7 +3962,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
-template <ggml_type type, int mmq_x, bool need_check>
+template <ggml_type type, int mmq_x, bool need_check
+#if defined(GGML_USE_HIP)
+    , bool stream_k = false
+#endif
+>
 #if defined(GGML_USE_HIP)
 #if defined(RDNA4) || defined(RDNA3) || defined(RDNA2) || defined(CDNA) || defined(GCN)
     __launch_bounds__(ggml_cuda_get_physical_warp_size()*mmq_get_nwarps_device(), 2)
@@ -4000,8 +4017,11 @@ static __global__ void mul_mat_q(
     }
     __syncthreads();
 
-    // On non-CDNA AMD or old CUDA the performance with stream-k was worse, use conventional tiling instead:
-#if (defined(GGML_USE_HIP) && !defined(CDNA)) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+    // On non-CDNA AMD (except selective RDNA4 Stream-K) or old CUDA the performance with stream-k was worse, use conventional tiling instead:
+#if defined(GGML_USE_HIP) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+#if defined(GGML_USE_HIP)
+    if constexpr (!stream_k)
+#endif
     {
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int wt = tmp2.x;
@@ -4057,7 +4077,17 @@ static __global__ void mul_mat_q(
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
         return;
     }
-#endif // (defined(GGML_USE_HIP) && !defined(CDNA4) && !defined(CDNA3)) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+#if defined(GGML_USE_HIP) && !defined(CDNA) && !defined(RDNA4)
+    NO_DEVICE_CODE;
+    return;
+#endif
+#if defined(GGML_USE_HIP) && defined(RDNA4)
+    if constexpr (stream_k && mmq_x * 2 > get_mmq_x_max_device()) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif
+#endif // defined(GGML_USE_HIP) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
 
     constexpr int ITER_K          = get_iter_k(type);
     constexpr int blocks_per_iter = ITER_K / qk;
@@ -4374,7 +4404,8 @@ static size_t mmq_get_nbytes_shared(const int mmq_x, const int mmq_y, const int 
 
 static inline bool mmq_use_stream_k(const int cc) {
     return (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA)
-        || GGML_CUDA_CC_IS_CDNA(cc);
+        || GGML_CUDA_CC_IS_CDNA(cc)
+        || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
 enum mmq_launch_mode {
@@ -4478,6 +4509,37 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm * tiles_nwaves);
     const bool use_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90;
+
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+        // On RDNA4, hipDeviceProp::multiProcessorCount reports WGPs (2 CUs per WGP).
+        // Restrict Stream-K to 2*mmq_x <= get_mmq_x_max_host(cc) (mmq_x <= 64) so
+        // launching 2*nsm blocks (= 1 block per CU) utilizes all CUs while staying
+        // within ggml_cuda_mul_mat_q_fixup_pool_size() (nsm * mmq_x_max * mmq_y).
+        // Keep XY tiling for MoE (empty-expert early return, 2 blocks/CU), wider
+        // mmq_x > 64 tiles, and shapes that already fill > half the CUs or have
+        // too few K iterations to amortize fixup.
+        const int sk_blocks = 2 * nsm;
+        const int64_t n_k_iters = in.ncols_x / MMQ_ITER_K;
+        const bool rdna4_use_stream_k =
+            !in.has_ids &&
+            mmq_x * 2 <= get_mmq_x_max_host(cc) &&
+            ntiles_dst < sk_blocks &&
+            ((8 * ntiles_dst <= sk_blocks && n_k_iters >= 8)  ||
+             (4 * ntiles_dst <= sk_blocks && n_k_iters >= 12) ||
+             (2 * ntiles_dst <= sk_blocks && n_k_iters >= 16));
+        if (!rdna4_use_stream_k) {
+            plan.mode = MMQ_LAUNCH_XY_TILING;
+            return plan;
+        }
+        plan.mode          = MMQ_LAUNCH_STREAM_K;
+        plan.grid_x        = sk_blocks;
+        plan.fixup_needed  = (ntiles_dst % plan.grid_x) != 0;
+        plan.scratch_elems = plan.fixup_needed ? (size_t) plan.grid_x * (size_t) mmq_x * (size_t) mmq_y : 0;
+        if (plan.scratch_elems > 0) {
+            plan.scratch_pool_bytes = ggml_cuda_pool_alloc_size(plan.scratch_elems * sizeof(float));
+        }
+        return plan;
+    }
 
     plan.mode          = MMQ_LAUNCH_STREAM_K;
     plan.grid_x        = use_whole_tiles ? ntiles_dst : nsm;
@@ -4857,7 +4919,11 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     if (args.nrows_x % mmq_y == 0) {
         constexpr bool need_check = false;
+#if defined(GGML_USE_HIP)
+        mul_mat_q<type, mmq_x, need_check, true><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+#else
         mul_mat_q<type, mmq_x, need_check><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+#endif
             (args.x, args.y, args.ids_dst, args.expert_bounds, args.x_channel_ids, args.dst, tmp_fixup.ptr,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -4875,7 +4941,11 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              ntx_fd);
     } else {
         constexpr bool need_check = true;
+#if defined(GGML_USE_HIP)
+        mul_mat_q<type, mmq_x, need_check, true><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+#else
         mul_mat_q<type, mmq_x, need_check><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+#endif
             (args.x, args.y, args.ids_dst, args.expert_bounds, args.x_channel_ids, args.dst, tmp_fixup.ptr,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
