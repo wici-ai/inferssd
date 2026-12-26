@@ -1488,7 +1488,14 @@ UseGgmlGemm1:;
     int chunk_size = 16;
 
     // Keep enough chunks for dynamic work-stealing across hybrid P/E cores on small/medium decode projections.
-    if (nr0 == 1 || nr1 == 1) {
+    if (nr1 <= 4 && nr0 >= 32768 && src0->type == GGML_TYPE_Q8_0 && type_traits_cpu[src0->type].vec_dot_rows) {
+        // Large output heads have ample parallelism even with fewer queue claims.
+        chunk_size = 256;
+    } else if (nr1 >= 2 && nr1 <= 4 && nr0 >= 8192 && nth <= 16 &&
+               src0->type == GGML_TYPE_Q8_0 && type_traits_cpu[src0->type].vec_dot_rows) {
+        // Batch the queue claims for wide verification projections, keeping at least four chunks per worker.
+        chunk_size = ne00 <= 512 ? 128 : 64;
+    } else if (nr0 == 1 || nr1 == 1) {
         chunk_size = (nr0 >= 4096 || src1->type == vec_dot_type) ? 64 : (nr0 >= 1024 ? 32 : 16);
     } else if (src1->type != vec_dot_type && nr0 <= 512 && nr1 <= 4) {
         chunk_size = 8;
@@ -1664,7 +1671,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     ggml_vec_dot_rows_t const vec_dot_rows = type_traits_cpu[type].vec_dot_rows;
     enum ggml_type      const vec_dot_type = type_traits_cpu[type].vec_dot_type;
 
-    if (vec_dot_rows != NULL && nb0 == sizeof(float) && (ir1_end - ir1_start) >= 2) {
+    const bool short_down = ir0_start < ir0_end && ne00 == 512 && (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
+    if (vec_dot_rows != NULL && nb0 == sizeof(float) && ((ir1_end - ir1_start) >= 2 || short_down)) {
         const int n_rows = (int) (ir0_end - ir0_start);
         const char * src0_base = src0_cur + ir0_start * nb01;
         for (int64_t ir1 = ir1_start; ir1 < ir1_end; ) {
@@ -1861,6 +1869,25 @@ static void ggml_compute_forward_mul_mat_id(
     ggml_barrier(params->threadpool);
 
     const int32_t n_active = *n_active_ptr;
+    // Distribute rows across all active experts for small verification batches. Fixed
+    // splits assign the same number of rows to fast and slow cores.
+    if (nth > 1 && nth <= 16 && n_ids == 8 && n_active >= 8 && ne12 >= 2 && ne12 <= 4 && vec_dot_type == GGML_TYPE_Q8_K &&
+            ((ne00 == 2048 && ne01 == 512) || (ne00 == 512 && ne01 == 2048)) && !ggml_is_numa()) {
+        const int rows = ne00 == 512 ? 256 : 128;
+        const int parts = (int) ne01 / rows;
+        // Every counter starts at nth. Use the first as the shared work queue.
+        atomic_int * next = (atomic_int *) (atomic_current_chunk + active_experts[0]);
+        const void * wdata = src1->type == vec_dot_type ? src1->data : params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        for (int i = ith; i < n_active * parts; i = atomic_fetch_add_explicit(next, 1, memory_order_relaxed)) {
+            const int expert = active_experts[i / parts];
+            const int first = (i % parts) * rows;
+            ggml_compute_forward_mul_mat_id_one_chunk(
+                dst, src0, src1, ids, expert, first, first + rows, 0, matrix_row_counts[expert],
+                (const char *) src0->data + expert * nb02, matrix_rows, row_size, src1_cont, wdata);
+        }
+        return;
+    }
     for (int32_t ai = 0; ai < n_active; ++ai) {
         const int cur_a = active_experts[ai];
         const int64_t cne1 = matrix_row_counts[cur_a];
