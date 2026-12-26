@@ -1290,7 +1290,7 @@ static reasoning_choice resolve_reasoning_effort(const server_chat_params & opt,
     const auto native = request_kwargs.find("reasoning_effort");
     if (native != request_kwargs.end() && native->is_string()) {
         const auto & value = native->get_ref<const std::string &>();
-        if (reasoning->can_turn_off && value == "off") {
+        if (reasoning->can_turn_off && (value == "off" || value == "no_think" || value == "none")) {
             return {false, value};
         }
         if (std::find(offered.begin(), offered.end(), value) != offered.end()) {
