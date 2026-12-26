@@ -761,3 +761,81 @@ def test_run_native_records_controller_finally_and_stop_done(tmp_path, monkeypat
         ("controller_stop_done", 0),
     ]
     assert events[0]["trigger"] == "alive_ended"
+
+
+def test_worker_keeps_memory_samples_stream_open_across_samples(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    out = tmp_path / "run"
+    out.mkdir()
+    p = policy(tmp_path)
+    sample_path = out / "memory-samples.jsonl"
+    sample_opens = 0
+    real_open = Path.open
+
+    def guarded_open(self, *a, **kw):
+        nonlocal sample_opens
+        mode = a[0] if a else kw.get("mode", "r")
+        if self == sample_path and "a" in str(mode):
+            sample_opens += 1
+            if sample_opens > 1:
+                raise PermissionError(13, "Permission denied", str(self))
+        return real_open(self, *a, **kw)
+
+    class Lease:
+        fd = 88
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def check(self):
+            pass
+
+        def close(self):
+            pass
+
+    ticks = iter([10.0, 10.5, 11.0, 11.5])
+    samples_taken = 0
+
+    class Resources:
+        scope, baseline = None, None
+
+        def __init__(self, _):
+            pass
+
+        def prepare(self):
+            self.baseline = {}
+            return {}
+
+        def sample(self, pid):
+            nonlocal samples_taken
+            if pid is None:
+                return {"after": True}
+            samples_taken += 1
+            if samples_taken >= 3:
+                (out / "STOP").touch()
+            return {"available_bytes": 1000 * samples_taken}
+
+    child = SimpleNamespace(pid=123, returncode=None)
+    child.poll = lambda: child.returncode
+
+    def stop(c, _seconds):
+        c.returncode = 0
+        return {"group_gone": True}
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "Resources", Resources)
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *a, **kw: child)
+    monkeypatch.setattr(worker, "stop_owned", stop)
+    monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+
+    args = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
+    result = worker.run_worker(args, {"directory": str(out), "argv": ["/fixture/server"]}, p)
+    assert result == 0
+    assert sample_opens == 1
+    rows = [json.loads(line) for line in sample_path.read_text(encoding="utf-8").splitlines()]
+    assert [row["available_bytes"] for row in rows] == [1000, 2000, 3000]
