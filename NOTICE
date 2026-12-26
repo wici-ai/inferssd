@@ -289,8 +289,8 @@ README icons
 ------------
 
 The icons in docs/assets/icons/, also drawn in docs/assets/readme/, name the
-publishers of the listed models, the supported platforms and the links. The
-brand icons are trademarks of their owners. The files come from:
+publishers of the listed models and mark the links. The brand icons are
+trademarks of their owners. The files come from:
 
 - LobeHub Icons (https://github.com/lobehub/lobe-icons, package
   @lobehub/icons-static-svg 1.107.0): deepseek, google, meta, mistral, qwen,
@@ -300,8 +300,7 @@ brand icons are trademarks of their owners. The files come from:
   19.44.0): book, download, globe, home and law. Copyright (c) 2026 GitHub Inc.
   The MIT permission notice in engine/LICENSE applies.
 - Simple Icons 11.15.0 (https://github.com/simple-icons/simple-icons,
-  CC0-1.0): amazon, with its arrow in orange, and apple, discord, freebsd,
-  linux, slack and windows.
+  CC0-1.0): amazon, with its arrow in orange, and discord and slack.
 - thinkingmachines is the wordmark shown on the model card at
   https://huggingface.co/thinkingmachines/Inkling-2-Mini.
 

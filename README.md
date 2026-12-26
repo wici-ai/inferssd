@@ -17,14 +17,9 @@
   <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/slack-dark.svg"><img src="docs/assets/readme/links/slack-light.svg" alt="Slack"></picture></a>
   <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/license-dark.svg"><img src="docs/assets/readme/links/license-light.svg" alt="Apache-2.0"></picture></a>
   <a href="docs/README.zh-CN.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/links/language-dark.svg"><img src="docs/assets/readme/links/language-light.svg" alt="简体中文"></picture></a>
-  <br>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platforms/macos-dark.svg"><img src="docs/assets/readme/platforms/macos-light.svg" alt="macOS (Metal)"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platforms/windows-dark.svg"><img src="docs/assets/readme/platforms/windows-light.svg" alt="Windows (CUDA, Vulkan)"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platforms/linux-dark.svg"><img src="docs/assets/readme/platforms/linux-light.svg" alt="Linux (CUDA, ROCm, Vulkan)"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/platforms/freebsd-dark.svg"><img src="docs/assets/readme/platforms/freebsd-light.svg" alt="FreeBSD (Vulkan)"></picture>
 </p>
 
-**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files. Chat in the terminal or browser, or connect coding agents such as Claude Code and Codex through its OpenAI- and Anthropic-compatible APIs.
+**Run models larger than your RAM or VRAM.** InferSSD builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) to run large mixture-of-experts (MoE) models from SSD, using standard GGUF files. Chat in the terminal or browser, or connect coding agents such as Claude Code and Codex through its OpenAI- and Anthropic-compatible APIs. InferSSD supports macOS (Metal), Windows (CUDA, Vulkan), Linux (CUDA, ROCm, Vulkan) and FreeBSD (Vulkan).
 
 ## Models
 

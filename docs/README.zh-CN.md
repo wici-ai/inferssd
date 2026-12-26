@@ -18,16 +18,11 @@
   <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/links/slack-dark.svg"><img src="assets/readme/links/slack-light.svg" alt="Slack"></picture></a>
   <a href="../LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/links/license-dark.svg"><img src="assets/readme/links/license-light.svg" alt="Apache-2.0"></picture></a>
   <a href="../README.md"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/links/language-zh-CN-dark.svg"><img src="assets/readme/links/language-zh-CN-light.svg" alt="English"></picture></a>
-  <br>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/platforms/macos-dark.svg"><img src="assets/readme/platforms/macos-light.svg" alt="macOS（Metal）"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/platforms/windows-dark.svg"><img src="assets/readme/platforms/windows-light.svg" alt="Windows（CUDA、Vulkan）"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/platforms/linux-dark.svg"><img src="assets/readme/platforms/linux-light.svg" alt="Linux（CUDA、ROCm、Vulkan）"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/platforms/freebsd-dark.svg"><img src="assets/readme/platforms/freebsd-light.svg" alt="FreeBSD（Vulkan）"></picture>
 </p>
 
 本文译自英文 README，内容以[英文版](../README.md)为准。
 
-**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，可以在终端或浏览器中聊天，也可以通过 OpenAI 和 Anthropic 兼容的 API 接入 Claude Code、Codex 等编程助手。
+**运行比内存或显存还大的模型。** InferSSD 基于 [llama.cpp](https://github.com/ggml-org/llama.cpp)，从固态硬盘运行大型混合专家（MoE）模型。它使用标准 GGUF 文件，可以在终端或浏览器中聊天，也可以通过 OpenAI 和 Anthropic 兼容的 API 接入 Claude Code、Codex 等编程助手。InferSSD 支持 macOS（Metal）、Windows（CUDA、Vulkan）、Linux（CUDA、ROCm、Vulkan）和 FreeBSD（Vulkan）。
 
 ## 模型
 

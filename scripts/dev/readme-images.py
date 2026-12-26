@@ -3,8 +3,7 @@
 
 The model charts come from the GGUF download lists in the two files: edit the lists, keep them
 largest first, and run this script without arguments. A new model family also needs an icon in
-docs/assets/icons and an entry in ICONS. The link and platform rows come from LINKS
-and PLATFORMS.
+docs/assets/icons and an entry in ICONS. The links under the logo come from LINKS.
 """
 
 import re
@@ -34,8 +33,8 @@ ICONS = {
     "Qwen": "qwen",
 }
 
-# The two rows under the logo, in 16px like the README's own text, and the width of each text. The
-# images fix the widths, so the rows look the same in whichever font the reader has.
+# The links under the logo, in 16px like the README's own text, and the width of each text. The
+# images fix the widths, so the row looks the same in whichever font the reader has.
 LINKS = [  # file, icon, text
     ("links/download", "download", "Download app", 109),
     ("links/download-zh-CN", "download", "下载应用", 64),
@@ -49,31 +48,12 @@ LINKS = [  # file, icon, text
     ("links/language", "globe", "简体中文", 64),
     ("links/language-zh-CN", "globe", "English", 58),
 ]
-PLATFORMS = [  # file, icon, name and backends
-    ("platforms/macos", "apple", ("macOS", 55), ("Metal", 39)),
-    ("platforms/windows", "windows", ("Windows", 70), ("CUDA · Vulkan", 107)),
-    ("platforms/linux", "linux", ("Linux", 43), ("CUDA · ROCm · Vulkan", 170)),
-    ("platforms/freebsd", "freebsd", ("FreeBSD", 68), ("Vulkan", 48)),
-]
 PAD = 6  # on each side of a link; with the space between images, links are 16px apart
-COLUMN = max(max(22 + name[1], backends[1]) for _, _, name, backends in PLATFORMS)
 
 # GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
 THEMES = {
-    "light": {
-        "text": "#1f2328",
-        "muted": "#59636e",
-        "total": "#c8dcf5",
-        "active": "#0969da",
-        "line": "#d1d9e0",
-    },
-    "dark": {
-        "text": "#e6edf3",
-        "muted": "#9198a1",
-        "total": "#30415a",
-        "active": "#4493f8",
-        "line": "#3d444d",
-    },
+    "light": {"text": "#1f2328", "muted": "#59636e", "total": "#c8dcf5", "active": "#0969da"},
+    "dark": {"text": "#e6edf3", "muted": "#9198a1", "total": "#30415a", "active": "#4493f8"},
 }
 
 # - **Name** (1.1T, 55B active): links; the Chinese list uses full-width punctuation.
@@ -96,10 +76,6 @@ def models(readme: str) -> list[tuple[str, str, str]]:
     return list(dict.fromkeys((re.sub(r"-\d{4}$", "", name), *counts) for name, *counts in entries))
 
 
-def fit(length: int) -> str:
-    return f' textLength="{length}" lengthAdjust="spacingAndGlyphs"'
-
-
 def symbol(icon: str) -> str:
     svg = (ICON_DIR / f"{icon}.svg").read_text(encoding="utf-8").strip()
     return svg.replace("<svg", f'<symbol id="{icon}"', 1).replace("</svg>", "</symbol>")
@@ -109,8 +85,8 @@ def rect(x: float, y: float, width: float, height: float, fill: str) -> str:
     return f'<rect x="{x}" y="{y}" width="{width:.1f}" height="{height}" rx="2" fill="{fill}"/>'
 
 
-def text(x: float, y: float, fill: str, content: str, extra: str = "") -> str:
-    return f'<text x="{x:.1f}" y="{y}" fill="{fill}"{extra}>{content}</text>'
+def text(x: float, y: float, fill: str, content: str) -> str:
+    return f'<text x="{x:.1f}" y="{y}" fill="{fill}">{content}</text>'
 
 
 def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict[str, str]) -> str:
@@ -140,54 +116,26 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     return "\n".join([*out, "</svg>", ""])
 
 
-def strip(width: int, height: int, body: list[str], color: str) -> str:
-    """One image of the two rows under the logo."""
-    head = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"'
-        f' viewBox="0 0 {width} {height}" font-size="16" font-family="{FONTS}"'
-        f' fill="{color}" color="{color}">'
-    )
-    return "\n".join([head, *body, "</svg>", ""])
-
-
-def link(icon: str, name: str, length: int, color: dict[str, str]) -> str:
-    accent = color["active"]
-    body = [
+def link(icon: str, name: str, length: int, accent: str) -> str:
+    width = PAD + 22 + length + PAD
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24"'
+        f' viewBox="0 0 {width} 24" font-size="16" font-family="{FONTS}"'
+        f' fill="{accent}" color="{accent}">',
         symbol(icon),
         f'<use href="#{icon}" x="{PAD}" y="4" width="16" height="16"/>',
-        text(PAD + 22, 17.6, accent, name, f'{fit(length)} font-weight="600"'),
+        f'<text x="{PAD + 22}" y="17.6" font-weight="600" textLength="{length}"'
+        f' lengthAdjust="spacingAndGlyphs">{name}</text>',
+        "</svg>",
+        "",
     ]
-    return strip(PAD + 22 + length + PAD, 24, body, accent)
-
-
-def platform(
-    icon: str, name: tuple, backends: tuple, first: bool, last: bool, color: dict[str, str]
-) -> str:
-    """A column with a platform above its backends, and a line after it unless it is the last."""
-    left = 0 if first else 8
-    x = left + (COLUMN - 22 - name[1]) / 2
-    under = left + (COLUMN - backends[1]) / 2
-    body = [
-        symbol(icon),
-        f'<use href="#{icon}" x="{x}" y="8" width="16" height="16"/>',
-        text(x + 22, 21.6, color["text"], name[0], f'{fit(name[1])} font-weight="600"'),
-        text(under, 43.6, color["muted"], backends[0], fit(backends[1])),
-    ]
-    if last:
-        return strip(left + COLUMN, 50, body, color["muted"])
-    body.append(
-        f'<rect x="{left + COLUMN + 12}" y="8" width="1" height="38" fill="{color["line"]}"/>'
-    )
-    return strip(left + COLUMN + 13, 50, body, color["muted"])
+    return "\n".join(out)
 
 
 def main() -> None:
-    for theme, color in THEMES.items():
-        images = {file: link(icon, name, length, color) for file, icon, name, length in LINKS}
-        for i, (file, icon, name, backends) in enumerate(PLATFORMS):
-            last = i == len(PLATFORMS) - 1
-            images[file] = platform(icon, name, backends, i == 0, last, color)
-        for file, image in images.items():
+    for file, icon, name, length in LINKS:
+        for theme, color in THEMES.items():
+            image = link(icon, name, length, color["active"])
             (OUT / f"{file}-{theme}.svg").write_bytes(image.encode())
     for readme, prefix, legend in READMES:
         rows = models((ROOT / readme).read_text(encoding="utf-8"))
