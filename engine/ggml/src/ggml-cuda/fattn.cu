@@ -118,9 +118,23 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     }
 
     if constexpr (DKQ == 512 && DV == 512) {
-        if (use_gqa_opt && gqa_ratio % 16 == 0) {
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16>(ctx, dst);
-            return;
+        // ncols2=16 improves 1- and 2-row 512/512 MLA decode by halving KV reads, but for
+        // Q->ne[1] >= 3 it either drops CUDA occupancy (4x16 uses ncols=64, 256 thr, occ=1 vs
+        // 4x8 ncols=32, 128 thr, occ=2) or underperforms 4x8 on RDNA4 (both capped at ncols=32).
+        // On CUDA, single-row 1x16 also lowers per-block warp parallelism vs 1x8 (np=1 vs np=2),
+        // so require >= 2 output tiles and enough KV tiles to saturate 4 blocks/SM (4 * nsm).
+        if (use_gqa_opt && gqa_ratio % 16 == 0 && Q->ne[1] <= 2) {
+            if (amd_wmma_available(cc)) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16>(ctx, dst);
+                return;
+            }
+            const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+            const int64_t ntiles_dst_16 = (Q->ne[2] / 16) * Q->ne[3];
+            const int64_t kv_tiles      = K->ne[1] / 32;
+            if (ntiles_dst_16 >= 2 && (Q->ne[1] == 2 || ntiles_dst_16 * kv_tiles >= 4 * (int64_t) dev.nsm)) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16>(ctx, dst);
+                return;
+            }
         }
     }
 
