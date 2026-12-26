@@ -1486,6 +1486,181 @@ static bool test_head_facts(const size_t seed) {
 // has the same blocks and logits, bit for bit, as the model without it; loaded from a file that also
 // holds the block's tensors, it has the same blocks, size and logits as loaded from the file without
 // them. A file of NextN blocks alone does not load.
+static bool test_hy_v4_flash_mtp(const size_t seed) {
+    const uint32_t n_ctx = 256;
+    gguf_context_ptr gguf_mtp = get_gguf_ctx(LLM_ARCH_HY_V4_FLASH, /* moe */ true, n_ctx, /* n_nextn */ 1);
+
+    auto fill_by_name = [](struct ggml_tensor * t, void * ud) {
+        uint64_t h = 1469598103934665603ULL ^ *(const size_t *) ud;
+        for (const char * p = t->name; *p; ++p) {
+            h ^= (uint8_t) *p;
+            h *= 1099511628211ULL;
+        }
+        size_t s = (size_t) h;
+        set_tensor_data(t, &s);
+    };
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    std::vector<ggml_backend_dev_t> devs = { cpu, nullptr };
+
+    llama_model_params mp_base = llama_model_default_params();
+    mp_base.progress_callback = silent_model_load_progress;
+    mp_base.devices           = devs.data();
+    mp_base.mtp               = false;
+
+    llama_model_params mp_mtp = mp_base;
+    mp_mtp.mtp = true;
+
+    size_t mtp_seed = seed;
+    llama_model_ptr m_base(llama_model_init_from_user(gguf_mtp.get(), fill_by_name, &mtp_seed, mp_base));
+    llama_model_ptr m_mtp(llama_model_init_from_user(gguf_mtp.get(), fill_by_name, &mtp_seed, mp_mtp));
+    if (!m_base || !m_mtp || m_base->hparams.n_mtp != 0 || m_mtp->hparams.n_mtp != 1) {
+        throw std::runtime_error("failed to create hy_v4_flash base/MTP models");
+    }
+    if (llama_model_n_embd_h(m_mtp.get()) != llama_model_n_embd(m_mtp.get()) ||
+            !m_mtp->hparams.is_indexer_full(m_mtp->hparams.n_layer)) {
+        throw std::runtime_error("hy_v4_flash MTP hparams mismatch");
+    }
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(m_mtp.get()));
+    const std::vector<llama_token> tokens = get_tokens(48, n_vocab, seed);
+    std::vector<llama_pos> pos_index(48);
+    for (uint32_t i = 0; i < 48; ++i) {
+        pos_index[i] = i;
+    }
+
+    auto make_ctx = [&](llama_model * m, llama_flash_attn_type fa, uint32_t n_rs_seq) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = n_ctx;
+        cp.n_batch         = 128;
+        cp.n_ubatch        = 64;
+        cp.n_seq_max       = 1;
+        cp.n_rs_seq        = n_rs_seq;
+        cp.flash_attn_type = fa;
+        cp.offload_kqv     = false;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        llama_context_ptr c(llama_init_from_model(m, cp));
+        if (!c) {
+            throw std::runtime_error("failed to create hy_v4_flash MTP context");
+        }
+        return c;
+    };
+
+    auto decode_at = [&](llama_context * lctx, uint32_t i0, uint32_t i1, common_speculative * spec = nullptr) {
+        llama_batch batch = llama_batch_init(i1 - i0, 0, 1);
+        for (uint32_t i = i0; i < i1; ++i) {
+            common_batch_add(batch, tokens[i], pos_index[i], { 0 }, i == i1 - 1);
+        }
+        const int32_t rc = llama_decode(lctx, batch);
+        if (rc == 0 && spec != nullptr && !common_speculative_process(spec, batch, 0)) {
+            llama_batch_free(batch);
+            throw std::runtime_error("common_speculative_process failed for hy_v4_flash");
+        }
+        llama_batch_free(batch);
+        if (rc != 0) {
+            throw std::runtime_error("llama_decode failed for hy_v4_flash MTP");
+        }
+        const float * logits = llama_get_logits_ith(lctx, -1);
+        return std::vector<float>(logits, logits + n_vocab);
+    };
+
+    auto get_state = [](llama_context * lctx, llama_state_seq_flags flags = 0) {
+        std::vector<uint8_t> ret(llama_state_seq_get_size_ext(lctx, 0, flags));
+        if (llama_state_seq_get_data_ext(lctx, ret.data(), ret.size(), 0, flags) != ret.size()) {
+            throw std::runtime_error("failed to save hy_v4_flash sequence state");
+        }
+        return ret;
+    };
+
+    bool ok = true;
+    for (const llama_flash_attn_type fa : { LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED }) {
+        auto c_draft = make_ctx(m_mtp.get(),  fa, 4);
+        auto c_ref   = make_ctx(m_mtp.get(),  fa, 0);
+        auto c_dst   = make_ctx(m_mtp.get(),  fa, 0);
+        auto c_base  = make_ctx(m_base.get(), fa, 0);
+
+        common_params_speculative sparams;
+        sparams.type        = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        sparams.draft.n_max = 3;
+        sparams.draft.n_min = 0;
+        sparams.draft.p_min = 0.0f;
+        const std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec_draft(
+                common_speculative_init(sparams, c_draft.get()), common_speculative_free);
+        const std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec_ref(
+                common_speculative_init(sparams, c_ref.get()), common_speculative_free);
+        if (!spec_draft || !spec_ref) {
+            throw std::runtime_error("failed to init hy_v4_flash MTP drafter");
+        }
+
+        // Draft 3 tokens after a 20-token prompt; drafting must preserve cache & hidden state bit-for-bit.
+        decode_at(c_draft.get(), 0, 20, spec_draft.get());
+        const auto cp20       = get_state(c_draft.get(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const auto full20     = get_state(c_draft.get(), 0);
+        const std::vector<llama_token> p20(tokens.begin(), tokens.begin() + 20);
+        const auto drafted20  = common_speculative_draft(spec_draft.get(), sparams, p20, tokens[20]);
+        const bool draft_ok   = drafted20.size() == 3 && get_state(c_draft.get(), 0) == full20;
+
+        // Verify 4 tokens (20..24), roll back 2 to pos 22 via rollback planes, continue and draft again.
+        decode_at(c_draft.get(), 20, 24, spec_draft.get());
+        const bool rolled_back  = llama_memory_seq_rm(llama_get_memory(c_draft.get()), 0, 22, -1);
+        const auto got_logits22 = decode_at(c_draft.get(), 22, 23, spec_draft.get());
+        const std::vector<llama_token> p23(tokens.begin(), tokens.begin() + 23);
+        const auto got_draft23  = common_speculative_draft(spec_draft.get(), sparams, p23, tokens[23]);
+
+        decode_at(c_ref.get(), 0, 22, spec_ref.get());
+        const auto ref_logits22 = decode_at(c_ref.get(), 22, 23, spec_ref.get());
+        const auto ref_draft23  = common_speculative_draft(spec_ref.get(), sparams, p23, tokens[23]);
+
+        float rb_max_diff = 0.0f;
+        for (size_t i = 0; i < ref_logits22.size(); ++i) {
+            rb_max_diff = std::max(rb_max_diff, std::fabs(got_logits22[i] - ref_logits22[i]));
+        }
+        const bool rb_ok = rolled_back && rb_max_diff < 1e-4f && got_draft23.size() == 3 && got_draft23 == ref_draft23;
+
+        // State save/restore/admit: full restore, PARTIAL_ONLY checkpoint + trim + replay, and negative checks.
+        const bool admit_full = llama_ssd_state_admit(c_dst.get(), 0, nullptr, full20.data(), full20.size(), 0) ==
+                                LLAMA_SSD_STATE_ADMITTED;
+        const bool set_full   = llama_state_seq_set_data_ext(c_dst.get(), full20.data(), full20.size(), 0, 0) ==
+                                full20.size();
+        decode_at(c_dst.get(), 20, 24);
+        const bool admit_cp   = llama_ssd_state_admit(c_dst.get(), 0, nullptr, cp20.data(), cp20.size(),
+                                                      LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_ADMITTED;
+        const bool set_cp     = llama_state_seq_set_data_ext(c_dst.get(), cp20.data(), cp20.size(), 0,
+                                                             LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == cp20.size();
+        const bool trimmed20  = llama_memory_seq_rm(llama_get_memory(c_dst.get()), 0, 20, -1);
+        decode_at(c_dst.get(), 20, 22);
+        const auto cp_logits22 = decode_at(c_dst.get(), 22, 23);
+        float cp_max_diff = 0.0f;
+        for (size_t i = 0; i < ref_logits22.size(); ++i) {
+            cp_max_diff = std::max(cp_max_diff, std::fabs(cp_logits22[i] - ref_logits22[i]));
+        }
+
+        const bool wrong_flags = llama_ssd_state_admit(c_dst.get(), 0, nullptr, full20.data(), full20.size(),
+                                                       LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_INVALID &&
+                                 llama_ssd_state_admit(c_dst.get(), 0, nullptr, cp20.data(), cp20.size(), 0) ==
+                                                       LLAMA_SSD_STATE_INVALID;
+        auto truncated = full20;
+        truncated.pop_back();
+        const bool trunc_invalid = llama_ssd_state_admit(c_dst.get(), 0, nullptr, truncated.data(), truncated.size(), 0) ==
+                                   LLAMA_SSD_STATE_INVALID;
+
+        // Non-MTP state is rejected by MTP context and vice versa.
+        decode_at(c_base.get(), 0, 20);
+        const auto base_full20 = get_state(c_base.get(), 0);
+        const bool cross_reject =
+            llama_ssd_state_admit(c_dst.get(),  0, nullptr, base_full20.data(), base_full20.size(), 0) == LLAMA_SSD_STATE_INVALID &&
+            llama_ssd_state_admit(c_base.get(), 0, nullptr, full20.data(),      full20.size(),      0) == LLAMA_SSD_STATE_INVALID;
+
+        const bool state_ok = admit_full && set_full && admit_cp && set_cp && trimmed20 &&
+                              cp_max_diff < 1e-4f && wrong_flags && trunc_invalid && cross_reject;
+        printf("hy_v4_flash MTP (fa=%d): draft=%d rb=%d (diff=%.3e) state=%d (cp_diff=%.3e)\n",
+               (int) fa, draft_ok, rb_ok, rb_max_diff, state_ok, cp_max_diff);
+        ok = ok && draft_ok && rb_ok && state_ok;
+    }
+    return ok;
+}
+
 static int test_nextn(const llm_arch target_arch, const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         struct {
@@ -1601,6 +1776,18 @@ static int test_nextn(const llm_arch target_arch, const size_t seed, const ggml_
         all_ok = all_ok && head_ok;
     }
 #endif
+
+    if (target_arch == LLM_ARCH_UNKNOWN || target_arch == LLM_ARCH_HY_V4_FLASH) {
+        bool hy41_ok = false;
+        std::string error;
+        try {
+            hy41_ok = test_hy_v4_flash_mtp(seed);
+        } catch (const std::exception & e) {
+            error = e.what();
+        }
+        printf("hy_v4_flash embedded MTP: %s %s\n", (hy41_ok ? ok : fail).c_str(), error.c_str());
+        all_ok = all_ok && hy41_ok;
+    }
 
     llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
     return all_ok ? 0 : 1;

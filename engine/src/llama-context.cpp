@@ -75,7 +75,8 @@ llama_context::llama_context(
     // the rollback planes of the recurrent state exist where the model's graph writes them
     cparams.n_rs_seq = params.n_rs_seq;
     if (cparams.n_rs_seq > 0 && model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP &&
-            model.arch != LLM_ARCH_NEMOCHONK) {
+            model.arch != LLM_ARCH_NEMOCHONK &&
+            !(model.arch == LLM_ARCH_HY_V4_FLASH && hparams.n_mtp > 0)) {
         LLAMA_LOG_INFO("%s: the recurrent state of %s does not roll back; n_rs_seq %u -> 0\n", __func__,
             llm_arch_name(model.arch), cparams.n_rs_seq);
         cparams.n_rs_seq = 0;

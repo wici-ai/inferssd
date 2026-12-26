@@ -577,9 +577,11 @@ public:
     llm_graph_input_attn_k_dsa_iswa(
             std::unique_ptr<llm_graph_input_attn_k_dsa> inp_dsa,
             std::unique_ptr<llm_graph_input_attn_k>     inp_swa,
+            std::unique_ptr<llm_graph_input_rs>         inp_rs,
             const llama_kv_cache_dsa_iswa_context *     mctx) :
         inp_dsa(std::move(inp_dsa)),
         inp_swa(std::move(inp_swa)),
+        inp_rs(std::move(inp_rs)),
         mctx(mctx) {
     }
     ~llm_graph_input_attn_k_dsa_iswa() = default;
@@ -588,11 +590,13 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    llm_graph_input_attn_k_dsa * get_dsa() const { return inp_dsa.get(); }
-    llm_graph_input_attn_k     * get_swa() const { return inp_swa.get(); }
+    llm_graph_input_attn_k_dsa * get_dsa()   const { return inp_dsa.get(); }
+    llm_graph_input_attn_k     * get_swa()   const { return inp_swa.get(); }
+    llm_graph_input_rs         * get_mtp_h() const { return inp_rs.get();  }
 
     std::unique_ptr<llm_graph_input_attn_k_dsa> inp_dsa;
     std::unique_ptr<llm_graph_input_attn_k>     inp_swa;
+    std::unique_ptr<llm_graph_input_rs>         inp_rs;
 
     const llama_kv_cache_dsa_iswa_context * mctx;
 };

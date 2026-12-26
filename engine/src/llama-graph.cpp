@@ -760,6 +760,9 @@ bool llm_graph_input_attn_k_dsa::can_reuse_impl(const llm_graph_params & params)
 void llm_graph_input_attn_k_dsa_iswa::set_input(const llama_ubatch * ubatch) {
     inp_dsa->set_input(ubatch);
     inp_swa->set_input(ubatch);
+    if (inp_rs) {
+        inp_rs->set_input(ubatch);
+    }
 }
 
 bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params) {
@@ -772,6 +775,20 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_dsa->can_reuse_impl(params);
     res &= inp_swa->can_reuse_impl(params);
+
+    if (inp_rs) {
+        const auto * mctx_rs = mctx->get_mtp_h();
+        inp_rs->mctx = mctx_rs;
+        res &= mctx_rs != nullptr;
+        if (mctx_rs) {
+            res &= inp_rs->s_copy->ne[0]       == mctx_rs->get_n_rs();
+            res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
+            res &= inp_rs->s_copy_extra->ne[0] == mctx_rs->get_n_rs() - params.ubatch.n_seqs;
+            res &= inp_rs->head == mctx_rs->get_head();
+            res &= inp_rs->rs_z == mctx_rs->get_rs_z();
+            res &= inp_rs->keep == mctx_rs->get_keep();
+        }
+    }
 
     return res;
 }
@@ -4126,6 +4143,11 @@ llm_graph_input_attn_k_dsa * llm_graph_context::build_attn_inp_k_dsa() const {
     return (llm_graph_input_attn_k_dsa *) res->add_input(std::move(inp));
 }
 
+static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+           ggml_context * ctx0,
+     const llama_ubatch & ubatch,
+    const llama_memory_recurrent_context * mctx_cur);
+
 llm_graph_input_attn_k_dsa_iswa * llm_graph_context::build_attn_inp_k_dsa_iswa() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_dsa_iswa_context *>(mctx);
 
@@ -4140,7 +4162,10 @@ llm_graph_input_attn_k_dsa_iswa * llm_graph_context::build_attn_inp_k_dsa_iswa()
     inp_swa->self_n_kv        = mctx_cur->get_swa()->get_n_kv();
     inp_swa->self_generation  = mctx_cur->get_swa()->get_generation();
 
-    auto inp = std::make_unique<llm_graph_input_attn_k_dsa_iswa>(std::move(inp_dsa), std::move(inp_swa), mctx_cur);
+    auto inp_rs = mctx_cur->get_mtp_h() ? build_rs_inp_impl(ctx0, ubatch, mctx_cur->get_mtp_h()) : nullptr;
+
+    auto inp = std::make_unique<llm_graph_input_attn_k_dsa_iswa>(
+            std::move(inp_dsa), std::move(inp_swa), std::move(inp_rs), mctx_cur);
 
     return (llm_graph_input_attn_k_dsa_iswa *) res->add_input(std::move(inp));
 }

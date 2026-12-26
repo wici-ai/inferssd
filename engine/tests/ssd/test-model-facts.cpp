@@ -80,13 +80,14 @@ static uint64_t offset_in(const std::string & file, const char * name) {
 }
 
 // The facts of the model PATH with its extra SHARDS (--shard/--ple).
-static json facts(const std::string & path, std::string * error = nullptr, const std::vector<std::string> & shards = {}) {
+static json facts(const std::string & path, std::string * error = nullptr,
+        const std::vector<std::string> & shards = {}, bool mtp = false) {
     std::vector<const char *> paths = { path.c_str() };
     for (const auto & shard : shards) { paths.push_back(shard.c_str()); }
     std::string text;
     char message[1024];
     const auto append = [](const char * data, size_t size, void * user) { static_cast<std::string *>(user)->append(data, size); };
-    if (!llama_ssd_model_facts(paths.data(), paths.size(), false, append, &text, message, sizeof message)) {
+    if (!llama_ssd_model_facts(paths.data(), paths.size(), mtp, append, &text, message, sizeof message)) {
         require(error != nullptr, std::string("model facts failed: ") + message);
         *error = message;
         return nullptr;
@@ -1196,6 +1197,97 @@ static void round8_llama4_and_batch7_facts(const std::filesystem::path & directo
     }))["experts"].is_null(), "nemochonk with mismatched latent width must report null experts");
 }
 
+// hy_v4_flash embedded MTP block (blk.N with its own indexer and mixed-precision routed experts, while
+// indexer.types only lists the trunk layers): dropped when mtp=false and indexed as draft_layers=1 when mtp=true.
+static void hy_v4_flash_mtp_facts(const std::filesystem::path & directory) {
+    const std::filesystem::path path = directory / "hy-v4-flash-mtp.gguf";
+    ggml_init_params params = { 4u << 20, nullptr, false };
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(gguf_init_empty(), gguf_free);
+
+    gguf_set_val_str(gguf.get(), "general.architecture", "hy_v4_flash");
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.block_count", 4);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.nextn_predict_layers", 1);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.leading_dense_block_count", 1);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.context_length", 128);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.embedding_length", 64);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.feed_forward_length", 64);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.expert_feed_forward_length", 32);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.expert_latent_length", 32);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.expert_count", 4);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.expert_used_count", 2);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.expert_shared_count", 1);
+    gguf_set_val_f32(gguf.get(), "hy_v4_flash.swiglu_clamp_exp", 10.0f);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.hyper_connection.count", 4);
+    gguf_set_val_f32(gguf.get(), "hy_v4_flash.hyper_connection.epsilon", 1e-6f);
+    gguf_set_val_f32(gguf.get(), "hy_v4_flash.hyper_connection.magnitude", 2.0f);
+
+    const uint32_t heads[4] = { 2, 4, 2, 2 };
+    gguf_set_arr_data(gguf.get(), "hy_v4_flash.attention.head_count", GGUF_TYPE_UINT32, heads, 4);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.head_count_kv", 1);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.key_length", 576);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.value_length", 512);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.key_length_mla", 192);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.value_length_mla", 128);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.q_lora_rank", 64);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.kv_lora_rank", 512);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.rope.dimension_count", 64);
+    gguf_set_val_f32(gguf.get(), "hy_v4_flash.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.sliding_window", 32);
+    gguf_set_val_f32(gguf.get(), "hy_v4_flash.rope.freq_base_swa", 10000.0f);
+    const int8_t swa[4] = { 0, 1, 0, 0 };
+    gguf_set_arr_data(gguf.get(), "hy_v4_flash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, swa, 4);
+
+    // Trunk-only indexer.types (length 3, matching published Hy4.1-flash GGUFs); blk.3 carries indexer.attn_k.weight.
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.indexer.top_k", 16);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.indexer.head_count", 2);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.indexer.key_length", 96);
+    gguf_set_val_u32(gguf.get(), "hy_v4_flash.attention.indexer.kpool", 4);
+    const uint32_t idx_types[3] = { 1, 0, 1 };
+    gguf_set_arr_data(gguf.get(), "hy_v4_flash.attention.indexer.types", GGUF_TYPE_UINT32, idx_types, 3);
+
+    const std::vector<tensor> tensors = {
+        { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } },
+        { "blk.1.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 32, 32, 4 } },
+        { "blk.1.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 32, 32, 4 } },
+        { "blk.1.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 32, 4 } },
+        { "blk.2.ffn_up_exps.weight", GGML_TYPE_Q8_0, { 32, 32, 4 } },
+        { "blk.2.ffn_gate_exps.weight", GGML_TYPE_Q8_0, { 32, 32, 4 } },
+        { "blk.2.ffn_down_exps.weight", GGML_TYPE_Q8_0, { 32, 32, 4 } },
+        { "blk.3.indexer.attn_k.weight", GGML_TYPE_F32, { 64, 96, 1 } },
+        { "blk.3.nextn.eh_proj.weight", GGML_TYPE_F32, { 128, 64, 1 } },
+        { "blk.3.ffn_up_exps.weight", GGML_TYPE_BF16, { 32, 32, 4 } },
+        { "blk.3.ffn_gate_exps.weight", GGML_TYPE_BF16, { 32, 32, 4 } },
+        { "blk.3.ffn_down_exps.weight", GGML_TYPE_BF16, { 32, 32, 4 } },
+    };
+    for (const auto & in : tensors) {
+        ggml_tensor * t = in.ne[2] > 1 ? ggml_new_tensor_3d(ctx.get(), in.type, in.ne[0], in.ne[1], in.ne[2])
+                                       : ggml_new_tensor_2d(ctx.get(), in.type, in.ne[0], in.ne[1]);
+        ggml_set_name(t, in.name);
+        std::memset(t->data, 1, ggml_nbytes(t));
+        gguf_add_tensor(gguf.get(), t);
+    }
+    require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "GGUF write failed: " + path.string());
+
+    const json base = facts(path.string(), nullptr, {}, /* mtp */ false);
+    require(base["architecture"] == "hy_v4_flash" && base["layers"] == 3 && base["draft_layers"] == 0,
+        "hy_v4_flash base facts mismatch: " + base.dump());
+    require(base["experts"].is_object() && base["experts"]["latent"] == 32 && base["experts"]["hidden"] == 32 &&
+        base["experts"]["layers"] == json::parse("[[1, 0], [2, 0]]") &&
+        base["experts"]["formats"].size() == 1 && base["experts"]["formats"][0]["up"]["type"] == "q8_0",
+        "hy_v4_flash base experts mismatch: " + base["experts"].dump());
+
+    const json mtp = facts(path.string(), nullptr, {}, /* mtp */ true);
+    require(mtp["architecture"] == "hy_v4_flash" && mtp["layers"] == 3 && mtp["draft_layers"] == 1,
+        "hy_v4_flash MTP facts mismatch: " + mtp.dump());
+    require(mtp["experts"].is_object() && mtp["experts"]["latent"] == 32 && mtp["experts"]["hidden"] == 32 &&
+        mtp["experts"]["layers"] == json::parse("[[1, 0], [2, 0], [3, 1]]") &&
+        mtp["experts"]["formats"].size() == 2 &&
+        mtp["experts"]["formats"][0]["up"]["type"] == "q8_0" &&
+        mtp["experts"]["formats"][1]["up"]["type"] == "bf16",
+        "hy_v4_flash MTP experts mismatch: " + mtp["experts"].dump());
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s FIXTURE\n", argv[0]);
@@ -1214,6 +1306,7 @@ int main(int argc, char ** argv) {
         deepseek4_hash_layers_suppressed(directory);
         openai_moe_and_batch6_facts(directory);
         round8_llama4_and_batch7_facts(directory);
+        hy_v4_flash_mtp_facts(directory);
 
         // Without routed experts the layout is null; a file that is not there says so.
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },
