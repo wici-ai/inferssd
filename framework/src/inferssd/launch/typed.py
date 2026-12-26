@@ -47,7 +47,7 @@ from inferssd.strategy.launch import DraftCandidate, DraftHead, Planned, plan
 
 # The architectures whose NextN block the engine drafts with (MTP), from a head file published
 # with the model.
-DRAFT_ARCHITECTURES = frozenset({"nemochonk", "qwen4exp"})
+DRAFT_ARCHITECTURES = frozenset({"hy_v4_flash", "nemochonk", "qwen4exp"})
 # The architectures with target hidden-state taps for companion paired drafters
 # (DSpark / DFlash2 / DFlash).
 PAIRED_DRAFT_ARCHITECTURES = frozenset({"qwen4exp", "muse-glimmer"})

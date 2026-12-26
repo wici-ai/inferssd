@@ -269,4 +269,72 @@ MODELS: tuple[Model, ...] = (
         756467712,  # token_embd.weight
         head="dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
     ),
+    Model(
+        "AngelSlim/Hy4.1-flash-GGUF",
+        "Q4_K_M",
+        "68a67da720ac2fe79f950a713855cbf538ee4915",
+        model_facts_from(
+            {
+                "paths": _shards("Hy4.1-flash-Q4_K_M", 2),
+                "architecture": "hy_v4_flash",
+                "dense_bytes": 71362645812,
+                "embedded_draft_layers": 1,
+                "layer_format_bytes": [["Q8_0", 6568525824], ["F32", 296507680]],
+                "cuda_layer_bytes": [214500352]
+                + [
+                    135742464,
+                    177804416,
+                    177804416,
+                    177804416,
+                    110496768,
+                    177804416,
+                    177804416,
+                    177804416,
+                    110496768,
+                    177804416,
+                    203050112,
+                    177804416,
+                    110496768,
+                    177804416,
+                    177804416,
+                    177804416,
+                    110496768,
+                    177804416,
+                    177804416,
+                    177804416,
+                ]
+                * 2
+                + [110496768, 742600960],
+                "experts": {
+                    "layers": 41,
+                    "count": 512,
+                    "used": 16,
+                    "roles": {
+                        "gate": {
+                            "formats": [["Q4_K", 41, 1327104]],
+                            "rows": 1536,
+                            "cols": 1536,
+                        },
+                        "up": {
+                            "formats": [["Q4_K", 41, 1327104]],
+                            "rows": 1536,
+                            "cols": 1536,
+                        },
+                        "down": {
+                            "formats": [["Q4_K", 22, 1327104], ["Q6_K", 19, 1935360]],
+                            "rows": 1536,
+                            "cols": 1536,
+                        },
+                    },
+                    "expert_bytes": 4589568,
+                    "expert_read_bytes": 4603904,
+                    "format_bytes": [
+                        ["Q4_K", 70665633792],
+                        ["Q6_K", 18827182080],
+                    ],
+                },
+            }
+        ),
+        63755011584,  # token_embd.weight and per_layer_token_embd.weight
+    ),
 )

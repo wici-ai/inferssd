@@ -31,10 +31,12 @@ def test_catalog_tested_quantizations():
     assert hub.MODELS["unsloth/Qwen3.6-35B-A3B-GGUF"] == "UD-Q4_K_XL"
     assert hub.MODELS["unsloth/Qwen4-35B-A3B-GGUF"] == "UD-Q4_K_M"
     assert hub.MODELS["meta-models/Muse-Glimmer-1.5-30B-GGUF"] == "INT4-Q4_K"
+    assert hub.MODELS["AngelSlim/Hy4.1-flash-GGUF"] == "Q4_K_M"
     assert (
         hub.HEADS["meta-models/Muse-Glimmer-1.5-30B-GGUF"]
         == "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
     )
+    assert "AngelSlim/Hy4.1-flash-GGUF" not in hub.HEADS
 
 
 def test_muse_glimmer_download_fetches_projector_and_dflash_head(tmp_path, fake_hub):
@@ -77,6 +79,30 @@ def test_qwen4_download_requests_catalog_quant_uniquely(tmp_path, fake_hub):
     downloaded = hub.download(repo, "main", tmp_path, binary="engine")
     hub.native_plan.assert_called_once_with("engine", names, quant, "", True, True)
     assert downloaded.model.name == "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+    assert snapshot.call_args.kwargs["allow_patterns"] == shards
+
+
+def test_hy41_flash_download_requests_catalog_quant_uniquely(tmp_path, fake_hub):
+    api, snapshot = fake_hub
+    repo = "AngelSlim/Hy4.1-flash-GGUF"
+    quant = hub.MODELS[repo]
+    shards = [f"Hy4.1-flash-{quant}-{n:05}-of-00002.gguf" for n in (1, 2)]
+    names = [
+        *shards,
+        "Hy4.1-flash-Q3_K-00001-of-00002.gguf",
+        "Hy4.1-flash-Q3_K-00002-of-00002.gguf",
+        "Hy4.1-flash-IQ2_AH-00001-of-00002.gguf",
+        "Hy4.1-flash-IQ2_AH-00002-of-00002.gguf",
+        "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf",
+        "Hy4.1-flash-IQ2_CH-00002-of-00002.gguf",
+        "Hy4.1-flash-SPARK-4Bit.gguf",
+        "README.md",
+    ]
+    api.model_info.return_value.siblings = [SimpleNamespace(rfilename=n, size=4) for n in names]
+    hub.native_plan.return_value = (shards, [])
+    downloaded = hub.download(repo, "main", tmp_path, binary="engine")
+    hub.native_plan.assert_called_once_with("engine", names, quant, "", True, True)
+    assert downloaded.model.name == "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"
     assert snapshot.call_args.kwargs["allow_patterns"] == shards
 
 
