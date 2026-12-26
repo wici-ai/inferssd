@@ -31,8 +31,8 @@
 Tested models by size:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/models-dark.svg">
-  <img src="docs/assets/readme/models-light.svg" width="838" alt="Bar chart of total and active parameters for each tested model">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/models/chart-dark.svg">
+  <img src="docs/assets/readme/models/chart-light.svg" width="838" alt="Bar chart of total and active parameters for each tested model">
 </picture>
 
 <details>

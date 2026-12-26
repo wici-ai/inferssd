@@ -34,8 +34,8 @@
 测试过的模型，按参数量排列：
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/models-zh-CN-dark.svg">
-  <img src="assets/readme/models-zh-CN-light.svg" width="838" alt="各测试模型总参数量和激活参数量的条形图">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/models/chart-zh-CN-dark.svg">
+  <img src="assets/readme/models/chart-zh-CN-light.svg" width="838" alt="各测试模型总参数量和激活参数量的条形图">
 </picture>
 
 <details>

@@ -17,8 +17,8 @@ OUT = ROOT / "docs/assets/readme"
 
 # README, chart file prefix, legend
 READMES = [
-    ("README.md", "models", ("Total parameters", "Active per token")),
-    ("docs/README.zh-CN.md", "models-zh-CN", ("总参数量", "每个词元激活的参数")),
+    ("README.md", "models/chart", ("Total parameters", "Active per token")),
+    ("docs/README.zh-CN.md", "models/chart-zh-CN", ("总参数量", "每个词元激活的参数")),
 ]
 
 # The icon of each model's publisher, by the letters its name starts with
@@ -79,7 +79,7 @@ THEMES = {
 ENTRY = re.compile(r"^- \*\*(.+?)\*\* ?[(（]([\d.]+[BT])(?:[,，] ?([^)）]+))?[)）]", re.M)
 
 # The chart is as wide as GitHub's README column.
-WIDTH, NAME, LEFT, BAR, ROW, TOP = 838, 28, 216, 470, 28, 44
+WIDTH, NAME, LEFT, BAR, ROW, TOP = 838, 28, 240, 454, 30, 44
 FONTS = "-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif"
 
 
@@ -118,24 +118,24 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     icons = [ICONS[re.match("[A-Za-z]+", name)[0]] for name, _, _ in rows]
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}"'
-        f' viewBox="0 0 {WIDTH} {height}" font-size="14" font-family="{FONTS}"'
+        f' viewBox="0 0 {WIDTH} {height}" font-size="16" font-family="{FONTS}"'
         f' fill="{color["text"]}" color="{color["text"]}">',
         *(symbol(icon) for icon in dict.fromkeys(icons)),
     ]
-    for x, label, key in ((LEFT, legend[0], "total"), (LEFT + 142, legend[1], "active")):
+    for x, label, key in ((LEFT, legend[0], "total"), (LEFT + 166, legend[1], "active")):
         out.append(rect(x, 10, 12, 12, color[key]))
-        out.append(text(x + 18, 21, color["muted"], escape(label), ""))
+        out.append(text(x + 18, 21.6, color["muted"], escape(label)))
     for i, (name, total, active) in enumerate(rows):
         y = TOP + i * ROW
         width = billions(total) * scale
         label = total
         out.append(f'<use href="#{icons[i]}" y="{y + 1}" width="18" height="18"/>')
-        out.append(text(NAME, y + 15, color["text"], escape(name)))
+        out.append(text(NAME, y + 16, color["text"], escape(name)))
         out.append(rect(LEFT, y + 2, width, 17, color["total"]))
         if active:
             out.append(rect(LEFT, y + 2, billions(active) * scale, 17, color["active"]))
             label += f'<tspan fill="{color["muted"]}"> · {escape(active)}</tspan>'
-        out.append(text(LEFT + width + 8, y + 15, color["text"], label))
+        out.append(text(LEFT + width + 8, y + 16, color["text"], label))
     return "\n".join([*out, "</svg>", ""])
 
 
