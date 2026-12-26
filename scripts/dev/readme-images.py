@@ -139,11 +139,11 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     return "\n".join([*out, "</svg>", ""])
 
 
-def strip(width: int, body: list[str], color: str) -> str:
+def strip(width: int, height: int, body: list[str], color: str) -> str:
     """One image of the two rows under the logo."""
     head = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24"'
-        f' viewBox="0 0 {width} 24" font-size="16" font-family="{FONTS}"'
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"'
+        f' viewBox="0 0 {width} {height}" font-size="16" font-family="{FONTS}"'
         f' fill="{color}" color="{color}">'
     )
     return "\n".join([head, *body, "</svg>", ""])
@@ -156,26 +156,29 @@ def link(icon: str, name: str, length: int, color: dict[str, str]) -> str:
         f'<use href="#{icon}" x="{PAD}" y="4" width="16" height="16"/>',
         text(PAD + 22, 17.6, accent, name, f'{fit(length)} font-weight="600"'),
     ]
-    return strip(PAD + 22 + length + PAD, body, accent)
+    return strip(PAD + 22 + length + PAD, 24, body, accent)
 
 
 def platform(
     icon: str, name: tuple, backends: tuple, first: bool, last: bool, color: dict[str, str]
 ) -> str:
-    """A platform and its backends, with a line after it unless it is the last."""
-    left = 0 if first else 8
-    x = left + 22
-    end = x + name[1] + 7 + backends[1]
-    bold = f'{fit(name[1])} font-weight="600"'
+    """A platform with its backends below, and a line after it unless it is the last."""
+    left = 0 if first else 16
+    column = max(22 + name[1], backends[1])
+    x = left + (column - 22 - name[1]) / 2
+    under = left + (column - backends[1]) / 2
     body = [
         symbol(icon),
-        f'<use href="#{icon}" x="{left}" y="4" width="16" height="16"/>',
-        text(x, 17.6, color["text"], name[0], bold),
-        text(end - backends[1], 17.6, color["muted"], backends[0], fit(backends[1])),
+        f'<use href="#{icon}" x="{x}" y="8" width="16" height="16"/>',
+        text(x + 22, 21.6, color["text"], name[0], f'{fit(name[1])} font-weight="600"'),
+        text(under, 43.6, color["muted"], backends[0], fit(backends[1])),
     ]
-    if not last:
-        body.append(f'<rect x="{end + 12}" y="4" width="1" height="16" fill="{color["line"]}"/>')
-    return strip(end if last else end + 13, body, color["muted"])
+    if last:
+        return strip(left + column, 50, body, color["muted"])
+    body.append(
+        f'<rect x="{left + column + 20}" y="8" width="1" height="38" fill="{color["line"]}"/>'
+    )
+    return strip(left + column + 21, 50, body, color["muted"])
 
 
 def main() -> None:

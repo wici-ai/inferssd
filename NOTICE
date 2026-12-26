@@ -300,8 +300,10 @@ brand icons are trademarks of their owners. The files come from:
   19.44.0): book, download, globe, home and law. Copyright (c) 2026 GitHub Inc.
   The MIT permission notice in engine/LICENSE applies.
 - Simple Icons 11.15.0 (https://github.com/simple-icons/simple-icons,
-  CC0-1.0): amazon, apple, discord, freebsd, linux, slack and windows.
-- thinkingmachines is redrawn from the icon of https://thinkingmachines.ai.
+  CC0-1.0): amazon, with its arrow in orange, and apple, discord, freebsd,
+  linux, slack and windows.
+- thinkingmachines is the wordmark shown on the model card at
+  https://huggingface.co/thinkingmachines/Inkling-2-Mini.
 
 Local Assistant artwork
 -----------------------
