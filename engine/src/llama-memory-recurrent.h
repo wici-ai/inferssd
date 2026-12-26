@@ -44,7 +44,7 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     void clear(bool data) override;
-    void bind_backend(ggml_backend_t backend) override;
+    bool bind_backend(ggml_backend_t backend) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -199,6 +199,7 @@ public:
     ggml_backend_dev_t replay_dev = nullptr;
     ggml_backend_t replay_backend = nullptr;
     ggml_gdn_replay_fn replay_fn = nullptr;
+    ggml_gdn_replay_prepare_fn replay_prepare_fn = nullptr;
 
     void apply_pending_replay(bool sync = true, llama_seq_id target_seq_id = -1);
 
