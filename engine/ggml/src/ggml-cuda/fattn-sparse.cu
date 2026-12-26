@@ -1,4 +1,5 @@
 #include "fattn-sparse.cuh"
+#include "dequantize.cuh"
 
 #include <cfloat>
 #include <cstdint>
@@ -345,6 +346,197 @@ void ggml_cuda_flash_attn_sparse_compact(
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static __global__ void flash_attn_sparse_gather_dequant_f16_kernel(
+        const void    * __restrict__ vx,
+        const int32_t * __restrict__ sp_buf,
+        half          * __restrict__ y,
+        const int64_t ne00,
+        const int64_t ne01,
+        const int64_t ne12,
+        const int64_t ne13,
+        const int64_t mask_ne3,
+        const int64_t s01,
+        const int64_t s02,
+        const int64_t s03,
+        const int32_t n_kv_max,
+        const int32_t sp_stride,
+        const int32_t count_ints) {
+    const int64_t gathered_kv = ne01 * (int64_t) n_kv_max;
+    const int64_t ne1213      = ne12 * ne13;
+    for (int64_t i23 = blockIdx.z; i23 < ne1213; i23 += gridDim.z) {
+        const int64_t i12 = i23 % ne12;
+        const int64_t i13 = i23 / ne12;
+        const int64_t m3  = mask_ne3 > 1 ? i13 : 0;
+        for (int64_t i1 = blockIdx.y; i1 < ne01; i1 += gridDim.y) {
+            const int64_t row = m3 * ne01 + i1;
+            const int32_t cnt = sp_buf[row];
+            for (int32_t j = blockIdx.x; j < cnt; j += gridDim.x) {
+                const int32_t src_kv = sp_buf[count_ints + row * sp_stride + j];
+                const int64_t ibx0   = i13 * s03 + i12 * s02 + int64_t(src_kv) * s01;
+                const int64_t dst_kv = i1 * (int64_t) n_kv_max + j;
+                half * y_row         = y + (i23 * gathered_kv + dst_kv) * ne00;
+                for (int64_t i00 = 2 * int64_t(threadIdx.x); i00 < ne00; i00 += 2 * int64_t(blockDim.x)) {
+                    const int64_t ib       = ibx0 + i00 / qk;
+                    const int64_t iqs      = (i00 % qk) / qr;
+                    const int64_t iybs     = i00 - i00 % qk;
+                    const int64_t y_offset = qr == 1 ? 1 : qk / 2;
+                    float2 v;
+                    dequantize_kernel(vx, ib, iqs, v);
+                    y_row[iybs + iqs]            = __float2half(v.x);
+                    y_row[iybs + iqs + y_offset] = __float2half(v.y);
+                }
+            }
+        }
+    }
+}
+
+template <typename src_t>
+static __global__ void flash_attn_sparse_gather_cast_f16_kernel(
+        const src_t   * __restrict__ vx,
+        const int32_t * __restrict__ sp_buf,
+        half          * __restrict__ y,
+        const int64_t ne00,
+        const int64_t ne01,
+        const int64_t ne12,
+        const int64_t ne13,
+        const int64_t mask_ne3,
+        const int64_t s01,
+        const int64_t s02,
+        const int64_t s03,
+        const int32_t n_kv_max,
+        const int32_t sp_stride,
+        const int32_t count_ints) {
+    const int64_t gathered_kv = ne01 * (int64_t) n_kv_max;
+    const int64_t ne1213      = ne12 * ne13;
+    for (int64_t i23 = blockIdx.z; i23 < ne1213; i23 += gridDim.z) {
+        const int64_t i12 = i23 % ne12;
+        const int64_t i13 = i23 / ne12;
+        const int64_t m3  = mask_ne3 > 1 ? i13 : 0;
+        for (int64_t i1 = blockIdx.y; i1 < ne01; i1 += gridDim.y) {
+            const int64_t row = m3 * ne01 + i1;
+            const int32_t cnt = sp_buf[row];
+            for (int32_t j = blockIdx.x; j < cnt; j += gridDim.x) {
+                const int32_t src_kv = sp_buf[count_ints + row * sp_stride + j];
+                const src_t * x_row  = vx + i13 * s03 + i12 * s02 + int64_t(src_kv) * s01;
+                const int64_t dst_kv = i1 * (int64_t) n_kv_max + j;
+                half * y_row         = y + (i23 * gathered_kv + dst_kv) * ne00;
+                for (int64_t i00 = threadIdx.x; i00 < ne00; i00 += blockDim.x) {
+                    y_row[i00] = __float2half(ggml_cuda_cast<float>(x_row[i00]));
+                }
+            }
+        }
+    }
+}
+
+static __global__ void flash_attn_sparse_remap_indices_kernel(
+        int32_t     * __restrict__ sp_buf,
+        const int32_t ne01,
+        const int32_t n_kv_max,
+        const int32_t sp_stride,
+        const int32_t count_ints) {
+    const int i1  = blockIdx.x;
+    const int i3  = blockIdx.y;
+    const int row = i3 * ne01 + i1;
+    const int cnt = sp_buf[row];
+    if (cnt <= 0) {
+        return;
+    }
+    const int base    = i1 * n_kv_max;
+    const int pad_end = (cnt + 127) & ~127;
+    int32_t * row_sp_idx = sp_buf + count_ints + int64_t(row) * sp_stride;
+    for (int j = threadIdx.x; j < pad_end; j += blockDim.x) {
+        row_sp_idx[j] = j < cnt ? (base + j) : base;
+    }
+}
+
+void ggml_cuda_flash_attn_sparse_gather_to_fp16(
+        const ggml_tensor * KV,
+        const int32_t     * sp_buf,
+        half              * dst,
+        int64_t             ne01,
+        int64_t             mask_ne3,
+        int32_t             n_kv_max,
+        int32_t             sp_stride,
+        int32_t             count_ints,
+        cudaStream_t        stream) {
+    const size_t  ts  = ggml_type_size(KV->type);
+    const int64_t s01 = (int64_t) (KV->nb[1] / ts);
+    const int64_t s02 = (int64_t) (KV->nb[2] / ts);
+    const int64_t s03 = (int64_t) (KV->nb[3] / ts);
+
+    const unsigned grid_x = (unsigned) std::min<int32_t>(n_kv_max, 65535);
+    const unsigned grid_y = (unsigned) std::min<int64_t>(ne01, 65535);
+    const unsigned grid_z = (unsigned) std::min<int64_t>(KV->ne[2] * KV->ne[3], 65535);
+    const dim3 blocks_num(grid_x, grid_y, grid_z);
+
+    if (KV->type == GGML_TYPE_F32 || KV->type == GGML_TYPE_BF16) {
+        const unsigned bx = std::min<unsigned>(256u, (unsigned) GGML_PAD(KV->ne[0], 32));
+        const dim3 block_dim(bx, 1, 1);
+        if (KV->type == GGML_TYPE_F32) {
+            flash_attn_sparse_gather_cast_f16_kernel<float><<<blocks_num, block_dim, 0, stream>>>(
+                (const float *) KV->data, sp_buf, dst,
+                KV->ne[0], ne01, KV->ne[2], KV->ne[3], mask_ne3,
+                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+        } else {
+            flash_attn_sparse_gather_cast_f16_kernel<nv_bfloat16><<<blocks_num, block_dim, 0, stream>>>(
+                (const nv_bfloat16 *) KV->data, sp_buf, dst,
+                KV->ne[0], ne01, KV->ne[2], KV->ne[3], mask_ne3,
+                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const unsigned bx = std::min<unsigned>(256u, (unsigned) GGML_PAD((KV->ne[0] + 1) / 2, 32));
+    const dim3 block_dim(bx, 1, 1);
+    switch (KV->type) {
+        case GGML_TYPE_Q4_0:
+            flash_attn_sparse_gather_dequant_f16_kernel<QK4_0, QR4_0, dequantize_q4_0><<<blocks_num, block_dim, 0, stream>>>(
+                KV->data, sp_buf, dst, KV->ne[0], ne01, KV->ne[2], KV->ne[3], mask_ne3,
+                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+            break;
+        case GGML_TYPE_Q4_1:
+            flash_attn_sparse_gather_dequant_f16_kernel<QK4_1, QR4_1, dequantize_q4_1><<<blocks_num, block_dim, 0, stream>>>(
+                KV->data, sp_buf, dst, KV->ne[0], ne01, KV->ne[2], KV->ne[3], mask_ne3,
+                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+            break;
+        case GGML_TYPE_Q5_0:
+            flash_attn_sparse_gather_dequant_f16_kernel<QK5_0, QR5_0, dequantize_q5_0><<<blocks_num, block_dim, 0, stream>>>(
+                KV->data, sp_buf, dst, KV->ne[0], ne01, KV->ne[2], KV->ne[3], mask_ne3,
+                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+            break;
+        case GGML_TYPE_Q5_1:
+            flash_attn_sparse_gather_dequant_f16_kernel<QK5_1, QR5_1, dequantize_q5_1><<<blocks_num, block_dim, 0, stream>>>(
+                KV->data, sp_buf, dst, KV->ne[0], ne01, KV->ne[2], KV->ne[3], mask_ne3,
+                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+            break;
+        case GGML_TYPE_Q8_0:
+            flash_attn_sparse_gather_dequant_f16_kernel<QK8_0, QR8_0, dequantize_q8_0><<<blocks_num, block_dim, 0, stream>>>(
+                KV->data, sp_buf, dst, KV->ne[0], ne01, KV->ne[2], KV->ne[3], mask_ne3,
+                s01, s02, s03, n_kv_max, sp_stride, count_ints);
+            break;
+        default:
+            GGML_ABORT("unsupported type for sparse KV gather-dequant");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_flash_attn_sparse_remap_indices(
+        int32_t    * sp_buf,
+        int64_t      ne01,
+        int64_t      mask_ne3,
+        int32_t      n_kv_max,
+        int32_t      sp_stride,
+        int32_t      count_ints,
+        cudaStream_t stream) {
+    const dim3 blocks_num((unsigned) ne01, (unsigned) mask_ne3, 1);
+    const dim3 block_dim(256, 1, 1);
+    flash_attn_sparse_remap_indices_kernel<<<blocks_num, block_dim, 0, stream>>>(
+        sp_buf, (int32_t) ne01, n_kv_max, sp_stride, count_ints);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Generic FP32-accumulated sparse FlashAttention fallback kernel covering all head dims <= 576,
 // MHA, ALiBi, softcap, sinks, unaligned strides, quantized KV (converted to F16), and non-MMA GPUs.
 static __global__ void flash_attn_sparse_fallback_kernel(
@@ -585,10 +777,10 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
         *pool_size_query += ggml_cuda_pool_alloc_size(bytes);
     };
 
-    ggml_cuda_pool_alloc<half>    K_f16(pool);
-    ggml_cuda_pool_alloc<half>    V_f16(pool);
     ggml_cuda_pool_alloc<int32_t> sp_buf(pool);
     ggml_cuda_pool_alloc<half>    sp_mask(pool);
+    ggml_cuda_pool_alloc<half>    K_f16(pool);
+    ggml_cuda_pool_alloc<half>    V_f16(pool);
     ggml_cuda_pool_alloc<float>   dst_tmp(pool);
     ggml_cuda_pool_alloc<float2>  dst_tmp_meta(pool);
 
@@ -601,61 +793,6 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
     size_t nb21 = V->nb[1];
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
-
-    if (K->type != GGML_TYPE_F16 && pool_size_query) {
-        counted(ggml_nelements(K) * sizeof(half));
-    } else if (K->type != GGML_TYPE_F16) {
-        const size_t bs = ggml_blck_size(K->type);
-        const size_t ts = ggml_type_size(K->type);
-        K_f16.alloc(ggml_nelements(K));
-        if (ggml_is_contiguously_allocated(K)) {
-            to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
-            to_fp16(K_data, K_f16.ptr, ggml_nelements(K), main_stream);
-            nb11 = nb11 * bs * sizeof(half) / ts;
-            nb12 = nb12 * bs * sizeof(half) / ts;
-            nb13 = nb13 * bs * sizeof(half) / ts;
-        } else {
-            GGML_ASSERT(K->nb[0] == ts);
-            to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
-            to_fp16(K_data, K_f16.ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3],
-                    nb11 / ts, nb12 / ts, nb13 / ts, main_stream);
-            nb11 = K->ne[0] * sizeof(half);
-            nb12 = K->ne[1] * nb11;
-            nb13 = K->ne[2] * nb12;
-        }
-        K_data = (char *) K_f16.ptr;
-    }
-
-    if (V->type != GGML_TYPE_F16) {
-        if (V_is_K_view) {
-            V_data = K_data;
-            nb21   = nb11;
-            nb22   = nb12;
-            nb23   = nb13;
-        } else if (pool_size_query) {
-            counted(ggml_nelements(V) * sizeof(half));
-        } else {
-            const size_t bs = ggml_blck_size(V->type);
-            const size_t ts = ggml_type_size(V->type);
-            V_f16.alloc(ggml_nelements(V));
-            if (ggml_is_contiguously_allocated(V)) {
-                to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
-                to_fp16(V_data, V_f16.ptr, ggml_nelements(V), main_stream);
-                nb21 = nb21 * bs * sizeof(half) / ts;
-                nb22 = nb22 * bs * sizeof(half) / ts;
-                nb23 = nb23 * bs * sizeof(half) / ts;
-            } else {
-                GGML_ASSERT(V->nb[0] == ts);
-                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
-                to_fp16(V_data, V_f16.ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3],
-                        nb21 / ts, nb22 / ts, nb23 / ts, main_stream);
-                nb21 = V->ne[0] * sizeof(half);
-                nb22 = V->ne[1] * nb21;
-                nb23 = V->ne[2] * nb22;
-            }
-            V_data = (char *) V_f16.ptr;
-        }
-    }
 
     if (pool_size_query) {
         counted(sp_buf_el  * sizeof(int32_t));
@@ -673,6 +810,101 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
                 is_sparse_idx ? ggml_flash_attn_ext_get_sparse_prefix_offset(dst) : 0,
                 is_sparse_idx ? ggml_flash_attn_ext_get_sparse_prefix_max(dst) : 0,
                 sp_buf.ptr, is_sparse_idx ? nullptr : sp_mask.ptr, n_kv_max, sp_stride, main_stream);
+    }
+
+    const bool gather_kv = ggml_cuda_flash_attn_sparse_can_gather_kv(Q, K, V, mask, n_kv_max, V_is_K_view);
+    if (gather_kv) {
+        const int64_t gathered_kv = Q->ne[1] * (int64_t) n_kv_max;
+        const size_t  k_el        = (size_t) K->ne[0] * (size_t) gathered_kv * (size_t) K->ne[2] * (size_t) K->ne[3];
+        if (pool_size_query) {
+            counted(k_el * sizeof(half));
+            if (!V_is_K_view) {
+                const size_t v_el = (size_t) V->ne[0] * (size_t) gathered_kv * (size_t) V->ne[2] * (size_t) V->ne[3];
+                counted(v_el * sizeof(half));
+            }
+        } else {
+            K_f16.alloc(k_el);
+            ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                    K, sp_buf.ptr, K_f16.ptr, Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+            nb11   = K->ne[0] * sizeof(half);
+            nb12   = (size_t) gathered_kv * nb11;
+            nb13   = (size_t) K->ne[2] * nb12;
+            K_data = (const char *) K_f16.ptr;
+
+            if (V_is_K_view) {
+                V_data = K_data;
+                nb21   = nb11;
+                nb22   = nb12;
+                nb23   = nb13;
+            } else {
+                const size_t v_el = (size_t) V->ne[0] * (size_t) gathered_kv * (size_t) V->ne[2] * (size_t) V->ne[3];
+                V_f16.alloc(v_el);
+                ggml_cuda_flash_attn_sparse_gather_to_fp16(
+                        V, sp_buf.ptr, V_f16.ptr, Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+                nb21   = V->ne[0] * sizeof(half);
+                nb22   = (size_t) gathered_kv * nb21;
+                nb23   = (size_t) V->ne[2] * nb22;
+                V_data = (const char *) V_f16.ptr;
+            }
+
+            ggml_cuda_flash_attn_sparse_remap_indices(
+                    sp_buf.ptr, Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
+        }
+    } else {
+        if (K->type != GGML_TYPE_F16 && pool_size_query) {
+            counted(ggml_nelements(K) * sizeof(half));
+        } else if (K->type != GGML_TYPE_F16) {
+            const size_t bs = ggml_blck_size(K->type);
+            const size_t ts = ggml_type_size(K->type);
+            K_f16.alloc(ggml_nelements(K));
+            if (ggml_is_contiguously_allocated(K)) {
+                to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
+                to_fp16(K_data, K_f16.ptr, ggml_nelements(K), main_stream);
+                nb11 = nb11 * bs * sizeof(half) / ts;
+                nb12 = nb12 * bs * sizeof(half) / ts;
+                nb13 = nb13 * bs * sizeof(half) / ts;
+            } else {
+                GGML_ASSERT(K->nb[0] == ts);
+                to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(K->type);
+                to_fp16(K_data, K_f16.ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3],
+                        nb11 / ts, nb12 / ts, nb13 / ts, main_stream);
+                nb11 = K->ne[0] * sizeof(half);
+                nb12 = K->ne[1] * nb11;
+                nb13 = K->ne[2] * nb12;
+            }
+            K_data = (char *) K_f16.ptr;
+        }
+
+        if (V->type != GGML_TYPE_F16) {
+            if (V_is_K_view) {
+                V_data = K_data;
+                nb21   = nb11;
+                nb22   = nb12;
+                nb23   = nb13;
+            } else if (pool_size_query) {
+                counted(ggml_nelements(V) * sizeof(half));
+            } else {
+                const size_t bs = ggml_blck_size(V->type);
+                const size_t ts = ggml_type_size(V->type);
+                V_f16.alloc(ggml_nelements(V));
+                if (ggml_is_contiguously_allocated(V)) {
+                    to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
+                    to_fp16(V_data, V_f16.ptr, ggml_nelements(V), main_stream);
+                    nb21 = nb21 * bs * sizeof(half) / ts;
+                    nb22 = nb22 * bs * sizeof(half) / ts;
+                    nb23 = nb23 * bs * sizeof(half) / ts;
+                } else {
+                    GGML_ASSERT(V->nb[0] == ts);
+                    to_fp16_nc_cuda_t to_fp16 = ggml_get_to_fp16_nc_cuda(V->type);
+                    to_fp16(V_data, V_f16.ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3],
+                            nb21 / ts, nb22 / ts, nb23 / ts, main_stream);
+                    nb21 = V->ne[0] * sizeof(half);
+                    nb22 = V->ne[1] * nb21;
+                    nb23 = V->ne[2] * nb22;
+                }
+                V_data = (char *) V_f16.ptr;
+            }
+        }
     }
 
     const int64_t ntiles_dst = Q->ne[1] * Q->ne[2] * Q->ne[3];
