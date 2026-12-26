@@ -139,13 +139,21 @@ static inline bool ggml_cuda_flash_attn_sparse_can_gather_kv(
         return false;
     }
     // Require enough skipped K/V conversion work to amortize indexed gather and index remap.
-    // Contiguous Q8_0 uses a fast shared-memory half2 converter (dequantize_block_q8_0_f16),
-    // so Q8_0 needs >= 6M saved elements (12 MiB F16) to win cleanly across Blackwell/Ampere;
-    // the remaining types win from >= 512K saved elements (1 MiB F16).
+    // - On CUDA: contiguous Q8_0 uses a fast shared-memory half2 converter (dequantize_block_q8_0_f16),
+    //   so Q8_0 needs >= 6M saved elements (12 MiB F16) to win cleanly across Blackwell/Ampere;
+    //   the remaining types win from >= 512K saved elements (1 MiB F16).
+    // - On HIP/ROCm: large L3/Infinity Cache (64 MiB on RDNA4) keeps full conversion fast until
+    //   the skipped F16 output reaches >= 16M elements (32 MiB F16), above which gather wins
+    //   consistently across Q4_0/Q8_0/BF16/F32 and single/multi-query shapes.
     const int64_t saved_rows = K->ne[1] - gathered_kv;
     const int64_t row_el     = K->ne[0] * K->ne[2] + (V_is_K_view ? 0 : V->ne[0] * V->ne[2]);
     const bool    has_q8_0   = K->type == GGML_TYPE_Q8_0 || (!V_is_K_view && V->type == GGML_TYPE_Q8_0);
+#ifdef GGML_USE_HIP
+    GGML_UNUSED(has_q8_0);
+    const int64_t min_saved  = 16LL << 20;
+#else
     const int64_t min_saved  = has_q8_0 ? (6LL << 20) : (512LL << 10);
+#endif
     if (row_el <= 0 || K->ne[3] <= 0) {
         return false;
     }
