@@ -28,11 +28,11 @@
 
 ## Models
 
-Tested models by size:
+Tested models by published parameter count:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/models/chart-dark.svg">
-  <img src="docs/assets/readme/models/chart-light.svg" width="838" alt="Bar chart of total and active parameters for each tested model">
+  <img src="docs/assets/readme/models/chart-light.svg" width="838" alt="Published parameter counts and active parameters per token for each tested model">
 </picture>
 
 <details>

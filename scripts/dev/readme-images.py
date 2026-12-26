@@ -17,8 +17,8 @@ OUT = ROOT / "docs/assets/readme"
 
 # README, chart file prefix, legend
 READMES = [
-    ("README.md", "models/chart", ("Total parameters", "Active per token")),
-    ("docs/README.zh-CN.md", "models/chart-zh-CN", ("总参数量", "每个词元激活的参数")),
+    ("README.md", "models/chart", ("Parameters", "Active per token")),
+    ("docs/README.zh-CN.md", "models/chart-zh-CN", ("标称参数量", "每个词元激活的参数")),
 ]
 
 # The icon of each model's publisher, by the letters its name starts with
