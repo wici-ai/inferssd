@@ -1963,6 +1963,12 @@ if (GGML_HIP AND TARGET ggml-cpu)
     target_include_directories(test-hip-nvfp4-scales PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 endif()
 
+# Run explicitly on an owned CUDA or HIP GPU, outside CTest.
+#   cmake --build <build-dir> --target test-cuda-fattn-sparse-gather && <build-dir>/bin/test-cuda-fattn-sparse-gather
+if (GGML_CUDA OR GGML_HIP)
+    llama_build(test-cuda-fattn-sparse-gather.cpp)
+endif()
+
 # Run explicitly on an owned CUDA (Turing or newer) or RDNA4 HIP GPU, outside CTest.
 #   cmake --build <build-dir> --target test-cuda-fattn-512-support && <build-dir>/bin/test-cuda-fattn-512-support
 if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
