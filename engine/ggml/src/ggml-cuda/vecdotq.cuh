@@ -1682,11 +1682,10 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_ncols(
 
     const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
 
-    // Evict-first 16-bit loads help at ncols <= 4 where L1 thrashing dominates, while at ncols > 4
-    // cached loads avoid splitting adjacent unaligned 2-byte reads across L1 sectors.
-    constexpr bool use_stream = stream && (ncols_dst <= 4);
-    const int   v0   = get_int_b2<use_stream>(bq8_0->qs, iqs + 0);
-    const int   v1   = get_int_b2<use_stream>(bq8_0->qs, iqs + 1);
+    // Stream qs payloads (evict-first __ldcs on Ampere+ CUDA) while keeping the warp-shared
+    // 2-byte block scale d cached so the 4 threads sharing each block hit L1 broadcast.
+    const int   v0   = get_int_b2<stream>(bq8_0->qs, iqs + 0);
+    const int   v1   = get_int_b2<stream>(bq8_0->qs, iqs + 1);
     const float d8_0 = __half2float(ggml_cuda_ld_weight<false>(&bq8_0->d));
 
 #pragma unroll
@@ -1745,47 +1744,29 @@ static __device__ __forceinline__ void vec_dot_iq4_xs_q8_1_ncols(
         get_int_b4<stream>(bq4->qs, iqs + 2),
         get_int_b4<stream>(bq4->qs, iqs + 3),
     };
-    constexpr bool stream_sc = stream && (ncols_dst <= 4);
-    const int   ls   = ((ggml_cuda_ld_weight<stream_sc>(&bq4->scales_l[iqs/8]) >> (iqs & 0x04)) & 0x0F)
-                     | (((ggml_cuda_ld_weight<stream_sc>(&bq4->scales_h) >> (iqs/2)) & 0x03) << 4);
-    const float d_ls = __half2float(ggml_cuda_ld_weight<stream_sc>(&bq4->d)) * float(ls - 32);
 
-    if constexpr (ncols_dst <= 4) {
-        // Keep only one unpacked int2 live at a time to stay below register occupancy cliffs at ncols <= 4.
-        int sumi[ncols_dst] = {0};
+    // Keep only one unpacked int2 live at a time to stay below register occupancy cliffs.
+    int sumi[ncols_dst] = {0};
 #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const int2 v = get_int_from_table_16(aux_q4[l], kvalues_iq4nl);
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
-                sumi[j] = ggml_cuda_dp4a(v.x, get_int_b4(bq8_1->qs, l + 0), sumi[j]);
-                sumi[j] = ggml_cuda_dp4a(v.y, get_int_b4(bq8_1->qs, l + 4), sumi[j]);
-            }
-        }
+    for (int l = 0; l < 4; ++l) {
+        const int2 v = get_int_from_table_16(aux_q4[l], kvalues_iq4nl);
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
             const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
-            acc[j] += (d_ls * __low2float(bq8_1->ds)) * float(sumi[j]);
+            sumi[j] = ggml_cuda_dp4a(v.x, get_int_b4(bq8_1->qs, l + 0), sumi[j]);
+            sumi[j] = ggml_cuda_dp4a(v.y, get_int_b4(bq8_1->qs, l + 4), sumi[j]);
         }
-    } else {
-        // For ncols > 4, unpack all 4 words upfront to avoid holding sumi[ncols_dst] live.
-        int2 v[4];
+    }
+
+    const int   ls     = ((ggml_cuda_ld_weight<stream>(&bq4->scales_l[iqs/8]) >> (iqs & 0x04)) & 0x0F)
+                       | (((ggml_cuda_ld_weight<stream>(&bq4->scales_h) >> (iqs/2)) & 0x03) << 4);
+    const int   ls_m32 = ls - 32;
+    const float d      = __half2float(ggml_cuda_ld_weight<stream>(&bq4->d));
+
 #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            v[l] = get_int_from_table_16(aux_q4[l], kvalues_iq4nl);
-        }
-#pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
-            const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
-            int sumi = 0;
-#pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                sumi = ggml_cuda_dp4a(v[l].x, get_int_b4(bq8_1->qs, l + 0), sumi);
-                sumi = ggml_cuda_dp4a(v[l].y, get_int_b4(bq8_1->qs, l + 4), sumi);
-            }
-            acc[j] += (d_ls * __low2float(bq8_1->ds)) * float(sumi);
-        }
+    for (int j = 0; j < ncols_dst; ++j) {
+        const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby] + bq8_sub;
+        acc[j] += (d * __low2float(bq8_1->ds)) * float(sumi[j] * ls_m32);
     }
 }
 
@@ -1797,9 +1778,8 @@ static __device__ __forceinline__ void vec_dot_iq2_xxs_q8_1_ncols(
     const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
     const int bq8_sub = iqs / 2;
 
-    constexpr bool use_stream = stream && (ncols_dst > 2);
-    const uint32_t q2    = uint32_t(get_int_b2<use_stream>(bq2->qs, iqs));
-    const uint32_t aux32 = uint32_t(get_int_b2<use_stream>(bq2->qs, iqs + 1));
+    const uint32_t q2    = uint32_t(get_int_b2<stream>(bq2->qs, iqs));
+    const uint32_t aux32 = uint32_t(get_int_b2<stream>(bq2->qs, iqs + 1));
 
     int sumi[ncols_dst] = {0};
 #pragma unroll
