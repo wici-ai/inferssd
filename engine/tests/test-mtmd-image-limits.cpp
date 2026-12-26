@@ -428,8 +428,39 @@ bool test_hy_v4_flash_limits() {
     tiny.custom_image_max_tokens = 6;
     tiny.set_limit_hy_v4_flash_tokens();
     const int tiny_tok = hy_v4_flash_tokens(tiny, {24, 16});
-    ok &= check(tiny_tok == 6,
-                "hy_v4_flash 24x16 with --image-max-tokens 6 gives " + std::to_string(tiny_tok) + " tokens, expected 6");
+    const clip_image_size tiny_sz = mtmd_image_preprocessor_hy_v4_flash::get_target_size(tiny, {24, 16});
+    ok &= check(tiny_sz.width == 16 && tiny_sz.height == 16 && tiny_tok == 6,
+                "hy_v4_flash 24x16 with --image-max-tokens 6 gives " + size_str(tiny_sz) + " (" +
+                std::to_string(tiny_tok) + " tokens), expected 16x16 (6 tokens)");
+
+    // Geometry preservation under explicit token limits (F4):
+    // 1024x1024 with --image-max-tokens 512 must keep square 22x22 (704x704, 506 tokens), not a 1x256 strip.
+    {
+        const clip_hparams hp_max = hy_v4_flash_hparams(-1, 512);
+        const clip_image_size sz  = mtmd_image_preprocessor_hy_v4_flash::get_target_size(hp_max, {1024, 1024});
+        const int tok = hy_v4_flash_tokens(hp_max, {1024, 1024});
+        ok &= check(sz.width == 22 * 32 && sz.height == 22 * 32 && tok == 506,
+                    "hy_v4_flash 1024x1024 with --image-max-tokens 512 gives " + size_str(sz) + " (" +
+                    std::to_string(tok) + " tokens), expected 704x704 (22x22, 506 tokens)");
+    }
+    // 256x256 with --image-min-tokens 512 must stay near square (23x22 -> 736x704, 528 tokens), not a 1x256 strip.
+    {
+        const clip_hparams hp_min = hy_v4_flash_hparams(512, -1);
+        const clip_image_size sz  = mtmd_image_preprocessor_hy_v4_flash::get_target_size(hp_min, {256, 256});
+        const int tok = hy_v4_flash_tokens(hp_min, {256, 256});
+        ok &= check(sz.width == 23 * 32 && sz.height == 22 * 32 && tok == 528,
+                    "hy_v4_flash 256x256 with --image-min-tokens 512 gives " + size_str(sz) + " (" +
+                    std::to_string(tok) + " tokens), expected 736x704 (23x22, 528 tokens)");
+    }
+    // Exact tight budget [512, 512] on 1024x1024 must search better factorizations and pick 31x16 (992x512), not 1x256.
+    {
+        const clip_hparams hp_exact = hy_v4_flash_hparams(512, 512);
+        const clip_image_size sz    = mtmd_image_preprocessor_hy_v4_flash::get_target_size(hp_exact, {1024, 1024});
+        const int tok = hy_v4_flash_tokens(hp_exact, {1024, 1024});
+        ok &= check(sz.width == 31 * 32 && sz.height == 16 * 32 && tok == 512,
+                    "hy_v4_flash 1024x1024 with exact limit 512-512 gives " + size_str(sz) + " (" +
+                    std::to_string(tok) + " tokens), expected 992x512 (31x16, 512 tokens)");
+    }
 
     // Impossible bounds fail at load
     ok &= check(throws_runtime_error([] { hy_v4_flash_hparams(-1, 1); }, "is below 2"),
