@@ -2065,7 +2065,7 @@ if (GGML_VULKAN)
     add_executable(test-vulkan-graph-order test-vulkan-graph-order.cpp)
     target_link_libraries(test-vulkan-graph-order PRIVATE ggml)
 
-    # Run bin/test-vulkan-fattn-gqa on an owned Vulkan GPU to check grouped Q strides and row ranges.
+    # Run bin/test-vulkan-fattn-gqa on an owned Vulkan GPU to check grouped Q strides, row ranges, and CM1 partial V-tile bounds.
     add_executable(test-vulkan-fattn-gqa test-vulkan-fattn-gqa.cpp)
     target_link_libraries(test-vulkan-fattn-gqa PRIVATE ggml)
 endif()

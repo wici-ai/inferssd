@@ -1,8 +1,10 @@
-// Regression tests for Vulkan dense FlashAttention partial GQA grouping:
+// Regression tests for Vulkan dense FlashAttention:
 // 1. Padded Q head stride (nbq1 divisible by 8 floats, nbq2 = 132 floats not divisible by 8)
 //    under GQA grouping on CoopMat2/CM1/Scalar compared against CPU reference.
 // 2. Bitwise parity between a single dispatch and forced row-range dispatches with a short
 //    1-row final tail (64 + 64 + 1 rows) for high GQA ratios (> max_gqa).
+// 3. Aligned CoopMat1 V-tile bounds safety when HSV is not a multiple of MatK (HSV=72 F16)
+//    or not a multiple of MatN*row_split (HSV=96 F32), with tight per-tensor V bindings.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -196,6 +198,115 @@ static bool test_row_range_short_tail_bitwise(ggml_backend_t vk, ggml_backend_de
     return true;
 }
 
+static bool test_cm1_aligned_partial_v_bounds(ggml_backend_t vk, ggml_backend_t cpu,
+                                              const char * label, int64_t n_q, int64_t n_kv,
+                                              int64_t hsk, int64_t hsv, ggml_type kv_type) {
+    // Dense contiguous single-head FA with tight per-tensor K and V allocations so any OOB
+    // column fetch past HSV on the final KV row exceeds the V descriptor/buffer range under
+    // Vulkan GPU-AV validation.
+    std::vector<float> q_h((size_t) (hsk * n_q));
+    for (int64_t r = 0; r < n_q; ++r) {
+        for (int64_t d = 0; d < hsk; ++d) {
+            q_h[(size_t) (r * hsk + d)] = 0.25f * std::sin((float) (r * 17 + d * 7 + 1));
+        }
+    }
+
+    std::vector<float> k_f32((size_t) (hsk * n_kv));
+    for (int64_t t = 0; t < n_kv; ++t) {
+        for (int64_t d = 0; d < hsk; ++d) {
+            k_f32[(size_t) (t * hsk + d)] = 0.2f * std::cos((float) (t * 11 + d * 5 + 3));
+        }
+    }
+
+    std::vector<float> v_f32((size_t) (hsv * n_kv));
+    for (int64_t t = 0; t < n_kv; ++t) {
+        for (int64_t d = 0; d < hsv; ++d) {
+            v_f32[(size_t) (t * hsv + d)] = 0.3f * std::sin((float) (t * 19 + d * 3 + 2));
+        }
+    }
+
+    std::vector<ggml_fp16_t> k_f16, v_f16;
+    if (kv_type == GGML_TYPE_F16) {
+        k_f16.resize(k_f32.size());
+        v_f16.resize(v_f32.size());
+        for (size_t i = 0; i < k_f32.size(); ++i) {
+            k_f16[i] = ggml_fp32_to_fp16(k_f32[i]);
+        }
+        for (size_t i = 0; i < v_f32.size(); ++i) {
+            v_f16[i] = ggml_fp32_to_fp16(v_f32[i]);
+        }
+    }
+
+    auto run_on = [&](ggml_backend_t backend, std::vector<float> & out) {
+        ggml_init_params ip = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * q_ctx = ggml_init(ip);
+        ggml_context * k_ctx = ggml_init(ip);
+        ggml_context * v_ctx = ggml_init(ip);
+
+        ggml_tensor * q = ggml_new_tensor_4d(q_ctx, GGML_TYPE_F32, hsk, n_q,  1, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(k_ctx, kv_type,       hsk, n_kv, 1, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(v_ctx, kv_type,       hsv, n_kv, 1, 1);
+
+        ggml_backend_buffer_t q_buf = ggml_backend_alloc_ctx_tensors(q_ctx, backend);
+        ggml_backend_buffer_t k_buf = ggml_backend_alloc_ctx_tensors(k_ctx, backend);
+        ggml_backend_buffer_t v_buf = ggml_backend_alloc_ctx_tensors(v_ctx, backend);
+        GGML_ASSERT(q_buf != nullptr && k_buf != nullptr && v_buf != nullptr);
+
+        ggml_backend_tensor_set(q, q_h.data(), 0, q_h.size() * sizeof(float));
+        if (kv_type == GGML_TYPE_F16) {
+            ggml_backend_tensor_set(k, k_f16.data(), 0, k_f16.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v, v_f16.data(), 0, v_f16.size() * sizeof(ggml_fp16_t));
+        } else {
+            ggml_backend_tensor_set(k, k_f32.data(), 0, k_f32.size() * sizeof(float));
+            ggml_backend_tensor_set(v, v_f32.data(), 0, v_f32.size() * sizeof(float));
+        }
+
+        ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_tensor * dst = ggml_flash_attn_ext(gctx, q, k, v, nullptr, 1.0f / std::sqrt((float) hsk), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prec(dst, GGML_PREC_F32);
+        ggml_set_output(dst);
+        ggml_build_forward_expand(gf, dst);
+
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(backend);
+
+        out.resize((size_t) ggml_nelements(dst));
+        ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
+
+        ggml_gallocr_free(alloc);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(v_buf);
+        ggml_backend_buffer_free(k_buf);
+        ggml_backend_buffer_free(q_buf);
+        ggml_free(v_ctx);
+        ggml_free(k_ctx);
+        ggml_free(q_ctx);
+    };
+
+    std::vector<float> ref_out, vk_out;
+    run_on(cpu, ref_out);
+    run_on(vk, vk_out);
+
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < ref_out.size(); ++i) {
+        if (!std::isfinite(vk_out[i])) {
+            std::fprintf(stderr, "FAIL [%s]: non-finite output at %zu\n", label, i);
+            return false;
+        }
+        max_abs = std::max(max_abs, std::fabs(ref_out[i] - vk_out[i]));
+    }
+    if (max_abs > 1e-2f) {
+        std::fprintf(stderr, "FAIL [%s]: max_abs=%.6f > 1e-2\n", label, max_abs);
+        return false;
+    }
+    std::printf("PASS [%s]: max_abs=%.6f\n", label, max_abs);
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_dev_t vk_dev = ggml_backend_dev_by_name("Vulkan0");
@@ -211,6 +322,12 @@ int main() {
     bool ok = true;
     ok &= test_padded_q_head_stride(vk, cpu);
     ok &= test_row_range_short_tail_bitwise(vk, vk_dev);
+    ok &= test_cm1_aligned_partial_v_bounds(vk, cpu, "cm1-aligned-h72-kv96-f16",   16,  96,  72,  72, GGML_TYPE_F16);
+    ok &= test_cm1_aligned_partial_v_bounds(vk, cpu, "cm1-aligned-h72-kv128-f16",  16, 128,  72,  72, GGML_TYPE_F16);
+    ok &= test_cm1_aligned_partial_v_bounds(vk, cpu, "cm1-aligned-h96-kv96-f32",   16,  96,  96,  96, GGML_TYPE_F32);
+    ok &= test_cm1_aligned_partial_v_bounds(vk, cpu, "cm1-aligned-h96-kv128-f32",  16, 128,  96,  96, GGML_TYPE_F32);
+    ok &= test_cm1_aligned_partial_v_bounds(vk, cpu, "cm1-aligned-h264-kv128-f16", 16, 128, 264, 264, GGML_TYPE_F16);
+    ok &= test_cm1_aligned_partial_v_bounds(vk, cpu, "cm1-aligned-h288-kv128-f32", 16, 128, 288, 288, GGML_TYPE_F32);
 
     ggml_backend_free(cpu);
     ggml_backend_free(vk);

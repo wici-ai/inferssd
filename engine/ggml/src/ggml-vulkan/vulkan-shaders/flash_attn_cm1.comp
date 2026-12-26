@@ -66,7 +66,7 @@ const uint vsh_stride = v_cols + 2;        // +2 pad avoids 16-way LDS bank conf
 const bool kv_needs_stage = (SHMEM_STAGING != 0) || SPARSE_MASK || (BLOCK_SIZE > 1) || KV_bounds_check;
 const uint32_t k_or_v_elems_u2 = (SHMEM_STAGING != 0)
     ? (Bc * kvsh_stride)
-    : (kv_needs_stage ? (Bc * vsh_stride) : ((HSK != HSK_pad) ? (Bc * kvsh_stride) : 1u));
+    : ((kv_needs_stage || HSV != HSV_pad) ? (Bc * vsh_stride) : ((HSK != HSK_pad) ? (Bc * kvsh_stride) : 1u));
 const uint32_t kvsh_elems_u2 = (k_or_v_elems_u2 >= sfsh_elems_u2) ? k_or_v_elems_u2 : sfsh_elems_u2;
 shared uvec2 kvsh[kvsh_elems_u2];
 
@@ -686,9 +686,11 @@ void main() {
             }
 
             // If SHMEM_STAGING is set, a Bc * HSV_pad size tile of V is already in kvsh.
-            // If not, f16 aligned V is loaded directly from global memory; otherwise stage
-            // Bc x (MatN * row_split) into bank-padded kvsh (128B coalesced row loads).
-            if (SHMEM_STAGING == 0 && (SPARSE_MASK || BLOCK_SIZE > 1 || KV_bounds_check)) {
+            // If not, f16 aligned V is loaded directly from global memory when the tile lies
+            // fully within HSV; otherwise stage Bc x (MatN * row_split) into bank-padded kvsh
+            // (128B coalesced row loads) with explicit column bounds checks.
+            const bool v_partial_tile = (HSV != HSV_pad) && ((hsv_tile + 1u) * MatN * row_split > HSV);
+            if (SHMEM_STAGING == 0 && (SPARSE_MASK || BLOCK_SIZE > 1 || KV_bounds_check || v_partial_tile)) {
                 const uint v_total = Bc * v_cols;
                 const uint v_loads_per_thread = v_total / gl_WorkGroupSize.x;
 
@@ -699,7 +701,7 @@ void main() {
                     const uint v_col = hsv_tile * MatN * row_split + col * 4;
 
                     f16vec4 V_Tf = f16vec4(0.0f);
-                    if (!KV_bounds_check || (j * Bc + row < KV_eff && v_col < HSV)) {
+                    if ((!KV_bounds_check || j * Bc + row < KV_eff) && ((HSV % (MatN * row_split)) == 0 || v_col < HSV)) {
                         const uint v_row = SPARSE_MASK ? sp_idx_sh[row] : (j * Bc + row);
                         const uint coord = v_row * v_stride * BLOCK_SIZE + v_col;
                         const uint ib = coord / BLOCK_SIZE;
