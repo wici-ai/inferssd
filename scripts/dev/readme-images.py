@@ -3,7 +3,8 @@
 
 The model charts come from the GGUF download lists in the two files: edit the lists, keep them
 largest first, and run this script without arguments. A new model family also needs an icon in
-docs/assets/icons and an entry in ICONS. The platform labels come from PLATFORMS.
+docs/assets/icons and an entry in ICONS. The link and platform rows come from LINKS
+and PLATFORMS.
 """
 
 import re
@@ -33,14 +34,36 @@ ICONS = {
     "Qwen": "qwen",
 }
 
-# file, icon, name and backends, each text with its width at 13px. The image fixes the widths, so a
-# label looks the same in whichever font the reader has.
+# The two rows under the logo: file, icon, text and note, each text with its width at 13px. The
+# images fix the widths, so the rows look the same in whichever font the reader has.
+LINKS = {
+    "": [
+        ("download", "download", ("Download app", 89)),
+        ("website", "home", ("Website", 50)),
+        ("blog", "book", ("Blog", 29)),
+        ("discord", "discord", ("Discord", 48)),
+        ("slack", "slack", ("Slack", 34)),
+        ("license", "law", ("Apache-2.0", 69)),
+        ("language", "globe", ("简体中文", 52)),
+    ],
+    "-zh-CN": [
+        ("download", "download", ("下载应用", 52)),
+        ("website", "home", ("官网", 26)),
+        ("blog", "book", ("博客", 26)),
+        ("discord", "discord", ("Discord", 48)),
+        ("slack", "slack", ("Slack", 34)),
+        ("license", "law", ("Apache-2.0", 69)),
+        ("language", "globe", ("English", 47)),
+    ],
+}
 PLATFORMS = [
-    ("macos", "apple", ("macOS", 45), ("Metal", 32)),
-    ("windows", "windows", ("Windows 10/11", 92), ("CUDA · Vulkan", 87)),
-    ("linux", "linux", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
-    ("freebsd", "freebsd", ("FreeBSD", 55), ("Vulkan", 39)),
+    ("macos", "apple", ("macOS", 43), ("Metal", 32)),
+    ("windows", "windows", ("Windows 10/11", 88), ("CUDA · Vulkan", 87)),
+    ("linux", "linux", ("Linux", 31), ("CUDA · ROCm · Vulkan", 138)),
+    ("freebsd", "freebsd", ("FreeBSD", 53), ("Vulkan", 39)),
 ]
+ROW_WIDTH = 692  # of both rows, so that their ends line up
+SPACE = 4  # between two images in the README's text
 
 # GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
 THEMES = {
@@ -108,25 +131,38 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     return "\n".join([*out, "</svg>", ""])
 
 
-def platform(icon: str, name: tuple, backends: tuple, color: dict[str, str]) -> str:
-    width = 23 + name[1] + 6 + backends[1]
-    fit = ' textLength="{}" lengthAdjust="spacingAndGlyphs"'
-    out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="22"'
-        f' viewBox="0 0 {width} 22" font-size="13" font-family="{FONTS}"'
-        f' fill="{color["text"]}" color="{color["text"]}">',
-        symbol(icon),
-        f'<use href="#{icon}" y="3" width="16" height="16"/>',
-        text(23, 15.5, color["text"], name[0], fit.format(name[1]) + ' font-weight="600"'),
-        text(29 + name[1], 15.5, color["muted"], backends[0], fit.format(backends[1])),
+def row(items: list, color: str, weight: int) -> dict[str, str]:
+    """The image of each item, padded so that the row is ROW_WIDTH wide."""
+    widths = [
+        23 + sum(width for _, width in texts) + 6 * (len(texts) - 1) for _, _, *texts in items
     ]
-    return "\n".join([*out, "</svg>", ""])
+    pad = ((ROW_WIDTH - sum(widths)) / (len(items) - 1) - SPACE) / 2
+    images = {}
+    for (file, icon, *texts), content in zip(items, widths):
+        width = f"{content + 2 * pad:.1f}"
+        out = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="22"'
+            f' viewBox="0 0 {width} 22" font-size="13" font-family="{FONTS}"'
+            f' font-weight="{weight}" fill="{color}" color="{color}">',
+            symbol(icon),
+            f'<use href="#{icon}" x="{pad:.1f}" y="3" width="16" height="16"/>',
+        ]
+        x = pad + 23
+        for words, length in texts:
+            fit = f' textLength="{length}" lengthAdjust="spacingAndGlyphs"'
+            out.append(text(x, 15.5, color, words, fit))
+            x += length + 6
+        images[file] = "\n".join([*out, "</svg>", ""])
+    return images
 
 
 def main() -> None:
-    for file, icon, name, backends in PLATFORMS:
-        for theme, color in THEMES.items():
-            image = platform(icon, name, backends, color)
+    for theme, color in THEMES.items():
+        images = row(PLATFORMS, color["muted"], 400)
+        for suffix, links in LINKS.items():
+            for file, image in row(links, color["active"], 600).items():
+                images[file + suffix] = image
+        for file, image in images.items():
             (OUT / f"{file}-{theme}.svg").write_bytes(image.encode())
     for readme, prefix, legend in READMES:
         rows = models((ROOT / readme).read_text(encoding="utf-8"))

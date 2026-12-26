@@ -10,19 +10,19 @@
 </p>
 
 <p align="center">
-  <a href="https://wici.ai/wici-infer#app-download"><b>Download app</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/inferssd"><b>Website</b></a> &nbsp;·&nbsp;
-  <a href="https://wici.ai/research"><b>Blog</b></a> &nbsp;·&nbsp;
-  <a href="https://discord.gg/wici"><img src="docs/assets/icons/discord.svg" width="16" height="16" align="absmiddle" alt="Discord"></a>&nbsp;<a href="https://discord.gg/wici"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><img src="docs/assets/icons/slack.svg" width="16" height="16" align="absmiddle" alt="Slack"></a>&nbsp;<a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><b>Slack</b></a> &nbsp;·&nbsp;
-  <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
-  <a href="docs/README.zh-CN.md">简体中文</a>
+  <a href="https://wici.ai/wici-infer#app-download"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/download-dark.svg"><img src="docs/assets/readme/download-light.svg" alt="Download app"></picture></a>
+  <a href="https://wici.ai/inferssd"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/website-dark.svg"><img src="docs/assets/readme/website-light.svg" alt="Website"></picture></a>
+  <a href="https://wici.ai/research"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/blog-dark.svg"><img src="docs/assets/readme/blog-light.svg" alt="Blog"></picture></a>
+  <a href="https://discord.gg/wici"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/discord-dark.svg"><img src="docs/assets/readme/discord-light.svg" alt="Discord"></picture></a>
+  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/slack-dark.svg"><img src="docs/assets/readme/slack-light.svg" alt="Slack"></picture></a>
+  <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/license-dark.svg"><img src="docs/assets/readme/license-light.svg" alt="Apache-2.0"></picture></a>
+  <a href="docs/README.zh-CN.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/language-dark.svg"><img src="docs/assets/readme/language-light.svg" alt="简体中文"></picture></a>
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/macos-dark.svg"><img src="docs/assets/readme/macos-light.svg" alt="macOS (Metal)"></picture> &nbsp;&nbsp;
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/windows-dark.svg"><img src="docs/assets/readme/windows-light.svg" alt="Windows 10/11 (CUDA, Vulkan)"></picture> &nbsp;&nbsp;
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/linux-dark.svg"><img src="docs/assets/readme/linux-light.svg" alt="Linux (CUDA, ROCm, Vulkan)"></picture> &nbsp;&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/macos-dark.svg"><img src="docs/assets/readme/macos-light.svg" alt="macOS (Metal)"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/windows-dark.svg"><img src="docs/assets/readme/windows-light.svg" alt="Windows 10/11 (CUDA, Vulkan)"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/linux-dark.svg"><img src="docs/assets/readme/linux-light.svg" alt="Linux (CUDA, ROCm, Vulkan)"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/freebsd-dark.svg"><img src="docs/assets/readme/freebsd-light.svg" alt="FreeBSD (Vulkan)"></picture>
 </p>
 

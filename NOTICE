@@ -289,18 +289,18 @@ README icons
 ------------
 
 The icons in docs/assets/icons/, also drawn in docs/assets/readme/, name the
-publishers of the listed models, the supported platforms and the community
-links. They are trademarks of their owners. The files come from:
+publishers of the listed models, the supported platforms and the links. The
+brand icons are trademarks of their owners. The files come from:
 
 - LobeHub Icons (https://github.com/lobehub/lobe-icons, package
   @lobehub/icons-static-svg 1.107.0): deepseek, google, meta, mistral, qwen,
   tencent and zai. Copyright (c) 2023 LobeHub. The MIT permission notice in
   engine/LICENSE applies.
-- SVG Logos (https://github.com/gilbarbara/logos, package
-  @iconify-json/logos 1.2.21, CC0-1.0): apple, discord, freebsd, linux, slack
-  and windows.
+- Octicons (https://github.com/primer/octicons, package @primer/octicons
+  19.44.0): book, download, globe, home and law. Copyright (c) 2026 GitHub Inc.
+  The MIT permission notice in engine/LICENSE applies.
 - Simple Icons 11.15.0 (https://github.com/simple-icons/simple-icons,
-  CC0-1.0): amazon.
+  CC0-1.0): amazon, apple, discord, freebsd, linux, slack and windows.
 - thinkingmachines is redrawn from the icon of https://thinkingmachines.ai.
 
 Local Assistant artwork
