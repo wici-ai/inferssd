@@ -1,7 +1,7 @@
 // Raw-byte regression test for HIP/ROCm NVFP4 scale decoding across all 256 accepted byte values
 // (0x00..0xFF, including 0x7F -> 0.0f, 0x80 -> +0.0f, 0x81..0xFE unsigned positive scales such as
-// 0xB8 -> +0.5f, and 0xFF -> 240.0f). Compares GPU dequantization (CPY), MMVQ (n=1), and MMQ (n=16)
-// directly against the CPU reference.
+// 0xB8 -> +0.5f, and 0xFF -> 240.0f). Compares ggml_backend_cuda_dequantize_row, MMVQ (n=1),
+// and MMQ (n=16) against the CPU reference.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
