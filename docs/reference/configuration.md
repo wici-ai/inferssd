@@ -8,6 +8,7 @@ Python resource. There are no environment mirrors or legacy-name aliases.
 | Key | Kind / unit | Default literal | Producer | Scope | Backend |
 |---|---|---|---|---|---|
 | `expert.source` | paths / path | `[]` | plan | all |  |
+| `expert.parallel` | integer / GPUs | `1` | launch | all | CUDA, ROCm |
 | `cpu.io_cpus` | cpus / CPU ID | `empty` | plan | all |  |
 | `cpu.decode_participants` | integer / compute participants | `0` | plan | all |  |
 | `prefetch.depth` | integer / predicted experts | `64` | plan | all |  |
@@ -60,6 +61,18 @@ gives its last block back. `vram.max_slots` is the most expert slots the tier
 holds; zero sets no limit of its own, and a value below the starting size keeps
 the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
+
+`expert.parallel` is opt-in and defaults to `1` (disabled). Setting it to `N > 1`
+shards each routed MoE layer's experts modulo `N` across `N` discrete GPUs of
+the same CUDA or ROCm backend chosen in order from the model's eligible device
+list (`--device` when given) while dense weights and attention stay on the
+single primary GPU (`--split-mode none`). Each peer GPU runs its own SSD expert
+executor and VRAM tier outside the dense graph scheduler, shares the process
+host-memory arbiter and CPU thread pool, and sums per-rank partial outputs on
+the host. When `cpu.decode_participants` is nonzero with `expert.parallel > 1`,
+it caps the total decode compute threads partitioned across active ranks (excess
+ranks run sequentially on thread 0; values above the decode thread count are
+refused before execution).
 
 On a discrete GPU with growable host buffers, context fitting admits a larger logical
 window using available host RAM even when `kv.spill_directory` is empty: the cache starts

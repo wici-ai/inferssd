@@ -882,6 +882,8 @@ struct llama_model {
 
     // list of devices used in this model
     std::vector<llama_device> devices;
+    // ordered eligible devices preserved before LLAMA_SPLIT_MODE_NONE narrows `devices` to `main_gpu`
+    std::vector<llama_device> eligible_devices;
 
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;

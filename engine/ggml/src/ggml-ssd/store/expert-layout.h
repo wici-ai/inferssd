@@ -143,7 +143,8 @@ public:
     // layers in model order. Throws, naming the layer, when one cannot be streamed: a role that is not contiguous or
     // whose rows are not whole blocks of its type, another geometry than the first layer's, or an expert the index
     // does not hold at a direct-read descriptor.
-    static expert_layout build(const std::vector<routed_layer> & layers, const source_view & source) {
+    static expert_layout build(const std::vector<routed_layer> & layers, const source_view & source,
+            int shard = 0, int shard_count = 1) {
         if (layers.empty()) { throw std::runtime_error("the model has no routed expert layers"); }
         if (!source.resolve) { throw std::runtime_error("routed experts need a source index"); }
         expert_layout out;
@@ -248,6 +249,21 @@ public:
             }
             out.extents_.push_back(std::move(extents));
             out.layers_.push_back({ in.id, int32_t(k), nullptr });
+        }
+        if (shard_count < 1 || shard < 0 || shard >= shard_count || out.c_.experts < shard_count) {
+            throw std::runtime_error("invalid routed expert partition");
+        }
+        if (shard_count > 1) {
+            for (auto & extents : out.extents_) {
+                size_t write = 0;
+                for (int32_t expert = shard; expert < out.c_.experts; expert += shard_count) {
+                    for (int role = 0; role < SSD_EXPERT_ROLES; ++role) {
+                        extents[write++] = extents[size_t(expert) * SSD_EXPERT_ROLES + size_t(role)];
+                    }
+                }
+                extents.resize(write);
+            }
+            out.c_.experts = 1 + (out.c_.experts - 1 - shard) / shard_count;
         }
         out.publish();
         return out;
