@@ -761,7 +761,9 @@ llama_context::llama_context(
         if (memory) {
             memory->set_sync(sync_memory_rebind);
             for (const auto & backend : backends) {
-                memory->bind_backend(backend.get());
+                if (!memory->bind_backend(backend.get())) {
+                    throw std::runtime_error("failed to bind memory backend");
+                }
             }
         }
         if (spill_budget) {

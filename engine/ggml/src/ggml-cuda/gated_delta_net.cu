@@ -726,6 +726,9 @@ static bool gdn_replay_ensure_ctx_state(ggml_backend_cuda_context & ctx) {
     if (ctx.gdn_replay_state) {
         return true;
     }
+    if (ctx.device < 0 || ctx.device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
     ggml_cuda_set_device(ctx.device);
     auto * st = new ggml_cuda_gdn_replay_ctx_state();
     st->device = ctx.device;
@@ -753,6 +756,10 @@ static bool gdn_replay_ensure_ctx_state(ggml_backend_cuda_context & ctx) {
     }
     ctx.gdn_replay_state = st;
     return true;
+}
+
+bool ggml_cuda_gdn_replay_prepare(ggml_backend_cuda_context & ctx) {
+    return gdn_replay_ensure_ctx_state(ctx);
 }
 
 void ggml_cuda_gdn_replay_free_ctx(ggml_backend_cuda_context & ctx) {

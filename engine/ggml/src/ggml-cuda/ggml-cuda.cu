@@ -8642,6 +8642,12 @@ static bool ggml_backend_cuda_gdn_replay_v1(ggml_backend_t backend, const ggml_g
     return ggml_cuda_gdn_replay_layers(*cuda_ctx, params);
 }
 
+static bool ggml_backend_cuda_gdn_replay_prepare_v1(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !backend->context) { return false; }
+    auto * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    return ggml_cuda_gdn_replay_prepare(*cuda_ctx);
+}
+
 static void ggml_backend_cuda_set_abort_callback(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     cuda_ctx->abort_callback      = abort_callback;
@@ -8688,6 +8694,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, GGML_GDN_REPLAY_PROC) == 0) {
         return (void *)ggml_backend_cuda_gdn_replay_v1;
+    }
+    if (strcmp(name, GGML_GDN_REPLAY_PREPARE_PROC) == 0) {
+        return (void *)ggml_backend_cuda_gdn_replay_prepare_v1;
     }
     if (strcmp(name, GGML_BACKEND_STAGE_H2D_PROC_NAME) == 0) {
         return (void *)ggml_backend_cuda_stage_h2d;

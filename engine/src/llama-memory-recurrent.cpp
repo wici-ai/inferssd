@@ -79,6 +79,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                     replay_mode = true;
                     replay_dev  = common_dev;
                     replay_fn   = fn;
+                    replay_prepare_fn = reinterpret_cast<ggml_gdn_replay_prepare_fn>(
+                        ggml_backend_reg_get_proc_address(reg, GGML_GDN_REPLAY_PREPARE_PROC));
                 }
             }
         }
@@ -237,10 +239,16 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
 }
 
-void llama_memory_recurrent::bind_backend(ggml_backend_t backend) {
+bool llama_memory_recurrent::bind_backend(ggml_backend_t backend) {
     if (replay_mode && backend && ggml_backend_get_device(backend) == replay_dev) {
         replay_backend = backend;
+        if (replay_prepare_fn && !replay_prepare_fn(backend)) {
+            LLAMA_LOG_ERROR("%s: failed to prepare GDN 1-plane replay descriptors on %s\n",
+                    __func__, ggml_backend_name(backend));
+            return false;
+        }
     }
+    return true;
 }
 
 void llama_memory_recurrent::clear(bool data) {
