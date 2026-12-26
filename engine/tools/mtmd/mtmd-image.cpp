@@ -61,7 +61,10 @@ struct img_tool {
                     resize_bicubic(src, dst, target_resolution.width, target_resolution.height);
                     break;
                 case RESIZE_ALGO_BICUBIC_PILLOW:
-                    resize_bicubic_pillow(src, dst, target_resolution.width, target_resolution.height);
+                    resize_pillow(src, dst, target_resolution.width, target_resolution.height, RESIZE_ALGO_BICUBIC_PILLOW);
+                    break;
+                case RESIZE_ALGO_LANCZOS:
+                    resize_pillow(src, dst, target_resolution.width, target_resolution.height, RESIZE_ALGO_LANCZOS);
                     break;
                 default:
                     throw std::runtime_error("Unsupported resize algorithm");
@@ -83,7 +86,10 @@ struct img_tool {
                     resize_bicubic(src, resized_image, new_width, new_height);
                     break;
                 case RESIZE_ALGO_BICUBIC_PILLOW:
-                    resize_bicubic_pillow(src, resized_image, new_width, new_height);
+                    resize_pillow(src, resized_image, new_width, new_height, RESIZE_ALGO_BICUBIC_PILLOW);
+                    break;
+                case RESIZE_ALGO_LANCZOS:
+                    resize_pillow(src, resized_image, new_width, new_height, RESIZE_ALGO_LANCZOS);
                     break;
                 default:
                     throw std::runtime_error("Unsupported resize algorithm");
@@ -398,22 +404,37 @@ private:
         return true;
     }
 
-    // Bicubic resize function using Pillow's ImagingResample algorithm
+    // Bicubic/Lanczos resize function using Pillow's ImagingResample algorithm
     // Adapted from https://github.com/python-pillow/Pillow/blob/main/src/libImaging/Resample.c
     //
     // Key Difference with resize_bicubic:
     // 1. Uses separable filtering: horizontal pass followed by vertical pass
     // 2. Pre-computes normalized filter coefficients for each output pixel
     // 3. Applies convolution using fixed-point integer arithmetic for performance
-    static bool resize_bicubic_pillow(const clip_image_u8 & img, clip_image_u8 & dst, int target_width, int target_height) {
+    static bool resize_pillow(const clip_image_u8 & img, clip_image_u8 & dst, int target_width, int target_height, resize_algo algo) {
         // Fixed-point precision: 22 bits = 32 (int32_t) - 8 (uint8_t pixels) - 2 (headroom for accumulation)
         // This allows encoding fractional weights as integers: weight * 2^22
         const int PRECISION_BITS = 32 - 8 - 2;
 
-        // Bicubic filter function with a = -0.5 (Note that GGML/PyTorch takes a = -0.75)
+        // Filter support radius: bicubic extends 2 pixels, lanczos extends 3 pixels
+        const double filter_support = algo == RESIZE_ALGO_LANCZOS ? 3.0 : 2.0;
+
         // Returns filter weight for distance x from pixel center
-        // Support: [-2, 2], meaning the filter influences pixels within 2 units of distance
-        auto bicubic_filter = [](double x) -> double {
+        // Note: for bicubic, Pillow uses a = -0.5 (GGML/PyTorch takes a = -0.75)
+        auto resample_filter = [algo](double x) -> double {
+            if (algo == RESIZE_ALGO_LANCZOS) {
+                if (-3.0 <= x && x < 3.0) {
+                    auto sinc = [](double v) {
+                        if (v == 0.0) {
+                            return 1.0;
+                        }
+                        const double pi_v = v * 3.141592653589793238462643383279502884;
+                        return std::sin(pi_v) / pi_v;
+                    };
+                    return sinc(x) * sinc(x / 3.0);
+                }
+                return 0.0;
+            }
             constexpr double a = -0.5;
             if (x < 0.0) {
                 x = -x;
@@ -426,9 +447,6 @@ private:
             }
             return 0.0;  // Zero outside [-2, 2]
         };
-
-        // Filter support radius: bicubic extends 2 pixels in each direction
-        constexpr double filter_support = 2.0;
 
         // Clipping function for 8-bit values
         auto clip8 = [](int val) -> uint8_t {
@@ -494,7 +512,7 @@ private:
                 // Compute filter weights for each contributing input pixel
                 for (x = 0; x < xcnt; x++) {
                     // Distance from input pixel center to output pixel center in input space
-                    double w = bicubic_filter((x + xmin - center + 0.5) * ss);
+                    double w = resample_filter((x + xmin - center + 0.5) * ss);
                     pre_weights[xx * ksize + x] = w;
                     ww += w;  // Accumulate for normalization
                 }

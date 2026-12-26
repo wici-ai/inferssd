@@ -23,6 +23,7 @@ add_library(mtmd
             models/gemma4v.cpp
             models/glm4v.cpp
             models/hunyuanocr.cpp
+            models/hy-v4-flash.cpp
             models/inkling2v.cpp
             models/internvl.cpp
             models/kimivl.cpp

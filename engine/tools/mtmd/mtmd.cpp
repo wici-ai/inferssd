@@ -504,6 +504,23 @@ struct mtmd_context {
                     img_end = "<｜hy_place▁holder▁no▁101｜>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
+            case PROJECTOR_TYPE_HY_V4_FLASH:
+                {
+                    if (text_model && pos_type != MTMD_POS_TYPE_MROPE) {
+                        throw std::runtime_error("the hy_v4_flash projector needs a text model with M-RoPE rope sections");
+                    }
+                    // <｜hy_image▁start:HASH｜> ... (image embeddings) ... <｜hy_image▁end:HASH｜>
+                    // the trailing tag varies across tokenizer revisions (:6124c78e vs :opensource)
+                    img_beg = lookup_token_text_prefix("<｜hy_image▁start");
+                    img_end = lookup_token_text_prefix("<｜hy_image▁end");
+                    if (img_beg.empty()) {
+                        img_beg = "<｜hy_image▁start:opensource｜>";
+                    }
+                    if (img_end.empty()) {
+                        img_end = "<｜hy_image▁end:opensource｜>";
+                    }
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_INKLING2V:
                 {
                     // the chat template code gives the image its own message block
@@ -607,6 +624,23 @@ private:
             }
         }
         return LLAMA_TOKEN_NULL;
+    }
+
+    // returns the full text of the first special/vocab token starting with prefix, for
+    // vocabularies whose image boundary tokens embed a revision suffix (hy_v4_flash)
+    std::string lookup_token_text_prefix(const std::string & prefix) {
+        if (text_model == nullptr) {
+            return "";
+        }
+        const llama_vocab * vocab = llama_model_get_vocab(text_model);
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        for (int i = 0; i < n_vocab; i++) {
+            const std::string piece = token_to_piece(vocab, i, true);
+            if (piece.rfind(prefix, 0) == 0) {
+                return piece;
+            }
+        }
+        return "";
     }
 
     std::string token_to_piece(const llama_vocab * vocab, llama_token token, bool special) {

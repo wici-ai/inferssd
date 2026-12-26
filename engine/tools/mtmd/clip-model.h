@@ -37,7 +37,7 @@ enum resize_algo {
     RESIZE_ALGO_BICUBIC, // center-crop when aspect ratio doesn't match
     RESIZE_ALGO_BICUBIC_PILLOW,
     RESIZE_ALGO_BICUBIC_OPENCV,
-    // RESIZE_ALGO_LANCZOS, // TODO
+    RESIZE_ALGO_LANCZOS,
 };
 
 // deepseek4v / deepseek41v: the fewest and the most tokens of the image block of an n_llm_w x n_llm_h grid; a

@@ -1903,6 +1903,10 @@ llama_build_and_test(test-nemochonk-pixtral-loader.cpp)
 target_link_libraries(test-nemochonk-pixtral-loader PRIVATE mtmd)
 inferssd_ci_test(test-nemochonk-pixtral-loader test-nemochonk-pixtral-loader)
 
+llama_build_and_test(test-hy-v4-flash-mtmd.cpp)
+target_link_libraries(test-hy-v4-flash-mtmd PRIVATE mtmd)
+inferssd_ci_test(test-hy-v4-flash-mtmd test-hy-v4-flash-mtmd)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
