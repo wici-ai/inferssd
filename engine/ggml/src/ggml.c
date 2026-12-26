@@ -337,20 +337,21 @@ static void * ggml_aligned_malloc_err(size_t size, int * out_err, unsigned long 
 #if defined(_MSC_VER) || defined(__MINGW32__)
     void * ptr = _aligned_malloc(size, alignment);
     if (ptr == NULL) {
-        if (out_err != NULL) {
-            *out_err = errno;
-        }
         if (out_win_err != NULL) {
             *out_win_err = (unsigned long) GetLastError();
+        }
+        if (out_err != NULL) {
+            *out_err = errno;
         }
     }
     return ptr;
 #else
     GGML_UNUSED(out_win_err);
     if (size == 0) {
-        GGML_LOG_WARN("Behavior may be unexpected when allocating 0 bytes for ggml_aligned_malloc!\n");
         if (out_err != NULL) {
             *out_err = 0;
+        } else {
+            GGML_LOG_WARN("Behavior may be unexpected when allocating 0 bytes for ggml_aligned_malloc!\n");
         }
         return NULL;
     }
@@ -380,7 +381,9 @@ static void * ggml_aligned_malloc_err(size_t size, int * out_err, unsigned long 
   #endif
     if (result != 0) {
         if (out_err != NULL) {
+            // ggml_init reports this synchronously. A log callback can allocate before we get there.
             *out_err = result;
+            return NULL;
         }
         // Handle allocation failure
         const char *error_desc = "unknown allocation error";
@@ -392,7 +395,7 @@ static void * ggml_aligned_malloc_err(size_t size, int * out_err, unsigned long 
                 error_desc = "insufficient memory";
                 break;
         }
-        GGML_LOG_ERROR("%s: %s (attempted to allocate %6.2f MB)\n", __func__, error_desc, size/(1024.0*1024.0));
+        GGML_LOG_ERROR("ggml_aligned_malloc: %s (attempted to allocate %6.2f MB)\n", error_desc, size/(1024.0*1024.0));
         return NULL;
     }
 #if defined(__linux__) && !defined(GGML_USE_CPU_HBM) && !defined(TARGET_OS_OSX)
@@ -1715,12 +1718,12 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
 
     struct ggml_context * ctx = (struct ggml_context *) malloc(sizeof(struct ggml_context));
     if (ctx == NULL) {
-        const int err = errno;
 #if defined(_WIN32)
         const unsigned long win_err = (unsigned long) GetLastError();
 #else
         const unsigned long win_err = 0;
 #endif
+        const int err = errno;
         ggml_init_abort_alloc_failure(__FILE__, __LINE__, "ctx != NULL", "ggml_context",
             sizeof(struct ggml_context), params.no_alloc, err, win_err);
     }

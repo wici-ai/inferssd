@@ -15,10 +15,12 @@
 #if defined(__linux__) && defined(__GLIBC__)
 extern "C" void * __libc_malloc(size_t size);
 static volatile int g_fail_next_malloc = 0;
+static volatile size_t g_failed_size = 0;
 
 extern "C" void * malloc(size_t size) {
     if (g_fail_next_malloc) {
         g_fail_next_malloc = 0;
+        g_failed_size = size;
         errno = ENOMEM;
         return nullptr;
     }
@@ -30,6 +32,7 @@ namespace {
 
 std::jmp_buf g_abort_jmp;
 volatile int g_aborted = 0;
+bool g_logged = false;
 char g_abort_msg[2048];
 
 // Simulate an asynchronous/deferred logger that drops pending lines on abort
@@ -38,6 +41,7 @@ void deferred_log_clobber_errno(enum ggml_log_level level, const char * text, vo
     (void) level;
     (void) text;
     (void) user_data;
+    g_logged = true;
     errno = EINVAL;
 }
 
@@ -77,17 +81,24 @@ void test_mem_buffer_alloc_failure() {
 
     const std::string abort_str(g_abort_msg);
     require(g_aborted == 1, "expected ggml_init to abort on unallocatable mem_buffer");
+    require(!g_logged, "mem_buffer failure reached a potentially allocating logger before abort");
     require(abort_str.find("GGML_ASSERT(ctx->mem_buffer != NULL) failed") != std::string::npos,
         "expected preserved GGML_ASSERT(ctx->mem_buffer != NULL) failed text");
 
     const std::string expected_diag =
         "ggml_init mem_buffer alloc failed (" + std::to_string(huge_bytes) +
         " B, no_alloc=1, errno=" + std::to_string(ENOMEM);
-    require(abort_str.find(expected_diag) != std::string::npos,
-        "expected synchronous fatal abort message with bytes, no_alloc, and preserved ENOMEM");
 #if defined(_WIN32)
-    require(abort_str.find("win32_err=") != std::string::npos,
-        "expected Win32 error detail in synchronous fatal abort message");
+    const std::string prefix = expected_diag + ", win32_err=";
+    const auto pos = abort_str.find(prefix);
+    require(pos != std::string::npos, "expected bytes, no_alloc, ENOMEM and Win32 error");
+    const char * value = abort_str.c_str() + pos + prefix.size();
+    const size_t digits = std::strspn(value, "0123456789");
+    require(digits > 0 && (value[digits] == ',' || value[digits] == ')'),
+        "expected a numeric Win32 error code");
+#else
+    require(abort_str.find(expected_diag + ")") != std::string::npos,
+        "expected synchronous fatal abort message with bytes, no_alloc, and preserved ENOMEM");
 #endif
 }
 
@@ -111,13 +122,14 @@ void test_context_struct_alloc_failure() {
 
     const std::string abort_str(g_abort_msg);
     require(g_aborted == 1, "expected ggml_init to abort on ggml_context malloc failure");
+    require(!g_logged, "context failure reached a potentially allocating logger before abort");
     require(abort_str.find("GGML_ASSERT(ctx != NULL) failed") != std::string::npos,
         "expected GGML_ASSERT(ctx != NULL) failed text");
-    require(abort_str.find("ggml_init ggml_context alloc failed (") != std::string::npos,
-        "expected ggml_context allocation diagnostic in fatal abort message");
-    const std::string expected_tail = " B, no_alloc=1, errno=" + std::to_string(ENOMEM) + ")";
-    require(abort_str.find(expected_tail) != std::string::npos,
-        "expected no_alloc=1 and ENOMEM in ggml_context fatal abort message");
+    const std::string expected_diag =
+        "ggml_init ggml_context alloc failed (" + std::to_string(g_failed_size) +
+        " B, no_alloc=1, errno=" + std::to_string(ENOMEM) + ")";
+    require(abort_str.find(expected_diag) != std::string::npos,
+        "expected bytes, no_alloc=1 and ENOMEM in ggml_context fatal abort message");
 }
 #endif
 
