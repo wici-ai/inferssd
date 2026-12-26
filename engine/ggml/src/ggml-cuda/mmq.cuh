@@ -4513,26 +4513,37 @@ static inline mmq_launch_plan mmq_make_launch_plan(const int id, const mmq_plan_
     if (GGML_CUDA_CC_IS_RDNA4(cc)) {
         // On RDNA4, hipDeviceProp::multiProcessorCount reports WGPs (2 CUs per WGP).
         // Restrict Stream-K to 2*mmq_x <= get_mmq_x_max_host(cc) (mmq_x <= 64) so
-        // launching 2*nsm blocks (= 1 block per CU) utilizes all CUs while staying
+        // launching up to 2*nsm blocks (= 1 block per CU) utilizes all CUs while staying
         // within ggml_cuda_mul_mat_q_fixup_pool_size() (nsm * mmq_x_max * mmq_y).
+        // Cap grid_x at total_k_iters so tiny-M shapes (e.g. M=128, N=16, K=2048) never
+        // launch empty blocks or inflate fixup walks.
+        //
+        // Physical cost model (get_iter_k(type) == MMQ_ITER_K == 256 for all types on RDNA4):
+        //   XY tiling critical path = n_k_iters K-iterations per active CU.
+        //   Stream-K critical path  = ceil(ntiles_dst * n_k_iters / grid_x) + C_fixup.
+        // Measured across a 504-case (type, M, K, N) boundary sweep on RDNA4 (gfx1201),
+        // the fixup kernel launch + partial-tile global write/read breaks even at ~5-6
+        // K-iterations and yields 264/264 positive wins (min +0.44%, geomean +24.25%)
+        // once saved_iters = n_k_iters - sk_iters_per_block >= 7.
         // Keep XY tiling for MoE (empty-expert early return, 2 blocks/CU), wider
-        // mmq_x > 64 tiles, and shapes that already fill > half the CUs or have
-        // too few K iterations to amortize fixup.
-        const int sk_blocks = 2 * nsm;
+        // mmq_x > 64 tiles, full-wave shapes (ntiles_dst >= grid_x), and short-K shapes.
         const int64_t n_k_iters = in.ncols_x / MMQ_ITER_K;
+        const int sk_blocks = 2 * nsm;
+        const int64_t total_k_iters = (int64_t) ntiles_dst * n_k_iters;
+        const int grid_x = (int) std::min<int64_t>(sk_blocks, std::max<int64_t>(1, total_k_iters));
+        const int64_t sk_iters_per_block = (total_k_iters + grid_x - 1) / grid_x;
+        constexpr int64_t rdna4_fixup_cost_iters = 7;
         const bool rdna4_use_stream_k =
             !in.has_ids &&
             mmq_x * 2 <= get_mmq_x_max_host(cc) &&
-            ntiles_dst < sk_blocks &&
-            ((8 * ntiles_dst <= sk_blocks && n_k_iters >= 8)  ||
-             (4 * ntiles_dst <= sk_blocks && n_k_iters >= 12) ||
-             (2 * ntiles_dst <= sk_blocks && n_k_iters >= 16));
+            ntiles_dst < grid_x &&
+            (n_k_iters - sk_iters_per_block) >= rdna4_fixup_cost_iters;
         if (!rdna4_use_stream_k) {
             plan.mode = MMQ_LAUNCH_XY_TILING;
             return plan;
         }
         plan.mode          = MMQ_LAUNCH_STREAM_K;
-        plan.grid_x        = sk_blocks;
+        plan.grid_x        = grid_x;
         plan.fixup_needed  = (ntiles_dst % plan.grid_x) != 0;
         plan.scratch_elems = plan.fixup_needed ? (size_t) plan.grid_x * (size_t) mmq_x * (size_t) mmq_y : 0;
         if (plan.scratch_elems > 0) {

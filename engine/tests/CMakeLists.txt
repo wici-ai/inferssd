@@ -1993,6 +1993,15 @@ if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
     llama_build(test-cuda-fattn-512-support.cpp)
 endif()
 
+# Run explicitly on an owned CUDA or HIP GPU, outside CTest.
+#   cmake --build <build-dir> --target test-cuda-mmvq-odd-rows && <build-dir>/bin/test-cuda-mmvq-odd-rows
+if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
+    llama_build(test-cuda-mmvq-odd-rows.cpp)
+    if (UNIX AND NOT APPLE)
+        target_link_libraries(test-cuda-mmvq-odd-rows PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+endif()
+
 llama_build(export-graph-ops.cpp)
 target_include_directories(export-graph-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 if (TARGET gguf-model-data)
