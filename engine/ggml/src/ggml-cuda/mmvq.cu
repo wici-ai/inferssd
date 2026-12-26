@@ -62,9 +62,11 @@ static constexpr __device__ bool mmvq_supports_hoisted_ncols(ggml_type type, int
             // vec_dot_iq4_xs_q8_1 and the j-outer/i-inner loop order is faster.
             return ncols_dst <= 4;
         case GGML_TYPE_IQ2_XXS:
-            // At ncols_dst <= 3, streaming i-outer regresses vs the cached j-outer path; at
-            // ncols_dst >= 4, hoisting grid unpacks with uniform streaming loads improves latency.
-            return ncols_dst >= 4;
+            // Matches calc_nwarps (nwarps=4 for ncols_dst <= 4 vs nwarps=2 for ncols_dst >= 5):
+            // at ncols_dst <= 3, cached j-outer is faster; at ncols_dst == 4 (nwarps=4), hoisting
+            // grid unpacks improves latency; at ncols_dst >= 5 (nwarps=2), the 2-warp hoisted
+            // i-outer loop regresses vs the 2-warp j-outer loop (matching IQ4_XS).
+            return ncols_dst == 4;
         default:
             return false;
     }
