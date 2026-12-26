@@ -159,6 +159,7 @@ def test_install_and_upgrade_prebuilt_without_developer_tools(windows_install):
     assert not (home / "current" / name).exists()
     assert "Downloading InferSSD" in result.stdout and "Unpacking InferSSD" in result.stdout
     assert "Building InferSSD" not in result.stdout
+    assert "inferssd cli -hf " in result.stdout and "inferssd serve -hf " in result.stdout
     assert (bindir / "inferssd.cmd").is_file()
     old = (home / "current").resolve()
     models = home / "models/user-model.gguf"

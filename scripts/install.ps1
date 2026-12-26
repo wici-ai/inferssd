@@ -283,6 +283,24 @@ No administrator rights are used. Models, settings and previous releases are pre
         if ($LASTEXITCODE) { throw $Failure }
     }
 
+    # What both kinds of installation print at the end.
+    function Write-Installed {
+        Write-Output ''
+        Write-Output "Installed: $binDir\inferssd.cmd"
+        if (($env:PATH -split ';') -notcontains $binDir) {
+            Write-Output 'Add this directory to your PATH (run now, and add it to your user environment):'
+            Write-Output "  `$env:PATH = '$binDir;' + `$env:PATH"
+        }
+        @'
+
+Download and chat (first launch downloads about 35 GB):
+  inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
+
+Start the OpenAI-compatible API:
+  inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
+'@ | Write-Output
+    }
+
     function Install-Package {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Directory]::CreateDirectory($releases) | Out-Null
@@ -394,11 +412,7 @@ No administrator rights are used. Models, settings and previous releases are pre
             # The verified package remains available even if publishing the pointer fails.
             $complete = $true
             Publish-Release $root $command $resources
-            Write-Output "Installed: $binDir\inferssd.cmd"
-            if (($env:PATH -split ';') -notcontains $binDir) {
-                Write-Output 'Add this directory to your terminal PATH:'
-                Write-Output "  `$env:PATH = '$binDir;' + `$env:PATH"
-            }
+            Write-Installed
         } finally {
             if (-not $complete) { Remove-Stage $release }
         }
@@ -527,20 +541,7 @@ No administrator rights are used. Models, settings and previous releases are pre
         if (-not $complete) { Remove-Stage $release }
     }
 
-    Write-Output ''
-    Write-Output "Installed: $binDir\inferssd.cmd"
-    if (($env:PATH -split ';') -notcontains $binDir) {
-        Write-Output 'Add this directory to your PATH (run now, and add it to your user environment):'
-        Write-Output "  `$env:PATH = '$binDir;' + `$env:PATH"
-    }
-    @'
-
-Download and chat (first launch downloads about 35 GB):
-  inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
-
-Start the OpenAI-compatible API:
-  inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
-'@ | Write-Output
+    Write-Installed
 }
 
 Install-InferSSD -Arguments $args
