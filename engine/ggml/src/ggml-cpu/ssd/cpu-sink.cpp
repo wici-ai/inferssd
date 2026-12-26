@@ -5324,7 +5324,11 @@ struct ssd_cpu_sink {
                 const size_t at = size_t(row) * size_t(nslots) + size_t(slot);
                 if (ids[at] < 0) { continue; }
                 if (ids[at] >= layout.experts || !std::isfinite(weights[at]) || weights[at] < 0.0f) {
-                    throw std::runtime_error("invalid CPU sink expert id or weight");
+                    char detail[160];
+                    std::snprintf(detail, sizeof(detail),
+                        "invalid CPU sink expert id or weight (row=%d, slot=%d, id=%d/%d, weight=%.6g)",
+                        row, slot, int(ids[at]), int(layout.experts), double(weights[at]));
+                    throw std::runtime_error(detail);
                 }
                 size_t request = shared && expert_request[size_t(ids[at])] >= 0 ? size_t(expert_request[size_t(ids[at])]) :
                     requests.size();
@@ -5793,7 +5797,13 @@ struct ssd_cpu_sink {
             for (size_t at = 0; at < n; ++at) {
                 const int32_t id = ids[at];
                 if (id < 0) { continue; }
-                if (id >= layout.experts) { throw std::runtime_error("invalid CPU sink expert id"); }
+                if (id >= layout.experts) {
+                    char detail[128];
+                    std::snprintf(detail, sizeof(detail),
+                        "invalid CPU sink expert id (at=%zu, id=%d/%d)",
+                        at, int(id), int(layout.experts));
+                    throw std::runtime_error(detail);
+                }
                 int32_t & request = expert_request[size_t(id)];
                 if (request < 0) {
                     sink_request r = {};
