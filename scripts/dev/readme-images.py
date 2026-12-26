@@ -3,7 +3,8 @@
 
 The model charts come from the GGUF download lists in the two files: edit the lists, keep them
 largest first, and run this script without arguments. A new model family also needs an icon in
-docs/assets/icons and an entry in ICONS. The links under the logo come from LINKS.
+docs/assets/icons and an entry in ICONS. The links under the logo and the platform
+names in the introduction come from LINKS and SYSTEMS.
 """
 
 import re
@@ -33,8 +34,9 @@ ICONS = {
     "Qwen": "qwen",
 }
 
-# The links under the logo, in 16px like the README's own text, and the width of each text. The
-# images fix the widths, so the row looks the same in whichever font the reader has.
+# Icons with a name in 16px, like the README's own text, and the width of each name. The images
+# fix the widths, so a name fits in whichever font the reader has. One image for the icon and the
+# name keeps a line break from separating them.
 LINKS = [  # file, icon, text
     ("links/download", "download", "Download app", 109),
     ("links/download-zh-CN", "download", "下载应用", 64),
@@ -48,12 +50,18 @@ LINKS = [  # file, icon, text
     ("links/language", "globe", "简体中文", 64),
     ("links/language-zh-CN", "globe", "English", 58),
 ]
+SYSTEMS = [  # file, icon, name
+    ("systems/macos", "apple", "macOS", 53),
+    ("systems/windows", "windows", "Windows", 65),
+    ("systems/linux", "linux", "Linux", 38),
+    ("systems/freebsd", "freebsd", "FreeBSD", 66),
+]
 PAD = 6  # on each side of a link; with the space between images, links are 16px apart
 
 # GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
 THEMES = {
     "light": {"text": "#1f2328", "muted": "#59636e", "total": "#c8dcf5", "active": "#0969da"},
-    "dark": {"text": "#e6edf3", "muted": "#9198a1", "total": "#30415a", "active": "#4493f8"},
+    "dark": {"text": "#f0f6fc", "muted": "#9198a1", "total": "#30415a", "active": "#4493f8"},
 }
 
 # - **Name** (1.1T, 55B active): links; the Chinese list uses full-width punctuation.
@@ -116,15 +124,16 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     return "\n".join([*out, "</svg>", ""])
 
 
-def link(icon: str, name: str, length: int, accent: str) -> str:
-    width = PAD + 22 + length + PAD
+def label(icon: str, name: str, length: int, pad: int, weight: int, tint: str, ink: str) -> str:
+    """An icon and a name. align="absmiddle" puts the baseline of the name on that of the text."""
+    width = pad + 21 + length + pad
     out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24"'
-        f' viewBox="0 0 {width} 24" font-size="16" font-family="{FONTS}"'
-        f' fill="{accent}" color="{accent}">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="20"'
+        f' viewBox="0 0 {width} 20" font-size="16" font-family="{FONTS}"'
+        f' fill="{tint}" color="{tint}">',
         symbol(icon),
-        f'<use href="#{icon}" x="{PAD}" y="4" width="16" height="16"/>',
-        f'<text x="{PAD + 22}" y="17.6" font-weight="600" textLength="{length}"'
+        f'<use href="#{icon}" x="{pad}" y="0.5" width="16" height="16"/>',
+        f'<text x="{pad + 21}" y="14.2" fill="{ink}" font-weight="{weight}" textLength="{length}"'
         f' lengthAdjust="spacingAndGlyphs">{name}</text>',
         "</svg>",
         "",
@@ -133,9 +142,13 @@ def link(icon: str, name: str, length: int, accent: str) -> str:
 
 
 def main() -> None:
-    for file, icon, name, length in LINKS:
-        for theme, color in THEMES.items():
-            image = link(icon, name, length, color["active"])
+    for theme, color in THEMES.items():
+        images = {}
+        for file, icon, name, length in LINKS:
+            images[file] = label(icon, name, length, PAD, 600, color["active"], color["active"])
+        for file, icon, name, length in SYSTEMS:
+            images[file] = label(icon, name, length, 0, 400, color["muted"], color["text"])
+        for file, image in images.items():
             (OUT / f"{file}-{theme}.svg").write_bytes(image.encode())
     for readme, prefix, legend in READMES:
         rows = models((ROOT / readme).read_text(encoding="utf-8"))
