@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include "server-prompt-cache-fixture.h"
 #include "inferssd/prompt-cache.h"
+#include "llama-arch.h"
 #include "llama-memory.h"
 #include "gguf.h"
 #include "mtmd.h"
@@ -147,6 +148,183 @@ static void write_model(const fs::path & path, bool long_rope = false, bool gemm
         add(block + "ffn_up.weight", width);
     }
     require(gguf_write_to_file(model.get(), path.string().c_str(), false), "could not write prompt-cache model fixture");
+}
+
+// Minimal 2-layer hy_v4_flash fixture (layer 0 DSA pooled indexer + dense lead, layer 1 SWA + MoE)
+// used to check that multi-slot servers without explicit -kvu propagate the effective unified KV mode.
+static void write_hy_v4_flash_model(const fs::path & path) {
+    constexpr uint32_t n_ctx        = 1024;
+    constexpr uint32_t n_embd       = 32;
+    constexpr uint32_t n_layer      = 2;
+    constexpr uint32_t n_ff         = 32;
+    constexpr uint32_t n_ff_exp     = 16;
+    constexpr uint32_t n_expert     = 2;
+    constexpr uint32_t n_exp_used   = 1;
+    constexpr uint32_t n_exp_shared = 1;
+    constexpr uint32_t n_latent     = 16;
+    constexpr uint32_t n_head       = 1;
+    constexpr uint32_t n_lora_q     = 32;
+    constexpr uint32_t n_lora_kv    = 512;
+    constexpr uint32_t n_k_mla      = 192;
+    constexpr uint32_t n_v_mla      = 128;
+    constexpr uint32_t n_rot        = 64;
+    constexpr uint32_t n_k_nope     = n_k_mla - n_rot;
+    constexpr uint32_t hc           = 2;
+    constexpr uint32_t n_idx        = 96;
+    constexpr uint32_t n_idx_head   = 1;
+    constexpr uint32_t kpool        = 4;
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({16u << 20, nullptr, false}), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
+    require(weights && model, "could not create hy_v4_flash model fixture");
+
+    const LLM_KV kv(LLM_ARCH_HY_V4_FLASH);
+    const LLM_TN tn(LLM_ARCH_HY_V4_FLASH);
+    gguf_set_val_str(model.get(), "general.architecture", "hy_v4_flash");
+    gguf_set_val_str(model.get(), "tokenizer.ggml.model", "llama");
+    gguf_set_val_u32(model.get(), kv(LLM_KV_VOCAB_SIZE).c_str(), vocab_size);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_CONTEXT_LENGTH).c_str(), n_ctx);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_EMBEDDING_LENGTH).c_str(), n_embd);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_BLOCK_COUNT).c_str(), n_layer);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT).c_str(), 1);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_FEED_FORWARD_LENGTH).c_str(), n_ff);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH).c_str(), n_ff_exp);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_EXPERT_COUNT).c_str(), n_expert);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_EXPERT_USED_COUNT).c_str(), n_exp_used);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_EXPERT_SHARED_COUNT).c_str(), n_exp_shared);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_EXPERT_LATENT_LENGTH).c_str(), n_latent);
+    gguf_set_val_f32(model.get(), kv(LLM_KV_EXPERT_WEIGHTS_SCALE).c_str(), 1.0f);
+    gguf_set_val_bool(model.get(), kv(LLM_KV_EXPERT_WEIGHTS_NORM).c_str(), true);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_EXPERT_GATING_FUNC).c_str(), 2);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_HEAD_COUNT).c_str(), n_head);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str(), 1);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_KEY_LENGTH).c_str(), n_lora_kv + n_rot);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_VALUE_LENGTH).c_str(), n_lora_kv);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ROPE_DIMENSION_COUNT).c_str(), n_rot);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA).c_str(), n_k_mla);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA).c_str(), n_v_mla);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_Q_LORA_RANK).c_str(), n_lora_q);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_KV_LORA_RANK).c_str(), n_lora_kv);
+    gguf_set_val_f32(model.get(), kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS).c_str(), 1e-5f);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_HYPER_CONNECTION_COUNT).c_str(), hc);
+    gguf_set_val_f32(model.get(), kv(LLM_KV_HYPER_CONNECTION_EPSILON).c_str(), 1e-6f);
+    gguf_set_val_f32(model.get(), kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE).c_str(), 2.0f);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), 64);
+    gguf_set_val_f32(model.get(), kv(LLM_KV_ROPE_FREQ_BASE_SWA).c_str(), 10000.0f);
+    const uint32_t swa_pat[n_layer] = { 0, 1 };
+    const uint32_t idx_types[n_layer] = { 1, 0 };
+    gguf_set_arr_data(model.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_UINT32, swa_pat, n_layer);
+    gguf_set_arr_data(model.get(), kv(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(), GGUF_TYPE_UINT32, idx_types, n_layer);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT).c_str(), n_idx_head);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH).c_str(), n_idx);
+    gguf_set_val_u32(model.get(), kv(LLM_KV_ATTENTION_INDEXER_KPOOL).c_str(), kpool);
+    gguf_set_val_bool(model.get(), kv(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL).c_str(), true);
+
+    gguf_set_val_u32(model.get(), "tokenizer.ggml.unknown_token_id", 0);
+    gguf_set_val_u32(model.get(), "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(model.get(), "tokenizer.ggml.eos_token_id", 2);
+    std::vector<std::string> words = { "<unk>", "<s>", "</s>" };
+    for (unsigned i = 0; i < 256; ++i) {
+        char word[7];
+        std::snprintf(word, sizeof(word), "<0x%02X>", i);
+        words.emplace_back(word);
+    }
+    words.emplace_back("yy");
+    std::vector<const char *> tokens;
+    for (const auto & word : words) {
+        tokens.push_back(word.c_str());
+    }
+    std::vector<int32_t> types(vocab_size, 6);
+    types[0] = 2;
+    types[1] = types[2] = 3;
+    types[merged_token] = 1;
+    const std::vector<float> scores(vocab_size, 0.0f);
+    gguf_set_arr_str(model.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(model.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_data(model.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+
+    const auto add_t = [&](const std::string & name, ggml_tensor * t, float val) {
+        ggml_set_name(t, name.c_str());
+        float * data = static_cast<float *>(t->data);
+        std::fill(data, data + ggml_nelements(t), val);
+        gguf_add_tensor(model.get(), t);
+        return data;
+    };
+    const auto add1 = [&](const std::string & name, int64_t n0, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, n0), val);
+    };
+    const auto add2 = [&](const std::string & name, int64_t n0, int64_t n1, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, n0, n1), val);
+    };
+    const auto add3 = [&](const std::string & name, int64_t n0, int64_t n1, int64_t n2, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_3d(weights.get(), GGML_TYPE_F32, n0, n1, n2), val);
+    };
+
+    float * embd = add2(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), n_embd, vocab_size, 0.02f);
+    for (int i = 0; i < vocab_size; ++i) {
+        embd[i * n_embd + (i % n_embd)] = 0.25f;
+    }
+    add1(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), n_embd, 1.0f);
+    float * out_w = add2(tn(LLM_TENSOR_OUTPUT, "weight"), n_embd, vocab_size, 0.0f);
+    out_w[base_token * n_embd] = 1.0f;
+    add2(tn(LLM_TENSOR_OUTPUT_HC_FN, "weight"), hc * n_embd, hc, 0.01f);
+    add1(tn(LLM_TENSOR_OUTPUT_HC_BASE, "weight"), hc, 0.5f);
+    add1(tn(LLM_TENSOR_OUTPUT_HC_SCALE, "weight"), 1, 0.1f);
+
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        add1(tn(LLM_TENSOR_ATTN_NORM, "weight", i), n_embd, 1.0f);
+        add1(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), n_head, 0.0f);
+        add2(tn(LLM_TENSOR_ATTN_Q_A, "weight", i), n_embd, n_lora_q, 0.01f);
+        add1(tn(LLM_TENSOR_ATTN_Q_A_NORM, "weight", i), n_lora_q, 1.0f);
+        add2(tn(LLM_TENSOR_ATTN_Q_B, "weight", i), n_lora_q, n_head * n_k_mla, 0.01f);
+        add2(tn(LLM_TENSOR_ATTN_KV_A_MQA, "weight", i), n_embd, n_lora_kv + n_rot, 0.01f);
+        add1(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), n_lora_kv, 1.0f);
+        add3(tn(LLM_TENSOR_ATTN_K_B, "weight", i), n_k_nope, n_lora_kv, n_head, 0.01f);
+        add3(tn(LLM_TENSOR_ATTN_V_B, "weight", i), n_lora_kv, n_v_mla, n_head, 0.01f);
+        add2(tn(LLM_TENSOR_ATTN_OUT, "weight", i), n_head * n_v_mla, n_embd, 0.01f);
+        add2(tn(LLM_TENSOR_ATTN_GATE, "weight", i), n_embd, n_head * n_v_mla, 0.01f);
+        add1(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), n_embd, 1.0f);
+
+        add2(tn(LLM_TENSOR_HC_ATTN_FN, "weight", i), hc * n_embd, 2 * hc, 0.01f);
+        add1(tn(LLM_TENSOR_HC_ATTN_BASE, "weight", i), 2 * hc, 0.25f);
+        add1(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), 2, 0.1f);
+        add2(tn(LLM_TENSOR_HC_FFN_FN, "weight", i), hc * n_embd, 2 * hc, 0.01f);
+        add1(tn(LLM_TENSOR_HC_FFN_BASE, "weight", i), 2 * hc, 0.25f);
+        add1(tn(LLM_TENSOR_HC_FFN_SCALE, "weight", i), 2, 0.1f);
+
+        add1(tn(LLM_TENSOR_FFN_NORM, "weight", i), n_embd, 1.0f);
+        add1(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), n_embd, 1.0f);
+
+        if (idx_types[i]) {
+            add2(tn(LLM_TENSOR_INDEXER_ATTN_K, "weight", i), n_embd, n_idx, 0.01f);
+            add1(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), n_idx, 1.0f);
+            add2(tn(LLM_TENSOR_INDEXER_KPOOL_VALUE, "weight", i), n_idx, n_idx, 0.01f);
+            add2(tn(LLM_TENSOR_INDEXER_KPOOL_GATE, "weight", i), n_idx, n_idx, 0.01f);
+            add2(tn(LLM_TENSOR_INDEXER_KPOOL_APE, "weight", i), n_idx, kpool, 0.01f);
+            add1(tn(LLM_TENSOR_INDEXER_COMPRESSOR_NORM, "weight", i), n_idx, 1.0f);
+            add2(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), n_lora_q, n_idx * n_idx_head, 0.01f);
+            add2(tn(LLM_TENSOR_INDEXER_PROJ, "weight", i), n_embd, n_idx_head, 0.01f);
+        }
+
+        if (i == 0) {
+            add2(tn(LLM_TENSOR_FFN_GATE, "weight", i), n_embd, n_ff, 0.01f);
+            add2(tn(LLM_TENSOR_FFN_DOWN, "weight", i), n_ff, n_embd, 0.01f);
+            add2(tn(LLM_TENSOR_FFN_UP, "weight", i), n_embd, n_ff, 0.01f);
+        } else {
+            add2(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), n_embd, n_expert, 0.01f);
+            add2(tn(LLM_TENSOR_FFN_ROUTED_DOWN, "weight", i), n_embd, n_latent, 0.01f);
+            add2(tn(LLM_TENSOR_FFN_ROUTED_UP, "weight", i), n_latent, n_embd, 0.01f);
+            add3(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), n_latent, n_ff_exp, n_expert, 0.01f);
+            add3(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", i), n_latent, n_ff_exp, n_expert, 0.01f);
+            add3(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), n_ff_exp, n_latent, n_expert, 0.01f);
+            add2(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), n_embd, n_ff_exp * n_exp_shared, 0.01f);
+            add2(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), n_ff_exp * n_exp_shared, n_embd, 0.01f);
+            add2(tn(LLM_TENSOR_FFN_UP_SHEXP, "weight", i), n_embd, n_ff_exp * n_exp_shared, 0.01f);
+        }
+    }
+
+    require(gguf_write_to_file(model.get(), path.string().c_str(), false), "could not write hy_v4_flash model fixture");
 }
 
 // A rank-one update sends the first input component to the second value component.
@@ -1990,6 +2168,40 @@ static void test_restart(const fs::path & work) {
             "different adapter weights with the same scale must match a cold run");
 }
 
+static void test_hy_v4_flash_multi_slot_unified_kv(const fs::path & work) {
+    const fs::path model = work / "hy_v4_flash.gguf";
+    write_hy_v4_flash_model(model);
+
+    llama_tokens prompt0(600, 3 + 'a');
+    llama_tokens prompt1(600, 3 + 'b');
+
+    auto run = [&](bool explicit_kvu) {
+        common_params params;
+        params.model.path    = model.string();
+        params.n_gpu_layers  = 0;
+        params.n_ctx         = 1024;
+        params.n_batch       = 256;
+        params.n_ubatch      = 256;
+        params.n_parallel    = 2;
+        params.kv_unified    = explicit_kvu;
+        params.cache_ram_mib = 0;
+        params.fit_params    = false;
+        params.warmup        = false;
+        params.cpuparams.n_threads = 2;
+        params.cpuparams_batch.n_threads = 2;
+
+        server_run run_ctx(params);
+        const auto r0 = first_token(run_ctx.server, prompt0, {}, /* id_slot */ 0, /* id_adapter */ 0, /* n_shared */ 0);
+        const auto r1 = first_token(run_ctx.server, prompt1, {}, /* id_slot */ 1, /* id_adapter */ 0, /* n_shared */ 0);
+        return std::pair<llama_token, llama_token>{ r0.token, r1.token };
+    };
+
+    const auto implicit = run(/* explicit_kvu */ false);
+    const auto explicit_res = run(/* explicit_kvu */ true);
+    require(implicit == explicit_res,
+            "multi-slot hy_v4_flash without -kvu must reclaim idle slots and match explicit -kvu");
+}
+
 int main() {
     const auto work = fs::temp_directory_path() / ("inferssd-prefix-restart-" + std::to_string(std::random_device{}()));
     try {
@@ -2001,6 +2213,7 @@ int main() {
         ggml_backend_load_all();
         llama_backend_init();
         test_restart(work);
+        test_hy_v4_flash_multi_slot_unified_kv(work);
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
