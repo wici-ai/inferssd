@@ -5186,8 +5186,120 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
-// What the chat template inferssd serve runs for each supported model offers for thinking: the template in the model's
-// GGUF, here DeepSeek-V4.1's in unsloth's and ISTA-DASLab's GGUFs, Muse's (its maker's) and Qwen3.6's.
+static void test_hy_v4_flash_chat() {
+    printf("[%s]\n", __func__);
+    const std::string src = R"JINJA({%- set HYTK = ':6124c78e' -%}
+{%- set hy_start = '<｜hy_start' ~ HYTK ~ '｜>' -%}
+{%- set hy_mid = '<｜hy_middle' ~ HYTK ~ '｜>' -%}
+{%- set hy_end = '<｜hy_end' ~ HYTK ~ '｜>' -%}
+{%- set think_b = '<think' ~ HYTK ~ '>' -%}
+{%- set think_e = '</think' ~ HYTK ~ '>' -%}
+{%- set tcs_b = '<tool_calls' ~ HYTK ~ '>' -%}
+{%- set tcs_e = '</tool_calls' ~ HYTK ~ '>' -%}
+{%- set tc_b = '<tool_call' ~ HYTK ~ '>' -%}
+{%- set tc_e = '</tool_call' ~ HYTK ~ '>' -%}
+{%- set ak_b = '<arg_key' ~ HYTK ~ '>' -%}
+{%- set ak_e = '</arg_key' ~ HYTK ~ '>' -%}
+{%- set av_b = '<arg_value' ~ HYTK ~ '>' -%}
+{%- set av_e = '</arg_value' ~ HYTK ~ '>' -%}
+{%- set rmode = '<｜reasoning_mode' ~ HYTK ~ '｜>' -%}
+{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}
+{%- elif reasoning_effort not in ['max', 'high', 'low', 'no_think'] -%}{{- raise_exception('bad effort') -}}{%- endif -%}
+{{- hy_start ~ 'system' ~ hy_mid -}}
+{%- if tools -%}# Tools\n<tools>\n{%- for tool in tools -%}{{- tool | tojson -}}\n{%- endfor -%}</tools>\n{%- endif -%}
+{{- rmode ~ 'reasoning_effort:' ~ reasoning_effort ~ hy_end -}}
+{%- for m in messages -%}
+    {{- hy_start ~ m.role ~ hy_mid -}}
+    {%- if m.role == 'assistant' -%}
+        {%- set r = m.reasoning_content if m.reasoning_content is defined and m.reasoning_content else '' -%}
+        {{- think_b ~ (r if reasoning_effort != 'no_think' else '') ~ think_e ~ (m.content if m.content is string else '') -}}
+        {%- if m.tool_calls is defined and m.tool_calls -%}
+            {{- tcs_b -}}
+            {%- for tool in m.tool_calls -%}
+                {%- set fn = tool.function if tool is mapping and 'function' in tool else tool -%}
+                {{- tc_b ~ fn.name -}}
+                {%- for k, v in fn.arguments.items() -%}
+                    {{- ak_b ~ k ~ ak_e ~ av_b ~ (v if v is string else (v | tojson)) ~ av_e -}}
+                {%- endfor -%}
+                {{- tc_e -}}
+            {%- endfor -%}
+            {{- tcs_e -}}
+        {%- endif -%}
+    {%- else -%}
+        {{- m.content -}}
+    {%- endif -%}
+    {{- hy_end -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- hy_start ~ 'assistant' ~ hy_mid ~ think_b -}}
+    {%- if reasoning_effort == 'no_think' -%}{{- think_e -}}{%- endif -%}
+{%- endif -%})JINJA";
+    common_chat_templates_ptr tmpls(common_chat_templates_init(/* model= */ nullptr, src));
+
+    common_chat_templates_inputs inputs;
+    common_chat_msg user;
+    user.role    = "user";
+    user.content = "Check weather";
+    inputs.messages              = { user };
+    inputs.tools                 = { special_function_tool };
+    inputs.parallel_tool_calls   = true;
+    inputs.use_jinja             = true;
+    inputs.add_generation_prompt = true;
+    inputs.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+    // Thinking on: open <think:6124c78e>, parses reasoning and parallel tool calls.
+    inputs.enable_thinking = true;
+    auto on = common_chat_templates_apply(tmpls.get(), inputs);
+    assert_equals(true, on.supports_thinking);
+    assert_equals(true, on.prompt.find("reasoning_effort:high") != std::string::npos);
+    assert_equals(true, string_ends_with(on.prompt, "<think:6124c78e>"));
+    {
+        common_chat_parser_params syntax(on);
+        syntax.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        syntax.parser.load(on.parser);
+        auto parsed = common_chat_parse(
+            "checking</think:6124c78e><tool_calls:6124c78e>"
+            "<tool_call:6124c78e>special_function<arg_key:6124c78e>arg1</arg_key:6124c78e><arg_value:6124c78e>1</arg_value:6124c78e></tool_call:6124c78e>"
+            "<tool_call:6124c78e>special_function<arg_key:6124c78e>arg1</arg_key:6124c78e><arg_value:6124c78e>2</arg_value:6124c78e></tool_call:6124c78e>"
+            "</tool_calls:6124c78e>",
+            false, syntax);
+        assert_equals(std::string("checking"), parsed.reasoning_content);
+        assert_equals(size_t(2), parsed.tool_calls.size());
+        assert_equals(std::string("special_function"), parsed.tool_calls[0].name);
+        assert_equals(std::string("{\"arg1\":1}"), parsed.tool_calls[0].arguments);
+        assert_equals(std::string("{\"arg1\":2}"), parsed.tool_calls[1].arguments);
+    }
+
+    // Thinking off: maps enable_thinking=false to reasoning_effort='no_think', closes think tags, parses content cleanly.
+    inputs.enable_thinking = false;
+    auto off = common_chat_templates_apply(tmpls.get(), inputs);
+    assert_equals(true, off.prompt.find("reasoning_effort:no_think") != std::string::npos);
+    assert_equals(true, string_ends_with(off.prompt, "<think:6124c78e></think:6124c78e>"));
+    {
+        common_chat_parser_params syntax(off);
+        syntax.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        syntax.parser.load(off.parser);
+        auto parsed = common_chat_parse("Sunny and 22C.", false, syntax);
+        assert_equals(std::string(""), parsed.reasoning_content);
+        assert_equals(std::string("Sunny and 22C."), parsed.content);
+        assert_equals(size_t(0), parsed.tool_calls.size());
+    }
+
+    // Typed media_marker parts are flattened into string content so the template keeps the raw marker.
+    common_chat_msg media_user;
+    media_user.role = "user";
+    media_user.content_parts = {
+        { "text", "Describe" },
+        { "media_marker", "<__media__>" },
+    };
+    inputs.messages = { media_user };
+    inputs.tools.clear();
+    auto media = common_chat_templates_apply(tmpls.get(), inputs);
+    assert_equals(true, media.prompt.find("Describe<__media__>") != std::string::npos);
+    assert_equals(true, media.prompt.find("media_marker") == std::string::npos);
+}
+
+// Check the thinking options detected from each model's chat template.
 static void test_template_reasoning() {
     printf("[%s]\n", __func__);
     struct expected {
@@ -5235,6 +5347,35 @@ static void test_template_reasoning() {
         assert_equals(true, reasoning->can_turn_off);
         assert_equals(std::string("deep,plain"), string_join(reasoning->efforts, ","));
         assert_equals(std::string("plain"), reasoning->default_effort);
+    }
+
+    // A template that uses 'no_think' as its off-value (Hy4.1-flash, both 4-effort and 2-effort variants).
+    for (const bool four_effort : { true, false }) {
+        const std::string efforts_list = four_effort ? "['max', 'high', 'low', 'no_think']" : "['no_think', 'high']";
+        const std::string src =
+            "{%- set HYTK = ':6124c78e' %}"
+            "{%- if not reasoning_effort is defined %}{%- set reasoning_effort = 'high' %}"
+            "{%- elif reasoning_effort not in " + efforts_list + " %}"
+            "{{- raise_exception('bad effort') }}{%- endif %}"
+            "{%- for m in messages -%}"
+            "<｜hy_start{{ HYTK }}｜>{{ m.role }}<｜hy_middle{{ HYTK }}｜>"
+            "{%- if m.role == 'assistant' -%}"
+            "<think{{ HYTK }}>{{ m.reasoning_content if m.reasoning_content is defined else '' }}</think{{ HYTK }}>{{ m.content }}"
+            "{%- else -%}{{ m.content }}{%- endif -%}<｜hy_end{{ HYTK }}｜>"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}"
+            "<｜hy_start{{ HYTK }}｜>system<｜hy_middle{{ HYTK }}｜><｜reasoning_mode{{ HYTK }}｜>reasoning_effort:{{ reasoning_effort }}<｜hy_end{{ HYTK }}｜>"
+            "<｜hy_start{{ HYTK }}｜>assistant<｜hy_middle{{ HYTK }}｜><think{{ HYTK }}>"
+            "{%- if reasoning_effort == 'no_think' -%}</think{{ HYTK }}>{%- endif -%}"
+            "{%- endif -%}";
+        common_chat_templates_ptr tmpls(common_chat_templates_init(/* model= */ nullptr, src));
+        auto reasoning = common_chat_templates_reasoning(tmpls.get());
+        if (!reasoning) {
+            throw std::runtime_error("hy_v4_flash template: expected a thinking template");
+        }
+        assert_equals(true, reasoning->can_turn_off);
+        assert_equals(four_effort ? std::string("max,high,low") : std::string("high"), string_join(reasoning->efforts, ","));
+        assert_equals(std::string("high"), reasoning->default_effort);
     }
 
     // A template that does not think offers nothing
@@ -5974,6 +6115,7 @@ int main(int argc, char ** argv) {
         test_reka_edge_common_path();
         test_inkling_media_blocks();
         test_deepseek_v41_media_blocks();
+        test_hy_v4_flash_chat();
         test_template_reasoning();
         test_reasoning_end_layouts();
         test_prompt_only();

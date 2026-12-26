@@ -33,6 +33,7 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <filesystem>
 #include <mutex>
@@ -662,7 +663,7 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() const {
+    int get_n_draft_max(int max_batch_tokens = -1) const {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -681,6 +682,9 @@ struct server_slot {
         if (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
             n_draft_max = std::min(n_draft_max, (int) llama_n_rs_seq(ctx));
         }
+        // a complete verification block (1 sampled token + n_draft proposals) must fit in the available logical batch
+        const int batch_limit = max_batch_tokens >= 0 ? max_batch_tokens : (int) llama_n_batch(ctx);
+        n_draft_max = std::min(n_draft_max, std::max(0, batch_limit - 1));
 
         if (n_remaining > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining - 1);
@@ -696,13 +700,13 @@ struct server_slot {
         return n_draft_max;
     }
 
-    void update_batch(llama_batch & batch) {
+    void update_batch(llama_batch & batch, int max_batch_tokens = -1) {
         // When token 0 of a streaming request was held back (incomplete UTF-8 or partial stop
         // string), the client is still waiting for its first SSE byte: skip speculative drafting
         // on this single step and leave t_plain_start_us unarmed so spec_adapt stats stay clean.
         const bool defer_spec_for_first_text =
             n_decoded == 1 && task && task->params.stream && n_sent_text == 0;
-        const int n_draft_max = defer_spec_for_first_text ? 0 : get_n_draft_max();
+        const int n_draft_max = defer_spec_for_first_text ? 0 : get_n_draft_max(max_batch_tokens);
         if (n_draft_max > 0) {
             GGML_ASSERT(can_speculate());
 
@@ -718,6 +722,10 @@ struct server_slot {
 
             if (!spec_draft.empty()) {
                 // we have a previous (partial) draft to reuse
+                if (spec_draft.size() > (size_t) n_draft_max) {
+                    SLT_WRN(*this, "reused draft size %d exceeds max %d, truncating\n", (int) spec_draft.size(), n_draft_max);
+                    spec_draft.resize(n_draft_max);
+                }
                 if (ctx_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
                     GGML_ASSERT(!spec_ckpt.empty());
                 }
@@ -773,8 +781,12 @@ struct server_slot {
 
             GGML_ASSERT(spec_draft.size() <= (size_t) n_draft_max);
         } else {
+            spec_draft.clear();
+            spec_ckpt.clear();
             spec_draft_len = 0;
             spec_draft_rebuilt = false;
+            t_spec_step_start_us = 0;
+            t_spec_draft_ms = 0.0;
             clear_predraft();
         }
 
@@ -1215,6 +1227,7 @@ private:
     bool spec_prefer_plain       = false;
     int  spec_rr_cursor_plain    = 0;
     int  spec_rr_cursor_spec     = 0;
+    int  gen_rr_cursor           = 0;
 
     bool add_bos_token = true;
 
@@ -4454,9 +4467,19 @@ private:
             }
         }
 
+        // process in chunks of params.n_batch
+        int32_t n_batch = llama_n_batch(ctx);
+
         // first, add sampled tokens from any ongoing sequences
-        if (!shared_spec_prefill_only) {
-            for (auto & slot : slots) {
+        if (!shared_spec_prefill_only && !slots.empty()) {
+            const size_t n_slots_all = slots.size();
+            const size_t start_idx   = use_shared_sched ? 0 : (size_t(gen_rr_cursor) % n_slots_all);
+            bool   advance_cursor    = false;
+            size_t next_rr_cursor    = start_idx;
+
+            for (size_t k = 0; k < n_slots_all; ++k) {
+                const size_t idx = (start_idx + k) % n_slots_all;
+                auto & slot = slots[idx];
                 if (slot.state != SLOT_STATE_GENERATING || (foreground_batch && slot.task->side_job_ready_ms)) {
                     continue;
                 }
@@ -4465,18 +4488,62 @@ private:
                 }
 
                 // check if we can batch this slot with the previous one
-                if (!slot_batched) {
-                    slot_batched = &slot;
-                } else if (!slot_batched->can_batch_with(slot)) {
+                if (slot_batched && !slot_batched->can_batch_with(slot)) {
                     continue;
                 }
 
-                slot.update_batch(batch);
+                const int32_t remaining = n_batch - batch.n_tokens;
+                if (remaining <= 0) {
+                    if (!advance_cursor) {
+                        next_rr_cursor = idx;
+                        advance_cursor = true;
+                    }
+                    break;
+                }
+
+                if (!use_shared_sched && batch.n_tokens > 0) {
+                    // Reused drafts already carry their verification block (and FULL checkpoint if any);
+                    // defer intact when remaining logical batch capacity is too small.
+                    if (!slot.spec_draft.empty() && 1 + (int32_t) slot.spec_draft.size() > remaining) {
+                        if (!advance_cursor) {
+                            next_rr_cursor = idx;
+                            advance_cursor = true;
+                        }
+                        continue;
+                    }
+                    const bool defer_first =
+                        slot.n_decoded == 1 && slot.task && slot.task->params.stream && slot.n_sent_text == 0;
+                    if (!defer_first && slot.spec_draft.empty() && slot.can_speculate()) {
+                        const int full_max = slot.get_n_draft_max(n_batch);
+                        if (full_max > 0) {
+                            const int rem_max = slot.get_n_draft_max(remaining);
+                            if (rem_max == 0) {
+                                if (!advance_cursor) {
+                                    next_rr_cursor = idx;
+                                    advance_cursor = true;
+                                }
+                                continue;
+                            }
+                            if (rem_max < full_max && !advance_cursor) {
+                                next_rr_cursor = idx;
+                                advance_cursor = true;
+                            }
+                        }
+                    }
+                }
+
+                if (!slot_batched) {
+                    slot_batched = &slot;
+                }
+
+                slot.update_batch(batch, remaining);
+            }
+
+            if (!use_shared_sched && advance_cursor) {
+                gen_rr_cursor = (int) next_rr_cursor;
             }
         }
 
-        // process in chunks of params.n_batch
-        int32_t n_batch  = llama_n_batch(ctx);
         int32_t n_ubatch = llama_n_ubatch(ctx);
 
         float  alora_scale       = -1.0f;
@@ -4486,7 +4553,7 @@ private:
         int           monitor_start_done = 0;
 
         // next, batch any pending prompts without exceeding n_batch
-        if (!defer_prompts_for_shared_spec && (params_base.cont_batching || batch.n_tokens == 0)) {
+        if (!defer_prompts_for_shared_spec && batch.n_tokens < n_batch && (params_base.cont_batching || batch.n_tokens == 0)) {
             bool force_single_slot_batch = false;
             for (auto & slot : slots) {
                 if (!slot.is_processing() || (foreground_batch && slot.task->side_job_ready_ms)) {
@@ -5345,6 +5412,7 @@ private:
             metrics.on_decoded(slots);
 
             if (ret == 2 && decode_cancel.triggered.load(std::memory_order_acquire)) {
+                auto * mem = llama_get_memory(ctx);
                 for (server_slot * s : decode_cancel.batch_slots) {
                     if (s->is_processing()) {
                         SLT_INF(*s, "%s", "aborted in-flight decode after client cancellation\n");
@@ -5354,8 +5422,62 @@ private:
                         if (s->state == SLOT_STATE_DONE_PROMPT) {
                             s->state = SLOT_STATE_PROCESSING_PROMPT;
                         }
+
+                        const bool can_preserve_prompt =
+                            s->task && s->task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            !s->task->is_child() && !s->task->side_job_ready_ms;
+
+                        llama_pos abort_pos_min = std::numeric_limits<llama_pos>::max();
+                        for (int32_t k = 0; k < remaining_batch.n_tokens; ++k) {
+                            for (int32_t j = 0; j < remaining_batch.n_seq_id[k]; ++j) {
+                                if (remaining_batch.seq_id[k][j] == s->id) {
+                                    abort_pos_min = std::min(abort_pos_min, remaining_batch.pos[k]);
+                                }
+                            }
+                        }
+
                         s->release();
-                        s->prompt_clear(false);
+
+                        bool preserved = false;
+                        if (can_preserve_prompt && mem && !s->prompt.tokens.empty() &&
+                                abort_pos_min != std::numeric_limits<llama_pos>::max() &&
+                                abort_pos_min > 0) {
+                            const size_t n_keep = s->prompt.tokens.size_up_to_pos(abort_pos_min);
+                            if (n_keep > 0) {
+                                const llama_pos expected_pos_max = s->prompt.tokens.pos_next(n_keep) - 1;
+                                const bool rm_ok = llama_memory_seq_rm(mem, s->id, abort_pos_min, -1);
+                                const llama_pos mem_pos_min = llama_memory_seq_pos_min(mem, s->id);
+                                const llama_pos mem_pos_max = llama_memory_seq_pos_max(mem, s->id);
+                                const bool swa_ok = n_swa <= 0 ||
+                                    llama_model_swa_covers(model, mem_pos_min, expected_pos_max + 1);
+                                if (rm_ok && mem_pos_min >= 0 && mem_pos_max == expected_pos_max && swa_ok) {
+                                    s->prompt.tokens.keep_first(n_keep);
+                                    if (s->prompt.rows_in_place()) {
+                                        s->prompt.n_in_place = -1;
+                                    }
+                                    for (auto it = s->prompt.checkpoints.begin(); it != s->prompt.checkpoints.end();) {
+                                        if (it->pos_max > expected_pos_max || it->n_tokens > (int64_t) n_keep) {
+                                            llama_ssd_host_note_memory_change(ctx);
+                                            it = s->prompt.checkpoints.erase(it);
+                                        } else {
+                                            ++it;
+                                        }
+                                    }
+                                    drop_lost_kept_checkpoints(*s);
+                                    s->invalidate_prompt_stage();
+                                    if (s->can_speculate()) {
+                                        s->clear_spec();
+                                    }
+                                    SLT_INF(*s, "preserved decoded prompt prefix of %zu tokens after in-flight cancellation (pos = [%d, %d])\n",
+                                            n_keep, mem_pos_min, mem_pos_max);
+                                    preserved = true;
+                                }
+                            }
+                        }
+
+                        if (!preserved) {
+                            s->prompt_clear(false);
+                        }
                     }
                 }
                 break;

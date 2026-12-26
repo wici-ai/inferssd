@@ -903,7 +903,8 @@ void llm_build_hy_v4_flash::build_mtp_draft() {
     cur = build_attention(inp_dsa, nullptr, inp_pool, cur, inp_pos, il);
     cur = ggml_add(ctx0, cur, residual);
 
-    if (inp_out_ids) {
+    const bool unmasked_nextn = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+    if (inp_out_ids && !unmasked_nextn) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 
@@ -921,6 +922,10 @@ void llm_build_hy_v4_flash::build_mtp_draft() {
     res->t_h_nextn = cur;
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
+
+    if (unmasked_nextn && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
@@ -1042,6 +1047,7 @@ llm_build_hy_v4_flash::llm_build_hy_v4_flash(const llama_model & model, const ll
         cb(inpL, "l_out", il);
     }
 
+    const bool unmasked_nextn = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
     if (hparams.n_mtp > 0) {
         ggml_tensor * h_all = build_hc_head(inpL, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);
         cb(h_all, "hc_head", -1);
@@ -1051,11 +1057,11 @@ llm_build_hy_v4_flash::llm_build_hy_v4_flash(const llama_model & model, const ll
         build_mtp_cache(inp_attn, inp, h_all, inp_pos);
 
         cur = inp_out_ids ? ggml_get_rows(ctx0, h_all, inp_out_ids) : h_all;
-        res->t_h_nextn = cur;
+        res->t_h_nextn = unmasked_nextn ? h_all : cur;
         cb(res->t_h_nextn, "h_nextn", -1);
         ggml_build_forward_expand(gf, res->t_h_nextn);
     } else {
-        if (inp_out_ids) {
+        if (inp_out_ids && !unmasked_nextn) {
             ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd * hc, n_tokens);
             flat = ggml_get_rows(ctx0, flat, inp_out_ids);
             inpL = ggml_reshape_3d(ctx0, flat, n_embd, hc, n_outputs);
@@ -1065,6 +1071,15 @@ llm_build_hy_v4_flash::llm_build_hy_v4_flash(const llama_model & model, const ll
         cb(cur, "hc_head", -1);
 
         cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+        if (cparams.embeddings_nextn) {
+            res->t_h_nextn = cur;
+            cb(res->t_h_nextn, "h_nextn", -1);
+            ggml_build_forward_expand(gf, res->t_h_nextn);
+            if (unmasked_nextn && inp_out_ids) {
+                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+            }
+        }
     }
 
     cb(cur, "result_norm", -1);

@@ -323,7 +323,6 @@ add_test(NAME moe_common_dynamic_tier COMMAND test-moe-common-dynamic-tier)
 set_property(TEST moe_common_dynamic_tier PROPERTY LABELS main)
 inferssd_ci_test(test-moe-common-dynamic-tier moe_common_dynamic_tier)
 
-
 add_executable(test-ssd-model-adapter ssd/test-model-adapter.cpp ../src/ssd/model-adapter.cpp)
 target_compile_features(test-ssd-model-adapter PRIVATE cxx_std_17)
 target_include_directories(test-ssd-model-adapter PRIVATE ../src ../include)
@@ -436,6 +435,14 @@ add_test(NAME ggml_concurrency COMMAND test-ggml-concurrency)
 set_property(TEST ggml_concurrency PROPERTY LABELS main)
 inferssd_ci_test(test-ggml-concurrency ggml_concurrency)
 
+add_executable(test-ggml-init-diag ssd/test-ggml-init-diag.cpp)
+target_compile_features(test-ggml-init-diag PRIVATE cxx_std_17)
+target_include_directories(test-ggml-init-diag PRIVATE ../ggml/src)
+target_link_libraries(test-ggml-init-diag PRIVATE ggml-base)
+add_test(NAME ggml_init_diag COMMAND test-ggml-init-diag)
+set_property(TEST ggml_init_diag PROPERTY LABELS main)
+inferssd_ci_test(test-ggml-init-diag ggml_init_diag)
+
 add_executable(test-gallocr-moe-fusion ssd/test-gallocr-moe-fusion.cpp)
 target_compile_features(test-gallocr-moe-fusion PRIVATE cxx_std_17)
 target_include_directories(test-gallocr-moe-fusion PRIVATE ../ggml/src)
@@ -498,13 +505,19 @@ target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src
 target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
 add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
 
-# Native Vulkan dense weight streaming transport fixture (owned discrete GPU; not in ctest).
+# Native Vulkan dense weight streaming transport fixture (discrete GPU and UMA IGPU; not in ctest).
 # Build with `cmake --build <build> --target test-ssd-dense-stream-vulkan` and run `<build>/bin/test-ssd-dense-stream-vulkan`.
-if (GGML_VULKAN AND LLAMA_SSD_STORE AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
-    add_executable(test-ssd-dense-stream-vulkan ssd/test-vulkan-dense-stream.cpp)
+if (GGML_VULKAN AND LLAMA_SSD_STORE)
+    if (WIN32 AND BUILD_SHARED_LIBS)
+        add_executable(test-ssd-dense-stream-vulkan ssd/test-vulkan-dense-stream.cpp ../src/ssd/options.cpp)
+        target_compile_definitions(test-ssd-dense-stream-vulkan PRIVATE LLAMA_SSD_STORE=1)
+        target_link_libraries(test-ssd-dense-stream-vulkan PRIVATE ggml ggml-cpu ggml-ssd ggml-ssd-c0-store)
+    else()
+        add_executable(test-ssd-dense-stream-vulkan ssd/test-vulkan-dense-stream.cpp)
+        target_link_libraries(test-ssd-dense-stream-vulkan PRIVATE llama ggml ggml-cpu ggml-ssd)
+    endif()
     target_compile_features(test-ssd-dense-stream-vulkan PRIVATE cxx_std_17)
     target_include_directories(test-ssd-dense-stream-vulkan PRIVATE ../src ../include ../ggml/src)
-    target_link_libraries(test-ssd-dense-stream-vulkan PRIVATE llama ggml ggml-cpu ggml-ssd)
 endif()
 
 if (GGML_METAL AND LLAMA_SSD_STORE)
@@ -1903,6 +1916,10 @@ llama_build_and_test(test-nemochonk-pixtral-loader.cpp)
 target_link_libraries(test-nemochonk-pixtral-loader PRIVATE mtmd)
 inferssd_ci_test(test-nemochonk-pixtral-loader test-nemochonk-pixtral-loader)
 
+llama_build_and_test(test-hy-v4-flash-mtmd.cpp)
+target_link_libraries(test-hy-v4-flash-mtmd PRIVATE mtmd)
+inferssd_ci_test(test-hy-v4-flash-mtmd test-hy-v4-flash-mtmd)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -1962,6 +1979,18 @@ inferssd_ci_test(test-mmq-moe-fast test-mmq-moe-fast)
 if (GGML_HIP AND TARGET ggml-cpu)
     llama_build(test-hip-nvfp4-scales.cpp)
     target_include_directories(test-hip-nvfp4-scales PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
+
+# Run explicitly on an owned CUDA or HIP GPU, outside CTest.
+#   cmake --build <build-dir> --target test-cuda-fattn-sparse-gather && <build-dir>/bin/test-cuda-fattn-sparse-gather
+if (GGML_CUDA OR GGML_HIP)
+    llama_build(test-cuda-fattn-sparse-gather.cpp)
+endif()
+
+# Run explicitly on an owned CUDA (Turing or newer) or RDNA4 HIP GPU, outside CTest.
+#   cmake --build <build-dir> --target test-cuda-fattn-512-support && <build-dir>/bin/test-cuda-fattn-512-support
+if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
+    llama_build(test-cuda-fattn-512-support.cpp)
 endif()
 
 llama_build(export-graph-ops.cpp)

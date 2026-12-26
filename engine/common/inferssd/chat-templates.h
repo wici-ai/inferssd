@@ -17,6 +17,7 @@ struct services { render apply; for_each functions; for_each_parameter parameter
 // Request normalization and rendering must consult the same GGUF template.
 const common_chat_template & select_template(const common_chat_templates * tmpls, bool has_tools);
 bool is_inkling_template(const std::string & src);
+bool is_hy_v4_template(const std::string & src);
 void configure_muse_caps(common_chat_template *, common_chat_template *);
 // Template variables that keep a sent assistant message rendering the same whatever follows it; set before the
 // launch's and the request's own kwargs, which override them.

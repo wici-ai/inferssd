@@ -389,6 +389,144 @@ bool test_oversized_overrides() {
     return ok;
 }
 
+clip_hparams hy_v4_flash_hparams(int min_tok, int max_tok) {
+    clip_hparams hp;
+    hp.patch_size = 16;
+    hp.n_merge = 2;
+    hp.image_min_pixels = 4096;    // clip.vision.image_min_pixels (4 * 32^2)
+    hp.image_max_pixels = 4194304; // clip.vision.image_max_pixels (4096 * 32^2)
+    hp.image_resize_algo = RESIZE_ALGO_LANCZOS;
+    hp.image_resize_pad = false;
+    hp.custom_image_min_tokens = min_tok;
+    hp.custom_image_max_tokens = max_tok;
+    hp.set_limit_hy_v4_flash_tokens();
+    return hp;
+}
+
+int hy_v4_flash_tokens(const clip_hparams & hp, const clip_image_size & input) {
+    const int cell = hp.patch_size * hp.n_merge;
+    const clip_image_size target = mtmd_image_preprocessor_hy_v4_flash::get_target_size(hp, input);
+    const int ow = target.width / cell;
+    const int oh = target.height / cell;
+    return (ow + 1) * oh;
+}
+
+bool test_hy_v4_flash_limits() {
+    bool ok = true;
+    const clip_hparams def_hp = hy_v4_flash_hparams(-1, -1);
+    const clip_image_size def_sz = mtmd_image_preprocessor_hy_v4_flash::get_target_size(def_hp, {500, 333});
+    ok &= check(def_sz.width == 512 && def_sz.height == 320 && hy_v4_flash_tokens(def_hp, {500, 333}) == 170,
+                "hy_v4_flash default 500x333 gives " + size_str(def_sz) + ", expected 512x320 (170 tokens)");
+
+    // Explicit cap includes row newlines: 24x16 (patch=4, merge=2 -> 3x2 grid = 8 tokens) under cap 6 -> 6 tokens
+    clip_hparams tiny;
+    tiny.patch_size = 4;
+    tiny.n_merge = 2;
+    tiny.image_min_pixels = 4 * 64;
+    tiny.image_max_pixels = 64 * 64;
+    tiny.image_resize_algo = RESIZE_ALGO_LANCZOS;
+    tiny.custom_image_max_tokens = 6;
+    tiny.set_limit_hy_v4_flash_tokens();
+    const int tiny_tok = hy_v4_flash_tokens(tiny, {24, 16});
+    const clip_image_size tiny_sz = mtmd_image_preprocessor_hy_v4_flash::get_target_size(tiny, {24, 16});
+    ok &= check(tiny_sz.width == 16 && tiny_sz.height == 16 && tiny_tok == 6,
+                "hy_v4_flash 24x16 with --image-max-tokens 6 gives " + size_str(tiny_sz) + " (" +
+                std::to_string(tiny_tok) + " tokens), expected 16x16 (6 tokens)");
+
+    // Geometry preservation under explicit token limits (F4):
+    // 1024x1024 with --image-max-tokens 512 must keep square 22x22 (704x704, 506 tokens), not a 1x256 strip.
+    {
+        const clip_hparams hp_max = hy_v4_flash_hparams(-1, 512);
+        const clip_image_size sz  = mtmd_image_preprocessor_hy_v4_flash::get_target_size(hp_max, {1024, 1024});
+        const int tok = hy_v4_flash_tokens(hp_max, {1024, 1024});
+        ok &= check(sz.width == 22 * 32 && sz.height == 22 * 32 && tok == 506,
+                    "hy_v4_flash 1024x1024 with --image-max-tokens 512 gives " + size_str(sz) + " (" +
+                    std::to_string(tok) + " tokens), expected 704x704 (22x22, 506 tokens)");
+    }
+    // 256x256 with --image-min-tokens 512 must stay near square (23x22 -> 736x704, 528 tokens), not a 1x256 strip.
+    {
+        const clip_hparams hp_min = hy_v4_flash_hparams(512, -1);
+        const clip_image_size sz  = mtmd_image_preprocessor_hy_v4_flash::get_target_size(hp_min, {256, 256});
+        const int tok = hy_v4_flash_tokens(hp_min, {256, 256});
+        ok &= check(sz.width == 23 * 32 && sz.height == 22 * 32 && tok == 528,
+                    "hy_v4_flash 256x256 with --image-min-tokens 512 gives " + size_str(sz) + " (" +
+                    std::to_string(tok) + " tokens), expected 736x704 (23x22, 528 tokens)");
+    }
+    // Exact tight budget [512, 512] on 1024x1024 must search better factorizations and pick 31x16 (992x512), not 1x256.
+    {
+        const clip_hparams hp_exact = hy_v4_flash_hparams(512, 512);
+        const clip_image_size sz    = mtmd_image_preprocessor_hy_v4_flash::get_target_size(hp_exact, {1024, 1024});
+        const int tok = hy_v4_flash_tokens(hp_exact, {1024, 1024});
+        ok &= check(sz.width == 31 * 32 && sz.height == 16 * 32 && tok == 512,
+                    "hy_v4_flash 1024x1024 with exact limit 512-512 gives " + size_str(sz) + " (" +
+                    std::to_string(tok) + " tokens), expected 992x512 (31x16, 512 tokens)");
+    }
+
+    // Impossible bounds fail at load
+    ok &= check(throws_runtime_error([] { hy_v4_flash_hparams(-1, 1); }, "is below 2"),
+                "hy_v4_flash accepts --image-max-tokens 1");
+    ok &= check(throws_runtime_error([] { hy_v4_flash_hparams(20, 10); }, "admit no hy_v4_flash image"),
+                "hy_v4_flash accepts --image-min-tokens 20 with --image-max-tokens 10");
+    ok &= check(throws_runtime_error([] { hy_v4_flash_hparams(9000, -1); }, "admit no hy_v4_flash image"),
+                "hy_v4_flash accepts --image-min-tokens 9000 under GGUF max pixels");
+    ok &= check(throws_runtime_error([] { hy_v4_flash_hparams(-1, std::numeric_limits<int32_t>::max()); }, "at most"),
+                "hy_v4_flash accepts overflowing --image-max-tokens");
+
+    // Sweep caps and min/max pairs across all image aspect ratios
+    for (int cap : {2, 3, 4, 6, 8, 12, 24, 64}) {
+        const clip_hparams hp = hy_v4_flash_hparams(-1, cap);
+        for (const clip_image_size & s : deepseek_sweep_sizes()) {
+            const int n = hy_v4_flash_tokens(hp, s);
+            ok &= check(n >= 2 && n <= cap,
+                        "hy_v4_flash " + size_str(s) + " with --image-max-tokens " + std::to_string(cap) +
+                        " gives " + std::to_string(n) + " tokens");
+        }
+    }
+    for (const auto & [min_t, max_t] : std::vector<std::pair<int, int>>{{6, 6}, {10, 12}, {60, 64}}) {
+        const clip_hparams hp = hy_v4_flash_hparams(min_t, max_t);
+        for (const clip_image_size & s : deepseek_sweep_sizes()) {
+            const int n = hy_v4_flash_tokens(hp, s);
+            ok &= check(n >= min_t && n <= max_t,
+                        "hy_v4_flash " + size_str(s) + " with limits " + std::to_string(min_t) + "-" +
+                        std::to_string(max_t) + " gives " + std::to_string(n) + " tokens");
+        }
+    }
+
+    // Verify Lanczos-3 resampling differs from Pillow bicubic on a sharp impulse step (24x16 -> 16x16)
+    {
+        clip_ctx ctx_l, ctx_b;
+        ctx_l.hparams = tiny;
+        ctx_l.hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
+        ctx_b.hparams = tiny;
+        ctx_b.hparams.image_resize_algo = RESIZE_ALGO_BICUBIC_PILLOW;
+        for (int c = 0; c < 3; ++c) {
+            ctx_l.hparams.image_mean[c] = ctx_b.hparams.image_mean[c] = 0.0f;
+            ctx_l.hparams.image_std[c]  = ctx_b.hparams.image_std[c]  = 1.0f;
+        }
+        clip_image_u8 img;
+        img.nx = 24;
+        img.ny = 16;
+        img.buf.assign(24 * 16 * 3, 0);
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 10; x < 14; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    img.buf[(y * 24 + x) * 3 + c] = 255;
+                }
+            }
+        }
+        clip_image_f32_batch b_l, b_b;
+        mtmd_image_preprocessor_hy_v4_flash pp_l(&ctx_l);
+        mtmd_image_preprocessor_hy_v4_flash pp_b(&ctx_b);
+        ok &= check(pp_l.preprocess(img, b_l) && pp_b.preprocess(img, b_b), "hy_v4_flash resize preprocess failed");
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < b_l.entries[0]->buf.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(b_l.entries[0]->buf[i] - b_b.entries[0]->buf[i]));
+        }
+        ok &= check(max_diff > 1e-3f, "RESIZE_ALGO_LANCZOS must produce distinct samples from RESIZE_ALGO_BICUBIC_PILLOW");
+    }
+    return ok;
+}
+
 } // namespace
 
 bool test_mtmd_image_token_limits() {
@@ -400,5 +538,6 @@ bool test_mtmd_image_token_limits() {
     ok &= test_deepseek_min_and_max();
     ok &= test_deepseek_thin_strips();
     ok &= test_oversized_overrides();
+    ok &= test_hy_v4_flash_limits();
     return ok;
 }

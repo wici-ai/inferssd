@@ -61,6 +61,17 @@ int main(int argc, char ** argv) {
     assert(base.value.paths("kv.spill_directory") && base.value.paths("kv.spill_directory")->empty());
     auto spill = parse("inferssd-settings 1\nkv.spill_directory=[\"C:/Local KV\"]\n", "spill.ssd", {}, "windows");
     assert(spill && *spill.value.paths("kv.spill_directory") == std::vector<std::string>{"C:/Local KV"});
+    {
+        const auto bad_spill = parse("inferssd-settings 1\nkv.spill_directory=[C:/private/kv-dir]\n", "spill-bad.ssd", {}, "windows");
+        assert(!bad_spill && bad_spill.code == ssd::status::invalid);
+        assert(bad_spill.error.find("invalid JSON at byte 1 (len=19, byte0=0x5b, byte_at=0x43)") != std::string::npos);
+        assert(bad_spill.error.find("private") == std::string::npos);
+        assert(bad_spill.error.find("kv-dir") == std::string::npos);
+
+        const auto empty_json = ssd::json::parse("");
+        assert(!empty_json && empty_json.code == ssd::status::invalid);
+        assert(empty_json.error == "invalid JSON at byte 0 (len=0, byte0=eof, byte_at=eof)");
+    }
     assert(base.value.find("unknown") == nullptr);
     const std::string text =
         "inferssd-settings 1\n"

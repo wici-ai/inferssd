@@ -632,7 +632,18 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
 
         if constexpr (nstages <= 1) {
-            __syncthreads(); // Only needed if tile_K == tile_V.
+#if defined(AMD_WMMA_AVAILABLE)
+            if constexpr (V_is_K_view && DKQ == 512 && DV == 512 && nbatch_V2 <= nbatch_K2) {
+                // On k0_start == 0, tile_K is reused read-only by i0_start == 0 of the VKQ loop;
+                // the trailing __syncthreads() of i0_start == 0 guards the subsequent tile_V write.
+                if (k0_start > 0) {
+                    __syncthreads(); // Only needed if tile_K == tile_V.
+                }
+            } else
+#endif // defined(AMD_WMMA_AVAILABLE)
+            {
+                __syncthreads(); // Only needed if tile_K == tile_V.
+            }
         }
     }
 
@@ -1007,6 +1018,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 
+
+#if defined(AMD_WMMA_AVAILABLE) && defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_sched_barrier)
+    if constexpr (V_is_K_view && nstages <= 1 && DKQ == 512 && DV == 512) {
+        // Without the V-load __syncthreads() before the reused i0_start == 0 tile,
+        // AMDGPU pre-RA scheduling merges softmax/VKQ_C rescaling with the first VKQ
+        // tile and increases VGPR spilling on 512/512 kernels.
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#endif // __has_builtin(__builtin_amdgcn_sched_barrier)
+#endif // defined(AMD_WMMA_AVAILABLE) && defined(__has_builtin)
 
     // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
 #pragma unroll
@@ -2020,9 +2042,32 @@ static __global__ void flash_attn_ext_f16(
 #endif // defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)) || defined(AMD_MFMA_AVAILABLE))
 }
 
+template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool sparse>
+static fattn_kernel_t ggml_cuda_fattn_mma_f16_get_kernel(const int id, const size_t nbytes_shared_total) {
+#if defined(GGML_USE_HIP)
+    using fattn_kernel_ptr_t = const void *;
+#else
+    using fattn_kernel_ptr_t = fattn_kernel_t;
+#endif // defined(GGML_USE_HIP)
+    fattn_kernel_t fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, sparse>;
+
+#if !defined(GGML_USE_MUSA)
+    static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
+    if (!shared_memory_limit_raised[id]) {
+        CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+        shared_memory_limit_raised[id] = true;
+    }
+#else
+    GGML_UNUSED_VARS(id, nbytes_shared_total);
+#endif // !defined(GGML_USE_MUSA)
+    return fattn_kernel;
+}
+
 template <int DKQ, int DV, int ncols1, int ncols2>
 void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV = dst;
+    const ggml_tensor * K   = dst->src[1];
+    const ggml_tensor * V   = dst->src[2];
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
 
@@ -2040,8 +2085,6 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
     const int nwarps         = nthreads / warp_size_host;
 
-    constexpr bool V_is_K_view = DKQ == 576; // Guaranteed by the kernel selection logic in fattn.cu
-
     const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(nbatch_K2 + 4,  nbatch_V2 + 4) * sizeof(half2);
     const size_t nbytes_shared_KV_2stage = nbatch_fa            *         (nbatch_K2 + 4 + nbatch_V2 + 4) * sizeof(half2);
     const size_t nbytes_shared_Q         = ncols                * (DKQ/2 + 4)                             * sizeof(half2);
@@ -2057,35 +2100,24 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-#if defined(GGML_USE_HIP)
-    using fattn_kernel_ptr_t = const void*;
-#else
-    using fattn_kernel_ptr_t = fattn_kernel_t;
-#endif // defined(GGML_USE_HIP)
     fattn_kernel_t fattn_kernel;
     if (logit_softcap == 0.0f) {
-        constexpr bool use_logit_softcap = false;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view>;
-
-#if !defined(GGML_USE_MUSA)
-        static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-        if (!shared_memory_limit_raised[id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            shared_memory_limit_raised[id] = true;
+        if constexpr (DKQ == 576) {
+            fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, true, false>(id, nbytes_shared_total);
+        } else if constexpr (DKQ == 512 && DV == 512) {
+            if (ggml_cuda_fattn_v_is_k_view(K, V)) {
+                fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, true, false>(id, nbytes_shared_total);
+            } else {
+                fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, false, false>(id, nbytes_shared_total);
+            }
+        } else {
+            fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, false, false>(id, nbytes_shared_total);
         }
-#endif // !defined(GGML_USE_MUSA)
     } else {
-        constexpr bool use_logit_softcap = true;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view>;
-
-#if !defined(GGML_USE_MUSA)
-        static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-        if (!shared_memory_limit_raised[id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            shared_memory_limit_raised[id] = true;
-        }
-#endif // !defined(GGML_USE_MUSA)
+        constexpr bool V_is_K_view = DKQ == 576;
+        fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, true, V_is_K_view, false>(id, nbytes_shared_total);
     }
+    GGML_UNUSED_VARS(K, V);
 
     launch_fattn<DV, ncols1, ncols2>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, warp_size_host);
@@ -2094,6 +2126,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 template <int DKQ, int DV, int ncols1, int ncols2>
 void ggml_cuda_flash_attn_ext_mma_f16_sparse_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV = dst;
+    const ggml_tensor * K   = dst->src[1];
+    const ggml_tensor * V   = dst->src[2];
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
 
@@ -2111,8 +2145,6 @@ void ggml_cuda_flash_attn_ext_mma_f16_sparse_case(ggml_backend_cuda_context & ct
     const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
     const int nwarps         = nthreads / warp_size_host;
 
-    constexpr bool V_is_K_view = DKQ == 576;
-
     const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(nbatch_K2 + 4,  nbatch_V2 + 4) * sizeof(half2);
     const size_t nbytes_shared_KV_2stage = nbatch_fa            *         (nbatch_K2 + 4 + nbatch_V2 + 4) * sizeof(half2);
     const size_t nbytes_shared_Q         = ncols                * (DKQ/2 + 4)                             * sizeof(half2);
@@ -2128,35 +2160,24 @@ void ggml_cuda_flash_attn_ext_mma_f16_sparse_case(ggml_backend_cuda_context & ct
     float logit_softcap = 0.0f;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-#if defined(GGML_USE_HIP)
-    using fattn_kernel_ptr_t = const void*;
-#else
-    using fattn_kernel_ptr_t = fattn_kernel_t;
-#endif // defined(GGML_USE_HIP)
     fattn_kernel_t fattn_kernel;
     if (logit_softcap == 0.0f) {
-        constexpr bool use_logit_softcap = false;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, true>;
-
-#if !defined(GGML_USE_MUSA)
-        static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-        if (!shared_memory_limit_raised[id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            shared_memory_limit_raised[id] = true;
+        if constexpr (DKQ == 576) {
+            fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, true, true>(id, nbytes_shared_total);
+        } else if constexpr (DKQ == 512 && DV == 512) {
+            if (ggml_cuda_fattn_v_is_k_view(K, V)) {
+                fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, true, true>(id, nbytes_shared_total);
+            } else {
+                fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, false, true>(id, nbytes_shared_total);
+            }
+        } else {
+            fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, false, true>(id, nbytes_shared_total);
         }
-#endif // !defined(GGML_USE_MUSA)
     } else {
-        constexpr bool use_logit_softcap = true;
-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, true>;
-
-#if !defined(GGML_USE_MUSA)
-        static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-        if (!shared_memory_limit_raised[id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            shared_memory_limit_raised[id] = true;
-        }
-#endif // !defined(GGML_USE_MUSA)
+        constexpr bool V_is_K_view = DKQ == 576;
+        fattn_kernel = ggml_cuda_fattn_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, true, V_is_K_view, true>(id, nbytes_shared_total);
     }
+    GGML_UNUSED_VARS(K, V);
 
     launch_fattn_sparse_mma<DV, ncols1, ncols2>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, warp_size_host);
@@ -2210,6 +2231,9 @@ extern DECL_FATTN_MMA_F16_CASE(512, 512,  1,  8);
 extern DECL_FATTN_MMA_F16_CASE(512, 512,  2,  8);
 extern DECL_FATTN_MMA_F16_CASE(512, 512,  4,  8);
 extern DECL_FATTN_MMA_F16_CASE(512, 512,  8,  8);
+extern DECL_FATTN_MMA_F16_CASE(512, 512,  1, 16);
+extern DECL_FATTN_MMA_F16_CASE(512, 512,  2, 16);
+extern DECL_FATTN_MMA_F16_CASE(512, 512,  4, 16);
 
 // The number of viable configurations for Deepseek is very limited:
 extern DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16);

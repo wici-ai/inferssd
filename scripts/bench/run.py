@@ -52,7 +52,9 @@ PHASE_FIELDS = (
     "layers", "wall_us", "wait_io_us", "compute_us",
     "read_bytes", "read_requests", "vram_hits", "cache_hits", "cache_misses",
 )
-SUMMARY_LINE = re.compile(r"(?:^|\s)\[(ssd_cpu_sink_total|ssd_cpu_sink_cache|ssd_vram_tier|ssd_host_ledger)\]\s+(.*)$")
+SUMMARY_LINE = re.compile(
+    r"(?:^|\s)\[(ssd_cpu_sink_total|ssd_cpu_sink_cache|ssd_vram_tier|ssd_vk_vram|ssd_host_ledger)\]\s+(.*)$"
+)
 CMAKE_HOME_LINE = re.compile(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$")
 
 # The session runs INSIDE run_native(..., session=...): run_native refuses an occupied port before it starts
@@ -419,8 +421,17 @@ def parse_log_counters(log_path):
             m = SUMMARY_LINE.search(line.strip())
             if not m:
                 continue
-            fields = dict(kv.split("=", 1) for kv in m.group(2).split() if "=" in kv)
-            key = m.group(1) + ("." + fields["reason"] if "reason" in fields else "")
+            tag = m.group(1)
+            tokens = m.group(2).split()
+            if tag == "ssd_vk_vram":
+                if not all("=" in kv and not kv.startswith("=") for kv in tokens):
+                    continue
+                fields = dict(kv.split("=", 1) for kv in tokens)
+                if "event" in fields or not fields.get("reason"):
+                    continue
+            else:
+                fields = dict(kv.split("=", 1) for kv in tokens if "=" in kv)
+            key = tag + ("." + fields["reason"] if "reason" in fields else "")
             out[key] = fields
     return out
 

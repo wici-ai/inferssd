@@ -19,7 +19,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Optional, Protocol, TextIO
 
 from inferssd.platform.captured_command import run_captured
 from inferssd.platform.guardian import GuardianNative, guard_worker
@@ -346,31 +346,38 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
         save(out / "server-state.json", {"pid": child.pid, "returncode": None})
         started = time.monotonic()
         written: Optional[dict[str, Any]] = None
-        while child.poll() is None:
-            lease.check()
-            if signals:
-                stop_reason = f"signal:{signals[0]}"
-                stop_at = _utc_now()
-                break
-            if runtime_stop_path.exists():
-                stop_reason = "runtime_stop"
-                stop_at = _utc_now()
-                stop_file_mtime = _file_mtime_utc(runtime_stop_path)
-                break
-            if run_stop_path.exists():
-                stop_reason = "run_stop"
-                stop_at = _utc_now()
-                stop_file_mtime = _file_mtime_utc(run_stop_path)
-                break
-            # Every sample checks the host's reserve; only the ones worth keeping are written.
-            sample = dict(runtime.sample(child.pid), monotonic=time.monotonic())
-            if keep_sample(sample, started, written):
-                written = sample
-                with (out / "memory-samples.jsonl").open(
-                    "a", encoding="utf-8", newline="\n"
-                ) as stream:
-                    stream.write(json.dumps(sample) + "\n")
-            time.sleep(0.5)
+        samples_stream: Optional[TextIO] = None
+        try:
+            while child.poll() is None:
+                lease.check()
+                if signals:
+                    stop_reason = f"signal:{signals[0]}"
+                    stop_at = _utc_now()
+                    break
+                if runtime_stop_path.exists():
+                    stop_reason = "runtime_stop"
+                    stop_at = _utc_now()
+                    stop_file_mtime = _file_mtime_utc(runtime_stop_path)
+                    break
+                if run_stop_path.exists():
+                    stop_reason = "run_stop"
+                    stop_at = _utc_now()
+                    stop_file_mtime = _file_mtime_utc(run_stop_path)
+                    break
+                # Every sample checks the host's reserve; only the ones worth keeping are written.
+                sample = dict(runtime.sample(child.pid), monotonic=time.monotonic())
+                if keep_sample(sample, started, written):
+                    written = sample
+                    if samples_stream is None:
+                        samples_stream = (out / "memory-samples.jsonl").open(
+                            "a", encoding="utf-8", newline="\n"
+                        )
+                    samples_stream.write(json.dumps(sample) + "\n")
+                    samples_stream.flush()
+                time.sleep(0.5)
+        finally:
+            if samples_stream is not None:
+                samples_stream.close()
         if stop_reason is None:
             stop_at = _utc_now()
             if signals:

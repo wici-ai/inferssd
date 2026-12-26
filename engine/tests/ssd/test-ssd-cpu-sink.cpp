@@ -6996,6 +6996,38 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
         require(!ssd_cpu_sink_run_rows(sink.get(), 1, input.data(), ids.data(), weights.data(), 16, 17, &situ,
             output.data(), nullptr, error, sizeof(error)) && std::strstr(error, "invalid CPU sink input"),
             std::string("rows_refused: more than 256 routes were not refused: ") + error);
+        {
+            std::vector<int32_t> bad_ids = { 0, f.experts + 3, 1, 2 };
+            std::vector<float> good_weights(4, 0.25f);
+            error[0] = '\0';
+            const std::string expected_id = "id=" + std::to_string(f.experts + 3) + "/" + std::to_string(f.experts);
+            require(!ssd_cpu_sink_run_rows(sink.get(), 1, input.data(), bad_ids.data(), good_weights.data(), 2, 2, &situ,
+                output.data(), nullptr, error, sizeof(error)) &&
+                std::strstr(error, "invalid CPU sink expert id or weight") &&
+                std::strstr(error, "row=0, slot=1") &&
+                std::strstr(error, expected_id.c_str()),
+                std::string("rows_refused: out-of-range expert id lacks context: ") + error);
+
+            std::vector<int32_t> good_ids = { 0, 1, 2, 3 };
+            std::vector<float> neg_weights = { 0.25f, 0.25f, -0.5f, 0.25f };
+            error[0] = '\0';
+            require(!ssd_cpu_sink_run_rows(sink.get(), 1, input.data(), good_ids.data(), neg_weights.data(), 2, 2, &situ,
+                output.data(), nullptr, error, sizeof(error)) &&
+                std::strstr(error, "invalid CPU sink expert id or weight") &&
+                std::strstr(error, "row=1, slot=0") &&
+                std::strstr(error, "weight=-0.5"),
+                std::string("rows_refused: negative weight lacks context: ") + error);
+
+            std::vector<float> nan_weights = { 0.25f, 0.25f, 0.25f, std::numeric_limits<float>::quiet_NaN() };
+            error[0] = '\0';
+            require(!ssd_cpu_sink_run_rows(sink.get(), 1, input.data(), good_ids.data(), nan_weights.data(), 2, 2, &situ,
+                output.data(), nullptr, error, sizeof(error)) &&
+                std::strstr(error, "invalid CPU sink expert id or weight") &&
+                std::strstr(error, "row=1, slot=1") &&
+                std::strstr(error, "weight=") &&
+                (std::strstr(error, "nan") || std::strstr(error, "NaN")),
+                std::string("rows_refused: NaN weight lacks context: ") + error);
+        }
         // at the bound: sixteen rows of sixteen slots
         std::vector<int32_t> bound(256);
         for (size_t i = 0; i < bound.size(); ++i) { bound[i] = int32_t((i * 7 + i / 16) % size_t(f.experts)); }
@@ -7277,10 +7309,16 @@ static void slots_tests(fixture_inputs & inputs, int threads, int depth) {
         configure_cache(sink.get(), budget, { 1, 2 }, 6);
         int32_t at[2];
         char error[512] = {};
-        for (const auto & bad : { make_rows(1, 2, { 1, 20 }), make_rows(3, 2, { 1, 2 }) }) {
+        for (const auto & bad : { make_rows(1, 2, { 1, f.experts }), make_rows(1, 2, { 1, f.experts + 3 }),
+                make_rows(3, 2, { 1, 2 }) }) {
             begin_cache(sink.get(), 55, 1);
             require(!ssd_cpu_sink_resolve_rows(sink.get(), bad.layer, bad.ids.data(), 2, 1, at, nullptr, error, sizeof(error)) && error[0],
                 "slots_refused: a step the sink cannot serve");
+            if (bad.layer == 1) {
+                const std::string expected = "invalid CPU sink expert id (at=1, id=" + std::to_string(bad.ids[1]) +
+                    "/" + std::to_string(f.experts) + ")";
+                require(std::strstr(error, expected.c_str()), std::string("slots_refused: invalid expert lacks context: ") + error);
+            }
             begin_cache(sink.get(), 0, 0, false);
         }
         std::printf("case=slots_refused status=PASS\n");

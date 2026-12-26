@@ -61,7 +61,10 @@ struct img_tool {
                     resize_bicubic(src, dst, target_resolution.width, target_resolution.height);
                     break;
                 case RESIZE_ALGO_BICUBIC_PILLOW:
-                    resize_bicubic_pillow(src, dst, target_resolution.width, target_resolution.height);
+                    resize_pillow(src, dst, target_resolution.width, target_resolution.height, RESIZE_ALGO_BICUBIC_PILLOW);
+                    break;
+                case RESIZE_ALGO_LANCZOS:
+                    resize_pillow(src, dst, target_resolution.width, target_resolution.height, RESIZE_ALGO_LANCZOS);
                     break;
                 default:
                     throw std::runtime_error("Unsupported resize algorithm");
@@ -83,7 +86,10 @@ struct img_tool {
                     resize_bicubic(src, resized_image, new_width, new_height);
                     break;
                 case RESIZE_ALGO_BICUBIC_PILLOW:
-                    resize_bicubic_pillow(src, resized_image, new_width, new_height);
+                    resize_pillow(src, resized_image, new_width, new_height, RESIZE_ALGO_BICUBIC_PILLOW);
+                    break;
+                case RESIZE_ALGO_LANCZOS:
+                    resize_pillow(src, resized_image, new_width, new_height, RESIZE_ALGO_LANCZOS);
                     break;
                 default:
                     throw std::runtime_error("Unsupported resize algorithm");
@@ -398,22 +404,37 @@ private:
         return true;
     }
 
-    // Bicubic resize function using Pillow's ImagingResample algorithm
+    // Bicubic/Lanczos resize function using Pillow's ImagingResample algorithm
     // Adapted from https://github.com/python-pillow/Pillow/blob/main/src/libImaging/Resample.c
     //
     // Key Difference with resize_bicubic:
     // 1. Uses separable filtering: horizontal pass followed by vertical pass
     // 2. Pre-computes normalized filter coefficients for each output pixel
     // 3. Applies convolution using fixed-point integer arithmetic for performance
-    static bool resize_bicubic_pillow(const clip_image_u8 & img, clip_image_u8 & dst, int target_width, int target_height) {
+    static bool resize_pillow(const clip_image_u8 & img, clip_image_u8 & dst, int target_width, int target_height, resize_algo algo) {
         // Fixed-point precision: 22 bits = 32 (int32_t) - 8 (uint8_t pixels) - 2 (headroom for accumulation)
         // This allows encoding fractional weights as integers: weight * 2^22
         const int PRECISION_BITS = 32 - 8 - 2;
 
-        // Bicubic filter function with a = -0.5 (Note that GGML/PyTorch takes a = -0.75)
+        // Filter support radius: bicubic extends 2 pixels, lanczos extends 3 pixels
+        const double filter_support = algo == RESIZE_ALGO_LANCZOS ? 3.0 : 2.0;
+
         // Returns filter weight for distance x from pixel center
-        // Support: [-2, 2], meaning the filter influences pixels within 2 units of distance
-        auto bicubic_filter = [](double x) -> double {
+        // Note: for bicubic, Pillow uses a = -0.5 (GGML/PyTorch takes a = -0.75)
+        auto resample_filter = [algo](double x) -> double {
+            if (algo == RESIZE_ALGO_LANCZOS) {
+                if (-3.0 <= x && x < 3.0) {
+                    auto sinc = [](double v) {
+                        if (v == 0.0) {
+                            return 1.0;
+                        }
+                        const double pi_v = v * 3.141592653589793238462643383279502884;
+                        return std::sin(pi_v) / pi_v;
+                    };
+                    return sinc(x) * sinc(x / 3.0);
+                }
+                return 0.0;
+            }
             constexpr double a = -0.5;
             if (x < 0.0) {
                 x = -x;
@@ -426,9 +447,6 @@ private:
             }
             return 0.0;  // Zero outside [-2, 2]
         };
-
-        // Filter support radius: bicubic extends 2 pixels in each direction
-        constexpr double filter_support = 2.0;
 
         // Clipping function for 8-bit values
         auto clip8 = [](int val) -> uint8_t {
@@ -494,7 +512,7 @@ private:
                 // Compute filter weights for each contributing input pixel
                 for (x = 0; x < xcnt; x++) {
                     // Distance from input pixel center to output pixel center in input space
-                    double w = bicubic_filter((x + xmin - center + 0.5) * ss);
+                    double w = resample_filter((x + xmin - center + 0.5) * ss);
                     pre_weights[xx * ksize + x] = w;
                     ww += w;  // Accumulate for normalization
                 }
@@ -965,6 +983,181 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
         hparams.patch_size * cur_merge,
         hparams.image_min_pixels,
         hparams.image_max_pixels);
+    img_tool::resize(img, resized_image, target_size,
+                        hparams.image_resize_algo,
+                        hparams.image_resize_pad,
+                        hparams.image_pad_color);
+    clip_image_f32_ptr img_f32(clip_image_f32_init());
+    img_u8_to_f32(resized_image, *img_f32, hparams.image_mean, hparams.image_std);
+    output.entries.push_back(std::move(img_f32));
+    return true;
+}
+
+//
+// mtmd_image_preprocessor_hy_v4_flash
+//
+
+clip_image_size mtmd_image_preprocessor_hy_v4_flash::get_target_size(const clip_hparams & hparams, const clip_image_size & original_size) {
+    GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
+    const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    const int cell = hparams.patch_size * cur_merge;
+    GGML_ASSERT(cell > 0 && original_size.width > 0 && original_size.height > 0);
+
+    // Without explicit --image-*-tokens overrides, preserve exact GGUF pixel defaults.
+    if (hparams.hy_min_n_token <= 0 && hparams.hy_max_n_token <= 0) {
+        return img_tool::calc_size_preserved_ratio(
+            original_size, cell, hparams.image_min_pixels, hparams.image_max_pixels);
+    }
+
+    const int64_t cell_area = static_cast<int64_t>(cell) * cell;
+    const int64_t min_tok   = hparams.hy_min_n_token > 0 ? hparams.hy_min_n_token : 2;
+    const int64_t max_cells = hparams.hy_max_n_token > 0 ? 0 : std::max<int64_t>(1, hparams.image_max_pixels / cell_area);
+    const int64_t max_tok   = hparams.hy_max_n_token > 0 ? hparams.hy_max_n_token : (2 * max_cells);
+    const int64_t min_cells = hparams.hy_min_n_token > 0 ? 1 : std::max<int64_t>(1, (hparams.image_min_pixels + cell_area - 1) / cell_area);
+
+    auto chunk_tokens = [](int64_t w, int64_t h) -> int64_t {
+        return (w + 1) * h;
+    };
+    auto fits = [&](int64_t w, int64_t h) -> bool {
+        if (w < 1 || h < 1) {
+            return false;
+        }
+        const int64_t t = chunk_tokens(w, h);
+        if (t < min_tok || t > max_tok) {
+            return false;
+        }
+        if (max_cells > 0 && w * h > max_cells) {
+            return false;
+        }
+        return true;
+    };
+
+    const double aspect = static_cast<double>(original_size.width) / static_cast<double>(original_size.height);
+
+    // Start from the natural aligned grid (applying GGUF pixel defaults for any unoverridden side).
+    int64_t w = std::max<int64_t>(1, static_cast<int64_t>(std::round(static_cast<double>(original_size.width)  / cell)));
+    int64_t h = std::max<int64_t>(1, static_cast<int64_t>(std::round(static_cast<double>(original_size.height) / cell)));
+    if (hparams.hy_min_n_token <= 0 && w * h < min_cells) {
+        const double beta = std::sqrt(static_cast<double>(min_cells * cell_area) / (static_cast<double>(original_size.width) * original_size.height));
+        w = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(original_size.width  * beta / cell)));
+        h = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(original_size.height * beta / cell)));
+    }
+    if (hparams.hy_max_n_token <= 0 && w * h > max_cells) {
+        const double beta = std::sqrt((static_cast<double>(original_size.width) * original_size.height) / static_cast<double>(max_cells * cell_area));
+        w = std::max<int64_t>(1, static_cast<int64_t>(std::floor(original_size.width  / beta / cell)));
+        h = std::max<int64_t>(1, static_cast<int64_t>(std::floor(original_size.height / beta / cell)));
+    }
+
+    if (fits(w, h)) {
+        return { static_cast<int>(w * cell), static_cast<int>(h * cell) };
+    }
+
+    // Solve (aspect * h + 1) * h = target_tok for continuous (w_f, h_f) preserving source geometry.
+    auto solve_for_tokens = [&](int64_t target_tok, bool prefer_upper) -> std::pair<int64_t, int64_t> {
+        double h_f = (-1.0 + std::sqrt(1.0 + 4.0 * aspect * static_cast<double>(target_tok))) / (2.0 * aspect);
+        if (!prefer_upper && max_cells > 0) {
+            h_f = std::min(h_f, std::sqrt(static_cast<double>(max_cells) / aspect));
+        }
+        double w_f = aspect * h_f;
+        // Project onto the feasible quadrant (w >= 1, h >= 1) along the target boundary so thin
+        // strips stay near the target token count without collapsing non-strip images to 1 column.
+        if (h_f < 1.0) {
+            h_f = 1.0;
+            w_f = std::max(1.0, static_cast<double>(target_tok - 1));
+            if (max_cells > 0) {
+                w_f = std::min(w_f, static_cast<double>(max_cells));
+            }
+        } else if (w_f < 1.0) {
+            w_f = 1.0;
+            h_f = std::max(1.0, static_cast<double>(target_tok) / 2.0);
+            if (max_cells > 0) {
+                h_f = std::min(h_f, static_cast<double>(max_cells));
+            }
+        }
+
+        const int64_t h_lo = std::max<int64_t>(1, static_cast<int64_t>(std::floor(h_f)));
+        const int64_t h_hi = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(h_f)));
+        const int64_t w_lo = std::max<int64_t>(1, static_cast<int64_t>(std::floor(w_f)));
+        const int64_t w_hi = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(w_f)));
+
+        int64_t best_w    = 0;
+        int64_t best_h    = 0;
+        double  best_cost = std::numeric_limits<double>::infinity();
+        int64_t best_tok  = prefer_upper ? std::numeric_limits<int64_t>::max() : -1;
+
+        for (int64_t ch : { h_lo, h_hi }) {
+            for (int64_t cw : { w_lo, w_hi }) {
+                if (!fits(cw, ch)) {
+                    continue;
+                }
+                const double dw   = std::log(static_cast<double>(cw) / w_f);
+                const double dh   = std::log(static_cast<double>(ch) / h_f);
+                const double cost = dw * dw + dh * dh;
+                const int64_t tok = chunk_tokens(cw, ch);
+                const bool better_tok = prefer_upper ? (tok < best_tok) : (tok > best_tok);
+                if (best_w == 0 || cost + 1e-12 < best_cost || (std::fabs(cost - best_cost) <= 1e-12 && better_tok)) {
+                    best_w    = cw;
+                    best_h    = ch;
+                    best_cost = cost;
+                    best_tok  = tok;
+                }
+            }
+        }
+        return { best_w, best_h };
+    };
+
+    const int64_t cur_tok = chunk_tokens(w, h);
+    const bool scale_up   = cur_tok < min_tok;
+    const int64_t target_tok = scale_up ? min_tok : max_tok;
+    if (cur_tok > max_tok || (max_cells > 0 && w * h > max_cells)) {
+        auto [sw, sh] = solve_for_tokens(max_tok, /* prefer_upper = */ false);
+        if (sw > 0 && sh > 0) {
+            return { static_cast<int>(sw * cell), static_cast<int>(sh * cell) };
+        }
+    } else if (scale_up) {
+        auto [sw, sh] = solve_for_tokens(min_tok, /* prefer_upper = */ true);
+        if (sw > 0 && sh > 0) {
+            return { static_cast<int>(sw * cell), static_cast<int>(sh * cell) };
+        }
+    }
+
+    // Fallback: search all feasible grids in [min_tok, max_tok] (and w * h <= max_cells) for the closest aspect ratio.
+    int64_t best_w = 0;
+    int64_t best_h = 0;
+    double best_err = std::numeric_limits<double>::infinity();
+    int64_t best_tok = -1;
+    const int64_t h_limit = max_cells > 0 ? std::min(max_tok / 2, max_cells) : (max_tok / 2);
+    for (int64_t ch = 1; ch <= h_limit; ++ch) {
+        int64_t w_max = max_tok / ch - 1;
+        if (max_cells > 0) {
+            w_max = std::min(w_max, max_cells / ch);
+        }
+        const int64_t w_min = std::max<int64_t>(1, (min_tok + ch - 1) / ch - 1);
+        if (w_min > w_max) {
+            continue;
+        }
+        const double ideal = aspect * static_cast<double>(ch);
+        for (double cand : { std::floor(ideal), std::ceil(ideal) }) {
+            const int64_t cw = std::max(w_min, std::min(w_max, static_cast<int64_t>(cand)));
+            const double err = std::fabs(std::log(static_cast<double>(cw) / static_cast<double>(ch)) - std::log(aspect));
+            const int64_t tok = chunk_tokens(cw, ch);
+            const bool closer_tok = best_w == 0 || std::llabs(tok - target_tok) < std::llabs(best_tok - target_tok);
+            if (err + 1e-12 < best_err || (std::fabs(err - best_err) <= 1e-12 && closer_tok)) {
+                best_err = err;
+                best_tok = tok;
+                best_w = cw;
+                best_h = ch;
+            }
+        }
+    }
+    GGML_ASSERT(best_w >= 1 && best_h >= 1 && fits(best_w, best_h));
+    return { static_cast<int>(best_w * cell), static_cast<int>(best_h * cell) };
+}
+
+bool mtmd_image_preprocessor_hy_v4_flash::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    clip_image_u8 resized_image;
+    const clip_image_size original_size{img.nx, img.ny};
+    const clip_image_size target_size = get_target_size(hparams, original_size);
     img_tool::resize(img, resized_image, target_size,
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,

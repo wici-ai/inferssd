@@ -53,6 +53,11 @@ static std::atomic<uint64_t> ssd_cpu_sink_context_epoch { 1 };
 
 }
 
+// Pooled indexer keys gather from one KV stream, so multi-sequence hy_v4_flash needs a unified cache.
+static bool llama_needs_kv_unified(const llama_model & model, uint32_t n_seq_max) {
+    return model.arch == LLM_ARCH_HY_V4_FLASH && n_seq_max > 1;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -151,8 +156,9 @@ llama_context::llama_context(
     // wasted, unless the RoPE is scaled to stretch the trained context. Sequences with caches of their own hold one
     // each; sequences that share a cache (kv_unified) may hold it between them, and theirs is left as asked.
     const uint32_t n_seq_ctx = std::max<uint32_t>(1, params.n_seq_max);
+    const bool effective_kv_unified = params.kv_unified || llama_needs_kv_unified(model, n_seq_ctx);
     const uint64_t n_ctx_max = uint64_t(hparams.n_ctx_train)*n_seq_ctx;
-    if (hparams.n_ctx_train > 0 && cparams.n_ctx > n_ctx_max && (n_seq_ctx == 1 || !params.kv_unified) &&
+    if (hparams.n_ctx_train > 0 && cparams.n_ctx > n_ctx_max && (n_seq_ctx == 1 || !effective_kv_unified) &&
             params.rope_freq_scale == 0.0f && params.yarn_orig_ctx == 0) {
         LLAMA_LOG_INFO("%s: n_ctx = %u is past the model's trained context, using n_ctx_train = %u a sequence\n",
                 __func__, cparams.n_ctx, hparams.n_ctx_train);
@@ -275,6 +281,15 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    auto clamp_n_rs_seq = [&]() {
+        const uint32_t max_rs_seq = cparams.n_ubatch > 0 ? cparams.n_ubatch - 1 : 0;
+        if (cparams.n_rs_seq > max_rs_seq) {
+            LLAMA_LOG_INFO("%s: n_ubatch = %u limits rollback planes; n_rs_seq %u -> %u\n",
+                __func__, cparams.n_ubatch, cparams.n_rs_seq, max_rs_seq);
+            cparams.n_rs_seq = max_rs_seq;
+        }
+    };
+    clamp_n_rs_seq();
 
     cpu_sink_enabled = ssd_runtime && !ssd_runtime->settings.sources()->empty();
     dense_gpu_phase_gate_enabled = cpu_sink_enabled;
@@ -318,8 +333,7 @@ llama_context::llama_context(
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
-    // Pooled indexer keys gather from one KV stream, so multi-sequence hy_v4_flash needs a unified cache.
-    if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
+    if (!cparams.kv_unified && llama_needs_kv_unified(model, cparams.n_seq_max)) {
         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
         cparams.kv_unified = true;
     }
@@ -674,6 +688,7 @@ llama_context::llama_context(
             cparams.n_ctx     = cparams.kv_unified ? new_n_ctx_seq : new_n_ctx_seq * cparams.n_seq_max;
             cparams.n_batch   = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
             cparams.n_ubatch  = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+            clamp_n_rs_seq();
             if (cpu_prefill_actual_shape_enabled) {
                 cpu_prefill_configured_ubatch = cparams.n_ubatch;
                 if (cpu_sink_decode_rows > cpu_prefill_configured_ubatch) {
@@ -768,7 +783,9 @@ llama_context::llama_context(
         if (memory) {
             memory->set_sync(sync_memory_rebind);
             for (const auto & backend : backends) {
-                memory->bind_backend(backend.get());
+                if (!memory->bind_backend(backend.get())) {
+                    throw std::runtime_error("failed to bind memory backend");
+                }
             }
         }
         if (spill_budget) {
@@ -1579,7 +1596,7 @@ uint32_t llama_ssd_fit_probe_n_ctx(
     };
     llama_cparams cparams = {};
     cparams.n_seq_max   = std::max<uint32_t>(1u, params->n_seq_max);
-    cparams.kv_unified  = params->kv_unified;
+    cparams.kv_unified  = params->kv_unified || llama_needs_kv_unified(*model, cparams.n_seq_max);
     cparams.offload_kqv = params->offload_kqv;
     cparams.causal_attn = (params->attention_type == LLAMA_ATTENTION_TYPE_UNSPECIFIED)
         ? model->hparams.causal_attn
@@ -5141,6 +5158,16 @@ uint32_t llama_context::n_ubatch() const {
     return cparams.n_ubatch;
 }
 
+uint32_t llama_context::n_rs_seq() const {
+    if (cparams.n_rs_seq == 0) {
+        return 0;
+    }
+    const uint32_t effective_ubatch = cpu_prefill_actual_shape_enabled
+        ? std::max(cparams.n_ubatch, cpu_prefill_configured_ubatch)
+        : dense_active_ubatch();
+    return std::min(cparams.n_rs_seq, effective_ubatch > 0 ? effective_ubatch - 1 : 0);
+}
+
 uint32_t llama_context::n_seq_max() const {
     return cparams.n_seq_max;
 }
@@ -5343,8 +5370,10 @@ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
             throw std::runtime_error("no nextn embeddings");
         }
         const int64_t row = cparams.embeddings_nextn_masked ? output_resolve_row(i) :
-            (i < 0 ? (int64_t) n_outputs + i : i);
-        if (row < 0 || (size_t) row * model.hparams.n_embd_h() >= embd_nextn.size) {
+            (i < 0 ? (int64_t) embd_nextn_n_tokens + i : i);
+        if (row < 0 ||
+                (!cparams.embeddings_nextn_masked && (uint64_t) row >= embd_nextn_n_tokens) ||
+                (size_t) row * model.hparams.n_embd_h() >= embd_nextn.size) {
             throw std::runtime_error("nextn embedding index out of range");
         }
         return embd_nextn.data + row * model.hparams.n_embd_h();
@@ -6576,6 +6605,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
         ggml_backend_tensor_get_async(
             backend_h, t_h_nextn, embd_nextn.data, 0,
             (size_t) n_tokens * hparams.n_embd * sizeof(float));
+        embd_nextn_n_tokens = n_tokens;
     }
 
     // TODO: hacky solution
@@ -7533,16 +7563,50 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             }
 
             if (embd_nextn.data && t_h_nextn) {
-                const size_t n_rows = cparams.embeddings_nextn_masked ? n_outputs : ubatch.n_tokens;
-                const size_t row_offset = cparams.embeddings_nextn_masked ? n_outputs_prev : n_tokens_prev;
-                if (n_rows > 0) {
-                    const size_t n_embd_h = hparams.n_embd_h();
-                    GGML_ASSERT((row_offset + n_rows) * n_embd_h <= embd_nextn.size);
+                const size_t n_embd_h = hparams.n_embd_h();
+                if (cparams.embeddings_nextn_masked) {
+                    if (n_outputs > 0) {
+                        GGML_ASSERT((n_outputs_prev + n_outputs) * n_embd_h <= embd_nextn.size);
+                        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                        GGML_ASSERT(backend_h != nullptr);
+                        ggml_backend_tensor_get_async(
+                            backend_h, t_h_nextn, embd_nextn.data + n_outputs_prev * n_embd_h,
+                            0, n_outputs * n_embd_h * sizeof(float));
+                    }
+                } else if (ubatch.n_tokens > 0) {
                     ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                     GGML_ASSERT(backend_h != nullptr);
-                    ggml_backend_tensor_get_async(
-                        backend_h, t_h_nextn, embd_nextn.data + row_offset * n_embd_h,
-                        0, n_rows * n_embd_h * sizeof(float));
+                    const size_t row_bytes     = n_embd_h * sizeof(float);
+                    const size_t dst_cap_bytes = embd_nextn.size * sizeof(float);
+                    if (ubatch.batch_idx == nullptr) {
+                        const size_t dst_offset = n_tokens_prev * row_bytes;
+                        const size_t copy_bytes = (size_t) ubatch.n_tokens * row_bytes;
+                        GGML_ASSERT(dst_offset + copy_bytes <= dst_cap_bytes);
+                        ggml_backend_tensor_get_async(
+                            backend_h, t_h_nextn, (uint8_t *) embd_nextn.data + dst_offset,
+                            0, copy_bytes);
+                    } else {
+                        // Write each unmasked row directly to its original batch index, coalescing contiguous runs
+                        // so reordered multi-sequence ubatches preserve row order for every token.
+                        size_t src_row = 0;
+                        while (src_row < ubatch.n_tokens) {
+                            const int32_t dst_start = ubatch.batch_idx[src_row];
+                            GGML_ASSERT(dst_start >= 0);
+                            size_t run = 1;
+                            while (src_row + run < ubatch.n_tokens &&
+                                   ubatch.batch_idx[src_row + run] == dst_start + (int32_t) run) {
+                                ++run;
+                            }
+                            const size_t dst_offset = (size_t) dst_start * row_bytes;
+                            const size_t src_offset = src_row * row_bytes;
+                            const size_t copy_bytes = run * row_bytes;
+                            GGML_ASSERT(dst_offset + copy_bytes <= dst_cap_bytes);
+                            ggml_backend_tensor_get_async(
+                                backend_h, t_h_nextn, (uint8_t *) embd_nextn.data + dst_offset,
+                                src_offset, copy_bytes);
+                            src_row += run;
+                        }
+                    }
                 }
             }
 
@@ -7620,6 +7684,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     n_outputs = n_outputs_all;
+    embd_nextn_n_tokens = (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked) ? n_tokens_all : 0;
 
     // set output mappings
     if (n_outputs > 0) {
@@ -7857,6 +7922,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
     std::fill(output_ids.begin(), output_ids.end(), -1);
 
     this->n_outputs = 0;
+    this->embd_nextn_n_tokens = 0;
 
     return n_outputs_max;
 }
@@ -11318,7 +11384,11 @@ bool llama_ssd_state_admits_before_replace(const llama_context * ctx) {
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
-    return ctx->get_cparams().n_rs_seq;
+    return ctx->n_rs_seq();
+}
+
+bool llama_kv_unified(const llama_context * ctx) {
+    return ctx->get_cparams().kv_unified;
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {

@@ -959,6 +959,21 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = VKQ_denominator == 0.0f ? 0.0f : VKQ_numerator / VKQ_denominator;
 }
 
+static inline bool ggml_cuda_fattn_v_is_k_view(const ggml_tensor * K, const ggml_tensor * V) {
+    if (V->type != K->type ||
+        V->ne[0] > K->ne[0] || V->ne[1] != K->ne[1] || V->ne[2] != K->ne[2] || V->ne[3] != K->ne[3] ||
+        V->nb[0] != K->nb[0] || V->nb[1] != K->nb[1] || V->nb[2] != K->nb[2] || V->nb[3] != K->nb[3]) {
+        return false;
+    }
+    if (V == K) {
+        return true;
+    }
+    if ((V->view_src == K && V->view_offs == 0) || (K->view_src == V && K->view_offs == 0)) {
+        return true;
+    }
+    return V->view_src != nullptr && V->view_src == K->view_src && V->view_offs == K->view_offs;
+}
+
 // Set by ggml_cuda_flash_attn_ext_pool_size: launch_fattn then only adds up what it would take from the
 // memory pool, and launches nothing.
 extern thread_local size_t * ggml_cuda_fattn_pool_size_query;
@@ -974,7 +989,7 @@ void launch_fattn(
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool V_is_K_view = ggml_cuda_fattn_v_is_k_view(K, V);
 
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];

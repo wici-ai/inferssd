@@ -46,6 +46,7 @@ struct mock_gpu_state {
     bool has_host_buft = true;
     bool support_async = false;
     bool host_accessible_dev = false;
+    bool fallback_pin_to_cpu = false;
     int fail_after_allocs = -1;
     int alloc_count = 0;
     std::atomic<int> live_dev_buffers{0};
@@ -236,6 +237,9 @@ static ggml_backend_buffer_t mock_dev_buft_alloc(ggml_backend_buffer_type_t buft
 }
 static ggml_backend_buffer_t mock_pin_buft_alloc(ggml_backend_buffer_type_t buft, size_t size) {
     auto * st = static_cast<mock_gpu_state *>(buft->context);
+    if (st->fallback_pin_to_cpu) {
+        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    }
     auto * ctx = new mock_buf_ctx();
     ctx->storage.resize(size, 0);
     ctx->live_buffers = &st->live_pin_buffers;
@@ -436,6 +440,27 @@ void test_discrete_hold_pin_unpin_and_destructor() {
                 "destructor failed to restore tensor " + std::to_string(i));
     }
     fix.verify_payloads();
+
+    // Silent pageable CPU fallback from host_buffer_type (e.g. ROCm/CUDA TTM/pinned-memory ceiling)
+    // must be rejected cleanly by pin_next() instead of duplicating layers into pageable RAM.
+    {
+        mock_gpu_state fallback_gpu;
+        init_mock_gpu(fallback_gpu, "MOCK_TTM_FALLBACK", /*unified=*/false, /*has_host_buft=*/true);
+        fallback_gpu.fallback_pin_to_cpu = true;
+        llama_dense_homes homes;
+        for (int il = 0; il < 2; ++il) {
+            homes.add(il, &fallback_gpu.dev, fix.tensors[il * 2]);
+            homes.add(il, &fallback_gpu.dev, fix.tensors[il * 2 + 1]);
+        }
+        homes.finish();
+        require(!homes.pin_next(), "pin_next must reject silent fallback to non-matching pageable CPU buffer type");
+        require(homes.pinned_bytes() == 0, "rejected fallback must leave pinned_bytes at 0");
+        require(homes.generation() == 0, "rejected fallback must not bump generation");
+        for (size_t i = 0; i < 4; ++i) {
+            require(fix.tensors[i]->buffer == fix.host_buf && fix.tensors[i]->data == fix.orig_data[i],
+                    "rejected fallback must leave tensor " + std::to_string(i) + " on original host buffer");
+        }
+    }
 }
 
 void test_unified_gpu_no_pin_and_unified_evict() {

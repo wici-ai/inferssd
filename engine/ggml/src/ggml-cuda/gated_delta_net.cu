@@ -710,8 +710,8 @@ static void gdn_replay_prune_locked(gdn_replay_device_tracker & tr) {
 
 } // namespace
 
-// Owned per ggml_backend_cuda_context; lazily allocated via ggml_cuda_malloc_reclaiming
-// and released by ggml_cuda_gdn_replay_free_ctx() before context destruction.
+// Each backend allocates its slots at preparation or first replay and releases
+// them through ggml_cuda_gdn_replay_free_ctx() before context destruction.
 struct ggml_cuda_gdn_replay_ctx_state {
     std::mutex            mtx;
     int                   device            = -1;
@@ -725,6 +725,9 @@ struct ggml_cuda_gdn_replay_ctx_state {
 static bool gdn_replay_ensure_ctx_state(ggml_backend_cuda_context & ctx) {
     if (ctx.gdn_replay_state) {
         return true;
+    }
+    if (ctx.device < 0 || ctx.device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
     }
     ggml_cuda_set_device(ctx.device);
     auto * st = new ggml_cuda_gdn_replay_ctx_state();
@@ -753,6 +756,10 @@ static bool gdn_replay_ensure_ctx_state(ggml_backend_cuda_context & ctx) {
     }
     ctx.gdn_replay_state = st;
     return true;
+}
+
+bool ggml_cuda_gdn_replay_prepare(ggml_backend_cuda_context & ctx) {
+    return gdn_replay_ensure_ctx_state(ctx);
 }
 
 void ggml_cuda_gdn_replay_free_ctx(ggml_backend_cuda_context & ctx) {

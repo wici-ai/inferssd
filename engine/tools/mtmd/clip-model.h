@@ -37,7 +37,7 @@ enum resize_algo {
     RESIZE_ALGO_BICUBIC, // center-crop when aspect ratio doesn't match
     RESIZE_ALGO_BICUBIC_PILLOW,
     RESIZE_ALGO_BICUBIC_OPENCV,
-    // RESIZE_ALGO_LANCZOS, // TODO
+    RESIZE_ALGO_LANCZOS,
 };
 
 // deepseek4v / deepseek41v: the fewest and the most tokens of the image block of an n_llm_w x n_llm_h grid; a
@@ -166,6 +166,10 @@ struct clip_hparams {
     // deepseek4v / deepseek41v: an explicit minimum of the LLM token block (0: none)
     int32_t dsv4_min_n_token  = 0;
 
+    // hy_v4_flash: explicit min/max limits on the full image chunk (w + 1) * h including row newlines (0: unset)
+    int32_t hy_min_n_token    = 0;
+    int32_t hy_max_n_token    = 0;
+
     // deepseek-ocr (sam)
     int32_t sam_n_layer = 0;
     int32_t sam_n_head  = 0;
@@ -224,6 +228,60 @@ struct clip_hparams {
         }
         if (custom_image_max_tokens > 0) {
             image_max_pixels = image_tokens_to_pixels(custom_image_max_tokens);
+        }
+    }
+
+    // hy_v4_flash: preserve GGUF pixel defaults when no --image-*-tokens override is set;
+    // when explicit token limits are given, bound the full chunk of (w + 1) * h tokens (with 1 newline per row).
+    void set_limit_hy_v4_flash_tokens() {
+        hy_min_n_token = 0;
+        hy_max_n_token = 0;
+
+        if (custom_image_min_tokens <= 0 && custom_image_max_tokens <= 0) {
+            return;
+        }
+
+        const int64_t cur_merge  = n_merge <= 0 ? 1 : n_merge;
+        const int64_t cell       = static_cast<int64_t>(patch_size) * cur_merge;
+        const int64_t cell_area  = cell * cell;
+        const int64_t max_cells  = image_max_pixels > 0 ? image_max_pixels / cell_area : 0;
+
+        if (custom_image_max_tokens > 0) {
+            if (custom_image_max_tokens < 2) {
+                throw std::runtime_error(string_format(
+                    "--image-max-tokens %d is below 2, the token count of the smallest hy_v4_flash image "
+                    "(one grid cell with its row newline)", custom_image_max_tokens));
+            }
+            // Validate pixel overflow for the largest single-row grid (max_tokens - 1 cells).
+            (void) image_tokens_to_pixels(custom_image_max_tokens);
+            hy_max_n_token = custom_image_max_tokens;
+        }
+
+        if (custom_image_min_tokens > 0) {
+            (void) image_tokens_to_pixels(custom_image_min_tokens);
+            hy_min_n_token = custom_image_min_tokens;
+        }
+
+        // Check feasibility: every grid (w >= 1, h >= 1) produces (w + 1) * h >= 2 tokens.
+        // Under an explicit max_tokens, any target in [2, max_tokens] is realized by (w = target - 1, h = 1).
+        // Without an explicit max_tokens, the GGUF pixel cap limits w * h <= max_cells, whose maximum
+        // token count is 2 * max_cells (achieved at w = 1, h = max_cells).
+        if (hy_min_n_token > 0) {
+            const int64_t max_reachable = hy_max_n_token > 0
+                ? static_cast<int64_t>(hy_max_n_token)
+                : 2 * max_cells;
+            if (hy_min_n_token > max_reachable) {
+                throw std::runtime_error(string_format(
+                    "--image-min-tokens %d and a maximum of %lld image tokens admit no hy_v4_flash image",
+                    hy_min_n_token, static_cast<long long>(max_reachable)));
+            }
+        }
+
+        if (hy_max_n_token > 0) {
+            image_max_pixels = image_tokens_to_pixels(hy_max_n_token);
+            image_min_pixels = std::min(image_min_pixels, image_max_pixels);
+            const int warmup_side = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(std::min(256, hy_max_n_token)))));
+            set_warmup_n_tokens(warmup_side * warmup_side);
         }
     }
 

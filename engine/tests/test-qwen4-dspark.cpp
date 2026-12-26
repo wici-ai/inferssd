@@ -1061,16 +1061,18 @@ bool test_server_slot_ngram_paired_adapt(
     // into spec_adapt: a prompt containing every vocab token 0..63 at indices 1..64 guarantees a
     // size_n=1, size_m=4 ngram-simple hit (4 tokens > DFlash2 block_limit=3) on the first decode step
     // (n_predict=6 leaves n_remaining=5 -> n_draft_max=4 after prefill).
+    // Trailing tokens {8, 9, 10, 11} avoid the ~3e-4 top-2 logit near-tie of {1, 2, 3, 4} on this
+    // synthetic F32 model (below Ampere+ TF32 mmf vs FP32 mmvf rounding noise ~1.3e-3).
     llama_tokens prompt_hit;
     prompt_hit.reserve(69);
     prompt_hit.push_back(kMaskToken);
     for (int32_t tok = 0; tok < kVocab; ++tok) {
         prompt_hit.push_back(tok);
     }
-    prompt_hit.push_back(1);
-    prompt_hit.push_back(2);
-    prompt_hit.push_back(3);
-    prompt_hit.push_back(4);
+    prompt_hit.push_back(8);
+    prompt_hit.push_back(9);
+    prompt_hit.push_back(10);
+    prompt_hit.push_back(11);
 
     const server_completion base_hit = run_server_completion(plain.server, plain_params.speculative, prompt_hit, 6);
     if (!base_hit.ok || base_hit.tokens.size() != 6) {
@@ -1287,14 +1289,17 @@ bool test_server_shared_paired_scheduling(
     // - F5: slot 1's shared paired draft_batch must not overwrite slot 0's curr_impl, so slot 0
     //       records zero paired adaptive samples while slot 1 records paired adaptive samples.
     {
+        // Trailing tokens {8, 9, 10, 11} keep a >0.03 minimum top-2 logit margin across all 24
+        // steps, avoiding the ~3e-4 step-3 near-tie of {1, 2, 3, 4} that flips under Ampere+ TF32
+        // verify (N=5 mmf) vs FP32 decode (N=1 mmvf) rounding (~1.3e-3).
         llama_tokens prompt_hit;
         prompt_hit.reserve(69);
         prompt_hit.push_back(kMaskToken);
         for (int32_t tok = 0; tok < kVocab; ++tok) { prompt_hit.push_back(tok); }
-        prompt_hit.push_back(1);
-        prompt_hit.push_back(2);
-        prompt_hit.push_back(3);
-        prompt_hit.push_back(4);
+        prompt_hit.push_back(8);
+        prompt_hit.push_back(9);
+        prompt_hit.push_back(10);
+        prompt_hit.push_back(11);
         const int n_pred_f15 = 24;
         const auto ref_hit  = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_hit, n_pred_f15 } }).front();
         const auto ref_peer = run_concurrent_streamed_tasks(plain.server, { { plain_params.speculative, prompt_b,   n_pred_f15 } }).front();

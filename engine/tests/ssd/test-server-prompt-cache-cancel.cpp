@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <random>
@@ -268,6 +269,178 @@ static void test_restart(const fs::path & work) {
     require_completion(params, 0, adapted_token, "adapted restart used incompatible base prompt state");
 }
 
+static void test_in_flight_cancel_preserves_cache(const fs::path & work) {
+    const fs::path model = work / "model-inflight.gguf";
+    write_model(model);
+
+    // Pausing inside cb_eval during a targeted llama_decode() graph lets the client cancel
+    // while llama_decode() is still in flight, forcing GGML_STATUS_ABORTED (ret == 2) with
+    // decode_cancel.triggered == true.
+    struct inflight_gate {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        bool                    armed    = false;
+        bool                    paused   = false;
+        bool                    released = false;
+        int                     target_graphs = 1; // pause on the Nth armed graph call
+        int                     seen_graphs   = 0;
+
+        void arm(int nth_graph = 1) {
+            std::lock_guard<std::mutex> lock(mutex);
+            armed         = true;
+            paused        = false;
+            released      = false;
+            target_graphs = nth_graph;
+            seen_graphs   = 0;
+        }
+
+        bool wait_paused() {
+            std::unique_lock<std::mutex> lock(mutex);
+            return cv.wait_for(lock, 15s, [&] { return paused; });
+        }
+
+        void release() {
+            std::lock_guard<std::mutex> lock(mutex);
+            released = true;
+            armed    = false;
+            cv.notify_all();
+        }
+
+        static bool observe(ggml_tensor * t, bool ask, void * user_data) {
+            auto & g = *static_cast<inflight_gate *>(user_data);
+            if (!ask) {
+                return false;
+            }
+            std::unique_lock<std::mutex> lock(g.mutex);
+            if (!g.armed || g.released) {
+                return false;
+            }
+            // Count each llama_decode() graph invocation at layer 0's norm ("attn_norm-0", emitted
+            // exactly once per forward pass), then pause on the target graph so the client cancels
+            // while llama_decode() is in flight.
+            if (t && std::strcmp(t->name, "attn_norm-0") == 0) {
+                ++g.seen_graphs;
+            }
+            if (g.seen_graphs < g.target_graphs) {
+                return false;
+            }
+            if (!g.paused) {
+                g.paused = true;
+                g.cv.notify_all();
+            }
+            g.cv.wait(lock, [&] { return g.released; });
+            return false;
+        }
+    };
+
+    auto run_cancel_case = [&](int n_batch, int prompt_len, int pause_nth_graph,
+                               int expected_cached, const char * label) {
+        inflight_gate gate;
+        common_params params;
+        params.model.path = model.string();
+        params.n_ctx = 512;
+        params.n_batch = params.n_ubatch = n_batch;
+        params.n_parallel = 1;
+        params.n_gpu_layers = 0;
+        params.devices = { nullptr };
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+        params.n_ctx_checkpoints = 0;
+        params.cache_disk.clear();
+        params.cache_ram_mib = 16;
+        params.warmup = false;
+        params.fit_params = false;
+        params.cb_eval = inflight_gate::observe;
+        params.cb_eval_user_data = &gate;
+
+        server_context server;
+        require(server.load_model(params), label);
+        std::thread worker([&] { server.start_loop(); });
+        struct stop_worker {
+            inflight_gate & gate;
+            server_context & server;
+            std::thread & worker;
+            ~stop_worker() {
+                gate.release();
+                server.terminate();
+                worker.join();
+            }
+        } cleanup{ gate, server, worker };
+
+        gate.arm(pause_nth_graph);
+
+        // Request A: streamed prompt with NO shared-prefix breakpoint (tests live slot preservation).
+        llama_tokens prompt_a(prompt_len, base_token);
+        auto reader_a = server.get_response_reader();
+        {
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = reader_a.get_new_id();
+            task.tokens = server_tokens(prompt_a, false);
+            task.params.n_predict = 16;
+            task.params.stream = true;
+            task.params.return_tokens = true;
+            task.params.sampling.temp = 0;
+            reader_a.post_task(std::move(task));
+        }
+
+        require(gate.wait_paused(), label);
+        // Cancel Request A while llama_decode() is paused in-flight.
+        reader_a.stop();
+        gate.release();
+
+        // Request B (disjoint prompt) takes slot 0, forcing slot 0 to save Request A's preserved
+        // prefix into the RAM prompt cache before overwriting the KV cache.
+        auto reader_b = server.get_response_reader();
+        {
+            llama_tokens prompt_b(40, adapted_token);
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = reader_b.get_new_id();
+            task.tokens = server_tokens(prompt_b, false);
+            task.params.n_predict = 1;
+            task.params.stream = false;
+            task.params.return_tokens = true;
+            task.params.sampling.temp = 0;
+            reader_b.post_task(std::move(task));
+        }
+        const auto res_b = receive(reader_b);
+        require(dynamic_cast<const server_task_result_cmpl_final *>(res_b.get()) != nullptr, label);
+
+        // Request A Turn 2 extends prompt_a and must restore its cached prefix from prompt_cache.
+        auto reader_a2 = server.get_response_reader();
+        {
+            llama_tokens prompt_a2 = prompt_a;
+            // Match even the sampled token in the aborted generation batch so an extra cached row is visible.
+            prompt_a2.insert(prompt_a2.end(), 4, base_token);
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = reader_a2.get_new_id();
+            task.tokens = server_tokens(prompt_a2, false);
+            task.params.n_predict = 1;
+            task.params.stream = false;
+            task.params.return_tokens = true;
+            task.params.sampling.temp = 0;
+            reader_a2.post_task(std::move(task));
+        }
+        const auto res_a2 = receive(reader_a2);
+        const auto * cmpl_a2 = dynamic_cast<const server_task_result_cmpl_final *>(res_a2.get());
+        require(cmpl_a2 && cmpl_a2->tokens.size() == 1, label);
+        if (cmpl_a2->n_prompt_tokens_cache != expected_cached || cmpl_a2->tokens.front() != base_token) {
+            std::fprintf(stderr, "[%s] Cached tokens: %d (expected %d), first token: %d (expected %d)\n",
+                         label, cmpl_a2->n_prompt_tokens_cache, expected_cached,
+                         cmpl_a2->tokens.front(), base_token);
+            throw std::runtime_error(label);
+        }
+    };
+
+    // Case 1: One-pass prefill (graph 1) + mid-generation in-flight abort (graph 2, mirrors concurrent_cancel_and_cache).
+    run_cancel_case(/*n_batch=*/256, /*prompt_len=*/prefix_tokens, /*pause_nth_graph=*/2,
+                    /*expected_cached=*/prefix_tokens,
+                    "mid-generation in-flight cancel lost prompt cache");
+
+    // Case 2: Chunked prefill + mid-prefill in-flight abort on chunk 3 preserves chunks 1-2 (128 tokens).
+    run_cancel_case(/*n_batch=*/64, /*prompt_len=*/256, /*pause_nth_graph=*/3,
+                    /*expected_cached=*/128,
+                    "mid-prefill in-flight cancel lost completed prefill chunks");
+}
+
 int main() {
     const auto work = fs::temp_directory_path() / ("inferssd-prefix-restart-" + std::to_string(std::random_device{}()));
     try {
@@ -279,6 +452,7 @@ int main() {
         ggml_backend_load_all();
         llama_backend_init();
         test_restart(work);
+        test_in_flight_cancel_preserves_cache(work);
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());

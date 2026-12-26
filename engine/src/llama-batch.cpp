@@ -544,7 +544,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential)
 
             last_seq_id = batch.seq_id[i][0];
 
-            if (cur_seq_set.size() > n_ubatch) {
+            if (cur_seq_set.size() >= n_ubatch) {
                 break;
             }
         }
@@ -649,6 +649,56 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
         }
 
         cur_seq_set = seq_set[cur_idx];
+    }
+
+    return ubatch_add(idxs, 1, true);
+}
+
+llama_ubatch llama_batch_allocr::split_seq_exact(uint32_t n_ubatch) {
+    // find the first unused token
+    uint32_t cur_idx = 0;
+    while (cur_idx < used.size() && used[cur_idx]) {
+        ++cur_idx;
+    }
+
+    // we are done
+    if (cur_idx >= used.size()) {
+        return {};
+    }
+
+    // keep sequence membership strictly constant within the ubatch and never jump
+    // past an overlapping sequence set (e.g. a shared prefix transitioning into a single sequence)
+    const auto cur_seq_set = seq_set[cur_idx];
+
+    std::vector<int32_t> idxs;
+
+    while (true) {
+        idxs.push_back(cur_idx);
+
+        used[cur_idx] = true;
+        ++n_used;
+
+        if (idxs.size() >= n_ubatch) {
+            break;
+        }
+
+        bool hit_overlap = false;
+        while (++cur_idx < get_n_tokens()) {
+            if (used[cur_idx]) {
+                continue;
+            }
+            if (seq_set[cur_idx] == cur_seq_set) {
+                break;
+            }
+            if (!(cur_seq_set & seq_set[cur_idx]).none()) {
+                hit_overlap = true;
+                break;
+            }
+        }
+
+        if (cur_idx >= get_n_tokens() || hit_overlap) {
+            break;
+        }
     }
 
     return ubatch_add(idxs, 1, true);

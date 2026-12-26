@@ -312,13 +312,14 @@ std::optional<common_chat_reasoning> common_chat_templates_reasoning(const commo
 
     std::vector<std::string> prompts;
     for (const auto & effort : probe->compared) {
-        if (effort == "none") {
+        // Only replace a native no_think choice with the switch where the renderer maps it back.
+        if (effort == "none" || (effort == "no_think" && inferssd::chat::is_hy_v4_template(tmpl.source()))) {
             if (!reasoning.can_turn_off) {
                 vars["reasoning_effort"] = effort;
                 const auto none_prompt = render(vars);
                 reasoning.can_turn_off = none_prompt && *none_prompt != *on;
             }
-            continue; // the request's word for thinking off
+            continue; // the template's word for thinking off
         }
         vars["reasoning_effort"] = effort;
         const auto prompt = render(vars);
@@ -2509,9 +2510,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     for (auto el : inputs.chat_template_kwargs) {
         params.extra_context[el.first] = json::parse(el.second);
     }
-    if (inferssd::chat::is_inkling_template(src) && !params.enable_thinking &&
-            !params.extra_context.contains("reasoning_effort")) {
-        params.extra_context["reasoning_effort"] = "none";
+    if (!params.enable_thinking && !params.extra_context.contains("reasoning_effort")) {
+        if (inferssd::chat::is_inkling_template(src)) {
+            params.extra_context["reasoning_effort"] = "none";
+        } else if (inferssd::chat::is_hy_v4_template(src)) {
+            params.extra_context["reasoning_effort"] = "no_think";
+        }
     }
 
     params.add_generation_prompt = inputs.add_generation_prompt;

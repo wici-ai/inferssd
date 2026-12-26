@@ -14,6 +14,7 @@
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-gdn-replay.h"
 #include "gguf.h"
 
@@ -323,6 +324,54 @@ void assert_logits_match(const char * tag, const std::vector<float> & got, const
     std::printf("PASS [%s]: max_abs_diff=%.3e, argmax=%d\n", tag, diff, ag);
 }
 
+// Advertise replay on the CPU for context construction only. A sizing probe must
+// work even when a live context cannot acquire its descriptors at bind time.
+void test_replay_prepare_on_bind(const std::filesystem::path & model_path) {
+    auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto * reg = ggml_backend_dev_backend_reg(cpu);
+    static const auto original = reg->iface.get_proc_address;
+    static int prepare_calls = 0;
+    reg->iface.get_proc_address = [](ggml_backend_reg_t r, const char * name) -> void * {
+        if (std::strcmp(name, GGML_GDN_REPLAY_PROC) == 0) {
+            ggml_gdn_replay_fn replay = [](ggml_backend_t, const ggml_gdn_replay_params *) { return false; };
+            return reinterpret_cast<void *>(replay);
+        }
+        if (std::strcmp(name, GGML_GDN_REPLAY_PREPARE_PROC) == 0) {
+            ggml_gdn_replay_prepare_fn prepare = [](ggml_backend_t backend) {
+                GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+                ++prepare_calls;
+                return false;
+            };
+            return reinterpret_cast<void *>(prepare);
+        }
+        return original(r, name);
+    };
+
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { nullptr };
+    mp.devices = devices;
+    mp.n_gpu_layers = 0;
+    mp.use_mmap = false;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 256;
+    cp.n_batch = cp.n_ubatch = 64;
+    cp.n_rs_seq = 8;
+    cp.offload_kqv = true;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    for (bool sizing : { true, false }) {
+        mp.no_alloc = sizing;
+        llama_model * model = llama_model_load_from_file(model_path.string().c_str(), mp);
+        GGML_ASSERT(model != nullptr);
+        llama_context * ctx = llama_init_from_model(model, cp);
+        GGML_ASSERT(prepare_calls == (sizing ? 0 : 1));
+        GGML_ASSERT((ctx != nullptr) == sizing);
+        if (ctx) { llama_free(ctx); }
+        llama_model_free(model);
+    }
+    reg->iface.get_proc_address = original;
+    std::printf("PASS [replay-prepare-on-bind]: sizing skipped preparation and live bind propagated failure\n");
+}
+
 ggml_backend_dev_t find_replay_gpu_dev() {
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -544,6 +593,7 @@ int main() {
     std::filesystem::create_directories(tmp);
     const auto model_path = tmp / "qwen4exp-replay.gguf";
     GGML_ASSERT(write_qwen4exp_replay_gguf(model_path));
+    test_replay_prepare_on_bind(model_path);
 
     // Always verify CPU path remains on multi-plane fallback and passes all rollback cases.
     run_rollback_suite(model_path, /*ngl=*/0, /*pinned_dev=*/nullptr, /*expect_replay_mode=*/false, "cpu-fallback");

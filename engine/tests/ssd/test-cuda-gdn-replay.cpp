@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cuda.h"
 #include "ggml-gdn-replay.h"
 
 #include <cmath>
@@ -609,6 +610,110 @@ void test_invalid_params(ggml_backend_t backend, ggml_gdn_replay_fn replay_fn) {
     }
 }
 
+// Regression: preparing replay descriptors at backend bind keeps rollback replay working
+// even after VRAM headroom later drops below the CUDA memory reserve.
+void test_prepare_survives_exhausted_reserve(
+        ggml_backend_dev_t dev,
+        int cuda_dev_idx,
+        ggml_gdn_replay_fn replay_fn,
+        ggml_gdn_replay_prepare_fn prepare_fn) {
+    GGML_ASSERT(prepare_fn != nullptr);
+    GGML_ASSERT(!prepare_fn(nullptr));
+
+    ggml_backend_t prepared   = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_t unprepared = ggml_backend_dev_init(dev, nullptr);
+    GGML_ASSERT(prepared != nullptr && unprepared != nullptr);
+
+    // Prepare must succeed once and stay idempotent.
+    GGML_ASSERT(prepare_fn(prepared));
+    GGML_ASSERT(prepare_fn(prepared));
+
+    constexpr int32_t S_v = 64, H_v = 4, H_k = 2, n_rs_seq = 4;
+    const size_t state_elems = (size_t) S_v * S_v * H_v;
+    const size_t k_dim       = (size_t) H_k * S_v;
+    const size_t v_dim       = (size_t) H_v * S_v;
+    const size_t kv_dim      = k_dim + v_dim;
+    const size_t gb_dim      = (size_t) (2 * H_v);
+
+    const size_t ctx_size = ggml_tensor_overhead() * 16;
+    std::vector<uint8_t> mem(ctx_size);
+    ggml_init_params params = { ctx_size, mem.data(), true };
+    ggml_context * ctx = ggml_init(params);
+    GGML_ASSERT(ctx != nullptr);
+
+    ggml_tensor * t_s_live = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, 1);
+    ggml_tensor * t_s_prev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) state_elems, 1);
+    ggml_tensor * t_kv     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) kv_dim, n_rs_seq, 1);
+    ggml_tensor * t_gb     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) gb_dim, n_rs_seq, 1);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, prepared);
+    GGML_ASSERT(buf != nullptr);
+
+    prng rng(0x9090ULL);
+    std::vector<float> h_s0(state_elems), h_kv(n_rs_seq * kv_dim), h_gb(n_rs_seq * gb_dim);
+    for (float & x : h_s0) { x = rng.uniform(-0.5f, 0.5f); }
+    for (float & x : h_kv) { x = rng.uniform(-0.25f, 0.25f); }
+    for (int t = 0; t < n_rs_seq; ++t) {
+        for (int h = 0; h < H_v; ++h) {
+            h_gb[(size_t) t * gb_dim + h]       = rng.uniform(-1.0f, -0.1f);
+            h_gb[(size_t) t * gb_dim + H_v + h] = rng.uniform(0.1f, 0.9f);
+        }
+    }
+    std::vector<float> poison(state_elems, -777.0f);
+    ggml_backend_tensor_set(t_s_live, poison.data(), 0, poison.size() * sizeof(float));
+    ggml_backend_tensor_set(t_s_prev, h_s0.data(),   0, h_s0.size() * sizeof(float));
+    ggml_backend_tensor_set(t_kv,     h_kv.data(),   0, h_kv.size() * sizeof(float));
+    ggml_backend_tensor_set(t_gb,     h_gb.data(),   0, h_gb.size() * sizeof(float));
+
+    const int32_t cell = 0, k_step = 2;
+    float *       p_live[1] = { (float *) t_s_live->data };
+    const float * p_prev[1] = { (const float *) t_s_prev->data };
+    const float * p_kv[1]   = { (const float *) t_kv->data };
+    const float * p_gb[1]   = { (const float *) t_gb->data };
+
+    ggml_gdn_replay_params rp = {};
+    rp.n_layers = 1; rp.n_seqs_replay = 1;
+    rp.h_cell_ids = &cell; rp.h_k_steps = &k_step;
+    rp.n_rs_seq = n_rs_seq; rp.S_v = S_v; rp.H_v = H_v; rp.H_k = H_k;
+    rp.h_s_live = p_live; rp.h_s_prev = p_prev; rp.h_kv_buf = p_kv; rp.h_gb_buf = p_gb;
+    rp.sync = 1;
+
+    size_t free_bytes = 0, total_bytes = 0;
+    ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+    GGML_ASSERT(total_bytes > 0);
+
+    struct reserve_guard {
+        int dev_idx;
+        ~reserve_guard() { ggml_cuda_set_memory_reserve(dev_idx, 0); }
+    } guard{ cuda_dev_idx };
+
+    // Exhaust reclaimable VRAM headroom above the reserve; an unprepared context must fail
+    // lazy descriptor allocation, while the prepared context must replay without allocating.
+    ggml_cuda_set_memory_reserve(cuda_dev_idx, total_bytes);
+    GGML_ASSERT(!replay_fn(unprepared, &rp));
+    GGML_ASSERT(replay_fn(prepared, &rp));
+    ggml_cuda_set_memory_reserve(cuda_dev_idx, 0);
+
+    std::vector<float> got_s(state_elems);
+    ggml_backend_tensor_get(t_s_live, got_s.data(), 0, got_s.size() * sizeof(float));
+
+    std::vector<float> k_seq(k_step * k_dim), v_seq(k_step * v_dim), g_seq(k_step * H_v), b_seq(k_step * H_v);
+    for (int t = 0; t < k_step; ++t) {
+        const float * kv_t = h_kv.data() + (size_t) t * kv_dim;
+        const float * gb_t = h_gb.data() + (size_t) t * gb_dim;
+        std::memcpy(k_seq.data() + (size_t) t * k_dim, kv_t,         k_dim * sizeof(float));
+        std::memcpy(v_seq.data() + (size_t) t * v_dim, kv_t + k_dim, v_dim * sizeof(float));
+        std::memcpy(g_seq.data() + (size_t) t * H_v,   gb_t,         (size_t) H_v * sizeof(float));
+        std::memcpy(b_seq.data() + (size_t) t * H_v,   gb_t + H_v,   (size_t) H_v * sizeof(float));
+    }
+    const auto ref_s = forward_gdn_state_gpu(prepared, S_v, H_v, H_k, k_step, h_s0, k_seq, v_seq, g_seq, b_seq);
+    assert_bitwise_equal(got_s.data(), ref_s.data(), state_elems, "prepared_under_reserve");
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(unprepared);
+    ggml_backend_free(prepared);
+}
+
 } // namespace
 
 int main() {
@@ -622,6 +727,7 @@ int main() {
         if (!replay_fn) {
             continue;
         }
+        auto prepare_fn = (ggml_gdn_replay_prepare_fn) ggml_backend_reg_get_proc_address(reg, GGML_GDN_REPLAY_PREPARE_PROC);
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
         GGML_ASSERT(backend != nullptr);
         const char * name = ggml_backend_dev_name(dev);
@@ -650,8 +756,11 @@ int main() {
         // 6. F4: invalid params, duplicate cell IDs, tiny-plane stride overflow
         test_invalid_params(backend, replay_fn);
 
+        // 7. Eager descriptor preparation survives VRAM reserve exhaustion
+        test_prepare_survives_exhausted_reserve(dev, tested, replay_fn, prepare_fn);
+
         ggml_backend_free(backend);
-        std::printf("[%s] PASS (GDN F32 replay: S_v=64/128 0-ULP, k=0..7, conv, tiny, 2-ctx graph reuse, multi-async overlap, buffer clear, validation)\n", name);
+        std::printf("[%s] PASS (GDN F32 replay: S_v=64/128 0-ULP, k=0..7, conv, tiny, 2-ctx graph reuse, multi-async overlap, buffer clear, validation, eager prepare)\n", name);
         ++tested;
     }
 

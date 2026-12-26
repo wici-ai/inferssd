@@ -14,6 +14,12 @@ bool is_inkling_template(const std::string & src) {
            src.find("<|content_thinking|>") != std::string::npos;
 }
 
+bool is_hy_v4_template(const std::string & src) {
+    return src.find("<｜hy_start") != std::string::npos &&
+           src.find("reasoning_effort") != std::string::npos &&
+           src.find("no_think") != std::string::npos;
+}
+
 void configure_muse_caps(common_chat_template * default_template, common_chat_template * tool_use_template) {
     for (auto * tmpl : { default_template, tool_use_template }) {
         if (!tmpl) {
@@ -34,13 +40,16 @@ void configure_muse_caps(common_chat_template * default_template, common_chat_te
 }
 
 void keep_history_stable(const std::string & source, json & extra_context) {
-    // A template that takes preserve_thinking and is not given it (Qwen3.6) writes the <think> block only of the
-    // assistant messages after the last user message, an empty one included. The next user message then changes how
-    // every earlier assistant message of the turn renders, and the prompt cache, which matches a token prefix,
-    // re-reads the whole turn. Given true, each assistant message renders the same wherever it stands: its own
-    // reasoning_content in the block, an empty block for none. Qwen3.8 templates already default to this.
+    // A template that takes preserve_thinking (Qwen3.6) or preserved_thinking (Hy4) and is not given it writes the
+    // <think> block only of the assistant messages after the last user message, an empty one included. The next user
+    // message then changes how every earlier assistant message of the turn renders, and the prompt cache, which
+    // matches a token prefix, re-reads the whole turn. Given true, each assistant message renders the same wherever it
+    // stands: its own reasoning_content in the block, an empty block for none. Qwen3.8 templates already default to this.
     if (source.find("preserve_thinking") != std::string::npos) {
         extra_context["preserve_thinking"] = true;
+    }
+    if (source.find("preserved_thinking") != std::string::npos) {
+        extra_context["preserved_thinking"] = true;
     }
 }
 
