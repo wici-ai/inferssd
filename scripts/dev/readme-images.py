@@ -49,11 +49,11 @@ LINKS = [  # file, icon, text at 14px
     ("language", "globe", "简体中文", 56),
     ("language-zh-CN", "globe", "English", 51),
 ]
-PLATFORMS = [  # file, name and backends at 13px
-    ("macos", ("macOS", 45), ("Metal", 32)),
-    ("windows", ("Windows", 57), ("CUDA · Vulkan", 87)),
-    ("linux", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
-    ("freebsd", ("FreeBSD", 55), ("Vulkan", 39)),
+PLATFORMS = [  # file, icon, name and backends at 13px
+    ("macos", "apple", ("macOS", 45), ("Metal", 32)),
+    ("windows", "windows", ("Windows", 57), ("CUDA · Vulkan", 87)),
+    ("linux", "linux", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
+    ("freebsd", "freebsd", ("FreeBSD", 55), ("Vulkan", 39)),
 ]
 PAD = 6  # on each side of a link; with the space between images, links are 16px apart
 
@@ -158,12 +158,17 @@ def link(icon: str, name: str, length: int, color: dict[str, str]) -> str:
     return strip(PAD + 22 + length + PAD, body, accent)
 
 
-def platform(name: tuple, backends: tuple, first: bool, last: bool, color: dict[str, str]) -> str:
+def platform(
+    icon: str, name: tuple, backends: tuple, first: bool, last: bool, color: dict[str, str]
+) -> str:
     """A platform and its backends, with a line after it unless it is the last."""
-    x = 0 if first else 8
+    left = 0 if first else 8
+    x = left + 22
     end = x + name[1] + 7 + backends[1]
     bold = f'{fit(name[1])} font-size="13" font-weight="600"'
     body = [
+        symbol(icon),
+        f'<use href="#{icon}" x="{left}" y="4" width="16" height="16"/>',
         text(x, 16.5, color["text"], name[0], bold),
         text(
             end - backends[1],
@@ -175,15 +180,15 @@ def platform(name: tuple, backends: tuple, first: bool, last: bool, color: dict[
     ]
     if not last:
         body.append(f'<rect x="{end + 12}" y="5" width="1" height="14" fill="{color["line"]}"/>')
-    return strip(end if last else end + 13, body, color["text"])
+    return strip(end if last else end + 13, body, color["muted"])
 
 
 def main() -> None:
     for theme, color in THEMES.items():
         images = {file: link(icon, name, length, color) for file, icon, name, length in LINKS}
-        for i, (file, name, backends) in enumerate(PLATFORMS):
+        for i, (file, icon, name, backends) in enumerate(PLATFORMS):
             last = i == len(PLATFORMS) - 1
-            images[file] = platform(name, backends, i == 0, last, color)
+            images[file] = platform(icon, name, backends, i == 0, last, color)
         for file, image in images.items():
             (OUT / f"{file}-{theme}.svg").write_bytes(image.encode())
     for readme, prefix, legend in READMES:

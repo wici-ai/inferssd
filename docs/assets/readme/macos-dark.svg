@@ -1,5 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="97" height="24" viewBox="0 0 97 24" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif" fill="#e6edf3" color="#e6edf3">
-<text x="0.0" y="16.5" fill="#e6edf3" textLength="45" lengthAdjust="spacingAndGlyphs" font-size="13" font-weight="600">macOS</text>
-<text x="52.0" y="16.5" fill="#9198a1" textLength="32" lengthAdjust="spacingAndGlyphs" font-size="13">Metal</text>
-<rect x="96" y="5" width="1" height="14" fill="#3d444d"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="119" height="24" viewBox="0 0 119 24" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif" fill="#9198a1" color="#9198a1">
+<symbol id="apple" fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><title>Apple</title><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></symbol>
+<use href="#apple" x="0" y="4" width="16" height="16"/>
+<text x="22.0" y="16.5" fill="#e6edf3" textLength="45" lengthAdjust="spacingAndGlyphs" font-size="13" font-weight="600">macOS</text>
+<text x="74.0" y="16.5" fill="#9198a1" textLength="32" lengthAdjust="spacingAndGlyphs" font-size="13">Metal</text>
+<rect x="118" y="5" width="1" height="14" fill="#3d444d"/>
 </svg>
