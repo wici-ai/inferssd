@@ -275,11 +275,11 @@ PY
     esac
     cat <<'EOF'
 
-Download and chat (first launch downloads hundreds of GB):
-  inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+Download and chat (first launch downloads about 35 GB):
+  inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
 
 Start the OpenAI-compatible API:
-  inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+  inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 
 Muse:
   inferssd serve -hf unsloth/Muse-Spark-Open-816B-A42B-GGUF

@@ -535,11 +535,11 @@ No administrator rights are used. Models, settings and previous releases are pre
     }
     @'
 
-Download and chat (first launch downloads hundreds of GB):
-  inferssd cli -hf unsloth/Qwen3.8-Flash-Next-GGUF
+Download and chat (first launch downloads about 35 GB):
+  inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
 
 Start the OpenAI-compatible API:
-  inferssd serve -hf unsloth/Qwen3.8-Flash-Next-GGUF
+  inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 '@ | Write-Output
 }
 

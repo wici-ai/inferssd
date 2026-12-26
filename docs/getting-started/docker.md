@@ -32,7 +32,7 @@ docker run --rm -it --gpus all \
   -v /nvme/inferssd:/var/lib/inferssd \
   -p 8080:8080 \
   ghcr.io/wici-ai/inferssd:cuda \
-  serve --host 0.0.0.0 -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+  serve --host 0.0.0.0 -hf unsloth/Qwen4-35B-A3B-GGUF
 ```
 
 The server is then at `http://localhost:8080/v1`. Each option is needed:

@@ -67,14 +67,14 @@ by the installer and add it to your shell profile. It does not edit shell profil
 or install system packages.
 
 ```sh
-inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
-inferssd serve -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF
+inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
+inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 
 # Muse selects UD-Q4_K_XL automatically
 inferssd cli -hf unsloth/Muse-Spark-Open-816B-A42B-GGUF
 
 # One response, then stop the owned server
-inferssd cli -hf mrfakename/DeepSeek-V4.1-Flash-1017-GGUF -p 'Explain MoE.' -n 256
+inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF -p 'Explain MoE.' -n 256
 
 # Existing local weights, including fully offline launches after installation
 inferssd serve -m /path/on/ssd/model-00001-of-00010.gguf
