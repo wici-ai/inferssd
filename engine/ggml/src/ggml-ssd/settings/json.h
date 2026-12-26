@@ -324,6 +324,15 @@ class parser {
         }
         return number();
     }
+
+    static std::string byte_hex(const std::string & s, size_t idx) {
+        if (idx >= s.size()) {
+            return "eof";
+        }
+        static constexpr char hex[] = "0123456789abcdef";
+        const unsigned char b = static_cast<unsigned char>(s[idx]);
+        return std::string("0x") + hex[b >> 4] + hex[b & 0x0f];
+    }
   public:
     explicit parser(const std::string & text) : text_(text) {}
 
@@ -334,7 +343,14 @@ class parser {
         node out = parse_node(0);
         space();
         if (bad_ || at_ != text_.size()) {
-            return { {}, status::invalid, "invalid JSON at byte " + std::to_string(at_) };
+            return {
+                {},
+                status::invalid,
+                "invalid JSON at byte " + std::to_string(at_) +
+                    " (len=" + std::to_string(text_.size()) +
+                    ", byte0=" + byte_hex(text_, 0) +
+                    ", byte_at=" + byte_hex(text_, at_) + ")",
+            };
         }
         return { std::move(out), status::ok, {} };
     }
