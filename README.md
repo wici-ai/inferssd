@@ -13,8 +13,8 @@
   <a href="https://wici.ai/wici-infer#app-download"><b>Download app</b></a> &nbsp;·&nbsp;
   <a href="https://wici.ai/inferssd"><b>Website</b></a> &nbsp;·&nbsp;
   <a href="https://wici.ai/research"><b>Blog</b></a> &nbsp;·&nbsp;
-  <a href="https://discord.gg/wici"><img src="docs/assets/icons/discord.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;<b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><img src="docs/assets/icons/slack.svg" width="16" height="16" align="absmiddle" alt="">&nbsp;<b>Slack</b></a> &nbsp;·&nbsp;
+  <a href="https://discord.gg/wici"><img src="docs/assets/icons/discord.svg" width="16" height="16" align="absmiddle" alt="Discord"></a>&nbsp;<a href="https://discord.gg/wici"><b>Discord</b></a> &nbsp;·&nbsp;
+  <a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><img src="docs/assets/icons/slack.svg" width="16" height="16" align="absmiddle" alt="Slack"></a>&nbsp;<a href="https://join.slack.com/t/wici-ai/shared_invite/zt-4f2e7ob2s-9nUg35Phqyqt4EI6qUjw5w"><b>Slack</b></a> &nbsp;·&nbsp;
   <a href="LICENSE">Apache-2.0</a> &nbsp;·&nbsp;
   <a href="docs/README.zh-CN.md">简体中文</a>
 </p>
