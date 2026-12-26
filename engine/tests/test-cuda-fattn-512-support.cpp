@@ -138,9 +138,9 @@ int main() {
     GGML_ASSERT(gpu != nullptr && cpu != nullptr);
 
     bool ok = true;
-    // F1 regression case: GQA=6 (not divisible by 4 -> TILE unsupported, must keep MMA support)
+    // GQA=6 is not divisible by 4, so this shape requires MMA support.
     ok &= run_case(dev, gpu, cpu,   6, 8,  512, true,  "512-gqa6-nb8-kv512-Vk");
-    // F2 multi-row cases (both V==K and separate V)
+    // Multi-row cases with shared and separate V.
     ok &= run_case(dev, gpu, cpu, 128, 4,  512, true,  "512-gqa128-nb4-kv512-Vk");
     ok &= run_case(dev, gpu, cpu, 128, 4,  512, false, "512-gqa128-nb4-kv512-Vn");
     ok &= run_case(dev, gpu, cpu,  16, 4, 4096, true,  "512-gqa16-nb4-kv4096-Vk");
