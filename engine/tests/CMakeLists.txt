@@ -323,7 +323,6 @@ add_test(NAME moe_common_dynamic_tier COMMAND test-moe-common-dynamic-tier)
 set_property(TEST moe_common_dynamic_tier PROPERTY LABELS main)
 inferssd_ci_test(test-moe-common-dynamic-tier moe_common_dynamic_tier)
 
-
 add_executable(test-ssd-model-adapter ssd/test-model-adapter.cpp ../src/ssd/model-adapter.cpp)
 target_compile_features(test-ssd-model-adapter PRIVATE cxx_std_17)
 target_include_directories(test-ssd-model-adapter PRIVATE ../src ../include)
@@ -1957,6 +1956,13 @@ inferssd_ci_test(test-recurrent-rollback-replay test-recurrent-rollback-replay)
 llama_build_and_test(test-mmq-moe-fast.cpp)
 inferssd_ci_test(test-mmq-moe-fast test-mmq-moe-fast)
 
+# Run explicitly on an owned HIP/ROCm GPU, outside CTest.
+#   cmake --build <build-dir> --target test-hip-nvfp4-scales && <build-dir>/bin/test-hip-nvfp4-scales
+if (GGML_HIP AND TARGET ggml-cpu)
+    llama_build(test-hip-nvfp4-scales.cpp)
+    target_include_directories(test-hip-nvfp4-scales PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
+
 # Run explicitly on an owned CUDA (Turing or newer) or RDNA4 HIP GPU, outside CTest.
 #   cmake --build <build-dir> --target test-cuda-fattn-512-support && <build-dir>/bin/test-cuda-fattn-512-support
 if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
@@ -2034,6 +2040,10 @@ endif()
 if (GGML_VULKAN)
     add_executable(test-vulkan-graph-order test-vulkan-graph-order.cpp)
     target_link_libraries(test-vulkan-graph-order PRIVATE ggml)
+
+    # Run bin/test-vulkan-fattn-gqa on an owned Vulkan GPU to check grouped Q strides and row ranges.
+    add_executable(test-vulkan-fattn-gqa test-vulkan-fattn-gqa.cpp)
+    target_link_libraries(test-vulkan-fattn-gqa PRIVATE ggml)
 endif()
 
 # The legacy fixtures keep their Linux scope: they model Linux CUDA provider

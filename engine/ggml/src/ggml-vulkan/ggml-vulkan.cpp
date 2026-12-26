@@ -10978,31 +10978,39 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, effective_kv, k->type, f32acc, use_sparse, is_range_mask);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
+    auto best_gqa_divisor = [](uint32_t ratio, uint32_t limit) -> uint32_t {
+        for (uint32_t g = std::min(ratio, limit); g > 1; --g) {
+            if (ratio % g == 0) {
+                return g;
+            }
+        }
+        return 1;
+    };
+
     if (use_sparse) {
         if (qk_ratio > 1 && qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
             // Group up to max_gqa heads sharing the same KV head and query token so all
             // Br rows in a workgroup share one compacted KV index list.
-            uint32_t best_gqa = 1;
-            for (uint32_t g = std::min(qk_ratio, max_gqa); g > 1; --g) {
-                if (qk_ratio % g == 0) {
-                    best_gqa = g;
-                    break;
-                }
-            }
+            const uint32_t best_gqa = best_gqa_divisor(qk_ratio, max_gqa);
             if (best_gqa > 1) {
                 gqa_ratio = best_gqa;
                 N = gqa_ratio;
                 workgroups_y /= gqa_ratio;
             }
         }
-    } else if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    } else if (n_rows_all <= 8 && qk_ratio > 1 &&
                qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
-        // grouped query attention - make the N dimension equal to gqa_ratio, reduce
-        // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
-        // and change addressing calculations to index Q's dimension 2.
-        gqa_ratio = qk_ratio;
-        N = gqa_ratio;
-        workgroups_y /= gqa_ratio;
+        // Grouped query attention: fold up to max_gqa Q heads per KV head into the row
+        // dimension of each workgroup. Decision is based on n_rows_all (not the local range
+        // row count) so row-range dispatches with a short final tail keep identical kernels.
+        // For partial grouping (qk_ratio > max_gqa, e.g. MLA with 128 Q heads per KV head),
+        // require best_gqa > n_rows_all so grouping strictly reduces total KV tile reads.
+        const uint32_t best_gqa = best_gqa_divisor(qk_ratio, max_gqa);
+        if (best_gqa > 1 && (best_gqa == qk_ratio || best_gqa > n_rows_all)) {
+            gqa_ratio = best_gqa;
+            N = gqa_ratio;
+            workgroups_y /= gqa_ratio;
+        }
     }
     // the rows the pipeline, its tiles and the KV split are chosen for (ggml_vk_flash_attn_rows)
     // In sparse mode without GQA head grouping, each query row has its own compacted KV list,
@@ -11010,22 +11018,20 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     uint32_t N_all = gqa_ratio > 1 ? N : (use_sparse ? 1u : n_rows_all);
 
     tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse, is_range_mask);
-    if (use_sparse && gqa_ratio > tuning_params.block_rows) {
+    while (gqa_ratio > 1 && gqa_ratio > tuning_params.block_rows) {
         workgroups_y = (uint32_t) neq2;
-        gqa_ratio = 1;
-        for (uint32_t g = std::min(qk_ratio, tuning_params.block_rows); g > 1; --g) {
-            if (qk_ratio % g == 0) {
-                gqa_ratio = g;
-                break;
-            }
+        uint32_t next_gqa = best_gqa_divisor(qk_ratio, tuning_params.block_rows);
+        if (!use_sparse && next_gqa < qk_ratio && next_gqa <= n_rows_all) {
+            next_gqa = 1;
         }
+        gqa_ratio = next_gqa;
         if (gqa_ratio > 1) {
             N = gqa_ratio;
             workgroups_y /= gqa_ratio;
             N_all = gqa_ratio;
         } else {
             N = (uint32_t) neq1;
-            N_all = 1u;
+            N_all = use_sparse ? 1u : n_rows_all;
         }
         tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N_all, effective_kv, k->type, f32acc, use_sparse, is_range_mask);
     }
@@ -11033,6 +11039,8 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     GGML_ASSERT(!use_sparse || gqa_ratio > 1 || tuning_params.block_rows == 1);
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
+    // Under GQA grouping, the shader steps Q rows by head stride (nbq2) rather than token stride (nbq1).
+    const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
     uint32_t v_stride = (uint32_t)(nbv1 / ggml_type_size(v->type));
 
@@ -11049,7 +11057,7 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     bool aligned = !use_sparse &&
                    (KV % alignment) == 0 &&
                    // the "aligned" shader variant will forcibly align strides, for performance
-                   (q_stride & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
+                   (q_stride_eff & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
 
     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
@@ -11069,8 +11077,9 @@ static void ggml_vk_flash_attn_rows(ggml_backend_vk_context * ctx, vk_context& s
     }
 
     const bool use_rel_pos_bias = rel_bias != nullptr;
-    // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = !use_sparse && !is_range_mask && mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
+    // Only use mask opt when the mask is fairly large and not in GQA mode (where
+    // workgroups index query row gqa_iq1 rather than i * Br).
+    bool use_mask_opt = !use_sparse && !is_range_mask && gqa_ratio == 1 && mask && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, is_range_mask, is_sparse_idx, use_rel_pos_bias);
 
