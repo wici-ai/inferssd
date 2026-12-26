@@ -5070,6 +5070,10 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,   hparams.dsv4_hc_eps);
                 ml.get_key(LLM_KV_HYPER_CONNECTION_MAGNITUDE, hparams.hc_magnitude);
 
+                // Hy4.1-flash's MTP block reads the single collapsed hidden state (post hc_head + output_norm),
+                // not the multi-stream hyper-connection residual.
+                hparams.n_embd_inp_impl = hparams.n_embd;
+
                 hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
                 ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
                 ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA,       hparams.rope_freq_base_train_swa);
@@ -5091,7 +5095,12 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                 ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size);
                 ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool);
                 ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
-                ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES,      hparams.is_indexer_full_impl, hparams.n_layer, false);
+                uint32_t n_idx_types = 0;
+                const uint32_t n_idx_expect =
+                    (ml.get_arr_n(LLM_KV_ATTENTION_INDEXER_TYPES, n_idx_types, false) && n_idx_types == hparams.n_block())
+                        ? hparams.n_block()
+                        : hparams.n_layer;
+                ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES,      hparams.is_indexer_full_impl, n_idx_expect, false);
 
                 bool any = false;
                 for (uint32_t il = 0; il < hparams.n_layer; ++il) {
@@ -5306,7 +5315,7 @@ void llama_model::keep_nextn_blocks(llama_model_loader & ml) {
     if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         return;
     }
-    if (arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK) {
+    if (arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK && arch != LLM_ARCH_HY_V4_FLASH) {
         LLAMA_LOG_WARN("%s: %s does not draft with its NextN blocks\n", __func__, llm_arch_name(arch));
         drop_nextn_blocks(ml);
         return;
@@ -5319,7 +5328,7 @@ void llama_model::keep_nextn_blocks(llama_model_loader & ml) {
         }
         int32_t ref = -1;
         for (int32_t i = int32_t(il) - 1; i >= 0; --i) {
-            if (!hparams.is_recurrent(i)) {
+            if (!hparams.is_recurrent(i) && (arch != LLM_ARCH_HY_V4_FLASH || !hparams.is_swa(i))) {
                 ref = i;
                 break;
             }
@@ -5345,6 +5354,11 @@ void llama_model::keep_nextn_blocks(llama_model_loader & ml) {
             hparams.n_ff_arr[il]             = 0;
             hparams.n_ff_exp_arr[il]         = hparams.n_ff_exp_arr[ref_exp];
             hparams.is_indexer_full_impl[il] = 1;
+        } else if (arch == LLM_ARCH_HY_V4_FLASH) {
+            hparams.n_ff_exp_arr[il]         = hparams.n_ff_exp;
+            hparams.swiglu_clamp_exp[il]     = hparams.swiglu_clamp_exp[ref];
+            hparams.is_indexer_full_impl[il] = 1;
+            hparams.is_ple_impl.reset(il);
         } else {
             hparams.n_ff_arr[il]             = hparams.n_ff_arr[ref];
             // the head's metadata gives its block no compress ratio: its attention is dense
@@ -5353,9 +5367,18 @@ void llama_model::keep_nextn_blocks(llama_model_loader & ml) {
         }
         hparams.nextn_predict_layers = 1;
     }
+    if (arch == LLM_ARCH_HY_V4_FLASH && hparams.nextn_predict_layers == 1 && !hparams.is_indexer_full_impl[hparams.n_layer]) {
+        // hy_v4_flash.attention.indexer.types may cover only the trunk (n_layer entries); infer the MTP block's indexer from its weight.
+        const auto tn = LLM_TN(arch);
+        if (ml.set_tensor_data != nullptr ||
+                ml.get_weight(tn(LLM_TENSOR_INDEXER_ATTN_K, "weight", hparams.n_layer).str().c_str()) != nullptr) {
+            hparams.is_indexer_full_impl[hparams.n_layer] = 1;
+        }
+    }
     // the block's per-layer metadata, read directly: the accessors cover it once n_mtp is set
     if (hparams.nextn_predict_layers != 1 || hparams.recurrent_layer_arr[hparams.n_layer] ||
             (arch == LLM_ARCH_QWEN4EXP && hparams.is_ple_impl[hparams.n_layer]) ||
+            (arch == LLM_ARCH_HY_V4_FLASH && (hparams.swa_layers[hparams.n_layer] || !hparams.is_indexer_full_impl[hparams.n_layer])) ||
             (arch == LLM_ARCH_NEMOCHONK && (hparams.n_ff_exp_arr[hparams.n_layer] == 0 || hparams.n_ff_arr[hparams.n_layer] != 0))) {
         throw std::runtime_error(format("%s drafts with one NextN attention block, the file has %u",
             llm_arch_name(arch), hparams.nextn_predict_layers));
@@ -11949,8 +11972,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         per_layer_tok_embd = create_tensor(table_name, {ple_head_dim, n_rows}, 0);
                     }
 
-                    for (int i = 0; i < n_layer; ++i) {
+                    for (int i = 0; i < (int) hparams.n_layer_all(); ++i) {
                         auto & layer = layers[i];
+                        const bool is_nextn = i >= n_layer;
 
                         const int64_t n_head_l   = hparams.n_head(i);
                         const int64_t n_ff_l     = hparams.n_ff(i);
@@ -11969,12 +11993,19 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", i), {n_embd, n_head_l * n_embd_head_v_mla}, 0);
                         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, 0);
 
-                        layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc * n_embd, 2 * hc}, 0);
-                        layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), {2 * hc}, 0);
-                        layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), {2}, 0);
-                        layer.hc_ffn_fn     = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,     "weight", i), {hc * n_embd, 2 * hc}, 0);
-                        layer.hc_ffn_base   = create_tensor(tn(LLM_TENSOR_HC_FFN_BASE,   "weight", i), {2 * hc}, 0);
-                        layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {2}, 0);
+                        if (!is_nextn) {
+                            layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), {hc * n_embd, 2 * hc}, 0);
+                            layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), {2 * hc}, 0);
+                            layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), {2}, 0);
+                            layer.hc_ffn_fn     = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,     "weight", i), {hc * n_embd, 2 * hc}, 0);
+                            layer.hc_ffn_base   = create_tensor(tn(LLM_TENSOR_HC_FFN_BASE,   "weight", i), {2 * hc}, 0);
+                            layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {2}, 0);
+                        } else {
+                            layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, 0);
+                            layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, 0);
+                            layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2 * n_embd, n_embd}, 0);
+                            layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, 0);
+                        }
 
                         layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), {n_embd}, 0);
                         layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
@@ -11994,7 +12025,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.indexer_proj          = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,            "weight", i), {n_embd, n_idx_head}, 0);
                         }
 
-                        if (engram_index(i) >= 0) {
+                        if (!is_nextn && engram_index(i) >= 0) {
                             layer.engram_wkv         = create_tensor(tn(LLM_TENSOR_ENGRAM_KV,          "weight", i), {ple_n_heads * ple_head_dim, n_embd * (hc + 1)}, 0);
                             layer.engram_kv_b        = create_tensor(tn(LLM_TENSOR_ENGRAM_KV_B,        "weight", i), {n_embd, hc + 1}, 0);
                             layer.engram_gate        = create_tensor(tn(LLM_TENSOR_ENGRAM_GATE,        "weight", i), {n_embd, hc}, 0);
@@ -12003,7 +12034,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.engram_hc_scale    = create_tensor(tn(LLM_TENSOR_ENGRAM_HC_SCALE,    "weight", i), {n_embd, hc}, 0);
                         }
 
-                        if (i < (int) hparams.n_layer_dense_lead) {
+                        if (!is_nextn && i < (int) hparams.n_layer_dense_lead) {
                             layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff_l}, 0);
                             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_l, n_embd}, 0);
                             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff_l}, 0);
@@ -14404,7 +14435,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 }
 
                 llama_kv_cache::layer_filter_cb filter_lid = [&](int32_t il) {
-                    return (uint32_t) il < hparams.n_layer && hparams.is_indexer_full((uint32_t) il);
+                    const uint32_t max_il = (arch == LLM_ARCH_HY_V4_FLASH) ? hparams.n_layer_all() : hparams.n_layer;
+                    return (uint32_t) il < max_il && hparams.is_indexer_full((uint32_t) il);
                 };
 
                 res = new llama_kv_cache_dsa_iswa(
@@ -14421,7 +14453,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         1,
                         nullptr,
                         filter_lid,
-                        nullptr);
+                        nullptr,
+                        cparams.n_rs_seq);
             } break;
         // Models that need standard caching should rely on recurrent/hybrid
         // checks

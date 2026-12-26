@@ -749,7 +749,7 @@ llama_model_loader::llama_model_loader(
                 }
                 uint32_t nextn = 0;
                 if (!mtp_path.empty() && mtp_path == fname_split &&
-                        (get_arch() == LLM_ARCH_QWEN4EXP || get_arch() == LLM_ARCH_NEMOCHONK) &&
+                        (get_arch() == LLM_ARCH_QWEN4EXP || get_arch() == LLM_ARCH_NEMOCHONK || get_arch() == LLM_ARCH_HY_V4_FLASH) &&
                         get_key(LLM_KV_NEXTN_PREDICT_LAYERS, nextn, false) && nextn == 1) {
                     // Accept a different quantization, but never mix two versions of the draft block.
                     uint32_t blocks = 0;

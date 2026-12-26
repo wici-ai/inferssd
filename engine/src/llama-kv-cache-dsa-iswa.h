@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-kv-cache-dsa.h"
+#include "llama-memory-recurrent.h"
 
 #include <memory>
 #include <vector>
@@ -28,7 +29,8 @@ public:
                      uint32_t   n_pad,
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                     uint32_t   n_rs_seq = 0);
 
     ~llama_kv_cache_dsa_iswa() = default;
 
@@ -44,6 +46,9 @@ public:
     llama_memory_context_ptr init_full() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+
+    // fork: the MTP head's block lives in the DSA cache (MLA + indexer), leaving SWA and h_prev untouched
+    llama_memory_i * get_mem_mtp() override;
 
     bool get_can_shift() const override;
 
@@ -86,8 +91,9 @@ public:
     // llama_kv_cache_dsa_iswa specific API
     //
 
-    llama_kv_cache_dsa * get_dsa() const;
-    llama_kv_cache     * get_swa() const;
+    llama_kv_cache_dsa     * get_dsa()   const;
+    llama_kv_cache         * get_swa()   const;
+    llama_memory_recurrent * get_mtp_h() const;
 
 private:
     void state_drop(llama_seq_id seq_id, llama_state_seq_flags flags);
@@ -95,8 +101,10 @@ private:
     const bool unified;
     const bool swa_full;
 
-    std::unique_ptr<llama_kv_cache_dsa> kv_dsa;
-    std::unique_ptr<llama_kv_cache>     kv_swa;
+    std::unique_ptr<llama_kv_cache_dsa>     kv_dsa;
+    std::unique_ptr<llama_kv_cache>         kv_swa;
+    // fork: rolling previous-token hidden state for embedded MTP blocks (hy_v4_flash), allocated only when n_mtp > 0
+    std::unique_ptr<llama_memory_recurrent> mem_mtp_h;
 };
 
 class llama_kv_cache_dsa_iswa_context : public llama_memory_context_i {
@@ -144,8 +152,9 @@ public:
     // llama_kv_cache_dsa_iswa_context specific API
     //
 
-    const llama_kv_cache_dsa_context * get_dsa() const;
-    const llama_kv_cache_context     * get_swa() const;
+    const llama_kv_cache_dsa_context     * get_dsa()   const;
+    const llama_kv_cache_context         * get_swa()   const;
+    const llama_memory_recurrent_context * get_mtp_h() const;
 
 private:
     // the index of the next ubatch to process
@@ -155,6 +164,7 @@ private:
 
     const llama_memory_context_ptr ctx_dsa;
     const llama_memory_context_ptr ctx_swa;
+    const llama_memory_context_ptr ctx_mtp_h;
 
     const llama_memory_status status;
 };

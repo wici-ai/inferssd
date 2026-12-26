@@ -1190,7 +1190,7 @@ struct llm_build_hy_v4_flash : public llm_graph_context {
             ggml_tensor * hc_scale,
             ggml_tensor * hc_base) const;
 
-    llm_graph_input_pool * build_inp_pool(llm_graph_input_attn_k_dsa_iswa * inp_attn);
+    llm_graph_input_pool * build_inp_pool(llm_graph_input_attn_k_dsa * inp_dsa, bool is_mtp = false);
 
     ggml_tensor * build_indexer_rope(
             ggml_tensor * x,
@@ -1205,13 +1205,14 @@ struct llm_build_hy_v4_flash : public llm_graph_context {
             ggml_tensor * inp_pos,
             float freq_base_l,
             const llama_layer & layer,
-            llm_graph_input_attn_k_dsa_iswa * inp_attn,
+            llm_graph_input_attn_k_dsa * inp_dsa,
             llm_graph_input_pool * inp_pool,
             ggml_tensor * kq_mask,
             int il);
 
     ggml_tensor * build_attention(
-            llm_graph_input_attn_k_dsa_iswa * inp_attn,
+            llm_graph_input_attn_k_dsa * inp_dsa,
+            llm_graph_input_attn_k * inp_swa,
             llm_graph_input_pool * inp_pool,
             ggml_tensor * cur,
             ggml_tensor * inp_pos,
@@ -1220,6 +1221,21 @@ struct llm_build_hy_v4_flash : public llm_graph_context {
     ggml_tensor * build_latent_moe(
             ggml_tensor * cur,
             int il) const;
+
+    ggml_tensor * build_mtp_h_prev(
+            llm_graph_input_rs * inp,
+            ggml_tensor * h_all,
+            int il);
+
+    void build_mtp_cache(
+            llm_graph_input_attn_k_dsa_iswa * inp_attn,
+            ggml_tensor * embd,
+            ggml_tensor * h_all,
+            ggml_tensor * inp_pos);
+
+    void build_mtp_draft();
+
+    bool keeps_planes() const;
 
     ggml_tensor * build_engram(
             ggml_tensor * x,

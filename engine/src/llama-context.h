@@ -241,6 +241,7 @@ struct llama_context {
     uint32_t n_ctx_seq() const;
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
+    uint32_t n_rs_seq()  const;
     uint32_t n_seq_max() const;
 
     uint32_t n_threads()       const;
@@ -779,6 +780,7 @@ private:
     std::unique_ptr<llama_batch_allocr> balloc;
 
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
+    uint32_t embd_nextn_n_tokens = 0; // number of unmasked NextN hidden rows populated by the last batch
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
 
