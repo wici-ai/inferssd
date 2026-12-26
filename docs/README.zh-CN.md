@@ -32,30 +32,28 @@
 </picture>
 
 <details>
-<summary><b>GGUF 下载</b></summary>
+<summary><b>推荐的 GGUF 下载</b></summary>
 
 <!-- After editing this list, run scripts/dev/readme-models-chart.py to redraw the chart. -->
 
 - **Ergo**（1.1T，激活 55B）：[ggml-org](https://huggingface.co/ggml-org/Ergo-GGUF)
 - **Muse-Spark-Open**（816B，激活 42B）：[Unsloth](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF)
-- **DeepSeek-V4.1-Flash-1017**（763B，激活 8–16B）：[Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) · [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-GGUF)
-- **DeepSeek-V4.1-Flash-1214**（763B，激活 8–16B）：[Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) · [ggml-org](https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1214-GGUF) · [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-GGUF)
+- **DeepSeek-V4.1-Flash-1017**（763B，激活 8–16B）：[Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF)
+- **DeepSeek-V4.1-Flash-1214**（763B，激活 8–16B）：[Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) · [ggml-org](https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1214-GGUF)
 - **NemoChonk-Flash-Preview**（422B，激活 24B）：[ggml-org](https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF)
 - **GLM-5.3-Flash**（320B，激活 18B）：[Unsloth](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)
 - **Hy4.1-flash**（220B，激活 12B）：[AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF)
-- **Qwen3.8-Flash-Next**（125B，激活 6B）：[Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) · [Bartowski](https://huggingface.co/bartowski/Qwen3.8-Flash-Next-GGUF)
+- **Qwen3.8-Flash-Next**（125B，激活 6B）：[Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
 - **NemoChonk-Nano-Preview**（95B，激活 6.7B）：[Unsloth](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) · [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF)
 - **Qwen3.6-35B-A3B**（35B，激活 3B）：[Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF)
 - **Qwen4-35B-A3B**（35B，激活 3B）：[Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
-- **Muse-Glimmer-1.5-30B**（30B）：[Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) · [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Bartowski](https://huggingface.co/bartowski/Muse-Glimmer-1.5-30B-GGUF)
+- **Muse-Glimmer-1.5-30B**（30B）：[Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) · [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
 - **Inkling-2-Mini**（26B，激活 3.4B）：[Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
 - **Gemma 4 E4B**（7.5B）：[Google](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf)
 
 </details>
 
-Qwen4 和 Qwen3.8 的参数量不含 n-gram 嵌入表（分别为 20B 和 51B 参数）和多词元预测头。
-
-支持的全部架构见[支持的模型](models/compatibility.md)。
+InferSSD 也能运行其他模型，以及其他提供方的 GGUF 文件。支持的全部架构见[支持的模型](models/compatibility.md)。
 
 ## 性能
 

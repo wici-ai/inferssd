@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Draw the README model charts from the GGUF download lists in README.md and docs/README.zh-CN.md.
 
-Edit the lists, keep them largest first, and run this script without arguments.
+Edit the lists, keep them largest first, and run this script without arguments. A new model family
+also needs an icon in docs/assets/model-icons and an entry in ICONS.
 """
 
 import re
@@ -17,6 +18,19 @@ READMES = [
     ("docs/README.zh-CN.md", "models-zh-CN", ("总参数量", "每个词元激活的参数")),
 ]
 
+# The icon of each model's publisher, by the letters its name starts with
+ICONS = {
+    "DeepSeek": "deepseek",
+    "Ergo": "amazon",
+    "GLM": "zai",
+    "Gemma": "google",
+    "Hy": "tencent",
+    "Inkling": "thinkingmachines",
+    "Muse": "meta",
+    "NemoChonk": "mistral",
+    "Qwen": "qwen",
+}
+
 # GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
 THEMES = {
     "light": {"text": "#1f2328", "muted": "#59636e", "total": "#c8dcf5", "active": "#0969da"},
@@ -27,7 +41,7 @@ THEMES = {
 ENTRY = re.compile(r"^- \*\*(.+?)\*\* ?[(（]([\d.]+[BT])(?:[,，] ?([^)）]+))?[)）]", re.M)
 
 # The chart is as wide as GitHub's README column.
-WIDTH, LEFT, BAR, ROW, TOP = 838, 212, 470, 28, 44
+WIDTH, NAME, LEFT, BAR, ROW, TOP = 838, 28, 216, 470, 28, 44
 FONTS = "-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif"
 
 
@@ -43,6 +57,11 @@ def models(readme: str) -> list[tuple[str, str, str]]:
     return list(dict.fromkeys((re.sub(r"-\d{4}$", "", name), *counts) for name, *counts in entries))
 
 
+def symbol(icon: str) -> str:
+    svg = (ASSETS / "model-icons" / f"{icon}.svg").read_text(encoding="utf-8").strip()
+    return svg.replace("<svg", f'<symbol id="{icon}"', 1).replace("</svg>", "</symbol>")
+
+
 def rect(x: float, y: float, width: float, height: float, fill: str) -> str:
     return f'<rect x="{x}" y="{y}" width="{width:.1f}" height="{height}" rx="2" fill="{fill}"/>'
 
@@ -54,9 +73,12 @@ def text(x: float, y: float, fill: str, content: str, extra: str = "") -> str:
 def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict[str, str]) -> str:
     scale = BAR / max(billions(total) for _, total, _ in rows)
     height = TOP + ROW * len(rows)
+    icons = [ICONS[re.match("[A-Za-z]+", name)[0]] for name, _, _ in rows]
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}"'
-        f' viewBox="0 0 {WIDTH} {height}" font-size="14" font-family="{FONTS}">'
+        f' viewBox="0 0 {WIDTH} {height}" font-size="14" font-family="{FONTS}"'
+        f' fill="{color["text"]}" color="{color["text"]}">',
+        *(symbol(icon) for icon in dict.fromkeys(icons)),
     ]
     for x, label, key in ((LEFT, legend[0], "total"), (LEFT + 142, legend[1], "active")):
         out.append(rect(x, 10, 12, 12, color[key]))
@@ -65,7 +87,8 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
         y = TOP + i * ROW
         width = billions(total) * scale
         label = total
-        out.append(text(LEFT - 12, y + 15, color["text"], escape(name), ' text-anchor="end"'))
+        out.append(f'<use href="#{icons[i]}" y="{y + 1}" width="18" height="18"/>')
+        out.append(text(NAME, y + 15, color["text"], escape(name)))
         out.append(rect(LEFT, y + 2, width, 17, color["total"]))
         if active:
             out.append(rect(LEFT, y + 2, billions(active) * scale, 17, color["active"]))

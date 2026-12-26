@@ -285,6 +285,18 @@ copies carried LGPL-2.1-or-later notices and the fdlibm copies carried Sun
 Microsystems notices. That component is not part of this source tree. This
 note acknowledges its origin and does not relicense it.
 
+Model icons
+-----------
+
+The icons in docs/assets/model-icons/, also drawn in docs/assets/models-*.svg,
+identify the publishers of the listed models and are trademarks of their
+owners. The DeepSeek, Google, Meta, Mistral, Qwen, Tencent and Z.ai files come
+from LobeHub Icons (https://github.com/lobehub/lobe-icons, package
+@lobehub/icons-static-svg 1.107.0), Copyright (c) 2023 LobeHub; the MIT
+permission notice in engine/LICENSE applies. The Amazon file comes from Simple
+Icons 11.15.0 (https://github.com/simple-icons/simple-icons, CC0-1.0). The
+Thinking Machines file is redrawn from the icon of https://thinkingmachines.ai.
+
 Local Assistant artwork
 -----------------------
 
