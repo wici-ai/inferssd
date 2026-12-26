@@ -1,6 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="221.7" height="22" viewBox="0 0 221.7 22" font-size="13" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif" font-weight="400" fill="#59636e" color="#59636e">
+<svg xmlns="http://www.w3.org/2000/svg" width="184" height="24" viewBox="0 0 184 24" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Noto Sans, Helvetica, Arial, sans-serif" fill="#59636e" color="#59636e">
 <symbol id="windows" fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><title>Windows 11</title><path d="M0,0H11.377V11.372H0ZM12.623,0H24V11.372H12.623ZM0,12.623H11.377V24H0Zm12.623,0H24V24H12.623"/></symbol>
-<use href="#windows" x="8.8" y="3" width="16" height="16"/>
-<text x="31.8" y="15.5" fill="#59636e" textLength="88" lengthAdjust="spacingAndGlyphs">Windows 10/11</text>
-<text x="125.8" y="15.5" fill="#59636e" textLength="87" lengthAdjust="spacingAndGlyphs">CUDA · Vulkan</text>
+<use href="#windows" x="6" y="4" width="16" height="16"/>
+<text x="28.0" y="16.55" fill="#1f2328" textLength="57" lengthAdjust="spacingAndGlyphs" font-size="13" font-weight="600">Windows</text>
+<rect x="91" y="3.5" width="41" height="17" rx="4" fill="#eff1f3"/>
+<text x="96.0" y="16" fill="#59636e" textLength="31" lengthAdjust="spacingAndGlyphs" font-size="11">CUDA</text>
+<rect x="135" y="3.5" width="43" height="17" rx="4" fill="#eff1f3"/>
+<text x="140.0" y="16" fill="#59636e" textLength="33" lengthAdjust="spacingAndGlyphs" font-size="11">Vulkan</text>
 </svg>

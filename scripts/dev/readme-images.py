@@ -34,41 +34,46 @@ ICONS = {
     "Qwen": "qwen",
 }
 
-# The two rows under the logo: file, icon, text and note, each text with its width at 13px. The
-# images fix the widths, so the rows look the same in whichever font the reader has.
-LINKS = {
-    "": [
-        ("download", "download", ("Download app", 89)),
-        ("website", "home", ("Website", 50)),
-        ("blog", "book", ("Blog", 29)),
-        ("discord", "discord", ("Discord", 48)),
-        ("slack", "slack", ("Slack", 34)),
-        ("license", "law", ("Apache-2.0", 69)),
-        ("language", "globe", ("简体中文", 52)),
-    ],
-    "-zh-CN": [
-        ("download", "download", ("下载应用", 52)),
-        ("website", "home", ("官网", 26)),
-        ("blog", "book", ("博客", 26)),
-        ("discord", "discord", ("Discord", 48)),
-        ("slack", "slack", ("Slack", 34)),
-        ("license", "law", ("Apache-2.0", 69)),
-        ("language", "globe", ("English", 47)),
-    ],
-}
-PLATFORMS = [
-    ("macos", "apple", ("macOS", 43), ("Metal", 32)),
-    ("windows", "windows", ("Windows 10/11", 88), ("CUDA · Vulkan", 87)),
-    ("linux", "linux", ("Linux", 31), ("CUDA · ROCm · Vulkan", 138)),
-    ("freebsd", "freebsd", ("FreeBSD", 53), ("Vulkan", 39)),
+# The two rows under the logo, each text with its width. The images fix the widths, so the rows look
+# the same in whichever font the reader has.
+LINKS = [  # file, icon, text at 14px
+    ("download", "download", "Download app", 96),
+    ("download-zh-CN", "download", "下载应用", 56),
+    ("website", "home", "Website", 53),
+    ("website-zh-CN", "home", "官网", 28),
+    ("blog", "book", "Blog", 31),
+    ("blog-zh-CN", "book", "博客", 28),
+    ("discord", "discord", "Discord", 52),
+    ("slack", "slack", "Slack", 37),
+    ("license", "law", "Apache-2.0", 75),
+    ("language", "globe", "简体中文", 56),
+    ("language-zh-CN", "globe", "English", 51),
 ]
-ROW_WIDTH = 692  # of both rows, so that their ends line up
-SPACE = 4  # between two images in the README's text
+PLATFORMS = [  # file, icon, name at 13px, backends
+    ("macos", "apple", "macOS", 45, ["Metal"]),
+    ("windows", "windows", "Windows", 57, ["CUDA", "Vulkan"]),
+    ("linux", "linux", "Linux", 35, ["CUDA", "ROCm", "Vulkan"]),
+    ("freebsd", "freebsd", "FreeBSD", 55, ["Vulkan"]),
+]
+BACKENDS = {"CUDA": 31, "Metal": 27, "ROCm": 34, "Vulkan": 33}  # widths at 11px
+PAD = 6  # on each side of an image; with the space between images, items are 16px apart
 
 # GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
 THEMES = {
-    "light": {"text": "#1f2328", "muted": "#59636e", "total": "#c8dcf5", "active": "#0969da"},
-    "dark": {"text": "#e6edf3", "muted": "#9198a1", "total": "#30415a", "active": "#4493f8"},
+    "light": {
+        "text": "#1f2328",
+        "muted": "#59636e",
+        "total": "#c8dcf5",
+        "active": "#0969da",
+        "tag": "#eff1f3",
+    },
+    "dark": {
+        "text": "#e6edf3",
+        "muted": "#9198a1",
+        "total": "#30415a",
+        "active": "#4493f8",
+        "tag": "#262c36",
+    },
 }
 
 # - **Name** (1.1T, 55B active): links; the Chinese list uses full-width punctuation.
@@ -89,6 +94,10 @@ def models(readme: str) -> list[tuple[str, str, str]]:
     """(name, total, active) per bar; dated releases of one model share a bar."""
     entries = ENTRY.findall(readme)
     return list(dict.fromkeys((re.sub(r"-\d{4}$", "", name), *counts) for name, *counts in entries))
+
+
+def fit(length: int) -> str:
+    return f' textLength="{length}" lengthAdjust="spacingAndGlyphs"'
 
 
 def symbol(icon: str) -> str:
@@ -131,37 +140,38 @@ def chart(rows: list[tuple[str, str, str]], legend: tuple[str, str], color: dict
     return "\n".join([*out, "</svg>", ""])
 
 
-def row(items: list, color: str, weight: int) -> dict[str, str]:
-    """The image of each item, padded so that the row is ROW_WIDTH wide."""
-    widths = [
-        23 + sum(width for _, width in texts) + 6 * (len(texts) - 1) for _, _, *texts in items
+def label(
+    icon: str, name: str, length: int, size: int, ink: str, tint: str, tags: list, color: dict
+) -> str:
+    """An icon and a name, followed by a small tag for each backend."""
+    x = PAD + 22
+    out = [
+        symbol(icon),
+        f'<use href="#{icon}" x="{PAD}" y="4" width="16" height="16"/>',
+        text(x, 12 + size * 0.35, ink, name, f'{fit(length)} font-size="{size}" font-weight="600"'),
     ]
-    pad = ((ROW_WIDTH - sum(widths)) / (len(items) - 1) - SPACE) / 2
-    images = {}
-    for (file, icon, *texts), content in zip(items, widths):
-        width = f"{content + 2 * pad:.1f}"
-        out = [
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="22"'
-            f' viewBox="0 0 {width} 22" font-size="13" font-family="{FONTS}"'
-            f' font-weight="{weight}" fill="{color}" color="{color}">',
-            symbol(icon),
-            f'<use href="#{icon}" x="{pad:.1f}" y="3" width="16" height="16"/>',
-        ]
-        x = pad + 23
-        for words, length in texts:
-            fit = f' textLength="{length}" lengthAdjust="spacingAndGlyphs"'
-            out.append(text(x, 15.5, color, words, fit))
-            x += length + 6
-        images[file] = "\n".join([*out, "</svg>", ""])
-    return images
+    x += length + 3
+    for tag in tags:
+        out.append(
+            f'<rect x="{x + 3}" y="3.5" width="{BACKENDS[tag] + 10}" height="17" rx="4"'
+            f' fill="{color["tag"]}"/>'
+        )
+        out.append(text(x + 8, 16, color["muted"], tag, f'{fit(BACKENDS[tag])} font-size="11"'))
+        x += BACKENDS[tag] + 13
+    width = x - (0 if tags else 3) + PAD
+    head = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24"'
+        f' viewBox="0 0 {width} 24" font-family="{FONTS}" fill="{tint}" color="{tint}">'
+    )
+    return "\n".join([head, *out, "</svg>", ""])
 
 
 def main() -> None:
     for theme, color in THEMES.items():
-        images = row(PLATFORMS, color["muted"], 400)
-        for suffix, links in LINKS.items():
-            for file, image in row(links, color["active"], 600).items():
-                images[file + suffix] = image
+        accent, ink, muted = color["active"], color["text"], color["muted"]
+        images = {f: label(i, n, w, 14, accent, accent, [], color) for f, i, n, w in LINKS}
+        for file, icon, name, length, tags in PLATFORMS:
+            images[file] = label(icon, name, length, 13, ink, muted, tags, color)
         for file, image in images.items():
             (OUT / f"{file}-{theme}.svg").write_bytes(image.encode())
     for readme, prefix, legend in READMES:
