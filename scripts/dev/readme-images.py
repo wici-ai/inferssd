@@ -56,6 +56,7 @@ PLATFORMS = [  # file, icon, name and backends
     ("platforms/freebsd", "freebsd", ("FreeBSD", 68), ("Vulkan", 48)),
 ]
 PAD = 6  # on each side of a link; with the space between images, links are 16px apart
+COLUMN = max(max(22 + name[1], backends[1]) for _, _, name, backends in PLATFORMS)
 
 # GitHub's text, muted text and accent colors for each theme; the bar is a tint of the accent.
 THEMES = {
@@ -162,11 +163,10 @@ def link(icon: str, name: str, length: int, color: dict[str, str]) -> str:
 def platform(
     icon: str, name: tuple, backends: tuple, first: bool, last: bool, color: dict[str, str]
 ) -> str:
-    """A platform with its backends below, and a line after it unless it is the last."""
-    left = 0 if first else 16
-    column = max(22 + name[1], backends[1])
-    x = left + (column - 22 - name[1]) / 2
-    under = left + (column - backends[1]) / 2
+    """A column with a platform above its backends, and a line after it unless it is the last."""
+    left = 0 if first else 8
+    x = left + (COLUMN - 22 - name[1]) / 2
+    under = left + (COLUMN - backends[1]) / 2
     body = [
         symbol(icon),
         f'<use href="#{icon}" x="{x}" y="8" width="16" height="16"/>',
@@ -174,11 +174,11 @@ def platform(
         text(under, 43.6, color["muted"], backends[0], fit(backends[1])),
     ]
     if last:
-        return strip(left + column, 50, body, color["muted"])
+        return strip(left + COLUMN, 50, body, color["muted"])
     body.append(
-        f'<rect x="{left + column + 20}" y="8" width="1" height="38" fill="{color["line"]}"/>'
+        f'<rect x="{left + COLUMN + 12}" y="8" width="1" height="38" fill="{color["line"]}"/>'
     )
-    return strip(left + column + 21, 50, body, color["muted"])
+    return strip(left + COLUMN + 13, 50, body, color["muted"])
 
 
 def main() -> None:
