@@ -15,19 +15,6 @@
 #include <cstring>
 #include <vector>
 
-static ggml_backend_dev_t find_vk_dev() {
-    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            const char * name = ggml_backend_dev_name(dev);
-            if (name && std::strncmp(name, "Vulkan", 6) == 0) {
-                return dev;
-            }
-        }
-    }
-    return nullptr;
-}
-
 static bool test_padded_q_head_stride(ggml_backend_t vk, ggml_backend_t cpu) {
     // Q shaped [128, 1, 64, 1] with 4 padding floats per head:
     //   nbq2 = 132 * sizeof(float) (not divisible by 8 floats -> must NOT select aligned CM2 variant)
@@ -41,7 +28,7 @@ static bool test_padded_q_head_stride(ggml_backend_t vk, ggml_backend_t cpu) {
     for (int64_t h = 0; h < n_head; ++h) {
         for (int64_t d = 0; d < D_pad; ++d) {
             if (d < D) {
-                q_raw_h[(size_t) (h * D_pad + d)] = 0.05f * std::sin((float) (h * 31 + d * 7 + 1));
+                q_raw_h[(size_t) (h * D_pad + d)] = std::sin((float) (h * 31 + d * 5 + 1));
             } else {
                 // Sentinel in padding slots so any misaligned head load causes a large error.
                 q_raw_h[(size_t) (h * D_pad + d)] = 100.0f;
@@ -49,12 +36,11 @@ static bool test_padded_q_head_stride(ggml_backend_t vk, ggml_backend_t cpu) {
         }
     }
 
-    std::vector<ggml_fp16_t> k_h((size_t) (D * n_kv));
-    std::vector<ggml_fp16_t> v_h((size_t) (D * n_kv));
+    // Correlate V with K so changes in attention weights survive the sum over keys.
+    std::vector<ggml_fp16_t> kv_h((size_t) (D * n_kv));
     for (int64_t t = 0; t < n_kv; ++t) {
         for (int64_t d = 0; d < D; ++d) {
-            k_h[(size_t) (t * D + d)] = ggml_fp32_to_fp16(0.1f * std::cos((float) (t * 13 + d * 5 + 3)));
-            v_h[(size_t) (t * D + d)] = ggml_fp32_to_fp16(0.2f * std::sin((float) (t * 17 + d * 3 + 2)));
+            kv_h[(size_t) (t * D + d)] = ggml_fp32_to_fp16(0.1f * std::cos((float) (t * 13 + d * 5 + 3)));
         }
     }
 
@@ -68,8 +54,8 @@ static bool test_padded_q_head_stride(ggml_backend_t vk, ggml_backend_t cpu) {
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
         GGML_ASSERT(buf != nullptr);
         ggml_backend_tensor_set(q_raw, q_raw_h.data(), 0, q_raw_h.size() * sizeof(float));
-        ggml_backend_tensor_set(k, k_h.data(), 0, k_h.size() * sizeof(ggml_fp16_t));
-        ggml_backend_tensor_set(v, v_h.data(), 0, v_h.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(k, kv_h.data(), 0, kv_h.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(v, kv_h.data(), 0, kv_h.size() * sizeof(ggml_fp16_t));
 
         ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
         ggml_context * gctx = ggml_init(gp);
@@ -189,8 +175,12 @@ static bool test_row_range_short_tail_bitwise(ggml_backend_t vk, ggml_backend_de
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
 
-    if (single_out.size() != ranged_out.size() ||
-        std::memcmp(single_out.data(), ranged_out.data(), single_out.size() * sizeof(float)) != 0) {
+    if (single_out.size() != ranged_out.size()) {
+        std::fprintf(stderr, "FAIL [row-range-short-tail-bitwise]: size mismatch (%zu vs %zu)\n",
+                     single_out.size(), ranged_out.size());
+        return false;
+    }
+    if (std::memcmp(single_out.data(), ranged_out.data(), single_out.size() * sizeof(float)) != 0) {
         size_t first_diff = 0;
         for (; first_diff < single_out.size(); ++first_diff) {
             if (std::memcmp(&single_out[first_diff], &ranged_out[first_diff], sizeof(float)) != 0) {
@@ -208,10 +198,10 @@ static bool test_row_range_short_tail_bitwise(ggml_backend_t vk, ggml_backend_de
 
 int main() {
     ggml_backend_load_all();
-    ggml_backend_dev_t vk_dev = find_vk_dev();
+    ggml_backend_dev_t vk_dev = ggml_backend_dev_by_name("Vulkan0");
     if (!vk_dev) {
         std::printf("[vulkan-fattn-gqa] SKIP (no Vulkan device)\n");
-        return 0;
+        return 77;
     }
 
     ggml_backend_t vk  = ggml_backend_dev_init(vk_dev, nullptr);
