@@ -131,7 +131,11 @@ direct_io_status upload_direct_spans_to_device(
 } // namespace
 
 bool llama_ssd_device_streams(ggml_backend_dev_t dev) {
-    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+    if (!dev) {
+        return false;
+    }
+    const auto dev_type = ggml_backend_dev_type(dev);
+    if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return false;
     }
     const auto registry = ggml_backend_dev_backend_reg(dev);

@@ -19,7 +19,7 @@
 struct llama_file;
 
 // Whether a GPU's backend streams the weights a context keeps in host memory to it (the SSD provider's transport):
-// a discrete GPU of such a backend can run every layer while its memory holds only some of them.
+// a discrete or unified/integrated GPU of such a backend can run every layer while its memory holds only some of them.
 LLAMA_API bool llama_ssd_device_streams(ggml_backend_dev_t dev);
 
 // The layers' matrices of a model whose SSD context homes them (llama_model_params::ssd_homes). Each lives in host

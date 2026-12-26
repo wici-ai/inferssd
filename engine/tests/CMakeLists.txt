@@ -497,13 +497,19 @@ target_include_directories(test-vulkan-vram-tier PRIVATE ../ggml/src ../ggml/src
 target_link_libraries(test-vulkan-vram-tier PRIVATE ggml ggml-ssd)
 add_test(NAME vulkan_vram_tier COMMAND test-vulkan-vram-tier)
 
-# Native Vulkan dense weight streaming transport fixture (owned discrete GPU; not in ctest).
+# Native Vulkan dense weight streaming transport fixture (discrete GPU and UMA IGPU; not in ctest).
 # Build with `cmake --build <build> --target test-ssd-dense-stream-vulkan` and run `<build>/bin/test-ssd-dense-stream-vulkan`.
-if (GGML_VULKAN AND LLAMA_SSD_STORE AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
-    add_executable(test-ssd-dense-stream-vulkan ssd/test-vulkan-dense-stream.cpp)
+if (GGML_VULKAN AND LLAMA_SSD_STORE)
+    if (WIN32 AND BUILD_SHARED_LIBS)
+        add_executable(test-ssd-dense-stream-vulkan ssd/test-vulkan-dense-stream.cpp ../src/ssd/options.cpp)
+        target_compile_definitions(test-ssd-dense-stream-vulkan PRIVATE LLAMA_SSD_STORE=1)
+        target_link_libraries(test-ssd-dense-stream-vulkan PRIVATE ggml ggml-cpu ggml-ssd ggml-ssd-c0-store)
+    else()
+        add_executable(test-ssd-dense-stream-vulkan ssd/test-vulkan-dense-stream.cpp)
+        target_link_libraries(test-ssd-dense-stream-vulkan PRIVATE llama ggml ggml-cpu ggml-ssd)
+    endif()
     target_compile_features(test-ssd-dense-stream-vulkan PRIVATE cxx_std_17)
     target_include_directories(test-ssd-dense-stream-vulkan PRIVATE ../src ../include ../ggml/src)
-    target_link_libraries(test-ssd-dense-stream-vulkan PRIVATE llama ggml ggml-cpu ggml-ssd)
 endif()
 
 if (GGML_METAL AND LLAMA_SSD_STORE)

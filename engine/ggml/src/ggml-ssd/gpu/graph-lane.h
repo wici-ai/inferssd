@@ -9,4 +9,6 @@ namespace ssd { namespace gpu {
 // across layers; the host ledger prices the device's buffers as host memory when the device's memory is the host's
 // (provider_v1::device_is_unified). The sink's cost table moves an expert here when the measured lines say so.
 const provider_v1 * graph_lane_provider();
+// Resolves an ordinal returned by graph_lane_provider()->device_ordinal() back to its ggml device.
+ggml_backend_dev_t  graph_lane_device(int ordinal) noexcept;
 }} // namespace ssd::gpu
