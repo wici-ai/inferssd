@@ -585,8 +585,13 @@ static best_fattn_kernel ggml_cuda_select_fattn_kernel(const int device, const g
         if (Q->ne[1] * gqa_ratio_eff <= 8) {
             return BEST_FATTN_KERNEL_TILE; // AMD WMMA is only faster if the full tile width of 16 can be utilized.
         }
-        if ((Q->ne[0] == 576 || Q->ne[0] == 512) && int64_t(Q->ne[1]) * gqa_ratio * K->ne[1] * K->ne[2] * Q->ne[3] < 393216) {
+        const int64_t scores = int64_t(Q->ne[1]) * gqa_ratio * K->ne[1] * K->ne[2] * Q->ne[3];
+        if (Q->ne[0] == 576 && scores < 393216) {
             return BEST_FATTN_KERNEL_TILE; // Below ~384K score elements, tile avoids stream-k fixup startup overhead.
+        }
+        if (Q->ne[0] == 512 && Q->ne[1] <= 2 && gqa_ratio % 4 == 0 &&
+            scores < (Q->ne[1] == 1 ? 393216 : 196608)) {
+            return BEST_FATTN_KERNEL_TILE; // Small single/pair-row 512/512 decode avoids stream-k fixup overhead; multi-row (N>=3) and non-div4 GQA stay on MMA.
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }

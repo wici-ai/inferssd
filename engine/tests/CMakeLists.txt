@@ -1957,6 +1957,9 @@ inferssd_ci_test(test-recurrent-rollback-replay test-recurrent-rollback-replay)
 llama_build_and_test(test-mmq-moe-fast.cpp)
 inferssd_ci_test(test-mmq-moe-fast test-mmq-moe-fast)
 
+llama_build_and_test(test-cuda-fattn-512-support.cpp)
+inferssd_ci_test(test-cuda-fattn-512-support test-cuda-fattn-512-support)
+
 llama_build(export-graph-ops.cpp)
 target_include_directories(export-graph-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 if (TARGET gguf-model-data)
