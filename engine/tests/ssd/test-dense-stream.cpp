@@ -275,6 +275,23 @@ void run() {
                         (unsigned long long) d.tensors, (unsigned long long) d.ahead);
         }
     }
+    // Stress concurrent HIP/CUDA graph captures against background Direct I/O copy_worker
+    // stream-wait calls (reproduces ROCm hipErrorStreamCaptureIsolation / 905 if waits are not
+    // serialized against BeginCapture..EndCapture). Varying n_tokens forces fresh captures.
+    for (int iter = 0; iter < 3; ++iter) {
+        for (int n_tokens : { 1, 2, 3, 4, 8, 16, 32 }) {
+            std::vector<float> x(size_t(K) * n_tokens);
+            for (float & v : x) {
+                v = normal(rng);
+            }
+            const std::vector<float> ref = run_graph(sched, ref_w, r, n_tokens, x);
+            const std::vector<float> got = run_graph(sched, filed, r, n_tokens, x);
+            require(std::memcmp(got.data(), ref.data(), sizeof(float) * got.size()) == 0,
+                    "capture-overlap drive product differs at iter=" + std::to_string(iter) +
+                    " tokens=" + std::to_string(n_tokens));
+        }
+    }
+    std::printf("drive_capture_overlap_ok\n");
     // the file cut inside the last matrix: its read comes back short, and the graph fails
     require(ftruncate(data.fd, off_t(offset[n_host - 1] + nbytes / 2)) == 0, "truncate failed");
     {

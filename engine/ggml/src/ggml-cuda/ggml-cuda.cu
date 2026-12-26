@@ -7882,7 +7882,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
         features.push_back({ "NO_PEER_COPY", "1" });
     #endif
 
-    #ifdef GGML_CUDA_USE_GRAPHS
+    #ifdef USE_CUDA_GRAPH
         features.push_back({ "USE_GRAPHS", "1" });
     #endif
 
@@ -8329,6 +8329,18 @@ static uint64_t ggml_backend_cuda_kv_stream_record_release(void * stream_ctx, gg
     return tok;
 }
 
+extern "C" cudaError_t ggml_cuda_stream_wait_event_capture_safe(cudaStream_t stream, cudaEvent_t event) {
+#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+    // ROCm's hipStreamWaitEvent rejects waiting on an event whose originating stream is actively
+    // capturing a HIP graph (hipErrorStreamCaptureIsolation / 905), even in Relaxed mode and even
+    // when neither the waiting stream nor the event belongs to the capture. Serialize against
+    // active captures via the existing capture counter gate.
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, [] { return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+#endif
+    return cudaStreamWaitEvent(stream, event, 0);
+}
+
 static bool ggml_backend_cuda_kv_stream_wait_release(void * stream_ctx, uint64_t release_token) {
     auto * s = static_cast<ggml_cuda_kv_stream *>(stream_ctx);
     if (!s || release_token == 0) {
@@ -8338,7 +8350,7 @@ static bool ggml_backend_cuda_kv_stream_wait_release(void * stream_ctx, uint64_t
         return false;
     }
     const uint32_t idx = static_cast<uint32_t>(release_token & (ggml_cuda_kv_stream::kEventPoolSize - 1));
-    return cudaStreamWaitEvent(s->copy_stream, s->release_events[idx], 0) == cudaSuccess;
+    return ggml_cuda_stream_wait_event_capture_safe(s->copy_stream, s->release_events[idx]) == cudaSuccess;
 }
 
 static bool ggml_backend_cuda_kv_stream_copy_h2d(void * stream_ctx, struct ggml_tensor * dst, size_t dst_off,

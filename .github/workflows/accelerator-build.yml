@@ -90,7 +90,7 @@ jobs:
       - name: Configure
         run: cmake --preset linux-cuda -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.arch }} "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,$CUDA_DRIVER_LINK_DIR"
       - name: Build
-        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier
+        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier test-ssd-dense-stream
 
   # ggml's HIP backend builds the CUDA backend's sources, the expert tier included, for AMD GPUs (ROCm).
   rocm-compile:
@@ -120,7 +120,7 @@ jobs:
         # A hosted runner has no GPU to build for: name one architecture (RDNA4).
         run: HIPCXX=/opt/rocm/llvm/bin/clang++ cmake --preset linux-rocm -B "$INFERSSD_BUILD_DIR" -DGGML_NATIVE=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_HIP_COMPILER_LAUNCHER=sccache -DGPU_TARGETS=gfx1201
       - name: Build
-        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier
+        run: cmake --build "$INFERSSD_BUILD_DIR" --parallel "$(nproc)" --target inferssd-server inferssd-memprobe ssd-vram-tier test-ssd-dense-stream
 
   vulkan-compile:
     if: github.repository == 'wici-ai/inferssd' && !inputs.prewarm-only && (github.event_name != 'pull_request' || !github.event.pull_request.draft)

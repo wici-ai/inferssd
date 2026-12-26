@@ -379,6 +379,12 @@ bool llama_dense_homes::pin_next() {
     if (!pinned) {
         return false;
     }
+    if (ggml_backend_buffer_get_type(pinned) != buft) {
+        // Reject silent fallback to pageable CPU memory (e.g. ROCm/CUDA host allocator hitting
+        // TTM or pinned-memory limits) so layers stay on Direct I/O instead of duplicating in RAM.
+        ggml_backend_buffer_free(pinned);
+        return false;
+    }
     ggml_backend_buffer_set_usage(pinned, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     const size_t align = ggml_backend_buft_get_alignment(buft);
     char * base = static_cast<char *>(ggml_backend_buffer_get_base(pinned));
