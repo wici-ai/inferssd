@@ -560,6 +560,35 @@ def test_an_embedded_head_drafts_without_a_separate_head_file(tmp_path):
 
 
 @linux_launch
+def test_hy_v4_flash_embedded_head_drafts_without_a_separate_head_file(tmp_path):
+    inputs, spec, adapter, out, _ = flash_launch(tmp_path, head=False)
+    model = touch(tmp_path / "models" / "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf")
+    shape = FLASH_SHAPE
+    adapter.host["model_facts"] = dict(
+        recorded_facts(*moe("hy_v4_flash", layers=2, **shape), path=model),
+        embedded_draft_layers=1,
+    )
+    adapter.host["draft_model_facts"] = dict(
+        recorded_facts(*moe("hy_v4_flash", layers=3, **shape), path=model),
+        draft_layers=1,
+    )
+    spec = replace(spec, model=model)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0
+    argv = list(result.argv)
+    start = argv.index("--spec-type")
+    assert argv[start : start + 4] == ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
+    assert "--spec-draft-model" not in argv
+    assert native(out, spec).at("expert.source").value == (spec.model,)
+    notes = line["strategy"]["notes"]
+    assert "draft head: embedded, drafts of up to 3 tokens" in notes
+    assert notes[-1].startswith("draft head: loaded; drafting 3 a step, all accepted, costs ")
+    (fact,) = asked(result, "decode_probe")
+    request = decode_steps.Request.parse(fact.arguments)
+    assert (request.model, request.head) == ((spec.model,), "")
+
+
+@linux_launch
 def test_an_embedded_head_is_left_out_when_unloaded_or_slower(tmp_path):
     inputs, spec, adapter, out, _ = flash_launch(tmp_path / "slow", head=False, measured=NEVER)
     adapter.host["model_facts"] = dict(adapter.host["model_facts"], embedded_draft_layers=1)
