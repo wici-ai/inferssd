@@ -814,25 +814,28 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __hip_fp8_e4m3_fnuz xf = *reinterpret_cast<const __hip_fp8_e4m3_fnuz *>(&bits);
     return static_cast<float>(xf) / 2;
-#else
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
+#elif defined(GGML_USE_HIP) && defined(RDNA4) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
+    // RDNA4 has native OCP E4M3 FP8 conversion hardware.
+    // Match CPU ggml_ue4m3_to_fp32 across all 256 accepted bytes: ignore bit 7 except 0x7F (0.0f) vs 0xFF (240.0f).
+    const uint32_t u    = x & 0x7Fu;
+    const uint32_t bits = u * (u != 0x7Fu);
+    const __hip_fp8_e4m3 xf = *reinterpret_cast<const __hip_fp8_e4m3 *>(&bits);
+    return x == 0xFF ? 240.0f : static_cast<float>(xf) * 0.5f;
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
 #else
-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
+    if (x == 0 || x == 0x7F) {
         return 0.0f;
     }
-    const int exp = (x >> 3) & 0xF;
-    const int man = x & 0x7;
-    float raw;
-    if (exp == 0) {
-        raw = ldexpf((float) man, -9);
-    } else {
-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const uint32_t man = x & 0x7u;
+    if (exp == 0u) {
+        return float(man) * (1.0f / 1024.0f);
     }
-    return static_cast<float>(raw / 2);
-#endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
+    const uint32_t bits = ((exp + 119u) << 23) | (man << 20);
+    return __uint_as_float(bits);
 #endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
 }
 
