@@ -37,23 +37,23 @@ ICONS = {
 # The two rows under the logo, each text with its width. The images fix the widths, so the rows look
 # the same in whichever font the reader has.
 LINKS = [  # file, icon, text at 14px
-    ("download", "download", "Download app", 96),
-    ("download-zh-CN", "download", "下载应用", 56),
-    ("website", "home", "Website", 53),
-    ("website-zh-CN", "home", "官网", 28),
-    ("blog", "book", "Blog", 31),
-    ("blog-zh-CN", "book", "博客", 28),
-    ("discord", "discord", "Discord", 52),
-    ("slack", "slack", "Slack", 37),
-    ("license", "law", "Apache-2.0", 75),
-    ("language", "globe", "简体中文", 56),
-    ("language-zh-CN", "globe", "English", 51),
+    ("link-download", "download", "Download app", 96),
+    ("link-download-zh-CN", "download", "下载应用", 56),
+    ("link-website", "home", "Website", 53),
+    ("link-website-zh-CN", "home", "官网", 28),
+    ("link-blog", "book", "Blog", 31),
+    ("link-blog-zh-CN", "book", "博客", 28),
+    ("link-discord", "discord", "Discord", 52),
+    ("link-slack", "slack", "Slack", 37),
+    ("link-license", "law", "Apache-2.0", 75),
+    ("link-language", "globe", "简体中文", 56),
+    ("link-language-zh-CN", "globe", "English", 51),
 ]
 PLATFORMS = [  # file, icon, name and backends at 13px
-    ("macos", "apple", ("macOS", 45), ("Metal", 32)),
-    ("windows", "windows", ("Windows", 57), ("CUDA · Vulkan", 87)),
-    ("linux", "linux", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
-    ("freebsd", "freebsd", ("FreeBSD", 55), ("Vulkan", 39)),
+    ("platform-macos", "apple", ("macOS", 45), ("Metal", 32)),
+    ("platform-windows", "windows", ("Windows", 57), ("CUDA · Vulkan", 87)),
+    ("platform-linux", "linux", ("Linux", 35), ("CUDA · ROCm · Vulkan", 138)),
+    ("platform-freebsd", "freebsd", ("FreeBSD", 55), ("Vulkan", 39)),
 ]
 PAD = 6  # on each side of a link; with the space between images, links are 16px apart
 
