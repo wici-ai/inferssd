@@ -135,6 +135,11 @@ static inline bool ggml_cuda_flash_attn_sparse_can_gather_kv(
     if ((int64_t) n_kv_max * K->ne[2] > INT32_MAX || (!V_is_K_view && (int64_t) n_kv_max * V->ne[2] > INT32_MAX)) {
         return false;
     }
+    // Head-inner gathered layout [D, ne12, gathered_kv, ne13] keeps nb12 = D*2 and nb11 = ne12*D*2 in int32_t.
+    if ((int64_t) K->ne[2] * K->ne[0] * (int64_t) sizeof(half) > INT32_MAX ||
+        (!V_is_K_view && (int64_t) V->ne[2] * V->ne[0] * (int64_t) sizeof(half) > INT32_MAX)) {
+        return false;
+    }
     if (gathered_kv * 2 > K->ne[1]) {
         return false;
     }
@@ -446,9 +451,12 @@ void launch_fattn_sparse_mma(
             }
         } else {
             K_f16_gather.alloc(k_el);
-            nb11   = K->ne[0] * sizeof(half);
-            nb12   = (size_t) gathered_kv * nb11;
-            nb13   = (size_t) K->ne[2] * nb12;
+            // Head-inner layout [D, ne12, gathered_kv, ne13] keeps nb12 and nb12*z_KV tiny (<= nb11 <= INT32_MAX)
+            // while row indexing uses int64_t(sp_idx)*stride_K, avoiding 32-bit head-stride overflow without
+            // widening fattn_kernel_t's int32_t nb12/nb22 arguments.
+            nb12   = K->ne[0] * sizeof(half);
+            nb11   = (size_t) K->ne[2] * nb12;
+            nb13   = (size_t) gathered_kv * nb11;
             K_data = (const char *) K_f16_gather.ptr;
 
             if (V_is_K_view) {
@@ -474,9 +482,9 @@ void launch_fattn_sparse_mma(
                             V, nullptr, sp_buf.ptr, V_f16_gather.ptr, nullptr,
                             Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
                 }
-                nb21   = V->ne[0] * sizeof(half);
-                nb22   = (size_t) gathered_kv * nb21;
-                nb23   = (size_t) V->ne[2] * nb22;
+                nb22   = V->ne[0] * sizeof(half);
+                nb21   = (size_t) V->ne[2] * nb22;
+                nb23   = (size_t) gathered_kv * nb21;
                 V_data = (const char *) V_f16_gather.ptr;
             }
 

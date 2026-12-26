@@ -507,7 +507,7 @@ static __global__ void flash_attn_sparse_gather_dequant_f16_kernel(
                 const int64_t i12    = dm.y;
                 const int32_t src_kv = row_idx[j];
                 const int64_t dst_kv = i1 * (int64_t) n_kv_max + j;
-                const int64_t y_off  = ((i13 * ne12 + i12) * gathered_kv + dst_kv) * ne00;
+                const int64_t y_off  = ((i13 * gathered_kv + dst_kv) * ne12 + i12) * ne00;
                 const int64_t ibk0   = i13 * ks03 + i12 * ks02 + int64_t(src_kv) * ks01;
                 dequant_op::apply(vx_k, ibk0, (half2 *) (y_k + y_off), nblocks, lane_id, subwarp_size);
                 if constexpr (paired_v) {
@@ -638,7 +638,7 @@ static __global__ void flash_attn_sparse_gather_cast_f16_kernel(
                 const int64_t i12    = dm.y;
                 const int32_t src_kv = row_idx[j];
                 const int64_t dst_kv = i1 * (int64_t) n_kv_max + j;
-                const int64_t y_off  = ((i13 * ne12 + i12) * gathered_kv + dst_kv) * ne00;
+                const int64_t y_off  = ((i13 * gathered_kv + dst_kv) * ne12 + i12) * ne00;
                 const src_t * xk_row = vx_k + i13 * ks03 + i12 * ks02 + int64_t(src_kv) * ks01;
                 half2 * yk2          = (half2 *) (y_k + y_off);
                 for (int64_t i2 = lane_id; i2 < ne00_2; i2 += subwarp_size) {
@@ -802,8 +802,8 @@ static __global__ void flash_attn_sparse_fallback_kernel(
         const int32_t ne01, const int32_t ne02,
         const int32_t nb01, const int32_t nb02, const int64_t nb03,
         const int32_t ne12,
-        const int32_t nb11, const int64_t nb12, const int64_t nb13,
-        const int32_t nb21, const int64_t nb22, const int64_t nb23,
+        const int32_t nb11, const int32_t nb12, const int64_t nb13,
+        const int32_t nb21, const int32_t nb22, const int64_t nb23,
         const int32_t ne33,
         const int32_t sp_stride,
         const int32_t count_ints) {
@@ -1070,9 +1070,9 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
             }
         } else {
             K_f16_gather.alloc(k_el);
-            nb11   = K->ne[0] * sizeof(half);
-            nb12   = (size_t) gathered_kv * nb11;
-            nb13   = (size_t) K->ne[2] * nb12;
+            nb12   = K->ne[0] * sizeof(half);
+            nb11   = (size_t) K->ne[2] * nb12;
+            nb13   = (size_t) gathered_kv * nb11;
             K_data = (const char *) K_f16_gather.ptr;
 
             if (V_is_K_view) {
@@ -1098,9 +1098,9 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
                             V, nullptr, sp_buf.ptr, V_f16_gather.ptr, nullptr,
                             Q->ne[1], mask->ne[3], n_kv_max, sp_stride, (int32_t) count_ints, main_stream);
                 }
-                nb21   = V->ne[0] * sizeof(half);
-                nb22   = (size_t) gathered_kv * nb21;
-                nb23   = (size_t) V->ne[2] * nb22;
+                nb22   = V->ne[0] * sizeof(half);
+                nb21   = (size_t) V->ne[2] * nb22;
+                nb23   = (size_t) gathered_kv * nb21;
                 V_data = (const char *) V_f16_gather.ptr;
             }
 
@@ -1235,8 +1235,8 @@ void ggml_cuda_flash_attn_ext_sparse_fallback(ggml_backend_cuda_context & ctx, g
         (int32_t) Q->ne[1], (int32_t) Q->ne[2],
         (int32_t) Q->nb[1], (int32_t) Q->nb[2], (int64_t) Q->nb[3],
         (int32_t) K->ne[2],
-        (int32_t) nb11, (int64_t) nb12, (int64_t) nb13,
-        (int32_t) nb21, (int64_t) nb22, (int64_t) nb23,
+        (int32_t) nb11, (int32_t) nb12, (int64_t) nb13,
+        (int32_t) nb21, (int32_t) nb22, (int64_t) nb23,
         (int32_t) mask->ne[3],
         sp_stride,
         (int32_t) count_ints);
