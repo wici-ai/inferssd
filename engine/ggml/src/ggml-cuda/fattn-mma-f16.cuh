@@ -632,7 +632,18 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
 
         if constexpr (nstages <= 1) {
-            __syncthreads(); // Only needed if tile_K == tile_V.
+#if defined(AMD_WMMA_AVAILABLE)
+            if constexpr (V_is_K_view && DKQ == 512 && DV == 512 && nbatch_V2 <= nbatch_K2) {
+                // On k0_start == 0, tile_K is reused read-only by i0_start == 0 of the VKQ loop;
+                // the trailing __syncthreads() of i0_start == 0 guards the subsequent tile_V write.
+                if (k0_start > 0) {
+                    __syncthreads(); // Only needed if tile_K == tile_V.
+                }
+            } else
+#endif // defined(AMD_WMMA_AVAILABLE)
+            {
+                __syncthreads(); // Only needed if tile_K == tile_V.
+            }
         }
     }
 
@@ -1007,6 +1018,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 
+
+#if defined(AMD_WMMA_AVAILABLE) && defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_sched_barrier)
+    if constexpr (V_is_K_view && nstages <= 1 && DKQ == 512 && DV == 512) {
+        // Without the V-load __syncthreads() before the reused i0_start == 0 tile,
+        // AMDGPU pre-RA scheduling merges softmax/VKQ_C rescaling with the first VKQ
+        // tile and increases VGPR spilling on 512/512 kernels.
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#endif // __has_builtin(__builtin_amdgcn_sched_barrier)
+#endif // defined(AMD_WMMA_AVAILABLE) && defined(__has_builtin)
 
     // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
 #pragma unroll
