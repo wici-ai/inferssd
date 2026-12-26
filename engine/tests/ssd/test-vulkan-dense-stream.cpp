@@ -97,30 +97,38 @@ struct temp_file {
 };
 #elif defined(_WIN32)
 struct temp_file {
+    std::wstring wpath;
     std::string path;
     HANDLE handle = INVALID_HANDLE_VALUE;
     temp_file() {
-        char dir[MAX_PATH] = {};
-        const DWORD dir_len = GetTempPathA(MAX_PATH, dir);
-        require(dir_len > 0 && dir_len < MAX_PATH, "GetTempPathA failed");
-        char file[MAX_PATH] = {};
-        require(GetTempFileNameA(dir, "ivk", 0, file) != 0, "GetTempFileNameA failed");
-        path = file;
-        handle = CreateFileA(
-            path.c_str(),
+        wchar_t dir[MAX_PATH] = {};
+        const DWORD dir_len = GetTempPathW(MAX_PATH, dir);
+        require(dir_len > 0 && dir_len < MAX_PATH, "GetTempPathW failed");
+        wchar_t file[MAX_PATH] = {};
+        require(GetTempFileNameW(dir, L"ivk", 0, file) != 0, "GetTempFileNameW failed");
+        wpath = file;
+        const int utf8_len = WideCharToMultiByte(
+            CP_UTF8, 0, wpath.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        require(utf8_len > 1, "WideCharToMultiByte length failed");
+        path.resize(static_cast<size_t>(utf8_len - 1));
+        require(WideCharToMultiByte(
+            CP_UTF8, 0, wpath.c_str(), -1, &path[0], utf8_len, nullptr, nullptr) > 0,
+            "WideCharToMultiByte conversion failed");
+        handle = CreateFileW(
+            wpath.c_str(),
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr,
             CREATE_ALWAYS,
             FILE_ATTRIBUTE_NORMAL,
             nullptr);
-        require(handle != INVALID_HANDLE_VALUE, "CreateFileA failed");
+        require(handle != INVALID_HANDLE_VALUE, "CreateFileW failed");
     }
     ~temp_file() {
         if (handle != INVALID_HANDLE_VALUE) {
             CloseHandle(handle);
         }
-        DeleteFileA(path.c_str());
+        DeleteFileW(wpath.c_str());
     }
     void write(const void * data, size_t bytes, uint64_t offset) const {
         LARGE_INTEGER li{};
@@ -608,10 +616,9 @@ void run_for_device(ggml_backend_dev_t vk_dev) {
         v = normal(rng);
     }
     const std::vector<float> ref_bounce = run_graph(sched, ref_w, r, 16, x_bounce);
-    std::vector<ggml_tensor *> ref_alt_w(n_host);
-    for (int i = 0; i < n_host; ++i) {
-        ref_alt_w[i] = dev[(i + 1) % n_host];
-    }
+    // Use q[n_host] (the resident matrix r) as the host-backing fallback weights so sum_i(w_i @ x)
+    // is mathematically distinct from sum_i(q[i] @ x) regardless of FP summation order.
+    std::vector<ggml_tensor *> ref_alt_w(n_host, dev[n_host]);
     const std::vector<float> ref_bounce_alt = run_graph(sched, ref_alt_w, r, 16, x_bounce);
     require(std::memcmp(ref_bounce.data(), ref_bounce_alt.data(), sizeof(float) * ref_bounce.size()) != 0,
             "distinct fallback reference must differ from primary reference");
@@ -750,7 +757,217 @@ void run_for_device(ggml_backend_dev_t vk_dev) {
         std::printf("bounce_admission_budget_ok\n");
     } else {
 #if defined(__linux__) || defined(_WIN32)
-        auto run_uma_drive_budget = [&](uint64_t room_bytes, bool expect_direct_stage) {
+        // UMA ring host-arbiter admission (independent of Direct I/O staging):
+        // 6 x 17 MiB (4096x4096 Q8_0) host weights need a 4-weight (~68 MiB) mapped UMA ring,
+        // while 2 weights need a 2-weight (~34 MiB) ring. Verify hard-limit refusal (< 68 MiB),
+        // admission under a sufficient limit, and ring growth (34 MiB -> 68 MiB) without double
+        // charging (limit 92 MiB < 34 + 68 MiB).
+        {
+            constexpr int64_t K_big = 4096;
+            constexpr int64_t M_big = 4096;
+            const size_t big_nbytes = ggml_row_size(GGML_TYPE_Q8_0, K_big) * M_big;
+            ggml_context * big_host_ctx = ggml_init(wparams);
+            ggml_context * big_dev_ctx = ggml_init(wparams);
+            std::vector<ggml_tensor *> big_host(n_host), big_dev(n_host + 1);
+            for (int i = 0; i < n_host; ++i) {
+                big_host[i] = ggml_new_tensor_2d(big_host_ctx, GGML_TYPE_Q8_0, K_big, M_big);
+                ggml_format_name(big_host[i], "blk.%d.ffn_up.weight", i);
+            }
+            for (int i = 0; i <= n_host; ++i) {
+                big_dev[i] = ggml_new_tensor_2d(big_dev_ctx, GGML_TYPE_Q8_0, K_big, M_big);
+                ggml_format_name(big_dev[i], "big_ring_dev.%d.weight", i);
+            }
+            backend_owner ref_gpu_own(ggml_backend_dev_init(vk_dev, nullptr), ggml_backend_free);
+            backend_owner ref_cpu_own(ggml_backend_cpu_init(), ggml_backend_free);
+            require(ref_gpu_own && ref_cpu_own, "uma ring budget reference backend init failed");
+            ggml_backend_buffer_t big_host_buf = ggml_backend_alloc_ctx_tensors(big_host_ctx, ref_cpu_own.get());
+            ggml_backend_buffer_t big_dev_buf = ggml_backend_alloc_ctx_tensors(big_dev_ctx, ref_gpu_own.get());
+            require(big_host_buf && big_dev_buf, "uma ring budget weight buffers");
+            ggml_backend_buffer_set_usage(big_host_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_buffer_set_usage(big_dev_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+            std::vector<uint8_t> big_q(big_nbytes);
+            const size_t n_blocks = big_nbytes / 34;
+            for (int i = 0; i <= n_host; ++i) {
+                for (size_t b = 0; b < n_blocks; ++b) {
+                    uint8_t * blk = big_q.data() + b * 34;
+                    blk[0] = 0x00;
+                    blk[1] = 0x24;
+                    const int8_t base_q = int8_t(((b * 7 + size_t(i) * 13) % 15) - 7);
+                    for (int j = 0; j < 32; ++j) {
+                        blk[2 + j] = uint8_t(int8_t(base_q + ((j & 3) - 1)));
+                    }
+                }
+                ggml_backend_tensor_set(big_dev[i], big_q.data(), 0, big_nbytes);
+                if (i < n_host) {
+                    ggml_backend_tensor_set(big_host[i], big_q.data(), 0, big_nbytes);
+                }
+            }
+            std::vector<float> xb(static_cast<size_t>(K_big));
+            for (size_t i = 0; i < xb.size(); ++i) {
+                xb[i] = float(int(i % 11) - 5) * 0.125f;
+            }
+            ggml_backend_t ref_bs[2] = { ref_gpu_own.get(), ref_cpu_own.get() };
+            sched_owner ref_sc(ggml_backend_sched_new(ref_bs, nullptr, 2, 2048, false, true), ggml_backend_sched_free);
+            require(ref_sc != nullptr, "uma ring budget reference scheduler");
+            const std::vector<ggml_tensor *> big_ref_2(big_dev.begin(), big_dev.begin() + 2);
+            const std::vector<ggml_tensor *> big_ref_all(big_dev.begin(), big_dev.begin() + n_host);
+            const std::vector<float> ref_big_2 = run_graph_dims(ref_sc.get(), big_ref_2, big_dev[n_host], K_big, M_big, 1, xb);
+            const std::vector<float> ref_big_all = run_graph_dims(ref_sc.get(), big_ref_all, big_dev[n_host], K_big, M_big, 1, xb);
+            ref_sc.reset();
+            ref_cpu_own.reset();
+            ref_gpu_own.reset();
+
+            auto run_uma_ring_budget = [&](uint64_t hard_limit_bytes, bool expect_ring, bool test_growth) {
+                auto rt = std::make_unique<llama_ssd_context>(options);
+                ssd::host::client_config cfg;
+#if defined(__linux__)
+                auto test_owner = std::make_shared<ssd::host::process_arbiter>(
+                    [hard_limit_bytes](const std::string & path, std::string & out) -> bool {
+                        if (path == "/proc/self/cgroup") { out = "0::/test\n"; return true; }
+                        if (path == "/sys/fs/cgroup/test/memory.max") { out = std::to_string(hard_limit_bytes) + "\n"; return true; }
+                        if (path == "/sys/fs/cgroup/test/memory.current") { out = "0\n"; return true; }
+                        if (path == "/sys/fs/cgroup/test/memory.stat") { out = "file 0\ninactive_file 0\nactive_file 0\n"; return true; }
+                        if (path == "/sys/fs/cgroup/memory.max") { out = "max\n"; return true; }
+                        if (path == "/proc/meminfo") { out = "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n"; return true; }
+                        if (path == "/proc/sys/vm/watermark_boost_factor") { out = "0\n"; return true; }
+                        if (path == "/proc/zoneinfo") { out = "Node 0, zone Normal\n  pages high 100\n"; return true; }
+                        return false;
+                    });
+#else
+                auto test_owner = std::make_shared<ssd::host::process_arbiter>();
+#endif
+                rt->host.reset();
+                rt->host_owner = std::move(test_owner);
+                auto made_host = rt->host_owner->make_client();
+                require(bool(made_host), "uma ring budget make_client failed");
+                rt->host = std::move(made_host.value);
+                rt->services.host = rt->host.get();
+
+                backend_owner g_own(ggml_backend_dev_init(vk_dev, nullptr), ggml_backend_free);
+                backend_owner c_own(ggml_backend_cpu_init(), ggml_backend_free);
+                require(g_own && c_own, "uma ring budget backend init failed");
+                rt->attach_backend(g_own.get(), LLAMA_SPLIT_MODE_NONE);
+
+                // Allocate r_big on g_own before measuring baseline process memory so hard_limit_bytes
+                // measures strictly the headroom available for the UMA ring.
+                ggml_context * r_ctx = ggml_init(wparams);
+                ggml_tensor * r_big = ggml_new_tensor_2d(r_ctx, GGML_TYPE_Q8_0, K_big, M_big);
+                ggml_format_name(r_big, "r_big.weight");
+                ggml_backend_buffer_t r_buf = ggml_backend_alloc_ctx_tensors(r_ctx, g_own.get());
+                require(r_buf != nullptr, "uma ring budget r_big alloc failed");
+                ggml_backend_buffer_set_usage(r_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_tensor_set(r_big, big_q.data(), 0, big_nbytes);
+#if !defined(__linux__)
+                {
+                    auto probe_owner = std::make_shared<ssd::host::process_arbiter>();
+                    auto probe_client = probe_owner->make_client();
+                    require(bool(probe_client), "uma ring budget probe make_client failed");
+                    ssd::host::client_config pcfg;
+                    pcfg.unified = true;
+                    pcfg.budget_bytes = 64ull << 30;
+                    require(bool(probe_client.value->configure(pcfg)), "uma ring budget probe configure failed");
+                    auto m = probe_client.value->measure(0);
+                    require(bool(m) && m.value.cgroup != ssd::host::room_unreadable, "uma ring budget probe measure failed");
+                    const uint64_t avail_plus_res = m.value.cgroup_surplus + pcfg.reserve_bytes;
+                    const uint64_t measured_used = pcfg.budget_bytes > avail_plus_res ? pcfg.budget_bytes - avail_plus_res : 0;
+                    cfg.budget_bytes = measured_used + hard_limit_bytes;
+                }
+#endif
+                cfg.unified = true;
+                require(bool(rt->host->configure(cfg)), "uma ring budget host configure failed");
+
+                ggml_backend_t bs[2] = { g_own.get(), c_own.get() };
+                sched_owner sc(ggml_backend_sched_new(bs, nullptr, 2, 2048, false, true), ggml_backend_sched_free);
+                require(sc != nullptr, "uma ring budget scheduler creation failed");
+                rt->stream.attach(sc.get());
+
+                if (test_growth) {
+                    const std::vector<ggml_tensor *> big_host_2(big_host.begin(), big_host.begin() + 2);
+                    ggml_backend_sched_ssd_copy_stats b0 = {};
+                    ggml_backend_sched_ssd_copy_stats_get(sc.get(), &b0);
+                    const std::vector<float> got2 = run_graph_dims(sc.get(), big_host_2, r_big, K_big, M_big, 1, xb);
+                    const copy_delta d2 = copies_since(sc.get(), b0);
+                    require(std::memcmp(got2.data(), ref_big_2.data(), sizeof(float) * got2.size()) == 0,
+                            "UMA ring growth step 1 product differs from resident reference");
+                    require(d2.tensors == 2 && d2.bytes == 2 * big_nbytes,
+                            "UMA ring growth step 1 did not stream 2 weights");
+                    const uint64_t ring1 = rt->stream.ring_bytes();
+                    require(ring1 >= 2 * big_nbytes && ring1 < 4 * big_nbytes,
+                            "unexpected initial 2-weight UMA ring size");
+                    const auto st1 = rt->host->state();
+                    require(bool(st1) && st1.value.pending_bytes == 0 && st1.value.granted >= ring1,
+                            "UMA ring step 1 host accounting mismatch");
+
+                    ggml_backend_sched_ssd_copy_stats b1 = {};
+                    ggml_backend_sched_ssd_copy_stats_get(sc.get(), &b1);
+                    const std::vector<float> got_all = run_graph_dims(sc.get(), big_host, r_big, K_big, M_big, 1, xb);
+                    const copy_delta d_all = copies_since(sc.get(), b1);
+                    require(std::memcmp(got_all.data(), ref_big_all.data(), sizeof(float) * got_all.size()) == 0,
+                            "UMA ring growth step 2 product differs from resident reference");
+                    require(d_all.tensors == n_host && d_all.bytes == n_host * big_nbytes,
+                            "UMA ring growth step 2 did not stream all weights under tight limit");
+                    const uint64_t ring2 = rt->stream.ring_bytes();
+                    require(ring2 >= 4 * big_nbytes && ring2 > ring1,
+                            "UMA ring did not grow to 4-weight size");
+                    const auto st2 = rt->host->state();
+                    require(bool(st2) && st2.value.pending_bytes == 0 && st2.value.granted >= st1.value.granted + ring2,
+                            "UMA ring growth host accounting mismatch");
+
+                    // Steady-state reuse of the grown ring must not re-admit or reallocate.
+                    const uint64_t granted_before_reuse = st2.value.granted;
+                    const std::vector<float> got_again = run_graph_dims(sc.get(), big_host, r_big, K_big, M_big, 1, xb);
+                    require(std::memcmp(got_again.data(), ref_big_all.data(), sizeof(float) * got_again.size()) == 0,
+                            "UMA ring steady-state product differs");
+                    const auto st3 = rt->host->state();
+                    require(bool(st3) && st3.value.pending_bytes == 0 && st3.value.granted == granted_before_reuse,
+                            "UMA ring steady-state reuse unexpectedly charged host arbiter");
+                } else {
+                    ggml_backend_sched_ssd_copy_stats b0 = {};
+                    ggml_backend_sched_ssd_copy_stats_get(sc.get(), &b0);
+                    const std::vector<float> got = run_graph_dims(sc.get(), big_host, r_big, K_big, M_big, 1, xb);
+                    const copy_delta d = copies_since(sc.get(), b0);
+                    require(std::memcmp(got.data(), ref_big_all.data(), sizeof(float) * got.size()) == 0,
+                            "UMA ring budget product differs from resident reference");
+                    const auto st = rt->host->state();
+                    require(bool(st) && st.value.pending_bytes == 0,
+                            "UMA ring budget left pending host ticket open");
+                    if (expect_ring) {
+                        require(d.tensors == n_host && d.bytes == n_host * big_nbytes,
+                                "UMA ring was not admitted under sufficient hard limit");
+                        require(rt->stream.ring_bytes() >= 4 * big_nbytes &&
+                                st.value.granted >= rt->stream.ring_bytes(),
+                                "UMA ring host admission grant not recorded");
+                    } else {
+                        require(d.tensors == 0 && rt->stream.ring_bytes() == 0,
+                                "UMA ring was not refused under hard limit below ring size");
+                        require(st.value.granted < big_nbytes,
+                                "refused UMA ring unexpectedly committed a ring-sized host grant");
+                    }
+                }
+
+                sc.reset();
+                rt->stream.release_ring();
+                ggml_backend_buffer_free(r_buf);
+                ggml_free(r_ctx);
+                c_own.reset();
+                g_own.reset();
+                rt.reset();
+            };
+
+            // 48 MiB hard limit is below the ~68 MiB 4-weight UMA ring -> must be refused cleanly.
+            run_uma_ring_budget(48ULL << 20, /*expect_ring=*/false, /*test_growth=*/false);
+            // 92 MiB fits the ~34 MiB ring and after replacement fits the ~68 MiB ring (92 < 34 + 68).
+            run_uma_ring_budget(92ULL << 20, /*expect_ring=*/true, /*test_growth=*/true);
+            std::printf("uma_ring_admission_budget_ok\n");
+
+            ggml_backend_buffer_free(big_host_buf);
+            ggml_backend_buffer_free(big_dev_buf);
+            ggml_free(big_host_ctx);
+            ggml_free(big_dev_ctx);
+        }
+
+        auto run_uma_drive_budget = [&](uint64_t room_bytes, bool expect_direct_stage) -> bool {
             temp_file uma_file;
             std::vector<uint64_t> uoff(n_host);
             uint64_t ucur = 4096 + 96;
@@ -765,14 +982,14 @@ void run_for_device(ggml_backend_dev_t vk_dev) {
             const int udirect = ssd::platform::open_direct(uma_file.path.c_str(), &uerr);
             if (udirect < 0) {
                 std::printf("uma_stage_admission_skipped (open_direct unavailable: %s)\n", uerr.c_str());
-                return;
+                return false;
             }
-            // Put primary weights q[i] on disk and rotated weights q[(i+1)%n_host] in the host backing
-            // buffer so output unambiguously distinguishes admitted Direct I/O (matches ref_bounce)
-            // from refused staging reading through the host backing (matches ref_bounce_alt).
+            // Put primary weights q[i] on disk and q[n_host] in the host backing buffer so output
+            // unambiguously distinguishes admitted Direct I/O (matches ref_bounce) from refused
+            // staging reading through the host backing (matches ref_bounce_alt).
             std::vector<uint8_t> ubacking(umap_bytes, 0);
             for (int i = 0; i < n_host; ++i) {
-                std::memcpy(ubacking.data() + uoff[i], q[(i + 1) % n_host].data(), nbytes);
+                std::memcpy(ubacking.data() + uoff[i], q[n_host].data(), nbytes);
             }
             ggml_backend_buffer_t umap_buf = ggml_backend_cpu_buffer_from_ptr(ubacking.data(), umap_bytes);
             ggml_backend_buffer_set_usage(umap_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -876,12 +1093,15 @@ void run_for_device(ggml_backend_dev_t vk_dev) {
             rt.reset();
             ggml_backend_buffer_free(umap_buf);
             ggml_free(ufile_ctx);
+            return true;
         };
 
         // 64 MiB cannot admit the 128 MiB Direct I/O staging ring; 256 MiB admits 1x staging cleanly.
-        run_uma_drive_budget(64ULL << 20, /*expect_direct_stage=*/false);
-        run_uma_drive_budget(256ULL << 20, /*expect_direct_stage=*/true);
-        std::printf("uma_stage_admission_budget_ok\n");
+        const bool ran_small = run_uma_drive_budget(64ULL << 20, /*expect_direct_stage=*/false);
+        const bool ran_large = run_uma_drive_budget(256ULL << 20, /*expect_direct_stage=*/true);
+        if (ran_small && ran_large) {
+            std::printf("uma_stage_admission_budget_ok\n");
+        }
 #endif
     }
 

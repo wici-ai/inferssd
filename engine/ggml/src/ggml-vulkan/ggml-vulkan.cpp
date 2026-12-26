@@ -22136,6 +22136,15 @@ ggml_backend_buffer_t vk_dense_stream_alloc_uma_ring_buffer(ggml_backend_t compu
     if (bytes > ctx->device->max_buffer_size) {
         return nullptr;
     }
+    ssd::host::allocation_ticket host_ticket;
+    if (ctx->ssd_services && ctx->ssd_services->host) {
+        auto admitted = ctx->ssd_services->host->take(
+            bytes, 0, ssd::host::requester::outside, false, ssd::host::allocation_class::external);
+        if (!admitted) {
+            return nullptr;
+        }
+        host_ticket = std::move(admitted.value);
+    }
     auto * buft_ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
     const std::vector<vk::MemoryPropertyFlags> uma_ring_flags = {
         vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
@@ -22161,6 +22170,9 @@ ggml_backend_buffer_t vk_dense_stream_alloc_uma_ring_buffer(ggml_backend_t compu
         }
         return nullptr;
     }
+    // First-touch every page while holding the host admission ticket so OS usage reflects the
+    // mapped UMA ring before commit() releases pending accounting.
+    std::memset(dev_buffer->ptr, 0, bytes);
     auto * bufctx = new (std::nothrow) ggml_backend_vk_buffer_context(
         ctx->device, std::move(dev_buffer), buft_ctx->name);
     if (!bufctx) {
@@ -22169,7 +22181,9 @@ ggml_backend_buffer_t vk_dense_stream_alloc_uma_ring_buffer(ggml_backend_t compu
     ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, bytes);
     if (!buffer) {
         delete bufctx;
+        return nullptr;
     }
+    host_ticket.commit();
     return buffer;
 }
 
