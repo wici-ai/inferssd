@@ -277,7 +277,17 @@ void run() {
     }
     // Stress concurrent HIP/CUDA graph captures against background Direct I/O copy_worker
     // stream-wait calls (reproduces ROCm hipErrorStreamCaptureIsolation / 905 if waits are not
-    // serialized against BeginCapture..EndCapture). Varying n_tokens forces fresh captures.
+    // serialized against BeginCapture..EndCapture). Keep each streamed shape stable across
+    // warmup and capture passes so the backend actually enters graph capture while copy_worker
+    // runs, and verify GGML_BACKEND_GRAPH_CAPTURES_PROC_NAME advances when graphs are enabled.
+    ggml_backend_reg_t gpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu));
+    const auto get_graph_captures = gpu_reg
+        ? reinterpret_cast<ggml_backend_graph_captures_t>(
+            ggml_backend_reg_get_proc_address(gpu_reg, GGML_BACKEND_GRAPH_CAPTURES_PROC_NAME))
+        : nullptr;
+    const bool graphs_enabled = get_graph_captures != nullptr &&
+        std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr;
+    const uint64_t captures_before = get_graph_captures ? get_graph_captures(gpu) : 0;
     for (int iter = 0; iter < 3; ++iter) {
         for (int n_tokens : { 1, 2, 3, 4, 8, 16, 32 }) {
             std::vector<float> x(size_t(K) * n_tokens);
@@ -285,13 +295,22 @@ void run() {
                 v = normal(rng);
             }
             const std::vector<float> ref = run_graph(sched, ref_w, r, n_tokens, x);
-            const std::vector<float> got = run_graph(sched, filed, r, n_tokens, x);
-            require(std::memcmp(got.data(), ref.data(), sizeof(float) * got.size()) == 0,
-                    "capture-overlap drive product differs at iter=" + std::to_string(iter) +
-                    " tokens=" + std::to_string(n_tokens));
+            for (int pass = 0; pass < 4; ++pass) {
+                const std::vector<float> got = run_graph(sched, filed, r, n_tokens, x);
+                require(std::memcmp(got.data(), ref.data(), sizeof(float) * got.size()) == 0,
+                        "capture-overlap drive product differs at iter=" + std::to_string(iter) +
+                        " tokens=" + std::to_string(n_tokens) + " pass=" + std::to_string(pass));
+            }
         }
     }
-    std::printf("drive_capture_overlap_ok\n");
+    const uint64_t captures_after = get_graph_captures ? get_graph_captures(gpu) : 0;
+    if (graphs_enabled) {
+        require(captures_after > captures_before,
+                "capture-overlap loop recorded zero device graph captures (" +
+                std::to_string(captures_before) + " -> " + std::to_string(captures_after) + ")");
+    }
+    std::printf("drive_capture_overlap_ok captures=%llu\n",
+                (unsigned long long) (captures_after - captures_before));
     // the file cut inside the last matrix: its read comes back short, and the graph fails
     require(ftruncate(data.fd, off_t(offset[n_host - 1] + nbytes / 2)) == 0, "truncate failed");
     {
