@@ -106,6 +106,193 @@ static void write_model(const fs::path & path, uint32_t n_ctx_train = 256) {
     require(gguf_write_to_file(model.get(), path.string().c_str(), false), "could not write the model fixture");
 }
 
+// Minimal 2-layer + 1-MTP-block hy_v4_flash fixture using plain GGUF names (safe on shared builds)
+// so server tests can exercise resident embedded MTP under FULL checkpoint mode (n_ubatch=1).
+static void write_hy_v4_flash_mtp_model(const fs::path & path) {
+    constexpr uint32_t n_ctx        = 256;
+    constexpr uint32_t n_embd       = 32;
+    constexpr uint32_t n_layer      = 2;
+    constexpr uint32_t n_nextn      = 1;
+    constexpr uint32_t n_block      = n_layer + n_nextn;
+    constexpr uint32_t n_ff         = 32;
+    constexpr uint32_t n_ff_exp     = 16;
+    constexpr uint32_t n_expert     = 2;
+    constexpr uint32_t n_exp_used   = 1;
+    constexpr uint32_t n_exp_shared = 1;
+    constexpr uint32_t n_latent     = 16;
+    constexpr uint32_t n_head       = 1;
+    constexpr uint32_t n_lora_q     = 32;
+    constexpr uint32_t n_lora_kv    = 512;
+    constexpr uint32_t n_k_mla      = 192;
+    constexpr uint32_t n_v_mla      = 128;
+    constexpr uint32_t n_rot        = 64;
+    constexpr uint32_t n_k_nope     = n_k_mla - n_rot;
+    constexpr uint32_t hc           = 2;
+    constexpr uint32_t n_idx        = 96;
+    constexpr uint32_t n_idx_head   = 1;
+    constexpr uint32_t kpool        = 4;
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({24u << 20, nullptr, false}), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> model(gguf_init_empty(), gguf_free);
+    require(weights && model, "could not create hy_v4_flash MTP model fixture");
+
+    gguf_set_val_str(model.get(), "general.architecture", "hy_v4_flash");
+    gguf_set_val_str(model.get(), "tokenizer.ggml.model", "llama");
+    gguf_set_val_u32(model.get(), "hy_v4_flash.vocab_size", vocab_size);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.context_length", n_ctx);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.embedding_length", n_embd);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.block_count", n_block);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.nextn_predict_layers", n_nextn);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.leading_dense_block_count", 1);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.feed_forward_length", n_ff);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_count", n_expert);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_used_count", n_exp_used);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_shared_count", n_exp_shared);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_latent_length", n_latent);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.expert_weights_scale", 1.0f);
+    gguf_set_val_bool(model.get(), "hy_v4_flash.expert_weights_norm", true);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.expert_gating_func", 2);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.head_count", n_head);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.head_count_kv", 1);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.key_length", n_lora_kv + n_rot);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.value_length", n_lora_kv);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.rope.dimension_count", n_rot);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.key_length_mla", n_k_mla);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.value_length_mla", n_v_mla);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.q_lora_rank", n_lora_q);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.kv_lora_rank", n_lora_kv);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.hyper_connection.count", hc);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.hyper_connection.epsilon", 1e-6f);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.hyper_connection.magnitude", 2.0f);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.sliding_window", 64);
+    gguf_set_val_f32(model.get(), "hy_v4_flash.rope.freq_base_swa", 10000.0f);
+    const uint32_t swa_pat[n_block]   = { 0, 1, 0 };
+    const uint32_t idx_types[n_block] = { 1, 0, 1 };
+    gguf_set_arr_data(model.get(), "hy_v4_flash.attention.sliding_window_pattern", GGUF_TYPE_UINT32, swa_pat, n_block);
+    gguf_set_arr_data(model.get(), "hy_v4_flash.attention.indexer.types", GGUF_TYPE_UINT32, idx_types, n_block);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.indexer.top_k", 8);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.indexer.head_count", n_idx_head);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.indexer.key_length", n_idx);
+    gguf_set_val_u32(model.get(), "hy_v4_flash.attention.indexer.kpool", kpool);
+    gguf_set_val_bool(model.get(), "hy_v4_flash.attention.indexer.kpool_select_tail", true);
+    gguf_set_val_u32(model.get(), "tokenizer.ggml.unknown_token_id", 0);
+    gguf_set_val_u32(model.get(), "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(model.get(), "tokenizer.ggml.eos_token_id", 2);
+
+    std::vector<std::string> words = { "<unk>", "<s>", "</s>" };
+    for (unsigned i = 0; i < 256; ++i) {
+        char word[7];
+        std::snprintf(word, sizeof(word), "<0x%02X>", i);
+        words.emplace_back(word);
+    }
+    std::vector<const char *> tok_ptrs;
+    for (const auto & word : words) {
+        tok_ptrs.push_back(word.c_str());
+    }
+    std::vector<int32_t> types(vocab_size, 6);
+    types[0] = 2;
+    types[1] = types[2] = 3;
+    const std::vector<float> scores(vocab_size, 0.0f);
+    gguf_set_arr_str(model.get(), "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+    gguf_set_arr_data(model.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_data(model.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+
+    const auto add_t = [&](const std::string & name, ggml_tensor * t, float val) {
+        ggml_set_name(t, name.c_str());
+        auto * data = static_cast<float *>(t->data);
+        std::fill(data, data + ggml_nelements(t), val);
+        gguf_add_tensor(model.get(), t);
+        return data;
+    };
+    const auto add1 = [&](const std::string & name, int64_t n0, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, n0), val);
+    };
+    const auto add2 = [&](const std::string & name, int64_t n0, int64_t n1, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, n0, n1), val);
+    };
+    const auto add3 = [&](const std::string & name, int64_t n0, int64_t n1, int64_t n2, float val = 0.0f) {
+        return add_t(name, ggml_new_tensor_3d(weights.get(), GGML_TYPE_F32, n0, n1, n2), val);
+    };
+
+    float * embd = add2("token_embd.weight", n_embd, vocab_size, 0.02f);
+    for (int i = 0; i < vocab_size; ++i) {
+        embd[i * n_embd + (i % n_embd)] = 0.35f;
+    }
+    add1("output_norm.weight", n_embd, 1.0f);
+    float * out_w = add2("output.weight", n_embd, vocab_size, 0.0f);
+    // Cycle A -> B -> C -> A deterministically with distinct margin over EOS.
+    out_w[tok_b * n_embd + (tok_a % n_embd)] = 4.0f;
+    out_w[tok_c * n_embd + (tok_b % n_embd)] = 4.0f;
+    out_w[tok_a * n_embd + (tok_c % n_embd)] = 4.0f;
+    add2("output_hc_fn.weight", hc * n_embd, hc, 0.01f);
+    add1("output_hc_base.weight", hc, 0.5f);
+    add1("output_hc_scale.weight", 1, 0.1f);
+
+    for (uint32_t i = 0; i < n_block; ++i) {
+        const auto block = "blk." + std::to_string(i) + ".";
+        const bool is_nextn = i >= n_layer;
+        add1(block + "attn_norm.weight", n_embd, 1.0f);
+        add1(block + "attn_sinks.weight", n_head, 0.0f);
+        add2(block + "attn_q_a.weight", n_embd, n_lora_q, 0.01f);
+        add1(block + "attn_q_a_norm.weight", n_lora_q, 1.0f);
+        add2(block + "attn_q_b.weight", n_lora_q, n_head * n_k_mla, 0.01f);
+        add2(block + "attn_kv_a_mqa.weight", n_embd, n_lora_kv + n_rot, 0.01f);
+        add1(block + "attn_kv_a_norm.weight", n_lora_kv, 1.0f);
+        add3(block + "attn_k_b.weight", n_k_nope, n_lora_kv, n_head, 0.01f);
+        add3(block + "attn_v_b.weight", n_lora_kv, n_v_mla, n_head, 0.01f);
+        add2(block + "attn_output.weight", n_head * n_v_mla, n_embd, 0.01f);
+        add2(block + "attn_gate.weight", n_embd, n_head * n_v_mla, 0.01f);
+        add1(block + "post_attention_norm.weight", n_embd, 1.0f);
+
+        if (!is_nextn) {
+            add2(block + "hc_attn_fn.weight", hc * n_embd, 2 * hc, 0.01f);
+            add1(block + "hc_attn_base.weight", 2 * hc, 0.25f);
+            add1(block + "hc_attn_scale.weight", 2, 0.1f);
+            add2(block + "hc_ffn_fn.weight", hc * n_embd, 2 * hc, 0.01f);
+            add1(block + "hc_ffn_base.weight", 2 * hc, 0.25f);
+            add1(block + "hc_ffn_scale.weight", 2, 0.1f);
+        } else {
+            add1(block + "nextn.enorm.weight", n_embd, 1.0f);
+            add1(block + "nextn.hnorm.weight", n_embd, 1.0f);
+            add2(block + "nextn.eh_proj.weight", 2 * n_embd, n_embd, 0.02f);
+            add1(block + "nextn.shared_head_norm.weight", n_embd, 1.0f);
+        }
+
+        add1(block + "ffn_norm.weight", n_embd, 1.0f);
+        add1(block + "post_ffw_norm.weight", n_embd, 1.0f);
+
+        if (idx_types[i]) {
+            add2(block + "indexer.attn_k.weight", n_embd, n_idx, 0.01f);
+            add1(block + "indexer.k_norm.weight", n_idx, 1.0f);
+            add2(block + "indexer_compressor_value.weight", n_idx, n_idx, 0.01f);
+            add2(block + "indexer_compressor_gate.weight", n_idx, n_idx, 0.01f);
+            add2(block + "indexer_compressor_ape.weight", n_idx, kpool, 0.01f);
+            add1(block + "indexer_compressor_norm.weight", n_idx, 1.0f);
+            add2(block + "indexer.attn_q_b.weight", n_lora_q, n_idx * n_idx_head, 0.01f);
+            add2(block + "indexer.proj.weight", n_embd, n_idx_head, 0.01f);
+        }
+
+        if (!is_nextn && i == 0) {
+            add2(block + "ffn_gate.weight", n_embd, n_ff, 0.01f);
+            add2(block + "ffn_down.weight", n_ff, n_embd, 0.01f);
+            add2(block + "ffn_up.weight", n_embd, n_ff, 0.01f);
+        } else {
+            add2(block + "ffn_gate_inp.weight", n_embd, n_expert, 0.01f);
+            add2(block + "ffn_routed_down.weight", n_embd, n_latent, 0.01f);
+            add2(block + "ffn_routed_up.weight", n_latent, n_embd, 0.01f);
+            add3(block + "ffn_gate_exps.weight", n_latent, n_ff_exp, n_expert, 0.01f);
+            add3(block + "ffn_up_exps.weight", n_latent, n_ff_exp, n_expert, 0.01f);
+            add3(block + "ffn_down_exps.weight", n_ff_exp, n_latent, n_expert, 0.01f);
+            add2(block + "ffn_gate_shexp.weight", n_embd, n_ff_exp * n_exp_shared, 0.01f);
+            add2(block + "ffn_down_shexp.weight", n_ff_exp * n_exp_shared, n_embd, 0.01f);
+            add2(block + "ffn_up_shexp.weight", n_embd, n_ff_exp * n_exp_shared, 0.01f);
+        }
+    }
+    require(gguf_write_to_file(model.get(), path.string().c_str(), false), "could not write hy_v4_flash MTP fixture");
+}
+
 struct server_run {
     server_context server;
     std::thread worker;
@@ -218,6 +405,142 @@ static void compare(const common_params & params, bool post_sampling) {
     }
 }
 
+// F6: Complete verification blocks must be budgeted against remaining logical batch capacity (n_batch)
+// across single and concurrent slots, including FULL checkpoint mode (n_ubatch=1 -> n_rs_seq=0).
+static void test_batch_budget_full_and_concurrent(const fs::path & work, const fs::path & llama_model) {
+    const fs::path mtp_model = work / "hy_v4_flash_mtp.gguf";
+    write_hy_v4_flash_mtp_model(mtp_model);
+
+    const llama_tokens prompt0 = { tok_c, tok_a, tok_b, tok_a };
+    const llama_tokens prompt1 = { tok_b, tok_c, tok_a, tok_b };
+
+    auto run_concurrent = [&](const common_params & params,
+                              const std::vector<llama_tokens> & prompts,
+                              int n_min, int n_max, int limit,
+                              bool check_zero_rs = false) {
+        server_run run(params);
+        if (check_zero_rs) {
+            require(llama_n_rs_seq(run.server.get_llama_context()) == 0,
+                    "n_ubatch=1 must clamp llama_n_rs_seq to 0 (FULL checkpoint mode)");
+        }
+        std::vector<server_response_reader> readers;
+        readers.reserve(prompts.size());
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            readers.push_back(run.server.get_response_reader());
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = readers.back().get_new_id();
+            task.tokens = server_tokens(prompts[i], false);
+            task.params.n_predict = limit;
+            task.params.stream = false;
+            task.params.return_tokens = true;
+            task.params.sampling.temp = 0;
+            task.params.speculative = params.speculative;
+            task.params.speculative.draft.n_min = n_min;
+            task.params.speculative.draft.n_max = n_max;
+            task.params.speculative.draft.p_min = 0.0f;
+            readers.back().post_task(std::move(task));
+        }
+
+        std::vector<generated> out(prompts.size());
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const auto result = readers[i].next([&] { return std::chrono::steady_clock::now() >= deadline; });
+            require(result && !result->is_error(), "batch-budgeted completion failed");
+            const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(result.get());
+            require(done != nullptr, "batch-budgeted completion did not finish");
+            out[i] = { done->tokens, done->probs_output, done->timings.draft_n, done->timings.draft_n_accepted,
+                       done->truncated, done->stop, json() };
+        }
+        return out;
+    };
+
+    // Non-speculative greedy baselines for hy_v4_flash_mtp.
+    common_params mtp_base;
+    mtp_base.model.path = mtp_model.string();
+    mtp_base.n_ctx = 256;
+    mtp_base.n_batch = 4;
+    mtp_base.n_ubatch = 1;
+    mtp_base.n_parallel = 1;
+    mtp_base.n_gpu_layers = 0;
+    mtp_base.devices = { nullptr };
+    mtp_base.cpuparams.n_threads = mtp_base.cpuparams_batch.n_threads = 1;
+    mtp_base.n_ctx_checkpoints = 0;
+    mtp_base.warmup = false;
+    mtp_base.fit_params = false;
+    mtp_base.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+
+    const auto ref0 = run_concurrent(mtp_base, { prompt0 }, 0, 0, 12)[0];
+    const auto ref1 = run_concurrent(mtp_base, { prompt1 }, 0, 0, 12)[0];
+    require(ref0.tokens.size() == 12 && ref1.tokens.size() == 12, "baseline hy_v4_flash completions stopped early");
+
+    // 1. Single request in FULL checkpoint mode (-np 1 -b 4 -ub 1 --spec-draft-n-max 1) with per-request
+    //    n_min = n_max = 4 (needs 5 rows > n_batch = 4): must skip drafting cleanly instead of overfilling batch.
+    common_params mtp_single = mtp_base;
+    mtp_single.speculative.type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+    mtp_single.speculative.draft.n_max = 1;
+    mtp_single.speculative.draft.p_min = 0.0f;
+    {
+        const auto got = run_concurrent(mtp_single, { prompt0 }, /*n_min=*/4, /*n_max=*/4, 12, /*check_zero_rs=*/true)[0];
+        require(got.drafted == 0 && got.tokens == ref0.tokens,
+                "single FULL-mode request exceeding n_batch must skip drafting and match greedy baseline");
+    }
+    // Same server with n_min = n_max = 2 (needs 3 rows <= n_batch = 4): must draft and match greedy baseline.
+    {
+        const auto got = run_concurrent(mtp_single, { prompt0 }, /*n_min=*/2, /*n_max=*/2, 12, /*check_zero_rs=*/true)[0];
+        require(got.drafted > 0 && got.tokens == ref0.tokens,
+                "single FULL-mode request fitting n_batch must draft and match greedy baseline");
+    }
+
+    // 2. Concurrent two-slot FULL checkpoint mode (-np 2 -b 4 -ub 1) with two proposals each (3 + 3 = 6 > 4):
+    //    must budget complete verification blocks across slots without overfilling or starving either slot.
+    common_params mtp_conc = mtp_single;
+    mtp_conc.n_parallel = 2;
+    mtp_conc.kv_unified = true;
+    mtp_conc.speculative.draft.n_max = 2;
+    {
+        const auto got = run_concurrent(mtp_conc, { prompt0, prompt1 }, /*n_min=*/2, /*n_max=*/2, 12, /*check_zero_rs=*/true);
+        require(got[0].drafted > 0 && got[1].drafted > 0,
+                "both concurrent FULL-mode slots must get turns to draft under n_batch=4");
+        require(got[0].tokens == ref0.tokens && got[1].tokens == ref1.tokens,
+                "concurrent FULL-mode slots must match non-speculative greedy baselines");
+    }
+
+    // 3. Concurrent two-slot ngram (-np 2 -b 4 -ub 4) with two proposals each (3 + 3 = 6 > 4):
+    //    exercises mixed accept/reject verification blocks across two concurrent slots on the bigram model.
+    {
+        common_params ng_base;
+        ng_base.model.path = llama_model.string();
+        ng_base.n_ctx = 256;
+        ng_base.n_batch = 4;
+        ng_base.n_ubatch = 4;
+        ng_base.n_parallel = 2;
+        ng_base.kv_unified = true;
+        ng_base.n_gpu_layers = 0;
+        ng_base.devices = { nullptr };
+        ng_base.cpuparams.n_threads = ng_base.cpuparams_batch.n_threads = 1;
+        ng_base.n_ctx_checkpoints = 0;
+        ng_base.warmup = false;
+        ng_base.fit_params = false;
+        ng_base.speculative.type = COMMON_SPECULATIVE_TYPE_NONE;
+
+        const llama_tokens ng_prompt = { tok_c, tok_a, tok_b, tok_a, tok_a, tok_c, tok_a };
+        const auto ng_ref = run_concurrent(ng_base, { ng_prompt }, 0, 0, n_predict)[0];
+
+        common_params ng_spec = ng_base;
+        ng_spec.speculative.type = COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+        ng_spec.speculative.ngram_simple.size_n = 2;
+        ng_spec.speculative.ngram_simple.size_m = 2;
+        ng_spec.speculative.draft.n_min = 2;
+        ng_spec.speculative.draft.n_max = 2;
+        const auto ng_got = run_concurrent(ng_spec, { ng_prompt, ng_prompt }, /*n_min=*/2, /*n_max=*/2, n_predict);
+        require(ng_got[0].drafted > 0 && ng_got[0].accepted > 0 &&
+                ng_got[1].drafted > 0 && ng_got[1].accepted > 0,
+                "both concurrent ngram slots must draft and accept under n_batch=4");
+        require(ng_got[0].tokens == ng_ref.tokens && ng_got[1].tokens == ng_ref.tokens,
+                "concurrent ngram slots under n_batch=4 must match greedy baseline");
+    }
+}
+
 int main() {
     const auto work = fs::temp_directory_path() / ("inferssd-draft-probs-" + std::to_string(std::random_device{}()));
     try {
@@ -250,6 +573,7 @@ int main() {
         compare(params, false);
         compare(params, true);
         compare_context_end(params, work);
+        test_batch_budget_full_and_concurrent(work, model);
         std::printf("ok\n");
         return 0;
     } catch (const std::exception & error) {

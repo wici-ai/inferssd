@@ -1754,7 +1754,61 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
                 ubatch_limit_diff = std::max(ubatch_limit_diff, std::fabs(got_a[i] - ref_a[i]));
                 ubatch_limit_diff = std::max(ubatch_limit_diff, std::fabs(got_b[i] - ref_b[i]));
             }
-            ubatch_limit_ok = clamp_ok && full_rej && ubatch_limit_diff < 1e-4f &&
+
+            // F7: zero-rollback n_ubatch=1 path with interleaved multi-sequence input (A0, B0, A1)
+            // must enforce n_ubatch=1 on every emitted ubatch (sizes 1, 1, 1, never 2, 1) and match references.
+            bool ubatch1_split_ok = false;
+            {
+                std::vector<int64_t> eval_ntoks;
+                llama_context_params cp1 = llama_context_default_params();
+                cp1.n_ctx           = n_ctx;
+                cp1.n_batch         = 128;
+                cp1.n_ubatch        = 1;
+                cp1.n_seq_max       = 2;
+                cp1.kv_unified      = true;
+                cp1.n_rs_seq        = 3;
+                cp1.flash_attn_type = fa;
+                cp1.offload_kqv     = false;
+                cp1.n_threads       = 1;
+                cp1.n_threads_batch = 1;
+                cp1.cb_eval = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+                    if (ask) {
+                        return strcmp(t->name, "hc_init") == 0;
+                    }
+                    static_cast<std::vector<int64_t> *>(ud)->push_back(t->ne[2]);
+                    return true;
+                };
+                cp1.cb_eval_user_data = &eval_ntoks;
+                llama_context_ptr c_ub1(llama_init_from_model(m_mtp.get(), cp1));
+                if (!c_ub1) {
+                    throw std::runtime_error("failed to create n_ubatch=1 hy_v4_flash MTP context");
+                }
+                eval_ntoks.clear();
+                llama_batch b1 = llama_batch_init(3, 0, 1);
+                common_batch_add(b1, tokens[0],   0, { 0 }, false);
+                common_batch_add(b1, tokens_b[0], 0, { 1 }, true);
+                common_batch_add(b1, tokens[1],   1, { 0 }, true);
+                const int rc1 = llama_decode(c_ub1.get(), b1);
+                llama_batch_free(b1);
+                if (rc1 == 0 && eval_ntoks.size() == 3 &&
+                        eval_ntoks[0] == 1 && eval_ntoks[1] == 1 && eval_ntoks[2] == 1) {
+                    const float * l_b0 = llama_get_logits_ith(c_ub1.get(), 1);
+                    const float * l_a1 = llama_get_logits_ith(c_ub1.get(), 2);
+                    auto c_ref1_a = make_ctx(m_mtp.get(), fa, 0, 1, false);
+                    auto c_ref1_b = make_ctx(m_mtp.get(), fa, 0, 1, false);
+                    const auto ref1_a1 = decode_seq_at(c_ref1_a.get(), 0, tokens,   0, 2);
+                    const auto ref1_b0 = decode_seq_at(c_ref1_b.get(), 0, tokens_b, 0, 1);
+                    float d1 = 0.0f;
+                    for (size_t i = 0; i < ref1_a1.size(); ++i) {
+                        d1 = std::max(d1, std::fabs(l_a1[i] - ref1_a1[i]));
+                        d1 = std::max(d1, std::fabs(l_b0[i] - ref1_b0[i]));
+                    }
+                    ubatch_limit_diff = std::max(ubatch_limit_diff, d1);
+                    ubatch1_split_ok = std::isfinite(d1) && d1 < 1e-4f;
+                }
+            }
+
+            ubatch_limit_ok = clamp_ok && full_rej && ubatch1_split_ok && ubatch_limit_diff < 1e-4f &&
                               draft_a.size() == 3 && draft_a == ref_da &&
                               draft_b.size() == 3 && draft_b == ref_db;
         }
