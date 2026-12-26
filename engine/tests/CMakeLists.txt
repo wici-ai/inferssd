@@ -1957,6 +1957,13 @@ inferssd_ci_test(test-recurrent-rollback-replay test-recurrent-rollback-replay)
 llama_build_and_test(test-mmq-moe-fast.cpp)
 inferssd_ci_test(test-mmq-moe-fast test-mmq-moe-fast)
 
+# Run explicitly on an owned HIP/ROCm GPU, outside CTest.
+#   cmake --build <build-dir> --target test-hip-nvfp4-scales && <build-dir>/bin/test-hip-nvfp4-scales
+if (GGML_HIP AND TARGET ggml-cpu)
+    llama_build(test-hip-nvfp4-scales.cpp)
+    target_include_directories(test-hip-nvfp4-scales PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+endif()
+
 llama_build(export-graph-ops.cpp)
 target_include_directories(export-graph-ops PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 if (TARGET gguf-model-data)
