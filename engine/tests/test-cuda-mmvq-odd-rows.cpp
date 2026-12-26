@@ -1,10 +1,9 @@
 // Bounds-sensitive regression test for multi-row-per-block MMVQ (mul_mat_vec_q) on odd row counts.
-// Verifies that when rows_per_block > 1 (e.g. RDNA4 and generic CUDA for ncols_dst=2..8),
-// the trailing block for an odd-M weight matrix never reads past row M-1 in either the ordinary
-// loop (Q4_0) or the hoisted-ncols loop (Q4_K, Q6_K, MXFP4, IQ4_XS, Q8_0), and matches CPU output.
+// Compare odd-M products with CPU results. Of the types tested here, Q4_K uses the
+// hoisted-ncols loop and Q4_0, Q6_K, MXFP4, IQ4_XS and Q8_0 use the ordinary loop.
 //
-// On Linux CUDA/HIP, maps the weight buffer directly against an unmapped PROT_NONE guard page via
-// hipHostRegister / cudaHostRegister so any OOB read of row M triggers a hardware GPU memory fault.
+// On Linux, when the runtime exports the host registration API, place the weights just
+// before a PROT_NONE page so a GPU read of row M can fault on the mapped allocation.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -285,8 +284,7 @@ int main() {
 #if defined(__linux__)
     const gpu_host_reg_api api = gpu_host_reg_api::resolve(is_rocm);
     if (api.valid()) {
-        // Test ordinary loop (Q4_0) and hoisted-ncols loop (Q4_K, Q6_K, MXFP4, IQ4_XS, Q8_0)
-        // directly against an unmapped PROT_NONE guard page.
+        // RDNA4 processes two Q8_0 rows per block only at N=8.
         for (ggml_type tp : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_XS }) {
             for (int64_t N : { int64_t(2), int64_t(4), int64_t(8) }) {
                 ok &= test_guard_page_oob(gpu, cpu, api, tp, 4097, 4096, N);
