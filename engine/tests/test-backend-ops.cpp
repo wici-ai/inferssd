@@ -11295,6 +11295,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 200, true,  false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 200, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16));
 
+    // Dense high-GQA-ratio MLA decode/small-batch cases (partial GQA grouping when qk_ratio > max_gqa):
+    for (int nb : { 1, 2, 4, 8 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {128, 1}, 512, nb, true, true,  0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, 512, nb, true, true,  0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 2, 1, 3}));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {128, 1},  512, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 20, 1},  512, 1, true, true,  0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, { 20, 1},  512, 4, true, true,  0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {128, 1}, 1024, 1, true, true,  0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, 1024, 4, true, true,  0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16,  {0, 2, 1, 3}, 0, 1));
+
     // Sparse FLASH_ATTN_EXT (ggml_flash_attn_ext_set_n_kv_max) covering decode,
     // prefill GQA head-grouped attention (DeepSeek-V4.1 MLA 576/512 + sinks & Qwen3.8 QSA 256/256),
     // quantized KV, ALiBi, softcap, large qk_ratio sub-tiling, and MHA fallback.
