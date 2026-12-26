@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <unordered_map>
 
 //
 // llama_kv_cache_dsa_iswa
@@ -142,12 +143,21 @@ void llama_kv_cache_dsa_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 llama_pos llama_kv_cache_dsa_iswa::seq_pos_min(llama_seq_id seq_id) const {
-    // the DSA cache is a superset of the SWA cache, so we can just check the SWA cache
-    return kv_swa->seq_pos_min(seq_id);
+    // the DSA cache is a superset of the SWA cache; when a rolling MTP hidden state is present,
+    // the sequence cannot be truncated earlier than the recurrent hidden-state floor either
+    llama_pos pos_min = kv_swa->seq_pos_min(seq_id);
+    if (mem_mtp_h) {
+        pos_min = std::max(pos_min, mem_mtp_h->seq_pos_min(seq_id));
+    }
+    return pos_min;
 }
 
 llama_pos llama_kv_cache_dsa_iswa::seq_pos_max(llama_seq_id seq_id) const {
-    return kv_swa->seq_pos_max(seq_id);
+    llama_pos pos_max = kv_swa->seq_pos_max(seq_id);
+    if (mem_mtp_h) {
+        pos_max = std::min(pos_max, mem_mtp_h->seq_pos_max(seq_id));
+    }
+    return pos_max;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa_iswa::memory_breakdown() const {
@@ -294,6 +304,45 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
             break;
         }
 
+        // Preserve each sequence's verification block in one ubatch when rollback planes are enabled:
+        // unequal sequence lengths under split_equal can peel off early rows and overwrite rollback history.
+        if (mem_mtp_h && !embd_all && mem_mtp_h->n_rs_seq > 0 && ubatches.size() > 1) {
+            std::unordered_map<llama_seq_id, uint32_t> total_toks;
+            std::unordered_map<llama_seq_id, uint32_t> last_toks;
+            for (const auto & ub : ubatches) {
+                for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+                    const uint32_t i = s * ub.n_seq_tokens;
+                    for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
+                        const llama_seq_id seq_id = ub.seq_id[i][j];
+                        total_toks[seq_id] += ub.n_seq_tokens;
+                        last_toks[seq_id]   = ub.n_seq_tokens;
+                    }
+                }
+            }
+            bool split_rollback = false;
+            for (const auto & [seq_id, total] : total_toks) {
+                const uint32_t need = std::min<uint32_t>(total, 1u + mem_mtp_h->n_rs_seq);
+                if (need >= 2 && last_toks[seq_id] < need) {
+                    split_rollback = true;
+                    break;
+                }
+            }
+            if (split_rollback) {
+                balloc.split_reset();
+                std::vector<llama_ubatch> seq_ubatches;
+                while (true) {
+                    auto ub = balloc.split_seq(n_ubatch);
+                    if (ub.n_tokens == 0) {
+                        break;
+                    }
+                    seq_ubatches.push_back(std::move(ub)); // NOLINT
+                }
+                if (balloc.get_n_used() == balloc.get_n_tokens() && mem_mtp_h->prepare(seq_ubatches)) {
+                    ubatches = std::move(seq_ubatches);
+                }
+            }
+        }
+
         if (mem_mtp_h && !mem_mtp_h->prepare(ubatches)) {
             break;
         }
@@ -403,6 +452,9 @@ void llama_kv_cache_dsa_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_
 }
 
 llama_pos llama_kv_cache_dsa_iswa::state_pos_min_at(llama_seq_id seq_id, llama_pos n_tokens) const {
+    if (mem_mtp_h) {
+        return mem_mtp_h->state_pos_min_at(seq_id, n_tokens);
+    }
     if (seq_id >= 0 && n_tokens == seq_pos_max(seq_id) + 1) {
         return kv_swa->state_pos_min_at(seq_id, n_tokens);
     }

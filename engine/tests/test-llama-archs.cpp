@@ -1529,12 +1529,13 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
         pos_index[i] = i;
     }
 
-    auto make_ctx = [&](llama_model * m, llama_flash_attn_type fa, uint32_t n_rs_seq) {
+    auto make_ctx = [&](llama_model * m, llama_flash_attn_type fa, uint32_t n_rs_seq, uint32_t n_seq_max = 1, bool kv_unified = false) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx           = n_ctx;
         cp.n_batch         = 128;
         cp.n_ubatch        = 64;
-        cp.n_seq_max       = 1;
+        cp.n_seq_max       = n_seq_max;
+        cp.kv_unified      = kv_unified;
         cp.n_rs_seq        = n_rs_seq;
         cp.flash_attn_type = fa;
         cp.offload_kqv     = false;
@@ -1547,13 +1548,14 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
         return c;
     };
 
-    auto decode_at = [&](llama_context * lctx, uint32_t i0, uint32_t i1, common_speculative * spec = nullptr) {
+    auto decode_seq_at = [&](llama_context * lctx, llama_seq_id seq_id, const std::vector<llama_token> & toks,
+                             uint32_t i0, uint32_t i1, common_speculative * spec = nullptr) {
         llama_batch batch = llama_batch_init(i1 - i0, 0, 1);
         for (uint32_t i = i0; i < i1; ++i) {
-            common_batch_add(batch, tokens[i], pos_index[i], { 0 }, i == i1 - 1);
+            common_batch_add(batch, toks[i], pos_index[i], { seq_id }, i == i1 - 1);
         }
         const int32_t rc = llama_decode(lctx, batch);
-        if (rc == 0 && spec != nullptr && !common_speculative_process(spec, batch, 0)) {
+        if (rc == 0 && spec != nullptr && !common_speculative_process(spec, batch, seq_id)) {
             llama_batch_free(batch);
             throw std::runtime_error("common_speculative_process failed for hy_v4_flash");
         }
@@ -1565,6 +1567,10 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
         return std::vector<float>(logits, logits + n_vocab);
     };
 
+    auto decode_at = [&](llama_context * lctx, uint32_t i0, uint32_t i1, common_speculative * spec = nullptr) {
+        return decode_seq_at(lctx, 0, tokens, i0, i1, spec);
+    };
+
     auto get_state = [](llama_context * lctx, llama_state_seq_flags flags = 0) {
         std::vector<uint8_t> ret(llama_state_seq_get_size_ext(lctx, 0, flags));
         if (llama_state_seq_get_data_ext(lctx, ret.data(), ret.size(), 0, flags) != ret.size()) {
@@ -1572,6 +1578,8 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
         }
         return ret;
     };
+
+    const std::vector<llama_token> tokens_b = get_tokens(48, n_vocab, seed + 1337);
 
     bool ok = true;
     for (const llama_flash_attn_type fa : { LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED }) {
@@ -1595,11 +1603,14 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
 
         // Draft 3 tokens after a 20-token prompt; drafting must preserve cache & hidden state bit-for-bit.
         decode_at(c_draft.get(), 0, 20, spec_draft.get());
+        const bool live_bounds_ok =
+            llama_memory_seq_pos_min(llama_get_memory(c_draft.get()), 0) == 19 &&
+            llama_state_seq_pos_min_at(c_draft.get(), 0, 20) == 19;
         const auto cp20       = get_state(c_draft.get(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         const auto full20     = get_state(c_draft.get(), 0);
         const std::vector<llama_token> p20(tokens.begin(), tokens.begin() + 20);
         const auto drafted20  = common_speculative_draft(spec_draft.get(), sparams, p20, tokens[20]);
-        const bool draft_ok   = drafted20.size() == 3 && get_state(c_draft.get(), 0) == full20;
+        const bool draft_ok   = live_bounds_ok && drafted20.size() == 3 && get_state(c_draft.get(), 0) == full20;
 
         // Verify 4 tokens (20..24), roll back 2 to pos 22 via rollback planes, continue and draft again.
         decode_at(c_draft.get(), 20, 24, spec_draft.get());
@@ -1618,7 +1629,68 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
         }
         const bool rb_ok = rolled_back && rb_max_diff < 1e-4f && got_draft23.size() == 3 && got_draft23 == ref_draft23;
 
-        // State save/restore/admit: full restore, PARTIAL_ONLY checkpoint + trim + replay, and negative checks.
+        // Two-sequence unequal verification lengths: submit 4 tokens (20..23) for seq 0 and 1 token (20) for seq 1
+        // in one batch with n_rs_seq=3, roll back all 3 proposals on seq 0 (pos 21..-1), and verify both sequences'
+        // continuation logits and MTP drafts match independent single-sequence decodes.
+        bool multi_rb_ok = false;
+        float multi_rb_diff = 0.0f;
+        {
+            auto c_multi = make_ctx(m_mtp.get(), fa, 3, /* n_seq_max */ 2, /* kv_unified */ true);
+            auto c_ref_a = make_ctx(m_mtp.get(), fa, 0, 1, false);
+            auto c_ref_b = make_ctx(m_mtp.get(), fa, 0, 1, false);
+            const std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec_m0(
+                    common_speculative_init(sparams, c_multi.get()), common_speculative_free);
+            const std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec_m1(
+                    common_speculative_init(sparams, c_multi.get()), common_speculative_free);
+            const std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec_ra(
+                    common_speculative_init(sparams, c_ref_a.get()), common_speculative_free);
+            const std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec_rb(
+                    common_speculative_init(sparams, c_ref_b.get()), common_speculative_free);
+
+            decode_seq_at(c_multi.get(), 0, tokens,   0, 20, spec_m0.get());
+            decode_seq_at(c_multi.get(), 1, tokens_b, 0, 20, spec_m1.get());
+
+            {
+                llama_batch batch = llama_batch_init(5, 0, 1);
+                for (uint32_t i = 20; i < 24; ++i) {
+                    common_batch_add(batch, tokens[i], pos_index[i], { 0 }, i == 23);
+                }
+                common_batch_add(batch, tokens_b[20], pos_index[20], { 1 }, true);
+                if (llama_decode(c_multi.get(), batch) != 0 ||
+                        !common_speculative_process(spec_m0.get(), batch, 0) ||
+                        !common_speculative_process(spec_m1.get(), batch, 1)) {
+                    llama_batch_free(batch);
+                    throw std::runtime_error("two-sequence unequal batch decode failed for hy_v4_flash MTP");
+                }
+                llama_batch_free(batch);
+            }
+
+            const bool rb3_ok = llama_memory_seq_rm(llama_get_memory(c_multi.get()), 0, 21, -1);
+            const auto got_a  = decode_seq_at(c_multi.get(), 0, tokens,   21, 22, spec_m0.get());
+            const auto got_b  = decode_seq_at(c_multi.get(), 1, tokens_b, 21, 22, spec_m1.get());
+            const std::vector<llama_token> pa22(tokens.begin(), tokens.begin() + 22);
+            const std::vector<llama_token> pb22(tokens_b.begin(), tokens_b.begin() + 22);
+            const auto draft_a = common_speculative_draft(spec_m0.get(), sparams, pa22, tokens[22]);
+            const auto draft_b = common_speculative_draft(spec_m1.get(), sparams, pb22, tokens_b[22]);
+
+            decode_seq_at(c_ref_a.get(), 0, tokens,   0, 21, spec_ra.get());
+            const auto ref_a   = decode_seq_at(c_ref_a.get(), 0, tokens,   21, 22, spec_ra.get());
+            const auto ref_da  = common_speculative_draft(spec_ra.get(), sparams, pa22, tokens[22]);
+
+            decode_seq_at(c_ref_b.get(), 0, tokens_b, 0, 21, spec_rb.get());
+            const auto ref_b   = decode_seq_at(c_ref_b.get(), 0, tokens_b, 21, 22, spec_rb.get());
+            const auto ref_db  = common_speculative_draft(spec_rb.get(), sparams, pb22, tokens_b[22]);
+
+            for (size_t i = 0; i < ref_a.size(); ++i) {
+                multi_rb_diff = std::max(multi_rb_diff, std::fabs(got_a[i] - ref_a[i]));
+                multi_rb_diff = std::max(multi_rb_diff, std::fabs(got_b[i] - ref_b[i]));
+            }
+            multi_rb_ok = rb3_ok && multi_rb_diff < 1e-4f &&
+                          draft_a.size() == 3 && draft_a == ref_da &&
+                          draft_b.size() == 3 && draft_b == ref_db;
+        }
+
+        // State save/restore/admit: full restore, PARTIAL_ONLY checkpoint + bounds + trim + replay, and negative checks.
         const bool admit_full = llama_ssd_state_admit(c_dst.get(), 0, nullptr, full20.data(), full20.size(), 0) ==
                                 LLAMA_SSD_STATE_ADMITTED;
         const bool set_full   = llama_state_seq_set_data_ext(c_dst.get(), full20.data(), full20.size(), 0, 0) ==
@@ -1628,6 +1700,10 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
                                                       LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == LLAMA_SSD_STATE_ADMITTED;
         const bool set_cp     = llama_state_seq_set_data_ext(c_dst.get(), cp20.data(), cp20.size(), 0,
                                                              LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == cp20.size();
+        const bool cp_bounds_ok =
+            llama_memory_seq_pos_min(llama_get_memory(c_dst.get()), 0) == 19 &&
+            llama_memory_seq_pos_max(llama_get_memory(c_dst.get()), 0) == 19 &&
+            !llama_memory_seq_rm(llama_get_memory(c_dst.get()), 0, 19, -1);
         const bool trimmed20  = llama_memory_seq_rm(llama_get_memory(c_dst.get()), 0, 20, -1);
         decode_at(c_dst.get(), 20, 22);
         const auto cp_logits22 = decode_at(c_dst.get(), 22, 23);
@@ -1652,11 +1728,78 @@ static bool test_hy_v4_flash_mtp(const size_t seed) {
             llama_ssd_state_admit(c_dst.get(),  0, nullptr, base_full20.data(), base_full20.size(), 0) == LLAMA_SSD_STATE_INVALID &&
             llama_ssd_state_admit(c_base.get(), 0, nullptr, full20.data(),      full20.size(),      0) == LLAMA_SSD_STATE_INVALID;
 
-        const bool state_ok = admit_full && set_full && admit_cp && set_cp && trimmed20 &&
+        // Masked vs unmasked NextN hidden-state export with sparse output flags (trunk and MTP draft).
+        bool nextn_export_ok = false;
+        {
+            const int32_t n_h = llama_model_n_embd_h(m_mtp.get());
+            auto run_export = [&](bool masked, std::vector<float> & trunk_h0, std::vector<float> & trunk_h1,
+                                  std::vector<float> & draft_h0, std::vector<float> & draft_h1) -> bool {
+                auto c_exp = make_ctx(m_mtp.get(), fa, 0);
+                llama_set_embeddings_nextn(c_exp.get(), true, masked);
+
+                // Trunk: 2 tokens, logits requested only on index 1 (sparse).
+                llama_batch b_trunk = llama_batch_init(2, 0, 1);
+                common_batch_add(b_trunk, tokens[0], 0, { 0 }, false);
+                common_batch_add(b_trunk, tokens[1], 1, { 0 }, true);
+                const int rc_trunk = llama_decode(c_exp.get(), b_trunk);
+                llama_batch_free(b_trunk);
+                if (rc_trunk != 0) {
+                    return false;
+                }
+                const float * th0 = llama_get_embeddings_nextn_ith(c_exp.get(), 0);
+                const float * th1 = llama_get_embeddings_nextn_ith(c_exp.get(), 1);
+                if (th1 == nullptr || (masked && th0 != nullptr) || (!masked && th0 == nullptr)) {
+                    return false;
+                }
+                trunk_h1.assign(th1, th1 + n_h);
+                if (!masked) {
+                    trunk_h0.assign(th0, th0 + n_h);
+                }
+
+                // Draft: 2 tokens, logits requested only on index 1 (sparse), feeding hidden rows from trunk.
+                std::vector<float> h_in(2 * n_h);
+                std::copy(trunk_h1.begin(), trunk_h1.end(), h_in.begin());
+                std::copy(trunk_h1.begin(), trunk_h1.end(), h_in.begin() + n_h);
+                llama_batch b_draft = llama_batch_init(2, 0, 1);
+                common_batch_add(b_draft, tokens[2], 2, { 0 }, false);
+                common_batch_add(b_draft, tokens[3], 3, { 0 }, true);
+                const int rc_draft = llama_decode_mtp(c_exp.get(), b_draft, h_in.data());
+                llama_batch_free(b_draft);
+                if (rc_draft != 0) {
+                    return false;
+                }
+                const float * dh0 = llama_get_embeddings_nextn_ith(c_exp.get(), 0);
+                const float * dh1 = llama_get_embeddings_nextn_ith(c_exp.get(), 1);
+                if (dh1 == nullptr || (masked && dh0 != nullptr) || (!masked && dh0 == nullptr)) {
+                    return false;
+                }
+                draft_h1.assign(dh1, dh1 + n_h);
+                if (!masked) {
+                    draft_h0.assign(dh0, dh0 + n_h);
+                }
+                return true;
+            };
+
+            std::vector<float> m_th0, m_th1, m_dh0, m_dh1;
+            std::vector<float> u_th0, u_th1, u_dh0, u_dh1;
+            if (run_export(/* masked */ true,  m_th0, m_th1, m_dh0, m_dh1) &&
+                run_export(/* masked */ false, u_th0, u_th1, u_dh0, u_dh1)) {
+                float diff_t = 0.0f, diff_d = 0.0f, diff_rows = 0.0f;
+                for (int32_t k = 0; k < n_h; ++k) {
+                    diff_t    = std::max(diff_t,    std::fabs(m_th1[k] - u_th1[k]));
+                    diff_d    = std::max(diff_d,    std::fabs(m_dh1[k] - u_dh1[k]));
+                    diff_rows = std::max(diff_rows, std::fabs(u_th0[k] - u_th1[k]));
+                }
+                nextn_export_ok = std::isfinite(diff_t) && std::isfinite(diff_d) &&
+                                  diff_t < 1e-4f && diff_d < 1e-4f && diff_rows > 1e-5f;
+            }
+        }
+
+        const bool state_ok = admit_full && set_full && admit_cp && set_cp && cp_bounds_ok && trimmed20 &&
                               cp_max_diff < 1e-4f && wrong_flags && trunc_invalid && cross_reject;
-        printf("hy_v4_flash MTP (fa=%d): draft=%d rb=%d (diff=%.3e) state=%d (cp_diff=%.3e)\n",
-               (int) fa, draft_ok, rb_ok, rb_max_diff, state_ok, cp_max_diff);
-        ok = ok && draft_ok && rb_ok && state_ok;
+        printf("hy_v4_flash MTP (fa=%d): draft=%d rb=%d (diff=%.3e) multi_rb=%d (diff=%.3e) state=%d (cp_diff=%.3e) nextn_export=%d\n",
+               (int) fa, draft_ok, rb_ok, rb_max_diff, multi_rb_ok, multi_rb_diff, state_ok, cp_max_diff, nextn_export_ok);
+        ok = ok && draft_ok && rb_ok && multi_rb_ok && state_ok && nextn_export_ok;
     }
     return ok;
 }
