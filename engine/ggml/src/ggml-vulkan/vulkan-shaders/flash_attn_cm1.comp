@@ -15,9 +15,12 @@
 #include "types.glsl"
 #include "flash_attn_base.glsl"
 
-// These need to be supported N,M values for a MatBc x MatBr x 16 coopmatmuladd
-const uint32_t MatBr = 16;
-const uint32_t MatBc = 16;
+// Supported M, N, K dimensions for a MatM x MatN x MatK coopmatmuladd.
+// MatM is specialized via constant_id 12 (16 for 16x16x16, 8 for 8x16x16);
+// Br == MatN == 16 and Bc == row_split * MatM.
+layout (constant_id = 12) const uint32_t MatM = 16;
+const uint32_t MatN = 16;
+const uint32_t MatK = 16;
 
 const uint32_t rows_per_thread = Br / row_split;
 const uint32_t cols_per_iter = gl_WorkGroupSize.x / row_split;
@@ -49,12 +52,12 @@ const uint32_t sfsh_u2_per_v4 = 2u;
 #endif
 const uint32_t sfsh_elems_u2 = Bc * sfshstride * sfsh_u2_per_v4;
 
-const uint32_t osh_stride = row_split * MatBr / 4;
-shared f16vec4 pvsh[MatBc * osh_stride];
+const uint32_t osh_stride = row_split * MatN / 4;
+shared f16vec4 pvsh[Br * osh_stride];
 
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
-const uint32_t kvsh_stride = (SHMEM_STAGING != 0 ? D_pad : MatBr) / 4 + 2; // in units of uvec2 (8B = f16vec4)
-const uint v_cols = MatBc / 4 * row_split; // total cols, 4 vec4s per MatBc * number of subgroups
+const uint32_t kvsh_stride = (SHMEM_STAGING != 0 ? D_pad : MatK) / 4 + 2; // in units of uvec2 (8B = f16vec4)
+const uint v_cols = MatN / 4 * row_split; // total cols, 4 vec4s per MatN * number of subgroups
 const uint vsh_stride = v_cols + 2;        // +2 pad avoids 16-way LDS bank conflicts on 128B rows
 
 // Shared staging buffer (uvec2 = 8 bytes = 1 f16vec4 = 2 floats).
@@ -390,11 +393,11 @@ void main() {
         }
 
         // K * Q^T -> S^T: Bc x HSK_pad * HSK_pad x Br -> Bc x Br
-        // Bc split across workgroup (four subgroups), loop over HSK in chunks of 16: 16 x 16 * 16 x 16 -> 16 x 16
-        // This is written transposed in order to allow for N being 8 if implementations need it
-        coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> SfMat = coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
-        coopmat<float16_t, gl_ScopeSubgroup, MatBc, 16, gl_MatrixUseA> KMat;
-        coopmat<float16_t, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> QMat;
+        // Bc split across workgroup (row_split subgroups), loop over HSK in chunks of MatK: MatM x MatK * MatK x MatN -> MatM x MatN
+        // This is written transposed in order to allow for M being 8 if implementations need it
+        coopmat<ACC_TYPE, gl_ScopeSubgroup, MatM, MatN, gl_MatrixUseAccumulator> SfMat = coopmat<ACC_TYPE, gl_ScopeSubgroup, MatM, MatN, gl_MatrixUseAccumulator>(0);
+        coopmat<float16_t, gl_ScopeSubgroup, MatM, MatK, gl_MatrixUseA> KMat;
+        coopmat<float16_t, gl_ScopeSubgroup, MatK, MatN, gl_MatrixUseB> QMat;
 
         if (SHMEM_STAGING == 0 && (SPARSE_MASK || BLOCK_SIZE > 1 || KV_bounds_check)) {
             // Stage row_split (4) d-tiles (64 halfs = v_cols f16vec4s = 128B coalesced row loads)
@@ -433,7 +436,7 @@ void main() {
                 [[unroll]] for (uint32_t dd = 0; dd < K_STAGE_TILES; ++dd) {
                     if ((HSK_pad % (16 * K_STAGE_TILES) == 0) || dd < d_tiles) {
                         const uint32_t d = d0 + dd;
-                        uint coord = (gl_SubgroupID * MatBc) * vsh_stride + dd * 4u;
+                        uint coord = (gl_SubgroupID * MatM) * vsh_stride + dd * 4u;
                         coopMatLoad(KMat, kvsh, coord, vsh_stride, gl_CooperativeMatrixLayoutRowMajor);
                         coopMatLoad(QMat, Qf, d * 16 / 4, qstride, gl_CooperativeMatrixLayoutColumnMajor);
                         SfMat = coopMatMulAdd(KMat, QMat, SfMat);
@@ -444,17 +447,17 @@ void main() {
         [[unroll]] for (uint32_t d = 0; d < HSK_pad / 16; ++d) {
             // If SHMEM_STAGING is set, a Bc * HSK_pad size tile of K is loaded to shmem
             // If not, f16 K is loaded directly from global memory if aligned, otherwise
-            // staged through a Bc * MatBr size staging buffer.
+            // staged through a Bc * MatK size staging buffer.
             // If K is not type f16, then it is always staged for dequantization.
             if (SHMEM_STAGING == 0) {
 #if BLOCK_SIZE == 1
             if (KV_bounds_check || d * 16 + 16 > HSK) {
 #endif
             barrier();
-            [[unroll]] for (uint32_t idx = 0; idx < Bc * MatBr / 4; idx += gl_WorkGroupSize.x) {
-                uint32_t col_vec = (idx + tid) % (MatBr / 4);
-                uint32_t row = (idx + tid) / (MatBr / 4);
-                if (idx + tid < Bc * MatBr / 4) {
+            [[unroll]] for (uint32_t idx = 0; idx < Bc * MatK / 4; idx += gl_WorkGroupSize.x) {
+                uint32_t col_vec = (idx + tid) % (MatK / 4);
+                uint32_t row = (idx + tid) / (MatK / 4);
+                if (idx + tid < Bc * MatK / 4) {
                     f16vec4 K_Tf = f16vec4(0);
                     if ((!KV_bounds_check || j * Bc + row < KV_eff) && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
                         const uint32_t k_row = SPARSE_MASK ? sp_idx_sh[row] : (j * Bc + row);
@@ -480,21 +483,21 @@ void main() {
             if (KV_bounds_check || d * 16 + 16 > HSK)
 #endif
             {
-                uint coord = (gl_SubgroupID * MatBc) * kvsh_stride;
+                uint coord = (gl_SubgroupID * MatM) * kvsh_stride;
                 coopMatLoad(KMat, kvsh, coord, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
             }
 #if BLOCK_SIZE == 1
             else {
-                const uint coord = k_offset / 4 + (j * Bc + gl_SubgroupID * MatBc) * k_stride / 4 + d * 16 / 4;
+                const uint coord = k_offset / 4 + (j * Bc + gl_SubgroupID * MatM) * k_stride / 4 + d * MatK / 4;
                 coopMatLoad(KMat, data_kv4, coord, k_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
             }
 #endif
             } else {
-                uint coord = (gl_SubgroupID * MatBc) * kvsh_stride + d * 16 / 4;
+                uint coord = (gl_SubgroupID * MatM) * kvsh_stride + d * MatK / 4;
                 coopMatLoad(KMat, kvsh, coord, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
             }
 
-            coopMatLoad(QMat, Qf, d * 16 / 4, qstride, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(QMat, Qf, d * MatK / 4, qstride, gl_CooperativeMatrixLayoutColumnMajor);
 
             SfMat = coopMatMulAdd(KMat, QMat, SfMat);
         }
@@ -503,7 +506,7 @@ void main() {
         if (kv_needs_stage || HSK != HSK_pad) {
             barrier(); // ensure all K coopMatLoads from kvsh finish before reusing kvsh as sfsh
         }
-        uint coord = gl_SubgroupID * MatBc * sfshstride * sfsh_u2_per_v4;
+        uint coord = gl_SubgroupID * MatM * sfshstride * sfsh_u2_per_v4;
         coopMatStore(SfMat, kvsh, coord, sfshstride * sfsh_u2_per_v4, gl_CooperativeMatrixLayoutRowMajor);
         barrier();
 
@@ -667,17 +670,24 @@ void main() {
         }
         barrier();
 
-        const uint num_hsv_tiles = (HSV + MatBc * row_split - 1) / (MatBc * row_split); // round up
+        const uint num_hsv_tiles = (HSV + MatN * row_split - 1) / (MatN * row_split); // round up
 
-        // Each subgroup handles HSV/4 columns
+        // Each subgroup handles MatN columns of V per hsv_tile
         [[unroll]] for (uint32_t hsv_tile = 0; hsv_tile < num_hsv_tiles; ++hsv_tile) {
-            const uint hsv_offset = (hsv_tile * row_split + gl_SubgroupID) * 16;
+            const uint hsv_offset = (hsv_tile * row_split + gl_SubgroupID) * MatN;
 
-            coopmat<float16_t, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> PVMat = coopmat<float16_t, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
+            // Br == 16, MatM in {8, 16}, so Br / MatM is 1 or 2.
+            // Use explicit accumulators with specialization-constant branching so MatM == 16
+            // eliminates PVMat1 completely and avoids arrays of cooperative matrices.
+            coopmat<float16_t, gl_ScopeSubgroup, MatM, MatN, gl_MatrixUseAccumulator> PVMat0 = coopmat<float16_t, gl_ScopeSubgroup, MatM, MatN, gl_MatrixUseAccumulator>(0);
+            coopmat<float16_t, gl_ScopeSubgroup, MatM, MatN, gl_MatrixUseAccumulator> PVMat1;
+            if (Br > MatM) {
+                PVMat1 = coopmat<float16_t, gl_ScopeSubgroup, MatM, MatN, gl_MatrixUseAccumulator>(0);
+            }
 
             // If SHMEM_STAGING is set, a Bc * HSV_pad size tile of V is already in kvsh.
             // If not, f16 aligned V is loaded directly from global memory; otherwise stage
-            // Bc x (16 * row_split) into bank-padded kvsh (128B coalesced row loads).
+            // Bc x (MatN * row_split) into bank-padded kvsh (128B coalesced row loads).
             if (SHMEM_STAGING == 0 && (SPARSE_MASK || BLOCK_SIZE > 1 || KV_bounds_check)) {
                 const uint v_total = Bc * v_cols;
                 const uint v_loads_per_thread = v_total / gl_WorkGroupSize.x;
@@ -686,7 +696,7 @@ void main() {
                     const uint idx = i * gl_WorkGroupSize.x + tid;
                     const uint row = idx / v_cols;
                     const uint col = idx % v_cols;
-                    const uint v_col = hsv_tile * MatBc * row_split + col * 4;
+                    const uint v_col = hsv_tile * MatN * row_split + col * 4;
 
                     f16vec4 V_Tf = f16vec4(0.0f);
                     if (!KV_bounds_check || (j * Bc + row < KV_eff && v_col < HSV)) {
@@ -705,48 +715,64 @@ void main() {
                 barrier();
 
                 if (hsv_offset < HSV_pad) {
-                    [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / MatBc; ++bc_chunk) {
-                        coopMatLoad(KMat, Psh, bc_chunk * MatBc * psh_stride, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
-                        const uint v_tile_offset = bc_chunk * MatBc * vsh_stride + gl_SubgroupID * (MatBc / 4);
+                    [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / MatK; ++bc_chunk) {
+                        const uint v_tile_offset = bc_chunk * MatK * vsh_stride + gl_SubgroupID * (MatN / 4);
                         coopMatLoad(QMat, kvsh, v_tile_offset, vsh_stride, gl_CooperativeMatrixLayoutRowMajor);
-                        PVMat = coopMatMulAdd(KMat, QMat, PVMat);
+
+                        const uint p_offset = bc_chunk * MatK * psh_stride;
+                        coopMatLoad(KMat, Psh, p_offset, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
+                        PVMat0 = coopMatMulAdd(KMat, QMat, PVMat0);
+                        if (Br > MatM) {
+                            coopMatLoad(KMat, Psh, p_offset + MatM / 4, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
+                            PVMat1 = coopMatMulAdd(KMat, QMat, PVMat1);
+                        }
                     }
 
-                    const uint o_offset = gl_SubgroupID * MatBr / 4;
-                    coopMatStore(PVMat, pvsh, o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
+                    const uint o_offset = gl_SubgroupID * (MatN / 4);
+                    coopMatStore(PVMat0, pvsh, o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
+                    if (Br > MatM) {
+                        coopMatStore(PVMat1, pvsh, MatM * osh_stride + o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
+                    }
                 }
             } else {
                 if (hsv_tile > 0) {
                     barrier();
                 }
-                const uint o_offset = gl_SubgroupID * MatBr / 4;
+                const uint o_offset = gl_SubgroupID * (MatN / 4);
 
                 if (hsv_offset < HSV_pad) {
-                    [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / MatBc; ++bc_chunk) {
-                        coopMatLoad(KMat, Psh, bc_chunk * MatBc * psh_stride, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
-
+                    [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / MatK; ++bc_chunk) {
                         if (SHMEM_STAGING == 0) {
 #if BLOCK_SIZE == 1
                             // F16 aligned values can be loaded directly from global memory
-                            const uint v_tile_row = j * Bc + bc_chunk * MatBc;
+                            const uint v_tile_row = j * Bc + bc_chunk * MatK;
                             const uint v_tile_offset = v_offset / 4 + v_tile_row * v_stride / 4 + hsv_offset / 4;
                             coopMatLoad(QMat, data_vv4, v_tile_offset, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
 #endif
                         } else {
-                            const uint v_tile_offset = bc_chunk * MatBc * kvsh_stride + (hsv_tile * row_split + gl_SubgroupID) * (MatBc / 4);
+                            const uint v_tile_offset = bc_chunk * MatK * kvsh_stride + (hsv_tile * row_split + gl_SubgroupID) * (MatN / 4);
                             coopMatLoad(QMat, kvsh, v_tile_offset, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
                         }
 
-                        PVMat = coopMatMulAdd(KMat, QMat, PVMat);
+                        const uint p_offset = bc_chunk * MatK * psh_stride;
+                        coopMatLoad(KMat, Psh, p_offset, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
+                        PVMat0 = coopMatMulAdd(KMat, QMat, PVMat0);
+                        if (Br > MatM) {
+                            coopMatLoad(KMat, Psh, p_offset + MatM / 4, psh_stride, gl_CooperativeMatrixLayoutColumnMajor);
+                            PVMat1 = coopMatMulAdd(KMat, QMat, PVMat1);
+                        }
                     }
 
-                    coopMatStore(PVMat, pvsh, o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatStore(PVMat0, pvsh, o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
+                    if (Br > MatM) {
+                        coopMatStore(PVMat1, pvsh, MatM * osh_stride + o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
+                    }
                 }
             }
 
             barrier();
 
-            const uint hsv_per_tile = row_split * MatBc;
+            const uint hsv_per_tile = row_split * MatN;
             const uint hsv_base = hsv_tile * hsv_per_tile;
 
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
