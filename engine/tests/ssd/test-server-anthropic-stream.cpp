@@ -393,8 +393,9 @@ static void test_stream_abort_logging() {
 
     std::mutex mu;
     std::condition_variable cv;
+    bool client_closed = false;
     bool abort_handler_done = false;
-    http.get("/stream-abort", [&](const server_http_req & req) -> server_http_res_ptr {
+    http.get("/stream-abort", [&](const server_http_req &) -> server_http_res_ptr {
         auto res = std::make_unique<server_http_res>();
         res->status = 200;
         res->content_type = "text/event-stream";
@@ -404,9 +405,13 @@ static void test_stream_abort_logging() {
             abort_handler_done = true;
             cv.notify_all();
         });
-        res->next = [count, done_flag, stop = req.should_stop](std::string & out) -> bool {
-            if (*count > 0) {
-                std::this_thread::sleep_for(10ms);
+        res->next = [&, count, done_flag](std::string & out) -> bool {
+            if (*count == 1) {
+                // Hold the second chunk until the client has returned from Get and closed the socket.
+                std::unique_lock<std::mutex> lock(mu);
+                if (!cv.wait_for(lock, 5s, [&] { return client_closed; })) {
+                    return false;
+                }
             }
             if (++(*count) > 256) {
                 return false;
@@ -419,31 +424,37 @@ static void test_stream_abort_logging() {
 
     http.is_ready.store(true);
     require(http.start(), "stream abort test: could not start HTTP server");
-    struct stop_http {
-        server_http_context & http;
-        ~stop_http() {
-            http.stop();
-            http.thread.join();
-        }
-    } stop{http};
-
-    httplib::Client client("127.0.0.1", http.port);
-    client.set_read_timeout(5s);
-    auto ok_res = client.Get("/stream-ok");
-    require(ok_res && ok_res->status == 200 && ok_res->body.find("[DONE]") != std::string::npos,
-            "stream abort test: normal stream should complete");
-
-    size_t received = 0;
-    client.Get("/stream-abort", [&](const char *, size_t len) {
-        received += len;
-        return false; // close connection immediately after first chunk
-    });
-    require(received > 0, "stream abort test: expected at least one chunk before client disconnect");
-
     {
-        std::unique_lock<std::mutex> lock(mu);
-        require(cv.wait_for(lock, 5s, [&] { return abort_handler_done; }),
-                "stream abort test: server stream response did not complete after disconnect");
+        struct stop_http {
+            server_http_context & http;
+            ~stop_http() {
+                http.stop();
+                http.thread.join();
+            }
+        } stop{http};
+
+        httplib::Client client("127.0.0.1", http.port);
+        client.set_read_timeout(5s);
+        auto head = client.Head("/stream-ok");
+        require(head && head->status == 200 && head->body.empty(),
+                "stream abort test: HEAD should complete without a body");
+        auto ok_res = client.Get("/stream-ok");
+        require(ok_res && ok_res->status == 200 && ok_res->body.find("[DONE]") != std::string::npos,
+                "stream abort test: normal stream should complete");
+
+        size_t received = 0;
+        client.Get("/stream-abort", [&](const char *, size_t len) {
+            received += len;
+            return false; // close connection immediately after first chunk
+        });
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            client_closed = true;
+            cv.notify_all();
+            require(received > 0, "stream abort test: expected at least one chunk before client disconnect");
+            require(cv.wait_for(lock, 5s, [&] { return abort_handler_done; }),
+                    "stream abort test: server stream response did not complete after disconnect");
+        }
     }
 
     common_log_flush(common_log_main());
