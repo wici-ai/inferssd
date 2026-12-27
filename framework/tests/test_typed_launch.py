@@ -851,3 +851,116 @@ def test_huggingface_snapshot_symlinks_keep_split_filenames(tmp_path):
     assert argv[argv.index("-m") + 1] == expected_model
     assert argv[argv.index("--mmproj") + 1] == expected_mmproj
     assert argv[argv.index("--spec-draft-model") + 1] == expected_draft
+
+
+def test_directory_symlink_with_dotdot_selects_posix_target(tmp_path):
+    """A directory link followed by '..' must resolve the parent link before appending basename."""
+    from inferssd.launch import typed_command
+
+    root_file = tmp_path / "m.gguf"
+    root_file.write_bytes(b"ROOT")
+    models_dir = tmp_path / "models"
+    quant_dir = models_dir / "quant"
+    quant_dir.mkdir(parents=True)
+    target_file = models_dir / "m.gguf"
+    target_file.write_bytes(b"MODELS")
+    current = tmp_path / "current"
+    try:
+        current.symlink_to(quant_dir)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+
+    traversing = current / ".." / "m.gguf"
+    parser = argparse.ArgumentParser()
+    typed_command.add_command(parser.add_subparsers(dest="command", required=True))
+    parsed = parser.parse_args(
+        [
+            "launch",
+            "--dry-run",
+            "--runtime-policy",
+            str(tmp_path / "p.json"),
+            "--model",
+            str(traversing),
+        ]
+    )
+    built = typed_command.specification(parsed)
+    assert Path(built.model) == target_file.resolve()
+    assert Path(built.model).read_bytes() == b"MODELS"
+
+    inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
+    host["model_facts"] = dict(host["model_facts"], paths=[str(target_file.resolve())])
+    result = resolve(inputs, replace(spec, model=str(traversing)), adapter, out)
+    assert result.code == 0
+    assert result.argv[result.argv.index("-m") + 1] == str(target_file.resolve())
+
+
+def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_linked(tmp_path):
+    """Alias and single-shard links resolve to target shards; HF snapshots keep links."""
+    from inferssd.launch import typed_command
+    from inferssd.machine.identity import NativeHost
+    from inferssd.machine.profile import model_files
+
+    # Target split model with two shards in models/
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    shard1 = models_dir / "Model-00001-of-00002.gguf"
+    shard2 = models_dir / "Model-00002-of-00002.gguf"
+    shard1.write_bytes(b"S1")
+    shard2.write_bytes(b"S2")
+
+    # Case 1: unnumbered alias link active.gguf -> models/Model-00001-of-00002.gguf
+    alias = tmp_path / "active.gguf"
+    # Case 2: numbered link to only shard 1 while shard 2 lives only in models/
+    links_dir = tmp_path / "links"
+    links_dir.mkdir()
+    single_shard_link = links_dir / "Model-00001-of-00002.gguf"
+    # Case 3: Hugging Face snapshot links to content-addressed blobs (both shards linked)
+    blobs_dir = tmp_path / "blobs"
+    blobs_dir.mkdir()
+    blob1 = blobs_dir / "aaaa1111"
+    blob2 = blobs_dir / "bbbb2222"
+    blob1.write_bytes(b"B1")
+    blob2.write_bytes(b"B2")
+    snap_dir = tmp_path / "snapshots" / "rev1"
+    snap_dir.mkdir(parents=True)
+    snap1 = snap_dir / "Snap-00001-of-00002.gguf"
+    snap2 = snap_dir / "Snap-00002-of-00002.gguf"
+    try:
+        alias.symlink_to(shard1)
+        single_shard_link.symlink_to(shard1)
+        snap1.symlink_to(blob1)
+        snap2.symlink_to(blob2)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+
+    parser = argparse.ArgumentParser()
+    typed_command.add_command(parser.add_subparsers(dest="command", required=True))
+    host = NativeHost()
+
+    for link, expected, expected_files in (
+        (alias, str(shard1.resolve()), {str(shard1.resolve()), str(shard2.resolve())}),
+        (
+            single_shard_link,
+            str(shard1.resolve()),
+            {str(shard1.resolve()), str(shard2.resolve())},
+        ),
+        (
+            snap1,
+            str(snap_dir.resolve() / snap1.name),
+            {str(blob1.resolve()), str(blob2.resolve())},
+        ),
+    ):
+        parsed = parser.parse_args(
+            [
+                "launch",
+                "--dry-run",
+                "--runtime-policy",
+                str(tmp_path / "p.json"),
+                "--model",
+                str(link),
+            ]
+        )
+        built = typed_command.specification(parsed)
+        assert built.model == expected
+        discovered = {path for path, _ in model_files(host, [built.model])}
+        assert discovered == expected_files

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,20 +11,53 @@ from typing import Optional, cast
 # The typed server launch offloads this many positions, including the output.
 GPU_LAYERS = 99
 
+_SPLIT_GGUF = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def _split_sibling_count(directory: Path, prefix: str, total_text: str) -> int:
+    total = int(total_text)
+    if total < 2:
+        return 1
+    return sum(
+        (directory / f"{prefix}-{index:05d}-of-{total_text}.gguf").is_file()
+        for index in range(1, total + 1)
+    )
+
 
 def preserve_file_symlink(path: Path) -> Path:
-    """Make PATH absolute and resolve its parent without dereferencing a file symlink.
+    """Resolve PATH's parent directories while keeping a file symlink when it owns the split set.
 
-    Hugging Face snapshot caches store symlinks whose basenames carry split-GGUF
-    numbering and extensions (e.g. ``Model-00001-of-00005.gguf``) pointing to
-    content-addressed blob hashes. Resolving only the parent preserves directory
-    canonicalization (such as ``/var`` -> ``/private/var``) while keeping the
-    symlink's filename intact for split-shard and companion-file discovery.
+    Resolves the expanded parent directory before appending the final basename so directory
+    symlinks followed by ``..`` (for example ``current/../m.gguf``) follow POSIX traversal.
+    When the final entry is a file symlink:
+    - Hugging Face snapshot links (``snapshots/<rev>/Model-00001-of-00005.gguf -> blobs/<hash>``)
+      retain the symlink path because the target blob lacks split numbering and ``.gguf`` naming.
+    - Alias links pointing to a numbered split target whose sibling shards live beside the target
+      (for example ``active.gguf -> models/Model-00001-of-00002.gguf``, or a single-shard link
+      whose sibling shards exist only beside the target) resolve to the target so split-shard
+      discovery in profiling, ``--ssd-model-facts``, and the server sees the full shard set.
     """
-    expanded = Path(os.path.abspath(path.expanduser()))
-    if not expanded.name:
+    expanded = path.expanduser()
+    if not expanded.name or expanded.name in (".", ".."):
         return expanded.resolve()
-    return expanded.parent.resolve() / expanded.name
+    parent = expanded.parent if str(expanded.parent) else Path(".")
+    candidate = parent.resolve() / expanded.name
+    if not candidate.is_symlink():
+        return candidate
+
+    resolved = candidate.resolve()
+    cand_split = _SPLIT_GGUF.match(candidate.name)
+    res_split = _SPLIT_GGUF.match(resolved.name)
+    if res_split is not None:
+        if cand_split is None:
+            return resolved
+        cand_count = _split_sibling_count(
+            candidate.parent, cand_split.group(1), cand_split.group(3)
+        )
+        res_count = _split_sibling_count(resolved.parent, res_split.group(1), res_split.group(3))
+        if res_count > cand_count:
+            return resolved
+    return candidate
 
 
 @dataclass(frozen=True)
