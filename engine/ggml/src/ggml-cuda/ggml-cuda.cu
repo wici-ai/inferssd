@@ -107,6 +107,11 @@ extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
 #include <unordered_map>
 #include <vector>
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+#include <pthread.h>
+#include <sys/resource.h>
+#endif
+
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
 [[noreturn]]
@@ -4653,8 +4658,66 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 }
 
 #ifdef USE_CUDA_GRAPH
+#if defined(GGML_USE_HIP)
+static size_t ggml_hip_graph_max_safe_nodes() {
+    // On ROCm (measured on ROCm 7.x x86_64), hipGraphInstantiate / hipGraphExecUpdate
+    // traverses linear node chains recursively (~384 B/frame), overflowing the default
+    // 8 MiB host stack above ~21,800 captured HIP graph nodes (e.g. 8,192 Stream-K ops
+    // x 3 launches = 24,576 nodes). Budget 512 B/node plus a 2 MiB reserve (or 25% of
+    // remaining stack when smaller) so oversized chains fall back to eager stream
+    // execution instead of SIGSEGV while keeping normal inference graphs on HIP graphs.
+    constexpr size_t bytes_per_node = 512;
+    size_t avail_bytes = 1024 * 1024; // conservative fallback on non-Linux (e.g. 1 MiB default stack)
+#if defined(__linux__)
+    struct hip_thread_stack_bounds {
+        uintptr_t low        = 0;
+        uintptr_t high       = 0;
+        size_t    fallback   = 8 * 1024 * 1024;
+        bool      has_bounds = false;
+
+        hip_thread_stack_bounds() {
+            struct rlimit rl{};
+            if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0) {
+                fallback = (size_t) rl.rlim_cur;
+            }
+            pthread_attr_t attr;
+            if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+                void * stack_addr = nullptr;
+                size_t attr_size  = 0;
+                if (pthread_attr_getstack(&attr, &stack_addr, &attr_size) == 0 && stack_addr != nullptr && attr_size > 0) {
+                    low        = (uintptr_t) stack_addr;
+                    high       = low + attr_size;
+                    fallback   = std::min(fallback, attr_size);
+                    has_bounds = true;
+                }
+                pthread_attr_destroy(&attr);
+            }
+        }
+    };
+    thread_local const hip_thread_stack_bounds bounds;
+    size_t stack_size = bounds.fallback;
+    if (bounds.has_bounds) {
+        volatile char local_probe = 0;
+        const uintptr_t cur_sp = (uintptr_t) &local_probe;
+        if (cur_sp > bounds.low && cur_sp <= bounds.high) {
+            stack_size = (size_t) (cur_sp - bounds.low);
+        }
+    }
+    avail_bytes = stack_size;
+#endif
+    const size_t reserve = std::min<size_t>(2 * 1024 * 1024, avail_bytes / 4);
+    if (avail_bytes <= reserve) {
+        return 0;
+    }
+    return (avail_bytes - reserve) / bytes_per_node;
+}
+#endif
+
 static bool ggml_cuda_graph_check_compability(const ggml_cgraph * cgraph, int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
+#if defined(GGML_USE_HIP)
+    size_t active_nodes = 0;
+#endif
 
     // Single pass over graph nodes to check CUDA graph compatibility:
     // - Wide-prefill graphs (MUL_MAT_ID ne[2] >= 384, exact work_tokens) exceed capture memory budgets.
@@ -4674,6 +4737,10 @@ static bool ggml_cuda_graph_check_compability(const ggml_cgraph * cgraph, int de
         if (ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) {
             continue;
         }
+
+#if defined(GGML_USE_HIP)
+        active_nodes++;
+#endif
 
         if (node->src[0] && node->src[0]->buffer && ggml_backend_buft_is_cuda_split(node->src[0]->buffer->buft)) {
 #ifndef NDEBUG
@@ -4696,6 +4763,15 @@ static bool ggml_cuda_graph_check_compability(const ggml_cgraph * cgraph, int de
             }
         }
     }
+
+#if defined(GGML_USE_HIP)
+    const size_t max_hip_nodes = ggml_hip_graph_max_safe_nodes();
+    if (active_nodes > max_hip_nodes) {
+        GGML_LOG_DEBUG("%s: disabling HIP graphs due to %zu active nodes exceeding safe stack limit %zu\n",
+                       __func__, active_nodes, max_hip_nodes);
+        return false;
+    }
+#endif
 
     return true;
 }
@@ -6165,6 +6241,28 @@ static bool ggml_cuda_graph_evaluate_and_capture(
 
     if (use_cuda_graph) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+#if defined(GGML_USE_HIP)
+        if (graph->graph != nullptr) {
+            size_t captured_nodes = 0;
+            CUDA_CHECK(cudaGraphGetNodes(graph->graph, nullptr, &captured_nodes));
+            const size_t max_hip_nodes = ggml_hip_graph_max_safe_nodes();
+            if (captured_nodes > max_hip_nodes) {
+                CUDA_CHECK(cudaGraphDestroy(graph->graph));
+                graph->graph = nullptr;
+                if (graph->instance != nullptr) {
+                    cuda_ctx->sync_active_stream_for_graph_destroy();
+                    ggml_backend_cuda_context::destroy_cuda_graph_instance(*graph);
+                }
+                graph->pool_end = 0;
+                graph->warmup_complete = false;
+                graph->disable_due_to_gpu_arch = true;
+                GGML_LOG_WARN("%s: disabling HIP graph capture for graph with %zu captured nodes "
+                    "(exceeds safe host-stack limit %zu); running eagerly\n",
+                    __func__, captured_nodes, max_hip_nodes);
+                return ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, graph_key);
+            }
+        }
+#endif
         const char * oom_stage = nullptr;
         const bool oom_fallback = ggml_cuda_graph_oom_fallback_allowed();
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
