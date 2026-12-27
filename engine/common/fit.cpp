@@ -597,7 +597,58 @@ static void common_params_fit_impl(
     }
 
     std::vector<ngl_t> ngl_per_device(nd);
-    std::vector<int64_t> mem = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
+    const std::vector<int64_t> mem_zero = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
+    std::vector<int64_t> mem = mem_zero;
+
+    auto fit_device_layers = [&](
+            int id,
+            uint32_t n_unassigned,
+            std::vector<ngl_t> & cur_ngl,
+            std::vector<int64_t> & cur_mem,
+            bool allow_ssd_homes) {
+        std::vector<ngl_t> ngl_per_device_high = cur_ngl;
+        ngl_per_device_high[id].n_layer = n_unassigned;
+        if (hp_nex > 0) {
+            ngl_per_device_high[id].n_part = size_t(id) < nd - 1 ? ngl_per_device_high[id].n_layer : ngl_per_device_high[id].n_layer - 1;
+        }
+        if (ngl_per_device_high[id].n_layer > 0) {
+            std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts, allow_ssd_homes);
+            if (mem_high[id] > targets[id]) {
+                assert(ngl_per_device_high[id].n_layer > cur_ngl[id].n_layer);
+                uint32_t delta = ngl_per_device_high[id].n_layer - cur_ngl[id].n_layer;
+                LOG_INF("%s: start filling device %" PRIu32 ", delta=%" PRIu32 "\n", __func__, id, delta);
+                while (delta > 1) {
+                    uint32_t step_size = int64_t(delta) * (targets[id] - cur_mem[id]) / (mem_high[id] - cur_mem[id]);
+                    step_size = std::max(step_size, uint32_t(1));
+                    step_size = std::min(step_size, delta - 1);
+
+                    std::vector<ngl_t> ngl_per_device_test = cur_ngl;
+                    ngl_per_device_test[id].n_layer += step_size;
+                    if (hp_nex) {
+                        ngl_per_device_test[id].n_part += size_t(id) == nd - 1 && ngl_per_device_test[id].n_part == 0 ?
+                            step_size - 1 : step_size; // the first layer is the output layer which must always be full
+                    }
+                    const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts, allow_ssd_homes);
+
+                    if (mem_test[id] <= targets[id]) {
+                        cur_ngl = ngl_per_device_test;
+                        cur_mem = mem_test;
+                        LOG_INF("%s: set ngl_per_device[%d].n_layer=%" PRIu32 "\n", __func__, id, cur_ngl[id].n_layer);
+                    } else {
+                        ngl_per_device_high = ngl_per_device_test;
+                        mem_high            = mem_test;
+                        LOG_INF("%s: set ngl_per_device_high[%d].n_layer=%" PRIu32 "\n", __func__, id, ngl_per_device_high[id].n_layer);
+                    }
+                    delta = ngl_per_device_high[id].n_layer - cur_ngl[id].n_layer;
+                }
+            } else {
+                assert(ngl_per_device_high[id].n_layer == n_unassigned);
+                cur_ngl = ngl_per_device_high;
+                cur_mem = mem_high;
+                LOG_INF("%s: set ngl_per_device[%d].n_layer=%" PRIu32 "\n", __func__, id, cur_ngl[id].n_layer);
+            }
+        }
+    };
 
     // optimize the number of layers per device using the method of false position:
     //   - ngl_per_device has 0 layers for each device, lower bound
@@ -611,6 +662,7 @@ static void common_params_fit_impl(
     } else {
         LOG_INF("%s: filling dense-only layers back-to-front:\n", __func__);
     }
+    std::vector<bool> fit_with_ssd_homes(nd, false);
     for (int id = nd - 1; id >= 0; id--) {
         uint32_t n_unassigned = hp_ngl + 1;
         bool other_gpu_assigned = false;
@@ -625,57 +677,69 @@ static void common_params_fit_impl(
         // whenever a split places layers on more than one GPU. While filling devices back-to-front
         // (id > 0), earlier devices 0..id-1 still hold 0 layers in intermediate probes, so keeping
         // ssd_homes=true would home repeating-layer weights on host and hide their VRAM cost until
-        // a second GPU receives a layer and homing switches off. Allow single-GPU homing only when
-        // device 0 is the sole GPU receiving layers (including the single-GPU nd == 1 case).
+        // a second GPU receives a layer and homing switches off. Price multi-GPU candidates as
+        // resident first, then revisit a sole active GPU (at any index) with ssd_homes=true below.
         const bool allow_ssd_homes = (id == 0 && !other_gpu_assigned);
+        fit_with_ssd_homes[id] = allow_ssd_homes;
 
-        std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
-        ngl_per_device_high[id].n_layer = n_unassigned;
-        if (hp_nex > 0) {
-            ngl_per_device_high[id].n_part = size_t(id) < nd - 1 ? ngl_per_device_high[id].n_layer : ngl_per_device_high[id].n_layer - 1;
-        }
-        if (ngl_per_device_high[id].n_layer > 0) {
-            std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts, allow_ssd_homes);
-            if (mem_high[id] > targets[id]) {
-                assert(ngl_per_device_high[id].n_layer > ngl_per_device[id].n_layer);
-                uint32_t delta = ngl_per_device_high[id].n_layer - ngl_per_device[id].n_layer;
-                LOG_INF("%s: start filling device %" PRIu32 ", delta=%" PRIu32 "\n", __func__, id, delta);
-                while (delta > 1) {
-                    uint32_t step_size = int64_t(delta) * (targets[id] - mem[id]) / (mem_high[id] - mem[id]);
-                    step_size = std::max(step_size, uint32_t(1));
-                    step_size = std::min(step_size, delta - 1);
-
-                    std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
-                    ngl_per_device_test[id].n_layer += step_size;
-                    if (hp_nex) {
-                        ngl_per_device_test[id].n_part += size_t(id) == nd - 1 && ngl_per_device_test[id].n_part == 0 ?
-                            step_size - 1 : step_size; // the first layer is the output layer which must always be full
-                    }
-                    const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts, allow_ssd_homes);
-
-                    if (mem_test[id] <= targets[id]) {
-                        ngl_per_device = ngl_per_device_test;
-                        mem            = mem_test;
-                        LOG_INF("%s: set ngl_per_device[%d].n_layer=%" PRIu32 "\n", __func__, id, ngl_per_device[id].n_layer);
-                    } else {
-                        ngl_per_device_high = ngl_per_device_test;
-                        mem_high            = mem_test;
-                        LOG_INF("%s: set ngl_per_device_high[%d].n_layer=%" PRIu32 "\n", __func__, id, ngl_per_device_high[id].n_layer);
-                    }
-                    delta = ngl_per_device_high[id].n_layer - ngl_per_device[id].n_layer;
-                }
-            } else {
-                assert(ngl_per_device_high[id].n_layer == n_unassigned);
-                ngl_per_device = ngl_per_device_high;
-                mem            = mem_high;
-                LOG_INF("%s: set ngl_per_device[%d].n_layer=%" PRIu32 "\n", __func__, id, ngl_per_device[id].n_layer);
-            }
-        }
+        fit_device_layers(id, n_unassigned, ngl_per_device, mem, allow_ssd_homes);
 
         const int64_t projected_margin = dmds_full[id].free - mem[id];
         LOG_INF(
             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
+    }
+
+    // If a multi-GPU dense fit with ssd_homes=true placed layers on at most one GPU,
+    // llama_model::load_tensors() will keep single-GPU dense homing active on that GPU regardless
+    // of its device index. Re-evaluate the sole eligible device with ssd_homes=true so secondary
+    // streaming GPUs retain full homed layer capacity when earlier GPUs receive 0 layers.
+    if (hp_nex == 0 && mparams->ssd_homes && nd > 1) {
+        size_t active_gpus = 0;
+        int sole_id = -1;
+        for (size_t id = 0; id < nd; ++id) {
+            if (ngl_per_device[id].n_layer > 0) {
+                ++active_gpus;
+                sole_id = int(id);
+            }
+        }
+        if (active_gpus == 1 && !fit_with_ssd_homes[sole_id] && ngl_per_device[sole_id].n_layer < hp_ngl + 1) {
+            std::vector<ngl_t> homed_ngl(nd);
+            std::vector<int64_t> homed_mem = mem_zero;
+            fit_device_layers(sole_id, hp_ngl + 1, homed_ngl, homed_mem, /*allow_ssd_homes=*/true);
+            if (homed_ngl[sole_id].n_layer >= ngl_per_device[sole_id].n_layer) {
+                ngl_per_device = std::move(homed_ngl);
+                mem            = std::move(homed_mem);
+                const int64_t projected_margin = dmds_full[sole_id].free - mem[sole_id];
+                LOG_INF(
+                    "%s: single-GPU dense homing revisit:\n%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+                    __func__, __func__, dev_names[sole_id].c_str(), ngl_per_device[sole_id].n_layer, mem[sole_id]/MiB, projected_margin/MiB);
+            }
+        } else if (active_gpus == 0) {
+            std::vector<int> candidates;
+            for (size_t id = 0; id < nd; ++id) {
+                if (!fit_with_ssd_homes[id] && targets[id] > 0) {
+                    candidates.push_back(int(id));
+                }
+            }
+            std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+                return targets[a] > targets[b];
+            });
+            for (int cand_id : candidates) {
+                std::vector<ngl_t> homed_ngl(nd);
+                std::vector<int64_t> homed_mem = mem_zero;
+                fit_device_layers(cand_id, hp_ngl + 1, homed_ngl, homed_mem, /*allow_ssd_homes=*/true);
+                if (homed_ngl[cand_id].n_layer > ngl_per_device[cand_id].n_layer) {
+                    ngl_per_device = std::move(homed_ngl);
+                    mem            = std::move(homed_mem);
+                    const int64_t projected_margin = dmds_full[cand_id].free - mem[cand_id];
+                    LOG_INF(
+                        "%s: single-GPU dense homing revisit:\n%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
+                        __func__, __func__, dev_names[cand_id].c_str(), ngl_per_device[cand_id].n_layer, mem[cand_id]/MiB, projected_margin/MiB);
+                    break;
+                }
+            }
+        }
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
