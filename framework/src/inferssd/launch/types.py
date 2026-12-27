@@ -11,8 +11,8 @@ from typing import Optional, cast
 # The typed server launch offloads this many positions, including the output.
 GPU_LAYERS = 99
 
-# Match llama_split_prefix (engine/src/llama.cpp): non-empty prefix and exact lowercase ".gguf".
-_SPLIT_GGUF = re.compile(r"^.+-\d{5}-of-\d{5}\.gguf$")
+# llama_split_prefix checks the full path. The absolute parent alone can supply the prefix.
+_SPLIT_GGUF = re.compile(r"-[0-9]{5}-of-[0-9]{5}\.gguf\Z")
 
 
 def preserve_file_symlink(path: Path) -> Path:
@@ -39,8 +39,8 @@ def preserve_file_symlink(path: Path) -> Path:
         return candidate
 
     resolved = candidate.resolve()
-    if _SPLIT_GGUF.match(candidate.name) is not None:
-        return candidate if _SPLIT_GGUF.match(resolved.name) is None else resolved
+    if _SPLIT_GGUF.search(candidate.name) is not None:
+        return candidate if _SPLIT_GGUF.search(resolved.name) is None else resolved
     if candidate.name.endswith(".gguf") and not resolved.name.endswith(".gguf"):
         return candidate
     return resolved

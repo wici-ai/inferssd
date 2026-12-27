@@ -921,6 +921,13 @@ def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_li
     shard1.write_bytes(b"S1")
     shard2.write_bytes(b"S2")
 
+    # A directory ending in a separator can itself be the gguf-split output prefix.
+    bare1 = shard1.parent / "-00001-of-00002.gguf"
+    bare2 = shard1.parent / "-00002-of-00002.gguf"
+    bare1.write_bytes(b"B1")
+    bare2.write_bytes(b"B2")
+    renamed = tmp_path / "Renamed-00001-of-00002.gguf"
+
     # Relocated split model (shard 1 in split_a/, shard 2 passed via --shard from external/)
     split_a = tmp_path / "split_a"
     split_a.mkdir()
@@ -971,6 +978,7 @@ def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_li
     snap2 = snap_dir / "Snap-00002-of-00002.gguf"
     try:
         alias.symlink_to(shard1)
+        renamed.symlink_to(bare1)
         single_shard_link.symlink_to(shard1)
         reloc_link.symlink_to(reloc1)
         stale_s1.symlink_to(rev2_s1)
@@ -992,6 +1000,13 @@ def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_li
             (),
             str(shard1.resolve()),
             {str(shard1.resolve()), str(shard2.resolve())},
+        ),
+        (
+            "directory_prefix",
+            renamed,
+            (),
+            str(bare1.resolve()),
+            {str(bare1.resolve()), str(bare2.resolve())},
         ),
         (
             "single_shard",
@@ -1070,4 +1085,5 @@ def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_li
         assert facts_calls[0][1] == expected, label
         if extra_shards:
             assert facts_calls[0][2:] == extra_shards, label
+            assert result.argv[result.argv.index("--shard") + 1] == extra_shards[0], label
         assert result.argv[result.argv.index("-m") + 1] == expected, label
