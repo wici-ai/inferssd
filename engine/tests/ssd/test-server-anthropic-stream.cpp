@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include "server-http.h"
 #include "gguf.h"
+#include "log.h"
 
 #include <cpp-httplib/httplib.h>
 #include <algorithm>
@@ -9,8 +10,10 @@
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -348,6 +351,117 @@ static void test_wire(const fs::path & model) {
     probe.check(client, outcome::late_error);
 }
 
+static void test_stream_abort_logging() {
+    const auto log_path = fs::temp_directory_path() / ("inferssd-stream-abort-" +
+        std::to_string(std::random_device{}()) + ".log");
+    struct log_guard {
+        const fs::path & path;
+        ~log_guard() {
+            common_log_flush(common_log_main());
+            common_log_set_file(common_log_main(), nullptr);
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } guard{log_path};
+
+    common_log_set_file(common_log_main(), log_path.string().c_str());
+    common_log_set_verbosity_thold(LOG_LEVEL_INFO);
+
+    common_params params;
+    params.hostname = "127.0.0.1";
+    params.port = 0;
+
+    server_http_context http;
+    require(http.init(params), "stream abort test: could not init HTTP server");
+
+    http.get("/stream-ok", [](const server_http_req &) -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "text/event-stream";
+        auto step = std::make_shared<int>(0);
+        res->next = [step](std::string & out) -> bool {
+            if (*step == 0) {
+                ++(*step);
+                out = "data: ok\n\n";
+                return true;
+            }
+            out = "data: [DONE]\n\n";
+            return false;
+        };
+        return res;
+    });
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool abort_handler_done = false;
+    http.get("/stream-abort", [&](const server_http_req & req) -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "text/event-stream";
+        auto count = std::make_shared<int>(0);
+        auto done_flag = std::shared_ptr<void>(nullptr, [&](void *) {
+            std::lock_guard<std::mutex> lock(mu);
+            abort_handler_done = true;
+            cv.notify_all();
+        });
+        res->next = [count, done_flag, stop = req.should_stop](std::string & out) -> bool {
+            if (*count > 0) {
+                std::this_thread::sleep_for(10ms);
+            }
+            if (++(*count) > 256) {
+                return false;
+            }
+            out.assign(65536, 'a');
+            return true;
+        };
+        return res;
+    });
+
+    http.is_ready.store(true);
+    require(http.start(), "stream abort test: could not start HTTP server");
+    struct stop_http {
+        server_http_context & http;
+        ~stop_http() {
+            http.stop();
+            http.thread.join();
+        }
+    } stop{http};
+
+    httplib::Client client("127.0.0.1", http.port);
+    client.set_read_timeout(5s);
+    auto ok_res = client.Get("/stream-ok");
+    require(ok_res && ok_res->status == 200 && ok_res->body.find("[DONE]") != std::string::npos,
+            "stream abort test: normal stream should complete");
+
+    size_t received = 0;
+    client.Get("/stream-abort", [&](const char *, size_t len) {
+        received += len;
+        return false; // close connection immediately after first chunk
+    });
+    require(received > 0, "stream abort test: expected at least one chunk before client disconnect");
+
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        require(cv.wait_for(lock, 5s, [&] { return abort_handler_done; }),
+                "stream abort test: server stream response did not complete after disconnect");
+    }
+
+    common_log_flush(common_log_main());
+    std::ifstream in(log_path);
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const std::string logs = buf.str();
+
+    require(logs.find("http: stream write failed on /stream-ok") == std::string::npos &&
+            logs.find("http: stream aborted on /stream-ok") == std::string::npos,
+            "stream abort test: normal stream completion must not emit abort warnings");
+    const bool logged_abort =
+        logs.find("http: stream write failed on /stream-abort") != std::string::npos ||
+        logs.find("http: stream aborted on /stream-abort") != std::string::npos;
+    require(logged_abort,
+            "stream abort test: expected abnormal stream termination warning in server log");
+}
+
 int main() {
     const auto model = fs::temp_directory_path() / ("inferssd-anthropic-stream-" +
         std::to_string(std::random_device{}()) + ".gguf");
@@ -361,6 +475,7 @@ int main() {
         check_slot_start_preserves_first_delta();
         write_model(model);
         test_wire(model);
+        test_stream_abort_logging();
         return 0;
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());

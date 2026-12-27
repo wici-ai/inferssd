@@ -6419,7 +6419,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             try {
                 if (req.should_stop()) {
-                    SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
+                    SRV_WRN("http: stopping stream on %s due to should_stop before next chunk\n", req.path.c_str());
                     res_this->rd.stop();
                     return false; // should_stop condition met
                 }
@@ -6473,7 +6473,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
 
                 if (result == nullptr) {
-                    SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
+                    SRV_WRN("http: stopping stream on %s due to should_stop while awaiting result\n", req.path.c_str());
                     GGML_ASSERT(req.should_stop());
                     rd.stop();
                     return false; // should_stop condition met
