@@ -309,7 +309,7 @@ class LiveArtifacts:
         if name == "engine_gpu_backends":
             # The build the server executable came from: build/bin/inferssd-server lies beside
             # build/CMakeCache.txt.
-            build = os.path.dirname(os.path.dirname(args[0]))
+            build = os.path.dirname(os.path.dirname(os.path.realpath(args[0])))
             try:
                 return list(cmake_gpu_backends(host.text(os.path.join(build, "CMakeCache.txt"))))
             except OSError:

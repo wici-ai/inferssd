@@ -810,3 +810,45 @@ def test_mmproj_works_with_hf_and_fails_before_download_when_missing(
     assert main(["serve", "-hf", "owner/model", "--mmproj", str(projector)]) == 0
     assert download.call_args.kwargs["auto_projector"] is False
     assert launch.call_args.args[0].mmproj == projector.absolute()
+
+
+def test_symlinked_model_mmproj_and_draft_keep_snapshot_names(ready_app, monkeypatch, tmp_path):
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(command.typed_command, "run", launch)
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    blob_model = blobs / "aa11bb22cc33"
+    blob_mmproj = blobs / "dd44ee55ff66"
+    blob_draft = blobs / "77889900aabb"
+    for blob in (blob_model, blob_mmproj, blob_draft):
+        blob.write_bytes(b"GGUF")
+    snap = tmp_path / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    link_model = snap / "Model-00001-of-00005.gguf"
+    link_mmproj = snap / "mmproj-Model-F16.gguf"
+    link_draft = snap / "mtp-Model-Q8_0.gguf"
+    try:
+        link_model.symlink_to(blob_model)
+        link_mmproj.symlink_to(blob_mmproj)
+        link_draft.symlink_to(blob_draft)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+
+    assert (
+        main(
+            [
+                "serve",
+                "-m",
+                str(link_model),
+                "--mmproj",
+                str(link_mmproj),
+                "--draft-model",
+                str(link_draft),
+            ]
+        )
+        == 0
+    )
+    args = launch.call_args.args[0]
+    assert args.model == link_model.absolute()
+    assert args.mmproj == link_mmproj.absolute()
+    assert args.draft_model == str(link_draft.absolute())

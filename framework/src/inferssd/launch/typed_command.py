@@ -31,7 +31,7 @@ from inferssd.launch.typed import (
     listen_host,
     resolve_typed,
 )
-from inferssd.launch.types import LaunchInput, Output, Threads
+from inferssd.launch.types import LaunchInput, Output, Threads, preserve_file_symlink
 from inferssd.machine.characteristics import dumps, load
 from inferssd.platform.policy import Policy
 from inferssd.platform.run_directory import reserve
@@ -204,7 +204,7 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
             raise ValueError("--set requires key=literal")
         overrides.append((key, value))
     return LaunchSpec(
-        str(args.model.resolve()),
+        str(preserve_file_symlink(args.model)),
         args.port,
         str(args.settings.resolve()) if args.settings else None,
         tuple(overrides),
@@ -228,7 +228,7 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
         split_mode=args.split_mode,
         tensor_split=args.tensor_split,
         draft_model=args.draft_model,
-        mmproj=str(args.mmproj.resolve()) if args.mmproj else None,
+        mmproj=str(preserve_file_symlink(args.mmproj)) if args.mmproj else None,
     )
 
 

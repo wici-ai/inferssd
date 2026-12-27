@@ -279,11 +279,13 @@ def run(args: argparse.Namespace) -> int:
     if mmproj is not None:
         command.extend(["--mmproj", str(mmproj)])
     if args.draft_model is not None:
-        draft_value = (
-            "off"
-            if args.draft_model.lower() == "off"
-            else str(Path(args.draft_model).expanduser().resolve(strict=True))
-        )
+        if args.draft_model.lower() == "off":
+            draft_value = "off"
+        else:
+            draft_path = Path(args.draft_model).expanduser().absolute()
+            if not draft_path.is_file():
+                raise ValueError(f"draft model file does not exist: {draft_path}")
+            draft_value = str(draft_path)
         command.extend(["--draft-model", draft_value])
     if args.context is not None:
         command.extend(["--context", str(args.context)])

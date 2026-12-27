@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, cast
 
 # The typed server launch offloads this many positions, including the output.
 GPU_LAYERS = 99
+
+
+def preserve_file_symlink(path: Path) -> Path:
+    """Make PATH absolute and resolve its parent without dereferencing a file symlink.
+
+    Hugging Face snapshot caches store symlinks whose basenames carry split-GGUF
+    numbering and extensions (e.g. ``Model-00001-of-00005.gguf``) pointing to
+    content-addressed blob hashes. Resolving only the parent preserves directory
+    canonicalization (such as ``/var`` -> ``/private/var``) while keeping the
+    symlink's filename intact for split-shard and companion-file discovery.
+    """
+    expanded = Path(os.path.abspath(path.expanduser()))
+    if not expanded.name:
+        return expanded.resolve()
+    return expanded.parent.resolve() / expanded.name
 
 
 @dataclass(frozen=True)

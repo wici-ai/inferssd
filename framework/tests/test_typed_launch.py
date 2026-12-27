@@ -780,3 +780,74 @@ def test_the_users_sampling_wins(tmp_path):
     assert argv[-3:] == ["--temp", "0.6", "--top-k=40"] and argv.count("--temp") == 1
     assert "--top-k" not in argv and argv[argv.index("--top-p") + 1] == "0.95"
     assert argv[argv.index("--min-p") + 1] == "0"
+
+
+def test_huggingface_snapshot_symlinks_keep_split_filenames(tmp_path):
+    """A Hugging Face snapshot symlink to a content-addressed blob keeps its split filename."""
+    from inferssd.launch import typed_command
+
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    blob_model = blobs / "cb384946fd222a4e6c7e91aab996b568"
+    blob_mmproj = blobs / "991234abcdef567890abcdef12345678"
+    blob_draft = blobs / "deadbeef0123456789abcdef01234567"
+    for blob in (blob_model, blob_mmproj, blob_draft):
+        blob.write_bytes(b"GGUF")
+
+    snapshot = tmp_path / "snapshots" / "rev1" / "UD-IQ1_S"
+    snapshot.mkdir(parents=True)
+    link_model = snapshot / "Model-UD-IQ1_S-00001-of-00005.gguf"
+    link_mmproj = snapshot / "mmproj-Model-F16.gguf"
+    link_draft = snapshot / "mtp-Model-Q8_0.gguf"
+    try:
+        link_model.symlink_to(blob_model)
+        link_mmproj.symlink_to(blob_mmproj)
+        link_draft.symlink_to(blob_draft)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+
+    parser = argparse.ArgumentParser()
+    typed_command.add_command(parser.add_subparsers(dest="command", required=True))
+    parsed = parser.parse_args(
+        [
+            "launch",
+            "--dry-run",
+            "--runtime-policy",
+            str(tmp_path / "policy.json"),
+            "--model",
+            str(link_model),
+            "--mmproj",
+            str(link_mmproj),
+            "--draft-model",
+            str(link_draft),
+        ]
+    )
+    built = typed_command.specification(parsed)
+    expected_model = str(snapshot.resolve() / link_model.name)
+    expected_mmproj = str(snapshot.resolve() / link_mmproj.name)
+    expected_draft = str(snapshot.resolve() / link_draft.name)
+    assert built.model == expected_model
+    assert built.mmproj == expected_mmproj
+
+    inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
+    host["model_facts"] = dict(host["model_facts"], paths=[expected_model])
+    asked = []
+
+    def observe(fact):
+        asked.append(fact)
+        return adapter(fact)
+
+    result = resolve(
+        inputs,
+        replace(spec, model=str(link_model), mmproj=str(link_mmproj), draft_model=str(link_draft)),
+        observe,
+        out,
+    )
+    assert result.code == 0
+    model_facts_calls = [fact.arguments for fact in asked if fact.name == "model_facts"]
+    assert len(model_facts_calls) == 1
+    assert model_facts_calls[0][1] == expected_model
+    argv = list(result.argv)
+    assert argv[argv.index("-m") + 1] == expected_model
+    assert argv[argv.index("--mmproj") + 1] == expected_mmproj
+    assert argv[argv.index("--spec-draft-model") + 1] == expected_draft

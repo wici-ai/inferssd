@@ -8,7 +8,7 @@ from pathlib import Path
 
 from inferssd.engine import decode_steps
 from inferssd.launch.resources import GPU_BACKENDS
-from inferssd.launch.types import Fact, LaunchInput, Reply
+from inferssd.launch.types import Fact, LaunchInput, Reply, preserve_file_symlink
 from inferssd.machine import characteristics
 from inferssd.strategy import inputs as strategy_inputs
 
@@ -65,7 +65,7 @@ class RecordedArtifacts:
             path = args[0]
             if path == "~" or path.startswith("~/"):
                 path = dict(self.inputs.environment).get("HOME", str(Path.home())) + path[1:]
-            return Reply(str(Path(path).expanduser().resolve()))
+            return Reply(str(preserve_file_symlink(Path(path))))
         if name == "write_exclusive":
             with Path(args[0]).open("x", encoding="utf-8", newline="\n") as stream:
                 stream.write(args[1])
