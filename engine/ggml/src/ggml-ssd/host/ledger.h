@@ -4,14 +4,11 @@
 //  - envelope: every finite memory.max among this process's cgroup and its ancestors. On a discrete GPU it is the
 //    term that binds. On a unified-memory GPU (DGX Spark, Jetson), the GPU driver may or may not charge device
 //    allocations to the allocating cgroup's memory.current (as unattributed kernel pages in memory.stat `kernel`).
-//    Any portion of the caches' and homed layers' device memory (device_held) not already offset by this process's
-//    own leaf unattributed `kernel` pages counts as used beside memory.current, so the GPU tier, homed layers and RAM
-//    cache share one envelope without double-counting when the kernel charges device allocations to the cgroup.
-//    Deduplication is intentionally stateless (reading only the leaf cgroup's current memory.stat residual rather than
-//    tracking per-allocation kernel deltas across asynchronous concurrent allocations and driver memory pools): on
-//    non-charging kernels it adds full device_held, and even if another cgroup's warm driver pool is reused alongside
-//    freshly charged untracked GPU memory (e.g. KV), neither cgroup OOM (governed by memory.current) nor system OOM
-//    (governed by MemAvailable in the system term) can occur.
+//    The ledger adds the GPU tier's and homed layers' device memory (device_held) to memory.current only to the
+//    extent it exceeds the leaf cgroup's unattributed kernel bytes. A missing or zero residual leaves the full
+//    device_held charge. This estimate cannot distinguish individual allocations: charges for KV or retained
+//    driver pages can offset cache pages reused from another cgroup's pool. The system term still guards cache
+//    growth, but required allocations can retry against the hard limits alone after reclaim.
 //  - system: MemAvailable less the floor. On a unified-memory GPU every live device allocation comes out of the
 //    same DRAM, so this term sees the GPU tier, the homed layers, the KV cache, the dense weights and pinned
 //    buffers.
