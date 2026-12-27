@@ -853,6 +853,10 @@ def test_huggingface_snapshot_symlinks_keep_split_filenames(tmp_path):
     assert argv[argv.index("--spec-draft-model") + 1] == expected_draft
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows collapses '..' lexically before resolving directory symlinks",
+)
 def test_directory_symlink_with_dotdot_selects_posix_target(tmp_path):
     """A directory link followed by '..' must resolve the parent link before appending basename."""
     from inferssd.launch import typed_command
