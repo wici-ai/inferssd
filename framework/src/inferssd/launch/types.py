@@ -11,31 +11,24 @@ from typing import Optional, cast
 # The typed server launch offloads this many positions, including the output.
 GPU_LAYERS = 99
 
-_SPLIT_GGUF = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
-
-
-def _split_sibling_count(directory: Path, prefix: str, total_text: str) -> int:
-    total = int(total_text)
-    if total < 2:
-        return 1
-    return sum(
-        (directory / f"{prefix}-{index:05d}-of-{total_text}.gguf").is_file()
-        for index in range(1, total + 1)
-    )
+# Match llama_split_prefix (engine/src/llama.cpp): non-empty prefix and exact lowercase ".gguf".
+_SPLIT_GGUF = re.compile(r"^.+-\d{5}-of-\d{5}\.gguf$")
 
 
 def preserve_file_symlink(path: Path) -> Path:
-    """Resolve PATH's parent directories while keeping a file symlink when it owns the split set.
+    """Resolve PATH's parent directories, keeping a file symlink only when its target loses naming.
 
     Resolves the expanded parent directory before appending the final basename so directory
-    symlinks followed by ``..`` (for example ``current/../m.gguf``) follow POSIX traversal.
-    When the final entry is a file symlink:
-    - Hugging Face snapshot links (``snapshots/<rev>/Model-00001-of-00005.gguf -> blobs/<hash>``)
-      retain the symlink path because the target blob lacks split numbering and ``.gguf`` naming.
-    - Alias links pointing to a numbered split target whose sibling shards live beside the target
-      (for example ``active.gguf -> models/Model-00001-of-00002.gguf``, or a single-shard link
-      whose sibling shards exist only beside the target) resolve to the target so split-shard
-      discovery in profiling, ``--ssd-model-facts``, and the server sees the full shard set.
+    symlinks followed by ``..`` follow OS traversal semantics. When the final entry is a file
+    symlink:
+    - If the resolved target already carries a valid lowercase ``.gguf`` name (and split numbering
+      ``-XXXXX-of-YYYYY.gguf`` whenever the link itself is split-numbered), resolve to the target
+      so aliases, relocated ``--shard`` layouts, and updated revision links keep the canonical
+      target shard set without mixing stale sibling links.
+    - If the link provides lowercase ``.gguf`` or split numbering that the target lacks (such as
+      Hugging Face cache links ``snapshots/<rev>/Model-00001-of-00005.gguf -> blobs/<hash>``),
+      keep the link path so split discovery, ``--ssd-model-facts``, and the server see the
+      expected GGUF and shard names.
     """
     expanded = path.expanduser()
     if not expanded.name or expanded.name in (".", ".."):
@@ -46,18 +39,11 @@ def preserve_file_symlink(path: Path) -> Path:
         return candidate
 
     resolved = candidate.resolve()
-    cand_split = _SPLIT_GGUF.match(candidate.name)
-    res_split = _SPLIT_GGUF.match(resolved.name)
-    if res_split is not None:
-        if cand_split is None:
-            return resolved
-        cand_count = _split_sibling_count(
-            candidate.parent, cand_split.group(1), cand_split.group(3)
-        )
-        res_count = _split_sibling_count(resolved.parent, res_split.group(1), res_split.group(3))
-        if res_count > cand_count:
-            return resolved
-    return candidate
+    if _SPLIT_GGUF.match(candidate.name) is not None:
+        return candidate if _SPLIT_GGUF.match(resolved.name) is None else resolved
+    if candidate.name.endswith(".gguf") and not resolved.name.endswith(".gguf"):
+        return candidate
+    return resolved
 
 
 @dataclass(frozen=True)

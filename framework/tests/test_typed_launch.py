@@ -853,12 +853,8 @@ def test_huggingface_snapshot_symlinks_keep_split_filenames(tmp_path):
     assert argv[argv.index("--spec-draft-model") + 1] == expected_draft
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="Windows collapses '..' lexically before resolving directory symlinks",
-)
-def test_directory_symlink_with_dotdot_selects_posix_target(tmp_path):
-    """A directory link followed by '..' must resolve the parent link before appending basename."""
+def test_directory_symlink_with_dotdot_selects_native_target(tmp_path):
+    """A directory link followed by '..' must resolve the same file the OS opens."""
     from inferssd.launch import typed_command
 
     root_file = tmp_path / "m.gguf"
@@ -870,11 +866,12 @@ def test_directory_symlink_with_dotdot_selects_posix_target(tmp_path):
     target_file.write_bytes(b"MODELS")
     current = tmp_path / "current"
     try:
-        current.symlink_to(quant_dir)
+        current.symlink_to(quant_dir, target_is_directory=True)
     except OSError:
         pytest.skip("symlinks unavailable on this platform")
 
     traversing = current / ".." / "m.gguf"
+    native_target = traversing.resolve()
     parser = argparse.ArgumentParser()
     typed_command.add_command(parser.add_subparsers(dest="command", required=True))
     parsed = parser.parse_args(
@@ -888,18 +885,30 @@ def test_directory_symlink_with_dotdot_selects_posix_target(tmp_path):
         ]
     )
     built = typed_command.specification(parsed)
-    assert Path(built.model) == target_file.resolve()
-    assert Path(built.model).read_bytes() == b"MODELS"
+    assert os.path.samefile(built.model, traversing)
+    assert Path(built.model) == native_target
+    if sys.platform != "win32":
+        assert Path(built.model) == target_file.resolve()
+        assert Path(built.model).read_bytes() == b"MODELS"
 
     inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
-    host["model_facts"] = dict(host["model_facts"], paths=[str(target_file.resolve())])
-    result = resolve(inputs, replace(spec, model=str(traversing)), adapter, out)
+    host["model_facts"] = dict(host["model_facts"], paths=[str(native_target)])
+    asked = []
+
+    def observe(fact):
+        asked.append(fact)
+        return adapter(fact)
+
+    result = resolve(inputs, replace(spec, model=str(traversing)), observe, out)
     assert result.code == 0
-    assert result.argv[result.argv.index("-m") + 1] == str(target_file.resolve())
+    model_facts_calls = [fact.arguments for fact in asked if fact.name == "model_facts"]
+    assert len(model_facts_calls) == 1
+    assert model_facts_calls[0][1] == str(native_target)
+    assert result.argv[result.argv.index("-m") + 1] == str(native_target)
 
 
 def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_linked(tmp_path):
-    """Alias and single-shard links resolve to target shards; HF snapshots keep links."""
+    """Canonical GGUF targets win for aliases/relocated/stale links; blob snapshots keep links."""
     from inferssd.launch import typed_command
     from inferssd.machine.identity import NativeHost
     from inferssd.machine.profile import model_files
@@ -912,13 +921,44 @@ def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_li
     shard1.write_bytes(b"S1")
     shard2.write_bytes(b"S2")
 
+    # Relocated split model (shard 1 in split_a/, shard 2 passed via --shard from external/)
+    split_a = tmp_path / "split_a"
+    split_a.mkdir()
+    reloc1 = split_a / "Reloc-00001-of-00002.gguf"
+    reloc1.write_bytes(b"R1")
+    external_dir = tmp_path / "external"
+    external_dir.mkdir()
+    reloc2 = external_dir / "Reloc-00002-of-00002.gguf"
+    reloc2.write_bytes(b"R2")
+
+    # Two complete revisions with a stale second link in stale/
+    rev1_dir = tmp_path / "rev1"
+    rev2_dir = tmp_path / "rev2"
+    rev1_dir.mkdir()
+    rev2_dir.mkdir()
+    rev1_s1 = rev1_dir / "Rev-00001-of-00002.gguf"
+    rev1_s2 = rev1_dir / "Rev-00002-of-00002.gguf"
+    rev2_s1 = rev2_dir / "Rev-00001-of-00002.gguf"
+    rev2_s2 = rev2_dir / "Rev-00002-of-00002.gguf"
+    for f, data in ((rev1_s1, b"1A"), (rev1_s2, b"1B"), (rev2_s1, b"2A"), (rev2_s2, b"2B")):
+        f.write_bytes(data)
+
     # Case 1: unnumbered alias link active.gguf -> models/Model-00001-of-00002.gguf
     alias = tmp_path / "active.gguf"
     # Case 2: numbered link to only shard 1 while shard 2 lives only in models/
     links_dir = tmp_path / "links"
     links_dir.mkdir()
     single_shard_link = links_dir / "Model-00001-of-00002.gguf"
-    # Case 3: Hugging Face snapshot links to content-addressed blobs (both shards linked)
+    # Case 3: renamed numbered link to shard 1 with shard 2 supplied via --shard
+    reloc_link = tmp_path / "Active-00001-of-00002.gguf"
+    # Case 4: directory of links where shard 1 points to rev2 and shard 2 is stale (rev1)
+    stale_dir = tmp_path / "stale"
+    stale_dir.mkdir()
+    stale_s1 = stale_dir / "Rev-00001-of-00002.gguf"
+    stale_s2 = stale_dir / "Rev-00002-of-00002.gguf"
+    # Case 5: uppercase .GGUF alias (loader requires lowercase .gguf)
+    upper_alias = tmp_path / "Upper-00001-of-00002.GGUF"
+    # Case 6: Hugging Face snapshot links to content-addressed blobs (both shards linked)
     blobs_dir = tmp_path / "blobs"
     blobs_dir.mkdir()
     blob1 = blobs_dir / "aaaa1111"
@@ -932,6 +972,10 @@ def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_li
     try:
         alias.symlink_to(shard1)
         single_shard_link.symlink_to(shard1)
+        reloc_link.symlink_to(reloc1)
+        stale_s1.symlink_to(rev2_s1)
+        stale_s2.symlink_to(rev1_s2)
+        upper_alias.symlink_to(shard1)
         snap1.symlink_to(blob1)
         snap2.symlink_to(blob2)
     except OSError:
@@ -941,30 +985,89 @@ def test_split_model_alias_symlinks_resolve_to_shard_set_while_snapshots_stay_li
     typed_command.add_command(parser.add_subparsers(dest="command", required=True))
     host = NativeHost()
 
-    for link, expected, expected_files in (
-        (alias, str(shard1.resolve()), {str(shard1.resolve()), str(shard2.resolve())}),
+    cases = (
         (
-            single_shard_link,
+            "alias",
+            alias,
+            (),
             str(shard1.resolve()),
             {str(shard1.resolve()), str(shard2.resolve())},
         ),
         (
+            "single_shard",
+            single_shard_link,
+            (),
+            str(shard1.resolve()),
+            {str(shard1.resolve()), str(shard2.resolve())},
+        ),
+        (
+            "relocated_shard",
+            reloc_link,
+            (str(reloc2),),
+            str(reloc1.resolve()),
+            {str(reloc1.resolve())},
+        ),
+        (
+            "stale_second_link",
+            stale_s1,
+            (),
+            str(rev2_s1.resolve()),
+            {str(rev2_s1.resolve()), str(rev2_s2.resolve())},
+        ),
+        (
+            "uppercase_alias",
+            upper_alias,
+            (),
+            str(shard1.resolve()),
+            {str(shard1.resolve()), str(shard2.resolve())},
+        ),
+        (
+            "hf_snapshot",
             snap1,
+            (),
             str(snap_dir.resolve() / snap1.name),
             {str(blob1.resolve()), str(blob2.resolve())},
         ),
-    ):
-        parsed = parser.parse_args(
-            [
-                "launch",
-                "--dry-run",
-                "--runtime-policy",
-                str(tmp_path / "p.json"),
-                "--model",
-                str(link),
-            ]
-        )
+    )
+
+    for label, link, extra_shards, expected, expected_files in cases:
+        argv_cli = [
+            "launch",
+            "--dry-run",
+            "--runtime-policy",
+            str(tmp_path / f"p-{label}.json"),
+            "--model",
+            str(link),
+        ]
+        for shard in extra_shards:
+            argv_cli.extend(["--shard", shard])
+        parsed = parser.parse_args(argv_cli)
         built = typed_command.specification(parsed)
-        assert built.model == expected
+        assert built.model == expected, label
+        assert os.path.samefile(built.model, link), label
         discovered = {path for path, _ in model_files(host, [built.model])}
-        assert discovered == expected_files
+        assert discovered == expected_files, label
+
+        case_root = tmp_path / f"case-{label}"
+        case_root.mkdir()
+        inputs, spec, fake_host, adapter, out = setup(case_root, automatic=True)
+        fake_host["model_facts"] = dict(fake_host["model_facts"], paths=[expected, *extra_shards])
+        asked = []
+
+        def observe(fact, _asked=asked, _adapter=adapter):
+            _asked.append(fact)
+            return _adapter(fact)
+
+        result = resolve(
+            inputs,
+            replace(spec, model=str(link), shards=extra_shards),
+            observe,
+            out,
+        )
+        assert result.code == 0, label
+        facts_calls = [fact.arguments for fact in asked if fact.name == "model_facts"]
+        assert len(facts_calls) == 1, label
+        assert facts_calls[0][1] == expected, label
+        if extra_shards:
+            assert facts_calls[0][2:] == extra_shards, label
+        assert result.argv[result.argv.index("-m") + 1] == expected, label
