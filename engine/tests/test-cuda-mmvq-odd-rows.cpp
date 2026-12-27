@@ -1,6 +1,6 @@
 // Bounds-sensitive regression test for multi-row-per-block MMVQ (mul_mat_vec_q) on odd row counts.
-// Compare odd-M products with CPU results. Of the types tested here, Q4_K uses the
-// hoisted-ncols loop and Q4_0, Q6_K, MXFP4, IQ4_XS and Q8_0 use the ordinary loop.
+// Compare odd-M products with CPU results for both the ordinary (Q4_0) and
+// hoisted multi-column (Q4_K) weight loops, among other quantization types.
 //
 // On Linux, when the runtime exports the host registration API, place the weights just
 // before a PROT_NONE page so a GPU read of row M can fault on the mapped allocation.

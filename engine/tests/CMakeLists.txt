@@ -1869,6 +1869,10 @@ MUL_MAT_ID(type_a=iq1_s,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256),\
 MUL_MAT_ID(type_a=iq1_m,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256),\
 MUL_MAT_ID(type_a=q2_K,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256),\
 MUL_MAT_ID(type_a=q3_K,type_b=f32,n_mats=4,n_used=2,b=0,m=512,n=1,k=256)")
+# On Linux RDNA4 with HIP graphs enabled and an 8 MiB stack, 8192 copies of this
+# Q8_0 projection capture 24576 nodes. The benchmark must finish without overflowing
+# the host stack during graph instantiation. Run from the repository root:
+#   <build-dir>/bin/test-backend-ops perf -b ROCm0 --test-file engine/tests/ssd/fixtures/hip-graph-stream-k.txt
 llama_build(test-backend-ops.cpp get-model.cpp)
 llama_test(test-backend-ops ARGS test -o "${LLAMA_BACKEND_OPS_SMOKE_FILTER}")
 llama_test(test-backend-ops NAME test-backend-ops-full LABEL backend-full ARGS test)
