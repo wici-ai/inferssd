@@ -138,9 +138,10 @@ class context_client {
     [[nodiscard]] result<snapshot> state() const noexcept;
     [[nodiscard]] result<void> set_prefill_pages(uint64_t) noexcept;
     // Unified memory: the device memory this context's caches hold in the host's DRAM (the GPU tier's blocks and
-    // buffers), which the cgroup does not charge to the process. The envelope counts every context's as used, so the
-    // GPU tier and the RAM cache share it. The owner publishes its total before it commits an allocation's ticket and
-    // after it frees. Off unified memory device memory is not this DRAM and the value is ignored.
+    // buffers). On Linux, the envelope counts any portion not already offset by this process's leaf unattributed
+    // kernel pages beside memory.current, so the GPU tier and the RAM cache share it without double-counting when the
+    // kernel charges device allocations to the cgroup. The owner publishes its total before it commits an allocation's
+    // ticket and after it frees. Off unified memory device memory is not this DRAM and the value is ignored.
     [[nodiscard]] result<void> set_device_held(uint64_t) noexcept;
     // Unified memory: device memory held by elastic homed GPU expert layers on this context,
     // tracked independently from the executor's GPU tier so neither overwrites the other.

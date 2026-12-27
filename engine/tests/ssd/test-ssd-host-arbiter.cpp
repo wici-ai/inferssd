@@ -2041,6 +2041,217 @@ static void returning_not_credited_to_admission() {
     require(checked(a->state()).returning == 0, "returning_not_credited: clearing returning failed");
 }
 
+static void unified_cgroup_charged_gpu_memory() {
+    const std::string parent = "/sys/fs/cgroup/user.slice";
+    const std::string leaf = parent + "/run-1.scope";
+    std::map<std::string, std::string> fs;
+    fs["/proc/self/cgroup"] = "0::/user.slice/run-1.scope\n";
+    fs[parent + "/memory.max"] = "max\n";
+    fs["/proc/meminfo"] =
+        "MemTotal:       " + std::to_string((128 * GiB) / 1024) + " kB\n"
+        "MemAvailable:   " + std::to_string((100 * GiB) / 1024) + " kB\n"
+        "Active(file):   0 kB\n"
+        "Inactive(file): 0 kB\n";
+    auto reader = [&](const std::string & path, std::string & text) -> bool {
+        auto it = fs.find(path);
+        if (it == fs.end()) { return false; }
+        text = it->second;
+        return true;
+    };
+
+    // 1. Unified-memory Linux driver charging GPU allocations to leaf cgroup `memory.stat:kernel`
+    //    (e.g. Linux 7.0 + NVIDIA open kernel module 615+): device_held is deduplicated against
+    //    unattributed kernel bytes so homes + tier are not double-counted against memory.max.
+    {
+        fs[leaf + "/memory.max"] = std::to_string(16 * GiB) + "\n";
+        fs[leaf + "/memory.current"] = std::to_string(11 * GiB) + "\n";
+        fs[leaf + "/memory.stat"] =
+            "anon " + std::to_string(GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "kernel " + std::to_string(10 * GiB + 8 * MiB) + "\n"
+            "slab_reclaimable " + std::to_string(3 * MiB) + "\n"
+            "slab_unreclaimable " + std::to_string(1 * MiB) + "\n"
+            "slab " + std::to_string(4 * MiB) + "\n"
+            "kernel_stack " + std::to_string(1 * MiB) + "\n"
+            "pagetables " + std::to_string(2 * MiB) + "\n"
+            "vmalloc " + std::to_string(1 * MiB) + "\n"
+            "workingset_refault_file 0\n";
+        auto owner = std::make_shared<process_arbiter>(reader);
+        auto c = checked(owner->make_client());
+        checked(c->configure(config(true)));
+        int homes_reclaims = 0;
+        checked(c->set_homes_reclaimer([&](uint64_t) { ++homes_reclaims; return true; }));
+        checked(c->set_homes_device_held(8 * GiB));
+        checked(c->set_device_held(2 * GiB));
+
+        const auto m = checked(c->measure(0, true));
+        require(m.cgroup == room_ok && m.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: charged homes+tier were double-counted in cgroup envelope");
+        auto t = c->take(2 * GiB, 0, requester::ram_cache, true);
+        require(bool(t) && homes_reclaims == 0,
+            "cgroup_charged_gpu: ram_cache admission failed or evicted homes under charged GPU memory");
+        t.value.cancel();
+
+        // Hard limit still enforces actual memory.current (11 GiB + 6 GiB > 16 GiB).
+        auto over = c->take(6 * GiB, 0, requester::outside, true);
+        require(!over && over.code == ssd::status::resource && over.value.observation().limits_shortage == GiB,
+            "cgroup_charged_gpu: hard limit under-counted charged memory.current");
+        auto exact = c->take(5 * GiB, 0, requester::outside, true);
+        require(bool(exact), "cgroup_charged_gpu: hard limit double-counted charged GPU memory");
+        exact.value.cancel();
+        c->clear_homes_reclaimer();
+    }
+
+    // 2. Partial charge: only unattributed leaf kernel bytes offset device_held; the uncharged
+    //    remainder (e.g. reused from another cgroup's warm driver pool) still counts beside memory.current.
+    {
+        fs[leaf + "/memory.max"] = std::to_string(16 * GiB) + "\n";
+        fs[leaf + "/memory.current"] = std::to_string(5 * GiB) + "\n";
+        fs[leaf + "/memory.stat"] =
+            "anon " + std::to_string(GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "kernel " + std::to_string(4 * GiB + 8 * MiB) + "\n"
+            "slab " + std::to_string(4 * MiB) + "\n"
+            "kernel_stack " + std::to_string(1 * MiB) + "\n"
+            "pagetables " + std::to_string(2 * MiB) + "\n"
+            "vmalloc " + std::to_string(1 * MiB) + "\n"
+            "workingset_refault_file 0\n";
+        auto owner = std::make_shared<process_arbiter>(reader);
+        auto c = checked(owner->make_client());
+        checked(c->configure(config(true)));
+        checked(c->set_homes_device_held(10 * GiB));
+        const auto m = checked(c->measure(0, true));
+        // uncharged = 10 - 4 = 6 GiB -> effective use = 5 + 6 = 11 GiB -> surplus = 4.5 GiB.
+        require(m.cgroup == room_ok && m.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: partial charge did not count uncharged remainder");
+    }
+
+    // 3. Non-charging drivers / older kernels: absent `kernel`, only named kernel sub-counters
+    //    (including split slab_reclaimable/slab_unreclaimable), or named > kernel never underflow
+    //    and keep full device_held counted beside memory.current.
+    {
+        auto owner = std::make_shared<process_arbiter>(reader);
+        auto c = checked(owner->make_client());
+        checked(c->configure(config(true)));
+        checked(c->set_device_held(10 * GiB));
+
+        fs[leaf + "/memory.max"] = std::to_string(16 * GiB) + "\n";
+        fs[leaf + "/memory.current"] = std::to_string(GiB) + "\n";
+
+        // 3a. Pre-5.18 memory.stat with no `kernel` line.
+        fs[leaf + "/memory.stat"] =
+            "anon " + std::to_string(GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "workingset_refault_file 0\n";
+        auto m = checked(c->measure(0, true));
+        require(m.cgroup == room_ok && m.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: missing kernel line did not preserve full device_held");
+
+        // 3b. Split slab counters matching `kernel` exactly (0 unattributed kernel).
+        fs[leaf + "/memory.stat"] =
+            "anon " + std::to_string(GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "kernel " + std::to_string(10 * MiB) + "\n"
+            "slab_reclaimable " + std::to_string(6 * MiB) + "\n"
+            "slab_unreclaimable " + std::to_string(4 * MiB) + "\n"
+            "workingset_refault_file 0\n";
+        m = checked(c->measure(0, true));
+        require(m.cgroup == room_ok && m.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: split slab counters were not subtracted from kernel");
+
+        // 3c. Named counters exceeding `kernel` (racy read) saturate cleanly at 0.
+        fs[leaf + "/memory.stat"] =
+            "anon " + std::to_string(GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "kernel " + std::to_string(4 * MiB) + "\n"
+            "slab " + std::to_string(8 * MiB) + "\n"
+            "workingset_refault_file 0\n";
+        m = checked(c->measure(0, true));
+        require(m.cgroup == room_ok && m.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: named > kernel underflowed unattributed kernel");
+    }
+
+    // 4. Freed GPU pages retained in driver reclaimable pool (EnableSystemMemoryPools):
+    //    shrinking device_held keeps memory.current fully counted (no under-counting), and
+    //    subsequent regrow reusing the same charged pool is not double-counted.
+    {
+        fs[leaf + "/memory.max"] = std::to_string(16 * GiB) + "\n";
+        fs[leaf + "/memory.current"] = std::to_string(11 * GiB) + "\n";
+        fs[leaf + "/memory.stat"] =
+            "anon " + std::to_string(GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "kernel " + std::to_string(10 * GiB) + "\n"
+            "workingset_refault_file 0\n";
+        auto owner = std::make_shared<process_arbiter>(reader);
+        auto c = checked(owner->make_client());
+        checked(c->configure(config(true)));
+        checked(c->set_homes_device_held(10 * GiB));
+
+        // Shrink homes to 4 GiB while kernel pool stays charged at 10 GiB.
+        checked(c->set_homes_device_held(4 * GiB));
+        const auto retained = checked(c->measure(0, true));
+        require(retained.cgroup == room_ok && retained.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: freed kernel pool under-counted memory.current");
+        auto oom = c->take(6 * GiB, 0, requester::outside, true);
+        require(!oom && oom.code == ssd::status::resource && oom.value.observation().limits_shortage == GiB,
+            "cgroup_charged_gpu: freed kernel pool bypassed cgroup hard limit");
+
+        // Regrow tier by 6 GiB reusing the charged pool (current/kernel unchanged): still 0 uncharged.
+        checked(c->set_device_held(6 * GiB));
+        const auto regrown = checked(c->measure(0, true));
+        require(regrown.cgroup == room_ok && regrown.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: regrow from charged driver pool was double-counted");
+    }
+
+    // 5. Non-reclaimable file mode (reclaimable_file=false, prefill_pages=0) still reads leaf
+    //    memory.stat to deduplicate charged device_held, and fails closed if leaf memory.stat is unreadable.
+    {
+        fs[leaf + "/memory.max"] = std::to_string(16 * GiB) + "\n";
+        fs[leaf + "/memory.current"] = std::to_string(11 * GiB) + "\n";
+        fs[leaf + "/memory.stat"] =
+            "anon " + std::to_string(GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "kernel " + std::to_string(10 * GiB) + "\n"
+            "workingset_refault_file 0\n";
+        auto owner = std::make_shared<process_arbiter>(reader);
+        auto c = checked(owner->make_client());
+        auto cfg = config(true);
+        cfg.reclaimable_file = false;
+        checked(c->configure(cfg));
+        checked(c->set_device_held(10 * GiB));
+        const auto m = checked(c->measure(0, true));
+        require(m.cgroup == room_ok && m.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: reclaimable_file=false double-counted cgroup-charged device_held");
+
+        // Unreadable leaf memory.stat falls back conservatively to full device_held.
+        fs.erase(leaf + "/memory.stat");
+        fs[leaf + "/memory.current"] = std::to_string(GiB) + "\n";
+        const auto unreadable = checked(c->measure(0, true));
+        require(unreadable.cgroup == room_ok && unreadable.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: unreadable leaf memory.stat did not fall back to full device_held");
+    }
+
+    // 6. Unbounded leaf under bounded ancestor with sibling GPU kernel usage: only this process's
+    //    own leaf kernel pages offset its device_held, never a sibling cgroup's kernel usage.
+    {
+        fs[leaf + "/memory.max"] = "max\n";
+        fs[leaf + "/memory.current"] = std::to_string(5 * GiB) + "\n";
+        fs[leaf + "/memory.stat"] =
+            "anon " + std::to_string(GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "kernel " + std::to_string(4 * GiB + 4 * MiB) + "\n"
+            "slab " + std::to_string(4 * MiB) + "\n"
+            "workingset_refault_file 0\n";
+        fs[parent + "/memory.max"] = std::to_string(24 * GiB) + "\n";
+        fs[parent + "/memory.current"] = std::to_string(12 * GiB) + "\n";
+        fs[parent + "/memory.stat"] =
+            "anon " + std::to_string(2 * GiB) + "\nfile 0\nactive_file 0\ninactive_file 0\n"
+            "kernel " + std::to_string(10 * GiB + 4 * MiB) + "\n"
+            "slab " + std::to_string(4 * MiB) + "\n"
+            "workingset_refault_file 0\n";
+        auto owner = std::make_shared<process_arbiter>(reader);
+        auto c = checked(owner->make_client());
+        checked(c->configure(config(true)));
+        checked(c->set_device_held(8 * GiB));
+        const auto m = checked(c->measure(0, true));
+        // Own unattributed kernel = 4 GiB -> uncharged_device = 8 - 4 = 4 GiB -> ancestor used = 12 + 4 = 16 GiB.
+        require(m.cgroup == room_ok && m.cgroup_surplus == 24 * GiB - 16 * GiB - 512 * MiB,
+            "cgroup_charged_gpu: ancestor sibling kernel pages erroneously offset this process's device_held");
+    }
+}
+
 int main() {
     try {
         serial_equivalence(); holds_and_pending(); races_and_reclaim(); process_reserves_and_rollback();
@@ -2054,6 +2265,7 @@ int main() {
         file_reserve_cap_and_decay(); tier_cache_budget_cap_and_prefill_headroom();
         try_take_free_never_reclaims_decode_entry();
         returning_not_credited_to_admission();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, tier_cache headroom, and pending-discard isolation passed\n";
+        unified_cgroup_charged_gpu_memory();
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, cgroup-charged GPU accounting, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, tier_cache headroom, and pending-discard isolation passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

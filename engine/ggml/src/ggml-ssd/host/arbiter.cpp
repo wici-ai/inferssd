@@ -116,7 +116,8 @@ struct process_arbiter::impl {
         }
         return total;
     }
-    // What the cgroup does not charge: the caches' and homed layers' device memory, on unified memory only.
+    // The caches' and homed layers' device memory, on unified memory only; ledger.h counts any portion not already
+    // offset by this process's leaf unattributed kernel pages against the envelope.
     uint64_t held_device() const noexcept {
         uint64_t total = 0;
         if (!budget.unified) { return 0; }

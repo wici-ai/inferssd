@@ -2,11 +2,18 @@
 // Host-memory ledger on Linux: the two terms and the limits of room.h from cgroup v2 and /proc. It measures; the
 // arbiter (arbiter.h) admits allocations, runs the caches' reclaimers and learns the margin.
 //  - envelope: every finite memory.max among this process's cgroup and its ancestors. On a discrete GPU it is the
-//    term that binds. On a unified-memory GPU (DGX Spark, Jetson) the cgroup does not charge device allocations, so
-//    the device memory the expert caches hold (device_held: the GPU tier's blocks and buffers) counts as used beside
-//    memory.current: the GPU tier and the RAM cache come out of one envelope.
-//  - system: MemAvailable less the floor. On a unified-memory GPU a device allocation comes out of the same DRAM
-//    without being charged to the cgroup, so this term sees the GPU tier, the KV cache, the dense weights and pinned
+//    term that binds. On a unified-memory GPU (DGX Spark, Jetson), the GPU driver may or may not charge device
+//    allocations to the allocating cgroup's memory.current (as unattributed kernel pages in memory.stat `kernel`).
+//    Any portion of the caches' and homed layers' device memory (device_held) not already offset by this process's
+//    own leaf unattributed `kernel` pages counts as used beside memory.current, so the GPU tier, homed layers and RAM
+//    cache share one envelope without double-counting when the kernel charges device allocations to the cgroup.
+//    Deduplication is intentionally stateless (reading only the leaf cgroup's current memory.stat residual rather than
+//    tracking per-allocation kernel deltas across asynchronous concurrent allocations and driver memory pools): on
+//    non-charging kernels it adds full device_held, and even if another cgroup's warm driver pool is reused alongside
+//    freshly charged untracked GPU memory (e.g. KV), neither cgroup OOM (governed by memory.current) nor system OOM
+//    (governed by MemAvailable in the system term) can occur.
+//  - system: MemAvailable less the floor. On a unified-memory GPU every live device allocation comes out of the
+//    same DRAM, so this term sees the GPU tier, the homed layers, the KV cache, the dense weights and pinned
 //    buffers.
 // floor = file reserve + margin + explicit reserve:
 //  - file reserve (unified memory only): MemAvailable counts the server's own page cache as available, but the
@@ -85,8 +92,9 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     reader read;
     bool get(const std::string & path, std::string & text) const { return read ? read(path, text) : files->read(path, text); }
     std::string cgroup;             // "/sys/fs/cgroup/<this process's cgroup>", empty when unknown
-    // Unified memory: device memory the expert caches hold in this DRAM, which the cgroup does not charge. The
-    // envelope counts it as used; MemAvailable already leaves it out.
+    // Unified memory: device memory the expert caches and homed layers hold in this DRAM. Any portion not already
+    // offset by this process's leaf unattributed kernel pages in memory.stat counts as used in the envelope beside
+    // memory.current; MemAvailable already leaves live device allocations out.
     uint64_t device_held = 0;
     uint64_t page_size = 4096;
     bool file_measured = false;
@@ -224,11 +232,31 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         bytes -= headroom;
         return true;
     }
+    // Unattributed kernel pages in a cgroup's memory.stat: `kernel` less its named kernel sub-counters (slab,
+    // kernel_stack, pagetables, sec_pagetables, percpu, vmalloc). On Linux kernels and unified-memory GPU drivers
+    // that charge device allocations via alloc_pages(__GFP_ACCOUNT) to the allocating cgroup, those device pages
+    // appear here inside memory.current. Returns 0 when `kernel` is absent (pre-5.18 kernels or minimal fixtures).
+    static uint64_t unattributed_kernel_bytes(const std::string & text) {
+        uint64_t kernel = 0;
+        if (!field(text, "kernel", kernel)) { return 0; }
+        uint64_t named = 0, value = 0;
+        if (field(text, "slab", value)) {
+            named = ssd::host::add(named, value);
+        } else {
+            if (field(text, "slab_reclaimable", value)) { named = ssd::host::add(named, value); }
+            if (field(text, "slab_unreclaimable", value)) { named = ssd::host::add(named, value); }
+        }
+        for (const char * key : {"kernel_stack", "pagetables", "sec_pagetables", "percpu", "vmalloc"}) {
+            if (field(text, key, value)) { named = ssd::host::add(named, value); }
+        }
+        return kernel > named ? kernel - named : 0;
+    }
+
     // The envelope: every finite memory.max ancestor must keep the reserve and the open prefill's pages free after
-    // `extra`, the device memory the caches hold on unified memory counted as used beside memory.current. Unreadable
-    // controller files below the root disable the term (and with it RAM cache admission) conservatively. The limits
-    // are the same memory.max ancestors holding `extra` alone, file pages counted as use unless the LRU counts as
-    // headroom; with none finite, nothing limits.
+    // `extra`, with any portion of unified-memory device_held not already offset by this process's leaf unattributed
+    // kernel pages counted as used beside memory.current. Unreadable controller files below the root disable the term
+    // (and with it RAM cache admission) conservatively. The limits are the same memory.max ancestors holding `extra`
+    // alone, file pages counted as use unless the LRU counts as headroom; with none finite, nothing limits.
     void cgroup_term(uint64_t extra, room & r) const {
         if (machine_room) {
             uint64_t held = 0, short_by = 0, left = UINT64_MAX;
@@ -243,6 +271,8 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         const size_t root = std::strlen("/sys/fs/cgroup");
         std::string path = cgroup, text;
         bool bounded = false;
+        bool own_kernel_read = false;
+        uint64_t own_unattributed_kernel = 0;
         uint64_t missing = 0, spare = UINT64_MAX, lacking = 0;
         while (path.size() >= root) {
             const std::string maximum = get(path + "/memory.max", text) ? first_token(text) : "";
@@ -263,13 +293,24 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
                     uint64_t active = 0, inactive = 0;
                     if (!get(path + "/memory.stat", text) || !field(text, "active_file", active) ||
                             !field(text, "inactive_file", inactive)) { return; }
+                    if (device_held && !own_kernel_read && path == cgroup) {
+                        own_unattributed_kernel = unattributed_kernel_bytes(text);
+                        own_kernel_read = true;
+                    }
                     const uint64_t file = ssd::host::add(active, inactive);
                     used -= std::min(used, reclaimable_file ? file : std::min(file, prefill_pages));
                     if (reclaimable_file) { charged = used; }
                 }
-                bound(limit, ssd::host::add(used, device_held), ssd::host::add(ssd::host::add(reserve, prefill_pages), extra),
+                if (device_held && !own_kernel_read) {
+                    if (get(cgroup + "/memory.stat", text)) {
+                        own_unattributed_kernel = unattributed_kernel_bytes(text);
+                    }
+                    own_kernel_read = true;
+                }
+                const uint64_t uncharged_device = device_held - std::min(device_held, own_unattributed_kernel);
+                bound(limit, ssd::host::add(used, uncharged_device), ssd::host::add(ssd::host::add(reserve, prefill_pages), extra),
                     missing, spare);
-                lacking = std::max(lacking, lack(limit, ssd::host::add(charged, device_held), extra));
+                lacking = std::max(lacking, lack(limit, ssd::host::add(charged, uncharged_device), extra));
             }
             const size_t slash = path.find_last_of('/');
             if (slash == std::string::npos) { break; }

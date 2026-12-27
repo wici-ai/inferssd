@@ -402,9 +402,9 @@ struct tier {
         std::fprintf(stderr,"[ssd_vram_elastic] event=withheld free_bytes=%zu allocatable_bytes=%zu withheld_bytes=%zu\n",raw,got,withheld);
     }
     // The tier's storage in this DRAM on unified memory: its slots, the prefill's transient slots and the host jobs'
-    // scratch slots. The cgroup does not charge it, so the host-memory ledger counts it in the envelope, which the RAM
-    // cache then shares with the tier. Published before a new allocation's ticket commits (with its bytes) and after
-    // storage is freed.
+    // scratch slots. Published before a new allocation's ticket commits (with its bytes) and after storage is freed so
+    // the host-memory ledger counts any uncharged remainder in the envelope beside memory.current, which the RAM cache
+    // then shares with the tier.
     uint64_t storage_bytes() const{return capacity_bytes+prefill_transient_bytes+(host_scratch?stride*host_scratch_slots:0);}
     void publish_storage(uint64_t adding=0){
         if(unified && host_client)(void)host_client->set_device_held(storage_bytes()+adding);

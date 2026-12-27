@@ -231,12 +231,14 @@ own mapping, replaced by a fresh one), except while a GPU actively maps the
 cache for decode: a mapped slot given back mid-token is removed from use
 immediately and its pages are discarded once the mapping is replaced at the next
 token or dropped before a prompt. The RAM
-expert cache admits only under a readable envelope. On a GPU
-that shares the host's memory (unified memory, such as GB10), a CUDA allocation
-is not charged to the cgroup, so the Linux envelope counts the CUDA expert
-tier's storage as used beside the cgroup's own usage: the tier and the RAM
-cache share one envelope, and the tier also stays within MemAvailable less the
-floor. Every other allocation, such as a compute or work buffer, a scratch
+expert cache admits only under a readable envelope. On a GPU that shares the
+host's memory (unified memory, such as GB10), the Linux envelope counts any
+portion of the CUDA expert tier's and homed layers' storage not already offset
+by this process's own leaf `memory.stat` unattributed `kernel` pages as used
+beside `memory.current`, so the GPU caches and the RAM cache share one envelope
+without double-counting on kernels and drivers that charge GPU allocations to
+the cgroup, and the tier also stays within MemAvailable less the floor. Every
+other allocation, such as a compute or work buffer, a scratch
 buffer or a server checkpoint, is one the run needs. When it does not fit both
 terms it first takes room back from the expert caches: on unified memory from
 the GPU tier, whose blocks also answer any CUDA allocation that would fail while
