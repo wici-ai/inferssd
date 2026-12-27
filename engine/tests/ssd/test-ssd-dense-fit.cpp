@@ -837,6 +837,125 @@ int main() {
                 std::to_string(ctrl_mp.n_gpu_layers) + ")");
     }
 
+    // Case 11a: Two asymmetric streaming GPUs with --split-mode layer and ssd_homes=true where the
+    // default proportional split overflows the smaller secondary GPU (entering Step 3 back-to-front
+    // fitting). Intermediate single-GPU probes on GPU1 must NOT keep single-GPU dense homing active
+    // and hide GPU1's repeating-layer weights on host, which would over-assign layers to GPU1 and
+    // blow past GPU1's free VRAM once GPU0 receives a layer and homing switches off.
+    {
+        constexpr size_t margin_bytes = size_t(1024) * MiB;
+        constexpr size_t gpu0_usable  = size_t(155) * MiB;
+        constexpr size_t gpu1_usable  = size_t(40) * MiB;
+        fake_fit_device gpu0("FakeMultiStreamGPU0", margin_bytes + gpu0_usable, 2048 * MiB, /*streams=*/true);
+        fake_fit_device gpu1("FakeMultiStreamGPU1", margin_bytes + gpu1_usable, 1536 * MiB, /*streams=*/true);
+
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_4k_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "--split-mode", "layer",
+            "-ngl", "auto",
+            "-c", "2048",
+            "-np", "1",
+        });
+        params.devices = { &gpu0.device, &gpu1.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 11a: multi-GPU streaming dense fit must succeed");
+        require(mparams.n_gpu_layers == int32_t(N_LAYER + 1),
+                "Case 11a: combined multi-GPU VRAM fits all layers (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+        require(mparams.tensor_split != nullptr && mparams.tensor_split[0] > 0.0f && mparams.tensor_split[1] > 0.0f,
+                "Case 11a: both GPUs must receive layers (got split=" +
+                std::to_string(mparams.tensor_split ? mparams.tensor_split[0] : -1.0f) + "," +
+                std::to_string(mparams.tensor_split ? mparams.tensor_split[1] : -1.0f) + ")");
+
+        // Probe the resulting fitted placement with the real model/context memory breakdown:
+        // neither GPU may exceed its usable VRAM budget (regression: GPU1 previously received
+        // almost all layers during single-GPU homed probes and jumped far past gpu1_usable once
+        // GPU0 received a layer and disabled single-GPU dense homing).
+        mparams.no_alloc  = true;
+        mparams.use_mmap  = false;
+        mparams.use_mlock = false;
+        cparams.ssd_options = nullptr;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            common_model_load(params.model.get_paths(), mparams, params.model.mtp_path),
+            llama_model_free);
+        require(model != nullptr, "Case 11a: fitted multi-GPU model must load");
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+            llama_init_from_model(model.get(), cparams), llama_free);
+        require(ctx != nullptr, "Case 11a: fitted multi-GPU context must initialize");
+
+        const auto breakdown = llama_get_memory_breakdown(ctx.get());
+        size_t gpu0_total = 0;
+        size_t gpu1_total = 0;
+        for (const auto & [buft, mb] : breakdown) {
+            if (ggml_backend_buft_is_host(buft)) {
+                continue;
+            }
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            if (dev == &gpu0.device) {
+                gpu0_total += mb.total();
+            } else if (dev == &gpu1.device) {
+                gpu1_total += mb.total();
+            }
+        }
+        require(gpu0_total > 0 && gpu0_total <= gpu0_usable,
+                "Case 11a: GPU0 fitted footprint (" + std::to_string(gpu0_total) +
+                " B) must stay within usable VRAM (" + std::to_string(gpu0_usable) + " B)");
+        require(gpu1_total > 0 && gpu1_total <= gpu1_usable,
+                "Case 11a: GPU1 fitted footprint (" + std::to_string(gpu1_total) +
+                " B) must stay within usable VRAM (" + std::to_string(gpu1_usable) + " B)");
+    }
+
+    // Case 11b: Two streaming GPUs where GPU1 has no usable headroom below its margin (gets 0 layers)
+    // and GPU0 can fit all layers only via single-GPU dense layer homing (same 1200 MiB budget as
+    // Case 4a). Because GPU0 is the sole GPU receiving layers, Step 3 preserves ssd_homes=true for
+    // GPU0 and keeps all layers on GPU0.
+    {
+        fake_fit_device gpu0("FakeFallbackStreamGPU0", 1200 * MiB, 1536 * MiB, /*streams=*/true);
+        fake_fit_device gpu1("FakeFullStreamGPU1",    512 * MiB, 1536 * MiB, /*streams=*/true);
+
+        common_params params = parse_server_args({
+            "inferssd-server",
+            "-m", model_path.string(),
+            "--ssd-settings", settings_path.string(),
+            "--fit", "on",
+            "--split-mode", "layer",
+            "-ngl", "auto",
+            "-c", "0",
+            "-np", "1",
+        });
+        params.devices = { &gpu0.device, &gpu1.device, nullptr };
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+
+        const auto st = common_fit_params(
+            params.model.get_paths(), &mparams, &cparams,
+            params.tensor_split,
+            params.tensor_buft_overrides.data(),
+            params.fit_params_target.data(),
+            params.fit_params_min_ctx,
+            GGML_LOG_LEVEL_ERROR, params.model.mtp_path);
+        require(st == COMMON_PARAMS_FIT_STATUS_SUCCESS,
+                "Case 11b: single-GPU fallback streaming fit must succeed");
+        require(mparams.n_gpu_layers == int32_t(N_LAYER + 1),
+                "Case 11b: sole streaming GPU0 must keep all layers via dense homing (got ngl=" +
+                std::to_string(mparams.n_gpu_layers) + ")");
+        require(mparams.tensor_split != nullptr && mparams.tensor_split[0] == float(N_LAYER + 1) && mparams.tensor_split[1] == 0.0f,
+                "Case 11b: GPU1 below margin must receive 0 layers while GPU0 takes all layers");
+    }
+
     llama_backend_free();
     std::printf("test-ssd-dense-fit: PASS\n");
     return 0;

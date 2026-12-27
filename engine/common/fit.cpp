@@ -524,8 +524,12 @@ static void common_params_fit_impl(
     auto get_memory_for_layers = [&](
             const char * func_name,
             const std::vector<ngl_t> & ngl_per_device,
-            const std::vector<ggml_backend_buffer_type_t> & overflow_bufts) -> std::vector<int64_t> {
+            const std::vector<ggml_backend_buffer_type_t> & overflow_bufts,
+            bool allow_ssd_homes = true) -> std::vector<int64_t> {
         llama_model_params mparams_copy = *mparams;
+        if (!allow_ssd_homes) {
+            mparams_copy.ssd_homes = false;
+        }
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
         const dmds_t dmd_nl = common_get_device_memory_data(
@@ -609,10 +613,21 @@ static void common_params_fit_impl(
     }
     for (int id = nd - 1; id >= 0; id--) {
         uint32_t n_unassigned = hp_ngl + 1;
+        bool other_gpu_assigned = false;
         for (size_t jd = id + 1; jd < nd; ++jd) {
             assert(n_unassigned >= ngl_per_device[jd].n_layer);
             n_unassigned -= ngl_per_device[jd].n_layer;
+            if (ngl_per_device[jd].n_layer > 0) {
+                other_gpu_assigned = true;
+            }
         }
+        // Single-GPU dense layer homing (llama_dense_homes) is disabled by llama_model::load_tensors()
+        // whenever a split places layers on more than one GPU. While filling devices back-to-front
+        // (id > 0), earlier devices 0..id-1 still hold 0 layers in intermediate probes, so keeping
+        // ssd_homes=true would home repeating-layer weights on host and hide their VRAM cost until
+        // a second GPU receives a layer and homing switches off. Allow single-GPU homing only when
+        // device 0 is the sole GPU receiving layers (including the single-GPU nd == 1 case).
+        const bool allow_ssd_homes = (id == 0 && !other_gpu_assigned);
 
         std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
         ngl_per_device_high[id].n_layer = n_unassigned;
@@ -620,7 +635,7 @@ static void common_params_fit_impl(
             ngl_per_device_high[id].n_part = size_t(id) < nd - 1 ? ngl_per_device_high[id].n_layer : ngl_per_device_high[id].n_layer - 1;
         }
         if (ngl_per_device_high[id].n_layer > 0) {
-            std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
+            std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts, allow_ssd_homes);
             if (mem_high[id] > targets[id]) {
                 assert(ngl_per_device_high[id].n_layer > ngl_per_device[id].n_layer);
                 uint32_t delta = ngl_per_device_high[id].n_layer - ngl_per_device[id].n_layer;
@@ -636,7 +651,7 @@ static void common_params_fit_impl(
                         ngl_per_device_test[id].n_part += size_t(id) == nd - 1 && ngl_per_device_test[id].n_part == 0 ?
                             step_size - 1 : step_size; // the first layer is the output layer which must always be full
                     }
-                    const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
+                    const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts, allow_ssd_homes);
 
                     if (mem_test[id] <= targets[id]) {
                         ngl_per_device = ngl_per_device_test;
