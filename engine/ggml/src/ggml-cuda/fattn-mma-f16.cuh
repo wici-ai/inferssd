@@ -4,6 +4,8 @@
 #include "fattn-common.cuh"
 #include "fattn-sparse.cuh"
 
+#include <mutex>
+
 using namespace ggml_cuda_mma;
 
 // Config options for the MMA kernel.
@@ -253,14 +255,6 @@ static __host__ int ggml_cuda_fattn_mma_get_nbatch_combine(const int DKQ, const 
 
 static constexpr __device__ int ggml_cuda_fattn_mma_get_nbatch_combine(const int DKQ, const int DV, const int ncols) {
     return ggml_cuda_fattn_mma_get_config(DKQ, DV, ncols).nbatch_combine;
-}
-
-static __host__ int ggml_cuda_fattn_mma_get_nstages_target(const int DKQ, const int DV, const int ncols, const int cc) {
-    return ggml_cuda_fattn_mma_get_config(DKQ, DV, ncols, cc).nstages_target;
-}
-
-static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages_target(const int DKQ, const int DV, const int ncols) {
-    return ggml_cuda_fattn_mma_get_config(DKQ, DV, ncols).nstages_target;
 }
 
 static __host__ bool ggml_cuda_fattn_mma_get_Q_in_reg(const int DKQ, const int DV, const int ncols, const int cc) {
@@ -2117,6 +2111,10 @@ static fattn_kernel_t ggml_cuda_fattn_mma_f16_get_kernel(const int id, const siz
     fattn_kernel_t fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, sparse>;
 
 #if !defined(GGML_USE_MUSA)
+    // Concurrent contexts can request different mask sizes for the same kernel.
+    // Keep the attribute update and its cached limit ordered together.
+    static std::mutex limit_mutex;
+    const std::lock_guard<std::mutex> lock(limit_mutex);
     static size_t shared_memory_limit[GGML_CUDA_MAX_DEVICES] = {0};
     if (nbytes_shared_total > shared_memory_limit[id]) {
         CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));

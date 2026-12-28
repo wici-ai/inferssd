@@ -1164,8 +1164,7 @@ void launch_fattn(
 
         if(use_stream_k) {
             // Balance main-loop KV work (KV / bpt) against serial Stream-K fixup reduction (2 * bpt):
-            // optimal splits per output tile is bpt_opt = sqrt(KV / 2) = sqrt((nbatch_fa / 2) * ntiles_KV),
-            // strictly monotonic in ntiles_KV and ntiles_dst, GPU-size independent, and invariant to nbatch_fa.
+            // use floor(sqrt(padded KV rows / 2)) as a nondecreasing cap on splits per output tile.
             const int ntiles_KV_sk = GGML_CUDA_CC_IS_NVIDIA(cc)
                 ? std::min(ntiles_KV, std::max(1, (int) std::sqrt((double) (nbatch_fa / 2) * (double) ntiles_KV)))
                 : ntiles_KV;

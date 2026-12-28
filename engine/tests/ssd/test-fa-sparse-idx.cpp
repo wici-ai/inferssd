@@ -1196,15 +1196,17 @@ static void test_gpu_fa_sparse_and_wide() {
         { "512_gqa4_dense_vk_n16", 512, 512, 1,   4, 256, 16,   0, true,  mode_kind::dense },
         { "512_gqa4_sp_vk_n4",     512, 512, 1,   4, 256,  4, 128, true,  mode_kind::sparse_idx },
         { "512_gqa64_sp_vk_n1",    512, 512, 1,  64, 256,  1, 128, true,  mode_kind::sparse_idx },
-        { "512_gqa64_sp_vk_n16",   512, 512, 1,  64, 256, 16, 128, true,  mode_kind::sparse_idx },
+        { "512_gqa64_sp_vk_n16",   512, 512, 1,  64, 512, 16, 256, true,  mode_kind::sparse_idx },
         { "512_gqa64_sp_sep_n16",  512, 512, 1,  64, 256, 16, 128, false, mode_kind::sparse_idx },
         { "512_gqa64_sdm_sep_n16", 512, 512, 1,  64, 256, 16, 128, false, mode_kind::sparse_dense_mask },
         { "512_gqa128_sp_vk_n8",   512, 512, 1, 128, 256,  8, 128, true,  mode_kind::sparse_idx },
         // 576/512: 2-stage V_is_K_view dense + wide sparse MLA ncols2=32
         { "576_gqa64_dense_vk_n2", 576, 512, 1,  64, 256,  2,   0, true,  mode_kind::dense },
         { "576_gqa64_sp_vk_n1",    576, 512, 1,  64, 256,  1, 128, true,  mode_kind::sparse_idx },
-        { "576_gqa64_sp_vk_n16",   576, 512, 1,  64, 256, 16, 128, true,  mode_kind::sparse_idx },
+        { "576_gqa64_sp_vk_n16",   576, 512, 1,  64, 512, 16, 256, true,  mode_kind::sparse_idx },
         { "576_gqa128_sp_vk_n8",   576, 512, 1, 128, 256,  8, 128, true,  mode_kind::sparse_idx },
+        // 32 output tiles x 8 KV tiles exercises next-iteration mask and K prefetch even on 170 SMs.
+        { "576_gqa64_sdm_vk_n16",  576, 512, 1,  64, 512, 16, 256, true,  mode_kind::sparse_dense_mask },
     };
 
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {

@@ -761,7 +761,7 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
             case 512:
                 if (V->ne[0] == 512 && !use_cdna_mma) {
                     // On RDNA4, ncols2=32 uses nbatch_fa=64 vs ncols2=16's 128, keeping total Stream-K tiles
-                    // unchanged while halving KV reads per Q head. On CUDA, both use nbatch_fa=32, so switch
+                    // unchanged for full tiles while halving KV reads per Q head. On CUDA, both use nbatch_fa=32, so switch
                     // to ncols2=32 once ncols2=16 spills past 1 block/SM (ntiles_dst_16 * ntiles_kv_16 > nsm).
                     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
                     const int64_t ntiles_dst_16 = Q->ne[1] * (gqa_ratio / 16) * K->ne[2] * Q->ne[3];
