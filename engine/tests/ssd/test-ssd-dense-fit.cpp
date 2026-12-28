@@ -26,6 +26,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-ext.h"
+#include "llama-model-loader.h"
 #include "llama-ssd.h"
 #include "llama.h"
 
@@ -1028,6 +1029,58 @@ int main() {
         require(host_ctx == 0,
                 "Case 11c: sole streaming GPU1 must keep all KV on GPU1 without host KV spill (got host_ctx=" +
                 std::to_string(host_ctx) + " B)");
+    }
+
+    // Case 12: Dense layer matrices homed in host memory (homed_matrices) sit between layer norms
+    // in the GGUF file. mapping_range_encloses_unpinned(gpu_ctx) must report true so Metal uses
+    // compact GPU allocation instead of wrapping the entire GGUF range in one MTL0_Mapped buffer,
+    // while returning false for the host context holding those matrices and when none are homed.
+    {
+        std::vector<std::string> splits;
+        llama_model_loader ml(
+            /*metadata=*/nullptr,
+            /*set_tensor_data=*/nullptr,
+            /*set_tensor_data_ud=*/nullptr,
+            model_path.string(),
+            splits,
+            /*file=*/nullptr,
+            /*use_mmap=*/true,
+            /*use_direct_io=*/false,
+            /*check_tensors=*/false,
+            /*defer_experts=*/false,
+            /*no_alloc=*/false,
+            /*param_overrides_p=*/nullptr,
+            /*param_tensor_buft_overrides_p=*/nullptr);
+        ml.init_mappings(/*prefetch=*/false);
+
+        const size_t meta_bytes = ggml_tensor_overhead() * 16;
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> gpu_ctx(
+            ggml_init({ meta_bytes, nullptr, true }), ggml_free);
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> host_ctx(
+            ggml_init({ meta_bytes, nullptr, true }), ggml_free);
+        require(gpu_ctx && host_ctx, "Case 12: failed to allocate test ggml contexts");
+
+        auto dup_into = [&](ggml_context * dst, const char * name) -> ggml_tensor * {
+            const ggml_tensor * meta = ml.get_tensor_meta(name);
+            require(meta != nullptr, std::string("Case 12: missing tensor meta ") + name);
+            ggml_tensor * t = ggml_dup_tensor(dst, meta);
+            ggml_set_name(t, name);
+            return t;
+        };
+
+        // GPU context spans layer 0 norm through layer 7 norm, enclosing layer 1's homed matrix.
+        dup_into(gpu_ctx.get(), "blk.0.attn_norm.weight");
+        dup_into(gpu_ctx.get(), "blk.7.ffn_norm.weight");
+        ggml_tensor * homed_q = dup_into(host_ctx.get(), "blk.1.attn_q.weight");
+
+        require(!ml.mapping_range_encloses_unpinned(gpu_ctx.get()),
+                "Case 12: resident dense model without homed matrices must allow mapped Metal buffer");
+
+        ml.homed_matrices.emplace_back(1, homed_q);
+        require(ml.mapping_range_encloses_unpinned(gpu_ctx.get()),
+                "Case 12: GPU mapping range enclosing homed dense layer matrix must trigger compact Metal allocation");
+        require(!ml.mapping_range_encloses_unpinned(host_ctx.get()),
+                "Case 12: host context owning the homed matrix must not report it as outside ctx");
     }
 
     llama_backend_free();

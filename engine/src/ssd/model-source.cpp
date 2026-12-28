@@ -104,6 +104,19 @@ bool llama_model_loader::mapping_range_encloses_unpinned(ggml_context * ctx) con
                 return true;
             }
         }
+        for (const auto & [il, tensor] : homed_matrices) {
+            (void) il;
+            if (!tensor) {
+                continue;
+            }
+            const char * name = ggml_get_name(tensor);
+            const auto * weight = get_weight(name);
+            if (weight && weight->idx == idx && weight->offs < last &&
+                    first < weight->offs + ggml_nbytes(weight->tensor) &&
+                    ggml_get_tensor(ctx, name) == nullptr) {
+                return true;
+            }
+        }
         for (const auto & [name, weight] : weights_map) {
             uint32_t layer = 0;
             if (weight.idx == idx && weight.offs < last && first < weight.offs + ggml_nbytes(weight.tensor) &&
