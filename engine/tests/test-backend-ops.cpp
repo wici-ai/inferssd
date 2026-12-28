@@ -10523,6 +10523,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 32, 3, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, 257));
+    // Q5_K/Q6_K N=2..3 must bypass vectorized mul_mv_ext on misaligned F32 RHS views while keeping aligned controls covered.
+    for (ggml_type type : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int n : {2, 3}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 32, n, 256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, 257));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 32, n, 256, {1, 1}, {1, 1}));
+        }
+    }
 
     // K not a multiple of 32
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32,  65, {1, 1}, {1, 1}));
