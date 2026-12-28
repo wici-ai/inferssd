@@ -9604,9 +9604,17 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         return false;
     }
 
-    // MMVQ is generally good for batches (including on Intel Windows where DP4A MMVQ
-    // outperforms non-MMVQ FP32 GEMV for n > 1, whereas n == 1 is slower due to Q8_1
-    // quantization overhead).
+    // On Intel Windows proprietary driver, IQ4_NL/IQ4_XS MMVQ (with Q8_1 quantization
+    // and shared LUT) only outperforms non-MMVQ GEMV at n >= 6 (IQ4_NL) / n >= 5 (IQ4_XS).
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
+        if ((src0_type == GGML_TYPE_IQ4_NL && n < 6) || (src0_type == GGML_TYPE_IQ4_XS && n < 5)) {
+            return false;
+        }
+    }
+
+    // MMVQ is generally good for batches (on Intel Windows, measured faster than non-MMVQ
+    // for n > 1 on Q4_K/Q5_K/Q8_0/IQ1_M/IQ1_S and above the IQ4_NL/IQ4_XS crossovers above,
+    // while n == 1 stays on non-MMVQ due to Q8_1 quantization overhead).
     if (n > 1) {
         return true;
     }
