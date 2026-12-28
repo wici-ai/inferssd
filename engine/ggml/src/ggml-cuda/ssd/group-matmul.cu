@@ -23,6 +23,7 @@
 // dispatch on that queue, and keeps it for the queue; so reserve runs the kernels on the stream the products will run on.
 #include "../common.cuh"
 #include "../convert.cuh"
+#include "../mmf-iq1m.cuh"
 #include "../mmq.cuh"
 #include "../mmvf.cuh"
 #include "../mmvq.cuh"
@@ -86,6 +87,13 @@ struct moe_stream_mm {
 
 bool is_float(ggml_type type) {
     return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
+}
+
+static bool use_iq1m_fused(const moe_stream_mm & mm, ggml_type type, int64_t nrows, int64_t ncols, int64_t n) {
+    // Cover up to group_engine::chunk (256) on real expert matrices so IQ1_M-only layers avoid
+    // allocating the FP16 dequant scratch, BLAS workspace, and a separate cuBLAS/hipBLAS handle.
+    return type == GGML_TYPE_IQ1_M && ggml_cuda_mmf_iq1m_supported(mm.cc) && ncols % QK_K == 0 &&
+           nrows * ncols >= 1024LL * 1024 && n <= 256;
 }
 
 // The types the decode engine serves: each has a vector kernel and a GEMM conversion, and the ones MMQ takes, MMQ.
@@ -170,6 +178,11 @@ bool warm_kernels(moe_stream_mm & mm, ggml_type type, int64_t nrows, int64_t nco
     bool ok = cudaMemsetAsync(scratch, 0, weight_bytes + input_bytes + ids_bytes, stream) == cudaSuccess;
     // every column gathers the one zeroed input row, so the gathering kernels load too
     for (int64_t n = 1; ok && n <= max_columns; ++n) {
+        if (kernel_for(mm, type, ncols, n) == MOE_STREAM_MM_GEMM && use_iq1m_fused(mm, type, nrows, ncols, n)) {
+            if (n > 9 && n != 16 && n != 17 && n != 32 && n != 33 && n != 64 && n != 65 && n != 128 && n != max_columns) {
+                continue;
+            }
+        }
         ok = ggml_cuda_moe_stream_mm_quantize(&mm, type, input, ids, ncols, ncols, n, operand, stream) &&
             ggml_cuda_moe_stream_mm(&mm, type, scratch, nrows, ncols, operand, n, dst, stream);
     }
@@ -219,21 +232,38 @@ extern "C" bool ggml_cuda_moe_stream_mm_reserve(void * context, int type, int64_
         return false;
     }
     ggml_cuda_set_device(mm->device);
-    bool mmq = false, gemm = false;
+    bool mmq = false, gemm = false, iq1m_fused = false;
+    int64_t iq1m_max_n = 0;
     for (int64_t n = 1; n <= max_columns; ++n) {
         const auto kernel = kernel_for(*mm, (ggml_type) type, ncols, n);
         mmq  = mmq  || kernel == MOE_STREAM_MM_MMQ || kernel == MOE_STREAM_MM_MMQ_FP4;
-        gemm = gemm || kernel == MOE_STREAM_MM_GEMM;
-    }
-    if (mmq) {
-        mm->fixup_bytes = std::max(mm->fixup_bytes, ggml_cuda_mul_mat_q_fixup_pool_size());
-        ggml_cuda_pool & pool = mm->ctx->pool();
-        // the products' own pool holds the largest fixup until release
-        if (!pool.reserve(mm->fixup_bytes, true)) {
-            return false;
+        if (kernel == MOE_STREAM_MM_GEMM) {
+            if (use_iq1m_fused(*mm, (ggml_type) type, nrows, ncols, n)) {
+                iq1m_fused = true;
+                iq1m_max_n = n;
+            } else {
+                gemm = true;
+            }
         }
-        // a pool that allocates on demand keeps the largest fixup from here on
-        ggml_cuda_pool_alloc<char> warm(pool, mm->fixup_bytes);
+    }
+    if (mmq || iq1m_fused) {
+        size_t need_pool = mm->fixup_bytes;
+        if (mmq) {
+            need_pool = std::max(need_pool, ggml_cuda_mul_mat_q_fixup_pool_size());
+        }
+        if (iq1m_fused) {
+            need_pool = std::max(need_pool, ggml_cuda_moe_stream_mm_iq1m_pool_size(mm->device, nrows, ncols, iq1m_max_n));
+        }
+        if (need_pool > 0) {
+            mm->fixup_bytes = need_pool;
+            ggml_cuda_pool & pool = mm->ctx->pool();
+            // the products' own pool holds the largest fixup until release
+            if (!pool.reserve(mm->fixup_bytes, true)) {
+                return false;
+            }
+            // a pool that allocates on demand keeps the largest fixup from here on
+            ggml_cuda_pool_alloc<char> warm(pool, mm->fixup_bytes);
+        }
     }
     if (gemm) {
         const size_t bytes = ggml_is_quantized((ggml_type) type) ? size_t(nrows) * ncols * sizeof(half) : 0;
@@ -367,6 +397,14 @@ extern "C" bool ggml_cuda_moe_stream_mm(void * context, int type, const void * w
                 static_cast<const int *>(operand), n, dst, stream);
             break;
         case MOE_STREAM_MM_GEMM: {
+            if (use_iq1m_fused(*mm, t, nrows, ncols, n)) {
+                const size_t need_pool = ggml_cuda_moe_stream_mm_iq1m_scratch_bytes(mm->device, nrows, ncols, n);
+                if (need_pool > mm->fixup_bytes) {
+                    return false; // not reserved for this shape
+                }
+                return ggml_cuda_moe_stream_mm_iq1m(
+                    *mm->ctx, w, nrows, ncols, static_cast<const half *>(operand), n, dst, stream);
+            }
             if (!mm->workspace || (ggml_is_quantized(t) && mm->dequant_bytes < size_t(nrows) * ncols * sizeof(half))) {
                 return false; // not reserved for this shape
             }

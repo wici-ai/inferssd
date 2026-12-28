@@ -324,28 +324,64 @@ static __global__ void dequantize_block_iq1_s(const void * __restrict__ vx, dst_
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_t * __restrict__ yy) {
-
-    const int64_t i   = blockIdx.x;
-    const block_iq1_m * x = (const block_iq1_m  *) vx;
-
-    const int64_t tid = threadIdx.x;
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
-    dst_t * y = yy + i*QK_K + 32*ib + 8*il;
-    const uint16_t * sc = (const uint16_t *)x[i].scales;
-    iq1m_scale_t scale;
-    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
-    const int64_t ib16 = 2*ib + il/2; // sc[ib16/4] >> 3*(ib16%4) -> sc[ib/2] >> 3*((2*ib+il/2)%4);
-    const float d = (float)scale.f16 * (2*((sc[ib16/4] >> 3*(ib16%4)) & 0x7) + 1);
-    const float delta = x[i].qh[2*ib+il/2] & (0x08 << 4*(il%2)) ? -1 - IQ1M_DELTA : -1 + IQ1M_DELTA;
-    uint32_t grid32[2]; const int8_t * q = (const int8_t *)grid32;
-    grid32[0] = iq1s_grid_gpu[x[i].qs[4*ib+il] | (((x[i].qh[2*ib+il/2] >> 4*(il%2)) & 7) << 8)];
-    grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
-    grid32[0] &= 0x0f0f0f0f;
-    for (int j = 0; j < 8; ++j) {
-        y[j] = d * (q[j] + delta);
+static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_t * __restrict__ yy, const int64_t nb) {
+    const int64_t i = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (i >= nb) {
+        return;
     }
+    const block_iq1_m * x = (const block_iq1_m *) vx + i;
+
+    const int lane = threadIdx.x & 31;
+    const int ib = lane >> 2; // 0...7
+    const int il = lane & 3;  // 0...3
+    dst_t * y = yy + i * QK_K + 32 * ib + 8 * il;
+
+    const uint32_t * sc32 = (const uint32_t *) x->scales;
+    const uint32_t sc01 = sc32[0];
+    const uint32_t sc23 = sc32[1];
+    iq1m_scale_t scale;
+    scale.u16 = uint16_t(((sc01 >> 12) & 0x000Fu) | ((sc01 >> 24) & 0x00F0u) |
+                         ((sc23 >>  4) & 0x0F00u) | ((sc23 >> 16) & 0xF000u));
+    const uint32_t sc_pair = (ib & 4) ? sc23 : sc01;
+    const uint32_t tmp = sc_pair >> (8 * (ib & 2) + 6 * (ib & 1));
+    const int sc_odd = (il < 2) ? int(((tmp << 1) & 0x0Eu) | 1u) : int(((tmp >> 2) & 0x0Eu) | 1u);
+    const float d = __half2float(scale.f16) * float(sc_odd);
+
+    const uint32_t qh16 = uint32_t(((const uint16_t *) x->qh)[ib]);
+    const int qhl = int((qh16 >> (4 * il)) & 0x0Fu);
+    const float delta = (qhl & 0x08) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+    const float base = d * delta;
+    const uint32_t grid = iq1s_grid_gpu[x->qs[4 * ib + il] | ((qhl & 7) << 8)];
+
+    const float v0 = fmaf(float((grid >>  0) & 3u), d, base);
+    const float v1 = fmaf(float((grid >>  8) & 3u), d, base);
+    const float v2 = fmaf(float((grid >> 16) & 3u), d, base);
+    const float v3 = fmaf(float((grid >> 24) & 3u), d, base);
+    const float v4 = fmaf(float((grid >>  4) & 3u), d, base);
+    const float v5 = fmaf(float((grid >> 12) & 3u), d, base);
+    const float v6 = fmaf(float((grid >> 20) & 3u), d, base);
+    const float v7 = fmaf(float((grid >> 28) & 3u), d, base);
+
+    if constexpr (std::is_same_v<dst_t, half>) {
+        if ((uintptr_t) yy % sizeof(uint4) == 0) {
+            uint4 out;
+            half2 * dst = reinterpret_cast<half2 *>(&out);
+            dst[0] = __floats2half2_rn(v0, v1);
+            dst[1] = __floats2half2_rn(v2, v3);
+            dst[2] = __floats2half2_rn(v4, v5);
+            dst[3] = __floats2half2_rn(v6, v7);
+            *reinterpret_cast<uint4 *>(y) = out;
+            return;
+        }
+    }
+    y[0] = ggml_cuda_cast<dst_t>(v0);
+    y[1] = ggml_cuda_cast<dst_t>(v1);
+    y[2] = ggml_cuda_cast<dst_t>(v2);
+    y[3] = ggml_cuda_cast<dst_t>(v3);
+    y[4] = ggml_cuda_cast<dst_t>(v4);
+    y[5] = ggml_cuda_cast<dst_t>(v5);
+    y[6] = ggml_cuda_cast<dst_t>(v6);
+    y[7] = ggml_cuda_cast<dst_t>(v7);
 }
 
 template<typename dst_t>
@@ -520,8 +556,10 @@ static void dequantize_row_iq4_nl_cuda(const void * vx, dst_t * y, const int64_t
 
 template<typename dst_t>
 static void dequantize_row_iq1_m_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
-    const int nb = k / QK_K;
-    dequantize_block_iq1_m<<<nb, 32, 0, stream>>>(vx, y);
+    const int64_t nb = k / QK_K;
+    if (nb > 0) {
+        dequantize_block_iq1_m<<<(unsigned int) ((nb + 7) / 8), 256, 0, stream>>>(vx, y, nb);
+    }
 }
 
 template<typename dst_t>

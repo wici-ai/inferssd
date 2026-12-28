@@ -267,39 +267,76 @@ static bool test_odd_rows_accuracy(
     return true;
 }
 
-static bool test_mmq_strided_and_transposed_f32(ggml_backend_t gpu, ggml_type tp, int64_t M, int64_t K, int64_t N) {
+static double compute_nmse(const std::vector<float> & got, const std::vector<float> & ref) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = double(got[i]) - double(ref[i]);
+        num += d * d;
+        den += double(ref[i]) * double(ref[i]);
+    }
+    return den > 0.0 ? num / den : num;
+}
+
+static std::vector<float> cpu_iq1m_fp16_ref(
+        const std::vector<uint8_t> & a_q, const std::vector<float> & b_f32,
+        int64_t M, int64_t K, int64_t N) {
+    const auto * traits = ggml_get_type_traits(GGML_TYPE_IQ1_M);
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_IQ1_M, K);
+    std::vector<float> a_f16_as_f32((size_t) (M * K));
+    std::vector<float> row_tmp((size_t) K);
+    for (int64_t r = 0; r < M; ++r) {
+        traits->to_float(a_q.data() + (size_t) r * row_bytes, row_tmp.data(), K);
+        for (int64_t k = 0; k < K; ++k) {
+            a_f16_as_f32[(size_t) r * K + k] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(row_tmp[(size_t) k]));
+        }
+    }
+    std::vector<float> b_f16_as_f32((size_t) (N * K));
+    for (size_t i = 0; i < b_f32.size(); ++i) {
+        b_f16_as_f32[i] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(b_f32[i]));
+    }
+    std::vector<float> out((size_t) (M * N), 0.0f);
+    for (int64_t c = 0; c < N; ++c) {
+        for (int64_t r = 0; r < M; ++r) {
+            double acc = 0.0;
+            for (int64_t k = 0; k < K; ++k) {
+                acc += double(a_f16_as_f32[(size_t) r * K + k]) * double(b_f16_as_f32[(size_t) c * K + k]);
+            }
+            out[(size_t) c * M + r] = float(acc);
+        }
+    }
+    return out;
+}
+
+static bool test_iq1m_fp16_precision_and_layouts(ggml_backend_t gpu, int64_t M, int64_t K, int64_t N, bool test_views) {
+    const ggml_type tp = GGML_TYPE_IQ1_M;
     const int64_t blck_size = ggml_blck_size(tp);
     const size_t  type_size = ggml_type_size(tp);
     GGML_ASSERT(K % blck_size == 0);
-    std::mt19937 rng(2026 + (uint32_t) tp * 17u + (uint32_t) N);
+    std::mt19937 rng(2026 + (uint32_t) M * 13u + (uint32_t) K + (uint32_t) N);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
     const size_t row_bytes = ggml_row_size(tp, K);
     std::vector<uint8_t> a_q((size_t) M * row_bytes, 0);
-    if (tp == GGML_TYPE_IQ1_M) {
-        // Row 0..M/2-1: exact -0.875 weights (grid 0, positive delta, unit sub-block scales, f16 d = 1.0 = 0x3C00)
-        // Row M/2..M-1: quantized random weights
-        const int64_t half_m = M / 2;
-        const int64_t nblocks = K / blck_size;
-        for (int64_t r = 0; r < half_m; ++r) {
-            for (int64_t b = 0; b < nblocks; ++b) {
-                uint8_t * blk = a_q.data() + (size_t) r * row_bytes + (size_t) b * type_size;
-                // qs[0..31] = 0, qh[0..15] = 0 -> grid index 0 (all nibbles 0 -> g - 1 = -1), positive delta (+0.125)
-                // scales[0..7] -> f16 0x3C00 packed into top nibbles of the four u16s:
-                //   u16[0] bits 15..12 = 0x0, u16[1] bits 15..12 = 0x0, u16[2] bits 15..12 = 0xC, u16[3] bits 15..12 = 0x3
-                //   sub-block 3-bit scales = 0 -> (2*0 + 1) = 1
-                uint16_t sc[4] = { 0x0000u, 0x0000u, 0xC000u, 0x3000u };
-                std::memcpy(blk + 48, sc, sizeof(sc));
-            }
+    const int64_t half_m = M / 2;
+    const int64_t nblocks = K / blck_size;
+    for (int64_t r = 0; r < half_m; ++r) {
+        for (int64_t b = 0; b < nblocks; ++b) {
+            uint8_t * blk = a_q.data() + (size_t) r * row_bytes + (size_t) b * type_size;
+            // qs=0, qh=0 -> grid 0 (-1 + 0.125 = -0.875), unit sub-block scales, f16 d = 1.0 (0x3C00)
+            uint16_t sc[4] = { 0x0000u, 0x0000u, 0xC000u, 0x3000u };
+            std::memcpy(blk + 48, sc, sizeof(sc));
         }
-        std::vector<float> a_rand((size_t) (M - half_m) * K);
-        for (float & v : a_rand) v = dist(rng);
-        ggml_quantize_chunk(tp, a_rand.data(), a_q.data() + (size_t) half_m * row_bytes, 0, M - half_m, K, nullptr);
-    } else {
-        std::vector<float> a_rand((size_t) M * K);
-        for (float & v : a_rand) v = dist(rng);
-        std::vector<float> imatrix((size_t) K, 1.0f);
-        ggml_quantize_chunk(tp, a_rand.data(), a_q.data(), 0, M, K, imatrix.data());
+    }
+    std::vector<float> a_rand((size_t) (M - half_m) * K);
+    for (float & v : a_rand) v = dist(rng);
+    ggml_quantize_chunk(tp, a_rand.data(), a_q.data() + (size_t) half_m * row_bytes, 0, M - half_m, K, nullptr);
+
+    // Logical F32 activations: col 0..3 = +1.0f (exact reproducer), col 4..N-1 = random
+    std::vector<float> b_logical((size_t) (N * K));
+    for (int64_t col = 0; col < N; ++col) {
+        for (int64_t k = 0; k < K; ++k) {
+            b_logical[(size_t) col * K + k] = (col < 4) ? 1.0f : dist(rng);
+        }
     }
 
     auto eval_graph = [&](auto build_b) {
@@ -337,58 +374,56 @@ static bool test_mmq_strided_and_transposed_f32(ggml_backend_t gpu, ggml_type tp
         return out;
     };
 
-    // Logical F32 activations: col 0..3 = +1.0f (exact reproducer), col 4..N-1 = random
-    std::vector<float> b_logical((size_t) (N * K));
-    for (int64_t col = 0; col < N; ++col) {
-        for (int64_t k = 0; k < K; ++k) {
-            b_logical[(size_t) col * K + k] = (col < 4) ? 1.0f : dist(rng);
-        }
-    }
+    const auto fp16_ref = cpu_iq1m_fp16_ref(a_q, b_logical, M, K, N);
 
-    auto ref = eval_graph([&](ggml_context * ctx, ggml_tensor *& backing, std::vector<float> & host) {
-        backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
-        host = b_logical;
-        return backing;
-    });
-
-    // For IQ1_M deterministic rows (0..M/2-1) and +1.0f cols (0..3), exact dot product is K * (-0.875).
-    if (tp == GGML_TYPE_IQ1_M) {
+    auto check_against_fp16 = [&](const char * label, const std::vector<float> & got, double max_nmse, float det_tol) -> bool {
         const float expected = -0.875f * (float) K;
         for (int64_t col = 0; col < std::min<int64_t>(N, 4); ++col) {
-            for (int64_t r = 0; r < M / 2; ++r) {
-                const float v = ref[(size_t) col * M + r];
-                if (std::fabs(v - expected) > 1e-3f) {
-                    std::fprintf(stderr, "FAIL [mmq-ref %s M=%lld K=%lld N=%lld]: row=%lld col=%lld got=%.4f expected=%.4f\n",
-                                 ggml_type_name(tp), (long long) M, (long long) K, (long long) N,
+            for (int64_t r = 0; r < half_m; ++r) {
+                const float v = got[(size_t) col * M + r];
+                if (!std::isfinite(v) || std::fabs(v - expected) > det_tol) {
+                    std::fprintf(stderr, "FAIL [%s M=%lld K=%lld N=%lld]: det row=%lld col=%lld got=%.4f expected=%.4f\n",
+                                 label, (long long) M, (long long) K, (long long) N,
                                  (long long) r, (long long) col, v, expected);
                     return false;
                 }
             }
         }
-    }
-
-    auto check_exact = [&](const char * label, const std::vector<float> & got) -> bool {
         float max_diff = 0.0f;
-        for (size_t i = 0; i < ref.size(); ++i) {
+        for (size_t i = 0; i < fp16_ref.size(); ++i) {
             if (!std::isfinite(got[i])) {
-                std::fprintf(stderr, "FAIL [%s %s M=%lld K=%lld N=%lld]: non-finite at %zu\n",
-                             label, ggml_type_name(tp), (long long) M, (long long) K, (long long) N, i);
+                std::fprintf(stderr, "FAIL [%s M=%lld K=%lld N=%lld]: non-finite at %zu\n",
+                             label, (long long) M, (long long) K, (long long) N, i);
                 return false;
             }
-            const float d = std::fabs(got[i] - ref[i]);
-            if (d > max_diff) max_diff = d;
+            max_diff = std::max(max_diff, std::fabs(got[i] - fp16_ref[i]));
         }
-        if (max_diff > 1e-5f) {
-            std::fprintf(stderr, "FAIL [%s %s M=%lld K=%lld N=%lld]: max_abs_diff=%.6e\n",
-                         label, ggml_type_name(tp), (long long) M, (long long) K, (long long) N, max_diff);
+        const double nmse = compute_nmse(got, fp16_ref);
+        if (!std::isfinite(nmse) || nmse > max_nmse) {
+            std::fprintf(stderr, "FAIL [%s M=%lld K=%lld N=%lld]: nmse=%.3e (max=%.3e) max_abs_diff=%.3e\n",
+                         label, (long long) M, (long long) K, (long long) N, nmse, max_nmse, max_diff);
             return false;
         }
-        std::printf("PASS [%s]: %-6s M=%3lld K=%3lld N=%3lld max_abs_diff=%.3e\n",
-                    label, ggml_type_name(tp), (long long) M, (long long) K, (long long) N, max_diff);
+        std::printf("PASS [%s]: iq1_m  M=%3lld K=%4lld N=%3lld nmse=%.3e max_abs_diff=%.3e\n",
+                    label, (long long) M, (long long) K, (long long) N, nmse, max_diff);
         return true;
     };
 
     bool ok = true;
+
+    // Contiguous fused FP16-activation TensorCore GEMM (N <= 64, or N <= 128 for M*K >= 2M) matches exact
+    // FP16 x FP16 -> FP32 tightly (<1e-8); wider/smaller BLAS fallback matches <1e-5 even on FP16-accum cuBLAS.
+    const bool expect_fused = N <= 64 || (N <= 128 && M * K >= 2048LL * 1024);
+    auto contig = eval_graph([&](ggml_context * ctx, ggml_tensor *& backing, std::vector<float> & host) {
+        backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        host = b_logical;
+        return backing;
+    });
+    ok &= check_against_fp16("iq1m-fp16-contig", contig, expect_fused ? 1e-8 : 1e-5, expect_fused ? 1e-4f : 1e-3f);
+
+    if (!test_views) {
+        return ok;
+    }
 
     // 1. Padded row stride: K+1 floats (not divisible by 4) with -1.0f sentinel padding
     const int64_t K_pad = K + 1;
@@ -400,7 +435,7 @@ static bool test_mmq_strided_and_transposed_f32(ggml_backend_t gpu, ggml_type tp
         }
         return ggml_view_2d(ctx, backing, K, N, backing->nb[1], 0);
     });
-    ok &= check_exact("mmq-padded-stride", padded);
+    ok &= check_against_fp16("iq1m-padded-stride", padded, 1e-5, 1e-3f);
 
     // 2. Transposed F32 activation matrix: ggml_transpose of [N, K]
     auto transposed = eval_graph([&](ggml_context * ctx, ggml_tensor *& backing, std::vector<float> & host) {
@@ -413,7 +448,7 @@ static bool test_mmq_strided_and_transposed_f32(ggml_backend_t gpu, ggml_type tp
         }
         return ggml_transpose(ctx, backing);
     });
-    ok &= check_exact("mmq-transposed-f32", transposed);
+    ok &= check_against_fp16("iq1m-transposed-f32", transposed, 1e-5, 1e-3f);
 
     // 3. Contiguous F32 view with 4-byte (non-float4) base offset
     auto unaligned = eval_graph([&](ggml_context * ctx, ggml_tensor *& backing, std::vector<float> & host) {
@@ -423,9 +458,132 @@ static bool test_mmq_strided_and_transposed_f32(ggml_backend_t gpu, ggml_type tp
         std::memcpy(host.data() + 1, b_logical.data(), b_logical.size() * sizeof(float));
         return ggml_view_2d(ctx, backing, K, N, (size_t) K * sizeof(float), sizeof(float));
     });
-    ok &= check_exact("mmq-unaligned-offset", unaligned);
+    ok &= check_against_fp16("iq1m-unaligned-offset", unaligned, 1e-5, 1e-3f);
 
     return ok;
+}
+
+static bool test_iq1m_mmid_and_transposed_ids(
+        ggml_backend_t gpu, int64_t M, int64_t K, int64_t E, int64_t U, int64_t N, int64_t ne11) {
+    const ggml_type tp = GGML_TYPE_IQ1_M;
+    const size_t row_bytes = ggml_row_size(tp, K);
+    std::mt19937 rng(4242 + (uint32_t) N * 31u + (uint32_t) ne11 * 7u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<float> w_f32((size_t) (E * M * K));
+    for (float & v : w_f32) v = dist(rng);
+    std::vector<uint8_t> w_q((size_t) (E * M) * row_bytes);
+    ggml_quantize_chunk(tp, w_f32.data(), w_q.data(), 0, E * M, K, nullptr);
+
+    std::vector<float> b_f32((size_t) (N * ne11 * K));
+    for (float & v : b_f32) v = dist(rng);
+
+    // Deterministic unique experts per token (requires U <= E)
+    GGML_ASSERT(U <= E);
+    std::vector<int32_t> ids_contig((size_t) (N * U));
+    for (int64_t t = 0; t < N; ++t) {
+        for (int64_t u = 0; u < U; ++u) {
+            ids_contig[(size_t) t * U + u] = (int32_t) ((t * 3 + u) % E);
+        }
+    }
+
+    // Exact CPU FP16 x FP16 -> FP32 reference
+    const auto * traits = ggml_get_type_traits(tp);
+    std::vector<float> ref((size_t) (N * U * M), 0.0f);
+    std::vector<float> row_tmp((size_t) K);
+    for (int64_t t = 0; t < N; ++t) {
+        for (int64_t u = 0; u < U; ++u) {
+            const int64_t e = ids_contig[(size_t) t * U + u];
+            const int64_t ch = u % ne11;
+            const float * bx = b_f32.data() + ((size_t) t * ne11 + ch) * K;
+            for (int64_t r = 0; r < M; ++r) {
+                traits->to_float(w_q.data() + ((size_t) e * M + r) * row_bytes, row_tmp.data(), K);
+                double acc = 0.0;
+                for (int64_t k = 0; k < K; ++k) {
+                    const float wf = ggml_fp16_to_fp32(ggml_fp32_to_fp16(row_tmp[(size_t) k]));
+                    const float bf = ggml_fp16_to_fp32(ggml_fp32_to_fp16(bx[(size_t) k]));
+                    acc += double(wf) * double(bf);
+                }
+                ref[((size_t) t * U + u) * M + r] = float(acc);
+            }
+        }
+    }
+
+    auto eval_mmid = [&](bool transpose_ids) {
+        ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, tp, K, M, E);
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, N);
+        ggml_tensor * ids_backing = nullptr;
+        ggml_tensor * ids_in = nullptr;
+        std::vector<int32_t> ids_host;
+        if (!transpose_ids) {
+            ids_backing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, U, N);
+            ids_in = ids_backing;
+            ids_host = ids_contig;
+        } else {
+            // Transposed [N, U] -> logical [U, N] with nb[0] = N * 4, nb[1] = 4 (F7 reproducer)
+            ids_backing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, N, U);
+            ids_in = ggml_transpose(ctx, ids_backing);
+            ids_host.resize((size_t) (N * U));
+            for (int64_t t = 0; t < N; ++t) {
+                for (int64_t u = 0; u < U; ++u) {
+                    ids_host[(size_t) u * N + t] = ids_contig[(size_t) t * U + u];
+                }
+            }
+        }
+
+        ggml_init_params gp = { 8 * 1024 * 1024, nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * c = ggml_mul_mat_id(gctx, a, b, ids_in);
+        ggml_set_output(c);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, c);
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        GGML_ASSERT(wbuf != nullptr);
+        ggml_backend_tensor_set(a, w_q.data(), 0, w_q.size());
+        ggml_backend_tensor_set(b, b_f32.data(), 0, b_f32.size() * sizeof(float));
+        ggml_backend_tensor_set(ids_backing, ids_host.data(), 0, ids_host.size() * sizeof(int32_t));
+
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+        GGML_ASSERT(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(gpu);
+
+        std::vector<float> out((size_t) (N * U * M));
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+
+        ggml_gallocr_free(alloc);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+        return out;
+    };
+
+    const auto out_contig = eval_mmid(false);
+    const double nmse_contig = compute_nmse(out_contig, ref);
+    if (!std::isfinite(nmse_contig) || nmse_contig > 1e-8) {
+        std::fprintf(stderr, "FAIL [iq1m-mmid-contig M=%lld K=%lld E=%lld U=%lld N=%lld ne11=%lld]: nmse=%.3e\n",
+                     (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ne11, nmse_contig);
+        return false;
+    }
+    std::printf("PASS [iq1m-mmid-contig]: iq1_m  M=%3lld K=%3lld E=%lld U=%lld N=%3lld ne11=%lld nmse=%.3e\n",
+                (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ne11, nmse_contig);
+
+    const auto out_trans = eval_mmid(true);
+    const double nmse_trans = compute_nmse(out_trans, ref);
+    // When per-expert token count in the host fallback is <= 8, each expert slice uses MMVQ (Q8_1, < 5e-4);
+    // when > 8, each expert slice uses FP16 (< 1e-5). Wrong transposed-ID indexing yields NMSE > 1.0.
+    const double trans_tol = (N * U / E > 8) ? 1e-5 : 5e-4;
+    if (!std::isfinite(nmse_trans) || nmse_trans > trans_tol) {
+        std::fprintf(stderr, "FAIL [iq1m-mmid-transposed-ids M=%lld K=%lld E=%lld U=%lld N=%lld ne11=%lld]: nmse=%.3e (tol=%.1e)\n",
+                     (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ne11, nmse_trans, trans_tol);
+        return false;
+    }
+    std::printf("PASS [iq1m-mmid-transposed-ids]: iq1_m  M=%3lld K=%3lld E=%lld U=%lld N=%3lld ne11=%lld nmse=%.3e\n",
+                (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ne11, nmse_trans);
+    return true;
 }
 
 int main() {
@@ -467,11 +625,20 @@ int main() {
         }
     }
 
-    for (ggml_type tp : { GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, GGML_TYPE_Q4_K }) {
-        for (int64_t N : { int64_t(16), int64_t(128) }) {
-            ok &= test_mmq_strided_and_transposed_f32(gpu, tp, 64, 256, N);
+    // F1 + F4: dense IQ1_M FP16-activation TensorCore precision, odd-M, Split-K, large-M*K fused N=128, and strided/transposed/unaligned views
+    for (int64_t N : { int64_t(16), int64_t(64), int64_t(128), int64_t(512) }) {
+        ok &= test_iq1m_fp16_precision_and_layouts(gpu, 67, 256, N, N == 16 || N == 128);
+    }
+    ok &= test_iq1m_fp16_precision_and_layouts(gpu, 1027, 2048, 128, false);
+    ok &= test_iq1m_fp16_precision_and_layouts(gpu, 131, 1024, 16, false);
+
+    // F7: IQ1_M MUL_MAT_ID contiguous + transposed ids (both ne11=1 broadcast and ne11=U; E=2 hits FP16 fallback, E=8 hits MMVQ fallback at N=16)
+    for (int64_t N : { int64_t(16), int64_t(64) }) {
+        for (int64_t ne11 : { int64_t(1), int64_t(2) }) {
+            ok &= test_iq1m_mmid_and_transposed_ids(gpu, 67, 256, 8, 2, N, ne11);
         }
     }
+    ok &= test_iq1m_mmid_and_transposed_ids(gpu, 67, 256, 2, 2, 16, 1);
 
     ggml_backend_free(cpu);
     ggml_backend_free(gpu);

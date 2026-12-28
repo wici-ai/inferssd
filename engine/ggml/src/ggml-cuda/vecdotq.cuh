@@ -1467,8 +1467,8 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
 #endif // defined(GGML_USE_HIP)
 
     const uint32_t * sc32 = (const uint32_t *) bq1->scales;
-    const uint32_t   sc01 = ggml_cuda_ld_weight<false>(&sc32[0]);
-    const uint32_t   sc23 = ggml_cuda_ld_weight<false>(&sc32[1]);
+    const uint32_t   sc01 = ggml_cuda_ld_weight<stream>(&sc32[0]);
+    const uint32_t   sc23 = ggml_cuda_ld_weight<stream>(&sc32[1]);
 
     iq1m_scale_t scale;
     scale.u16 = uint16_t(((sc01 >> 12) & 0x000Fu) | ((sc01 >> 24) & 0x00F0u) |
@@ -1883,8 +1883,8 @@ static __device__ __forceinline__ void vec_dot_iq1_m_q8_1_ncols(
     }
 
     const uint32_t * sc32 = (const uint32_t *) bq1->scales;
-    const uint32_t   sc01 = ggml_cuda_ld_weight<false>(&sc32[0]);
-    const uint32_t   sc23 = ggml_cuda_ld_weight<false>(&sc32[1]);
+    const uint32_t   sc01 = ggml_cuda_ld_weight<stream>(&sc32[0]);
+    const uint32_t   sc23 = ggml_cuda_ld_weight<stream>(&sc32[1]);
 
     iq1m_scale_t scale;
     scale.u16 = uint16_t(((sc01 >> 12) & 0x000Fu) | ((sc01 >> 24) & 0x00F0u) |

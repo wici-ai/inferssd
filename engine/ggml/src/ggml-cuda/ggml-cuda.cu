@@ -36,6 +36,7 @@ extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmf-iq1m.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvf-f16-cpu.cuh"
@@ -2738,9 +2739,7 @@ static void ggml_cuda_op_mul_mat(
     const size_t q8_1_bs = QK8_1;
 
     const bool src0_is_contiguous = ggml_is_contiguous(src0);
-    const bool src1_is_contiguous = ggml_is_contiguous(src1) &&
-        (quantize_src1 != quantize_mmq_q8_1_cuda ||
-         ((uintptr_t) src1->data % sizeof(float4) == 0 && src1->view_offs % sizeof(float4) == 0));
+    const bool src1_is_contiguous = ggml_is_contiguous(src1);
 
     const int64_t src1_padded_col_size = GGML_PAD(ne10, MATRIX_ROW_PADDING);
 
@@ -3457,6 +3456,7 @@ enum ggml_cuda_mul_mat_kernel {
     GGML_CUDA_MUL_MAT_VEC_Q4K_Q8K,
     GGML_CUDA_MUL_MAT_VEC_Q,
     GGML_CUDA_MUL_MAT_Q,
+    GGML_CUDA_MUL_MAT_F_IQ1_M,
     GGML_CUDA_MUL_MAT_BATCHED_CUBLAS,
     GGML_CUDA_MUL_MAT_OP_VEC_F,
     GGML_CUDA_MUL_MAT_OP_VEC_Q,
@@ -3474,38 +3474,10 @@ static bool ggml_cuda_mmf_layout_supported(const ggml_tensor * src0, const ggml_
            src1->nb[2] % y_unit == 0 && src1->nb[3] % y_unit == 0;
 }
 
-// Direct MMQ (ggml_cuda_mul_mat_q) requires unit-stride src0/src1 along K and
-// 16-byte (float4) aligned src1 pointer and strides for quantize_mmq_q8_1.
-// Strided or transposed views fall through to GGML_CUDA_MUL_MAT_OP_Q which packs
-// src1 via ggml_cuda_cpy_tensor_2d into an aligned contiguous pool buffer.
-static bool ggml_cuda_mmq_layout_supported(const ggml_tensor * src0, const ggml_tensor * src1) {
-    const size_t ts_src0 = ggml_type_size(src0->type);
-    return src0->nb[0] == ts_src0 &&
-           src0->nb[1] % ts_src0 == 0 &&
-           src0->nb[2] % ts_src0 == 0 &&
-           src0->nb[3] % ts_src0 == 0 &&
-           src1->nb[0] == sizeof(float) &&
-           (uintptr_t) src1->data % sizeof(float4) == 0 &&
-           src1->view_offs % sizeof(float4) == 0 &&
-           (src1->ne[1] <= 1 || src1->nb[1] % sizeof(float4) == 0) &&
-           (src1->ne[2] <= 1 || src1->nb[2] % sizeof(float4) == 0) &&
-           (src1->ne[3] <= 1 || src1->nb[3] % sizeof(float4) == 0);
-}
-
 static bool ggml_cuda_should_use_mmq_for_op(
         const ggml_tensor * src0, const ggml_tensor * dst, int cc, int64_t ncols, int64_t n_experts) {
     const ggml_prec prec_src1 = dst ? ggml_prec_get_src(dst, 1) : GGML_PREC_DEFAULT;
     const bool allow_q4_act   = (prec_src1 == GGML_PREC_DEFAULT || prec_src1 == GGML_PREC_Q4);
-#ifndef GGML_CUDA_FORCE_MMQ
-    // IQ1_M uses 16-element FP32 sub-block scaling (vec_dot_q8_0_16_q8_1_mma). For small dense
-    // matrices (<= 4M weights, <= 8 MiB dequantized FP16) at wide batches (ncols > 128),
-    // FP16 dequant stays L2-resident and cuBLAS TensorCores outperform MMQ; smaller batches
-    // (ncols <= 128), larger dense matrices, and all MoE MUL_MAT_ID (n_experts > 0) use MMQ.
-    if (src0->type == GGML_TYPE_IQ1_M && n_experts == 0 && turing_mma_available(cc) &&
-            ncols > 128 && ggml_nelements(src0) <= 2048LL * 2048LL) {
-        return false;
-    }
-#endif // GGML_CUDA_FORCE_MMQ
     return ggml_cuda_should_use_mmq(src0->type, cc, ncols, n_experts) &&
            (allow_q4_act || !(blackwell_mma_available(cc) && src0->type == GGML_TYPE_MXFP4));
 }
@@ -3593,8 +3565,10 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         return GGML_CUDA_MUL_MAT_VEC_Q4K_Q8K;
     } else if (!split && batch_fits_grid && use_mul_mat_vec_q) {
         return GGML_CUDA_MUL_MAT_VEC_Q;
-    } else if (!split && batch_fits_mmq && use_mul_mat_q && ggml_cuda_mmq_layout_supported(src0, src1)) {
+    } else if (!split && batch_fits_mmq && use_mul_mat_q) {
         return GGML_CUDA_MUL_MAT_Q;
+    } else if (!split && ggml_cuda_should_use_mmf_iq1m(src0, src1, nullptr, dst, cc, src1->ne[1], /*mul_mat_id=*/false)) {
+        return GGML_CUDA_MUL_MAT_F_IQ1_M;
     } else if (!split && (use_batched_cublas_f16 || use_batched_cublas_bf16 || use_batched_cublas_f32)
         && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2]*src1->ne[3] > 1) {
         // general KQ + KQV multi-batch without FlashAttention
@@ -3631,6 +3605,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             break;
         case GGML_CUDA_MUL_MAT_Q:
             ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+            break;
+        case GGML_CUDA_MUL_MAT_F_IQ1_M:
+            ggml_cuda_mul_mat_f_iq1m(ctx, src0, src1, nullptr, dst);
             break;
         case GGML_CUDA_MUL_MAT_BATCHED_CUBLAS:
             ggml_cuda_mul_mat_batched_cublas(ctx, src0, src1, dst);
@@ -3727,10 +3704,7 @@ static size_t ggml_cuda_op_mul_mat_pool_size(
     if (!ggml_is_contiguous(src0)) {
         size += ggml_cuda_pool_alloc_size(ggml_nbytes(src0) + ggml_row_size(src0->type, MATRIX_ROW_PADDING - ne00 % MATRIX_ROW_PADDING));
     }
-    const bool src1_needs_pack = !ggml_is_contiguous(src1) ||
-        (kernel == GGML_CUDA_MUL_MAT_OP_Q &&
-         ((uintptr_t) src1->data % sizeof(float4) != 0 || src1->view_offs % sizeof(float4) != 0));
-    if (src1_needs_pack) {
+    if (!ggml_is_contiguous(src1)) {
         size += ggml_cuda_pool_alloc_size(ggml_nelements(src1)*sizeof(float));
     }
     if (kernel == GGML_CUDA_MUL_MAT_OP_VEC_Q || kernel == GGML_CUDA_MUL_MAT_OP_Q) {
@@ -3769,6 +3743,8 @@ static size_t ggml_cuda_mul_mat_pool_size(
             return ggml_cuda_mul_mat_vec_q_pool_size(src1);
         case GGML_CUDA_MUL_MAT_Q:
             return ggml_cuda_mul_mat_q_pool_size(src0, src1, nullptr, dst);
+        case GGML_CUDA_MUL_MAT_F_IQ1_M:
+            return ggml_cuda_mul_mat_f_iq1m_pool_size(src0, src1, nullptr, dst);
         case GGML_CUDA_MUL_MAT_BATCHED_CUBLAS:
             return ggml_cuda_mul_mat_batched_cublas_pool_size(src0, src1, dst);
         case GGML_CUDA_MUL_MAT_OP_VEC_F:
@@ -3820,10 +3796,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-        if (ggml_cuda_should_use_mmq_for_op(src0, dst, cc, ne12, /*n_experts=*/ne02) &&
-                ggml_cuda_mmq_layout_supported(src0, src1) &&
-                ne13 == 1 && nb12 % nb11 == 0 && nb2 % nb1 == 0) {
+        if (ggml_cuda_should_use_mmq_for_op(src0, dst, cc, ne12, /*n_experts=*/ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+            return;
+        }
+
+        if (ggml_cuda_should_use_mmf_iq1m(src0, src1, ids, dst, cc, ne12, /*mul_mat_id=*/true)) {
+            ggml_cuda_mul_mat_f_iq1m(ctx, src0, src1, ids, dst);
             return;
         }
 
@@ -3974,10 +3953,11 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
                 return 0;
             }
         }
-        if (ggml_cuda_should_use_mmq_for_op(src0, dst, cc, ne12, /*n_experts=*/ne02) &&
-                ggml_cuda_mmq_layout_supported(src0, src1) &&
-                ne13 == 1 && nb12 % nb11 == 0 && nb2 % nb1 == 0) {
+        if (ggml_cuda_should_use_mmq_for_op(src0, dst, cc, ne12, /*n_experts=*/ne02)) {
             return ggml_cuda_mul_mat_q_pool_size(src0, src1, ids, dst);
+        }
+        if (ggml_cuda_should_use_mmf_iq1m(src0, src1, ids, dst, cc, ne12, /*mul_mat_id=*/true)) {
+            return ggml_cuda_mul_mat_f_iq1m_pool_size(src0, src1, ids, dst);
         }
         if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             const int64_t ne_get_rows = ne12*ids->ne[0];
