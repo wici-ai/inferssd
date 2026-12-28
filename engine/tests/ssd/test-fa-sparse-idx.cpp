@@ -1148,6 +1148,182 @@ static void test_cpu_fa_sparse_prefix_vs_dense() {
     ggml_backend_free(cpu);
 }
 
+static void test_gpu_fa_sparse_and_wide() {
+    ggml_backend_load_all();
+    ggml_backend_dev_t gpu_dev = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const char * name = ggml_backend_dev_name(dev);
+        if (name && (std::strncmp(name, "CUDA", 4) == 0 || std::strncmp(name, "ROCm", 4) == 0)) {
+            gpu_dev = dev;
+            break;
+        }
+    }
+    if (gpu_dev == nullptr) {
+        return; // No CUDA/ROCm GPU available on this host
+    }
+
+    ggml_backend_t gpu = ggml_backend_dev_init(gpu_dev, nullptr);
+    require(gpu != nullptr, "GPU backend init failed");
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    require(cpu != nullptr, "CPU backend init failed");
+    ggml_backend_cpu_set_n_threads(cpu, std::max(1u, std::min(8u, std::thread::hardware_concurrency())));
+
+    enum class mode_kind { dense, sparse_idx, sparse_dense_mask };
+    struct gpu_fa_case {
+        const char * name;
+        int64_t      hsk, hsv, nh, gqa, kv, nb, n_idx;
+        bool         v_is_k_view;
+        mode_kind    mode;
+    };
+
+    const gpu_fa_case cases[] = {
+        // 128/128: RDNA4 gqa>=4 sparse MMA + DKQ=128 Q_in_reg=false configs
+        { "128_gqa4_sp_n1",       128, 128, 4,   4, 256,  1, 128, false, mode_kind::sparse_idx },
+        { "128_gqa4_sp_n16",      128, 128, 4,   4, 256, 16, 128, false, mode_kind::sparse_idx },
+        { "128_gqa8_dense_n32",   128, 128, 4,   8, 256, 32,   0, false, mode_kind::dense },
+        // 256/256: CUDA ncols=8 nbatch_fa=32 occupancy fix + RDNA4 gqa>=4 sparse MMA
+        { "256_gqa8_dense_n1",    256, 256, 2,   8, 512,  1,   0, false, mode_kind::dense },
+        { "256_gqa8_dense_n4",    256, 256, 2,   8, 512,  4,   0, false, mode_kind::dense },
+        { "256_gqa8_sp_n1",       256, 256, 2,   8, 512,  1, 128, false, mode_kind::sparse_idx },
+        { "256_gqa8_sp_n32",      256, 256, 2,   8, 512, 32, 128, false, mode_kind::sparse_idx },
+        { "256_gqa4_sp_n1",       256, 256, 2,   4, 256,  1, 128, false, mode_kind::sparse_idx },
+        { "256_gqa4_sp_n16",      256, 256, 2,   4, 256, 16, 128, false, mode_kind::sparse_idx },
+        // 512/512: 2-stage V_is_K_view, ncols1=16 SMEM fallback, wide sparse ncols2=32,
+        // and SPARSE_IDX (50176 B) -> sparse_dense_mask (50256 B) dynamic SMEM limit raise
+        { "512_gqa64_dense_vk_n2", 512, 512, 1,  64, 256,  2,   0, true,  mode_kind::dense },
+        { "512_gqa64_dense_vk_n4", 512, 512, 1,  64, 256,  4,   0, true,  mode_kind::dense },
+        { "512_gqa4_dense_vk_n16", 512, 512, 1,   4, 256, 16,   0, true,  mode_kind::dense },
+        { "512_gqa4_sp_vk_n4",     512, 512, 1,   4, 256,  4, 128, true,  mode_kind::sparse_idx },
+        { "512_gqa64_sp_vk_n1",    512, 512, 1,  64, 256,  1, 128, true,  mode_kind::sparse_idx },
+        { "512_gqa64_sp_vk_n16",   512, 512, 1,  64, 256, 16, 128, true,  mode_kind::sparse_idx },
+        { "512_gqa64_sp_sep_n16",  512, 512, 1,  64, 256, 16, 128, false, mode_kind::sparse_idx },
+        { "512_gqa64_sdm_sep_n16", 512, 512, 1,  64, 256, 16, 128, false, mode_kind::sparse_dense_mask },
+        { "512_gqa128_sp_vk_n8",   512, 512, 1, 128, 256,  8, 128, true,  mode_kind::sparse_idx },
+        // 576/512: 2-stage V_is_K_view dense + wide sparse MLA ncols2=32
+        { "576_gqa64_dense_vk_n2", 576, 512, 1,  64, 256,  2,   0, true,  mode_kind::dense },
+        { "576_gqa64_sp_vk_n1",    576, 512, 1,  64, 256,  1, 128, true,  mode_kind::sparse_idx },
+        { "576_gqa64_sp_vk_n16",   576, 512, 1,  64, 256, 16, 128, true,  mode_kind::sparse_idx },
+        { "576_gqa128_sp_vk_n8",   576, 512, 1, 128, 256,  8, 128, true,  mode_kind::sparse_idx },
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto & c = cases[ci];
+        const float scale = 1.0f / std::sqrt(static_cast<float>(c.hsk));
+
+        std::vector<float> q_data(size_t(c.hsk * c.nb * c.nh * c.gqa));
+        std::vector<ggml_fp16_t> k_data(size_t(c.hsk * c.kv * c.nh));
+        std::vector<ggml_fp16_t> v_data(size_t(c.hsv * c.kv * c.nh));
+        for (size_t i = 0; i < q_data.size(); ++i) { q_data[i] = det_val(int64_t(i) + int64_t(ci) * 131 + 17); }
+        for (size_t i = 0; i < k_data.size(); ++i) { k_data[i] = ggml_fp32_to_fp16(det_val(int64_t(i) + int64_t(ci) * 257 + 1031)); }
+        for (size_t i = 0; i < v_data.size(); ++i) { v_data[i] = ggml_fp32_to_fp16(det_val(int64_t(i) + int64_t(ci) * 389 + 2053)); }
+
+        std::vector<int32_t> idx_data;
+        std::vector<ggml_fp16_t> mask_data(size_t(c.kv * c.nb), ggml_fp32_to_fp16(-INFINITY));
+        if (c.mode == mode_kind::dense) {
+            for (int64_t r = 0; r < c.nb; ++r) {
+                const int64_t valid = std::min<int64_t>(c.kv, c.kv - c.nb + r + 1);
+                for (int64_t j = 0; j < valid; ++j) {
+                    mask_data[size_t(r * c.kv + j)] = ggml_fp32_to_fp16(0.0f);
+                }
+            }
+        } else {
+            idx_data.assign(size_t(c.n_idx * c.nb), -1);
+            std::mt19937 gen(0x9A10u + uint32_t(ci));
+            std::vector<int32_t> perm(size_t(c.kv));
+            for (int64_t i = 0; i < c.kv; ++i) { perm[size_t(i)] = int32_t(i); }
+            for (int64_t r = 0; r < c.nb; ++r) {
+                const int64_t keep = std::min<int64_t>(c.kv, c.n_idx - (r % 5));
+                for (int64_t k = 0; k < keep; ++k) {
+                    std::uniform_int_distribution<int64_t> d(k, c.kv - 1);
+                    std::swap(perm[size_t(k)], perm[size_t(d(gen))]);
+                }
+                for (int64_t j = 0; j < keep; ++j) {
+                    const int32_t cell = perm[size_t(j)];
+                    idx_data[size_t(r * c.n_idx + j)] = cell;
+                    mask_data[size_t(r * c.kv + cell)] = ggml_fp32_to_fp16(0.0f);
+                }
+            }
+        }
+
+        auto run_on = [&](ggml_backend_t be, bool check_support) -> std::vector<float> {
+            const size_t ctx_size = 32 * ggml_tensor_overhead() + ggml_graph_overhead();
+            ggml_init_params params = { ctx_size, nullptr, true };
+            ggml_context_ptr ctx(ggml_init(params));
+
+            ggml_tensor * q = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, c.hsk, c.nb, c.nh * c.gqa, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, c.hsk, c.kv, c.nh, 1);
+            ggml_tensor * v = c.v_is_k_view
+                ? ggml_view_4d(ctx.get(), k, c.hsv, c.kv, c.nh, 1, k->nb[1], k->nb[2], k->nb[3], 0)
+                : ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, c.hsv, c.kv, c.nh, 1);
+            ggml_tensor * m = (c.mode == mode_kind::sparse_idx)
+                ? ggml_new_tensor_4d(ctx.get(), GGML_TYPE_I32, c.n_idx, c.nb, 1, 1)
+                : ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, c.kv,    c.nb, 1, 1);
+
+            ggml_tensor * out = ggml_flash_attn_ext(ctx.get(), q, k, v, m, scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+            if (c.mode == mode_kind::sparse_idx) {
+                ggml_flash_attn_ext_set_mask_mode(out, GGML_FLASH_ATTN_MASK_SPARSE_IDX);
+                ggml_flash_attn_ext_set_n_kv_max(out, int32_t(c.n_idx));
+            } else if (c.mode == mode_kind::sparse_dense_mask) {
+                ggml_flash_attn_ext_set_n_kv_max(out, int32_t(c.n_idx));
+            }
+
+            if (check_support && !ggml_backend_dev_supports_op(gpu_dev, out)) {
+                return {};
+            }
+
+            ggml_cgraph * gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, out);
+
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+            require(buf != nullptr, std::string("alloc failed for ") + c.name);
+
+            ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
+            ggml_backend_tensor_set(k, k_data.data(), 0, ggml_nbytes(k));
+            if (!c.v_is_k_view) {
+                ggml_backend_tensor_set(v, v_data.data(), 0, ggml_nbytes(v));
+            }
+            if (c.mode == mode_kind::sparse_idx) {
+                ggml_backend_tensor_set(m, idx_data.data(), 0, ggml_nbytes(m));
+            } else {
+                ggml_backend_tensor_set(m, mask_data.data(), 0, ggml_nbytes(m));
+            }
+
+            require(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS,
+                    std::string("graph compute failed for ") + c.name);
+            std::vector<float> res(size_t(ggml_nelements(out)));
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            return res;
+        };
+
+        const auto got = run_on(gpu, true);
+        if (got.empty()) {
+            continue;
+        }
+        const auto ref = run_on(cpu, false);
+        require(got.size() == ref.size(), std::string("GPU output size mismatch for ") + c.name);
+
+        double max_abs = 0.0;
+        double mse_ab  = 0.0;
+        double mse_a0  = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            require(std::isfinite(got[i]), std::string("non-finite GPU output for ") + c.name);
+            const double d = std::fabs(double(got[i]) - double(ref[i]));
+            max_abs = std::max(max_abs, d);
+            mse_ab += d * d;
+            mse_a0 += double(ref[i]) * double(ref[i]);
+        }
+        const double nmse = mse_a0 > 0.0 ? (mse_ab / mse_a0) : mse_ab;
+        require(max_abs < 5e-3 && nmse < 1e-4,
+                std::string("GPU FA mismatch for ") + c.name +
+                ": max_abs=" + std::to_string(max_abs) + " nmse=" + std::to_string(nmse));
+    }
+
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+}
+
 } // namespace
 
 int main() {
@@ -1157,6 +1333,7 @@ int main() {
     test_spilled_kv_pack_i32_vs_f16();
     test_kv_cache_sparse_idx();
     test_device_side_attn_rot_hadamard();
+    test_gpu_fa_sparse_and_wide();
     std::printf("test-fa-sparse-idx: PASS\n");
     return 0;
 }

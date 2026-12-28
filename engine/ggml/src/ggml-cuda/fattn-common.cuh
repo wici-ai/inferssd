@@ -1148,18 +1148,32 @@ void launch_fattn(
     dim3 blocks_num;
     if (stream_k) {
         // For short contexts it can be faster to have the SMs work on whole tiles because this lets us skip the fixup.
-        const int max_blocks = max_blocks_per_sm*nsm;
+        // On RDNA4, dev.nsm reports WGPs (2 CUs/WGP) while occupancy is per-CU; launch across 2*nsm CUs
+        // and only use persistent Stream-K when tile-parallel wave efficiency drops below 75%.
+        const int ncu = GGML_CUDA_CC_IS_RDNA4(cc) ? 2 * nsm : nsm;
+        const int max_blocks = max_blocks_per_sm * ncu;
         const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
-        const bool use_stream_k = cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75;
+        const bool use_stream_k = (!GGML_CUDA_CC_IS_RDNA4(cc) && (cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc))) ||
+                                  tiles_efficiency_percent < 75;
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
         blocks_num.z = 1;
 
         if(use_stream_k) {
-            const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
+            // Avoid over-splitting small-ntiles_dst decode across excessive partials (cuts fixup latency).
+            const int ntiles_KV_sk = (GGML_CUDA_CC_IS_NVIDIA(cc) && DV <= 256 && nbatch_fa <= 32 && ntiles_KV >= 2 && ntiles_KV * ntiles_dst * 2 > nsm)
+                ? (ntiles_KV / 2)
+                : ntiles_KV;
+            const int max_blocks_sk =
+                (GGML_CUDA_CC_IS_RDNA4(cc) && ntiles_dst < ncu)
+                    ? std::min(max_blocks, ncu)
+                : (GGML_CUDA_CC_IS_NVIDIA(cc) && DV <= 256 && max_blocks > nsm && ntiles_dst * 4 <= nsm)
+                    ? std::min(max_blocks, nsm)
+                : max_blocks;
+            const int nblocks_stream_k_raw = std::min(max_blocks_sk, ntiles_KV_sk*ntiles_dst);
             // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
             // Only do this if the occupancy loss from rounding is acceptable.
             const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;

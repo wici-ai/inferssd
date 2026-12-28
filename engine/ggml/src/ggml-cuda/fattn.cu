@@ -709,7 +709,7 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
     const bool softcap_ok     = logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512;
     const bool use_nvidia_mma = turing_mma_available(cc) && mma_aligned && softcap_ok && gqa_ratio >= 2;
     const bool use_rdna4_mma  = amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) && mma_aligned && softcap_ok &&
-                                (gqa_ratio >= 8 || (Q->ne[0] == 576 && gqa_ratio >= 4));
+                                gqa_ratio >= 4;
     const bool use_cdna_mma   = amd_mfma_available(cc) && mma_aligned && softcap_ok && gqa_ratio >= 8 &&
                                 (Q->ne[0] == 64 || Q->ne[0] == 128);
 
@@ -721,7 +721,11 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
                     if (use_16) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case< 64,  64, 1, 16>(ctx, dst);
                     } else {
+#if !defined(GGML_USE_HIP)
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case< 64,  64, 1,  8>(ctx, dst);
+#else
+                        GGML_ABORT("fatal error");
+#endif
                     }
                     return;
                 }
@@ -731,7 +735,11 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
                     if (use_16) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<128, 128, 1, 16>(ctx, dst);
                     } else {
+#if !defined(GGML_USE_HIP)
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<128, 128, 1,  8>(ctx, dst);
+#else
+                        GGML_ABORT("fatal error");
+#endif
                     }
                     return;
                 }
@@ -741,24 +749,50 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
                     if (use_16) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<256, 256, 1, 16>(ctx, dst);
                     } else {
+#if !defined(GGML_USE_HIP)
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<256, 256, 1,  8>(ctx, dst);
+#else
+                        GGML_ABORT("fatal error");
+#endif
                     }
                     return;
                 }
                 break;
             case 512:
                 if (V->ne[0] == 512 && !use_cdna_mma) {
-                    if (use_16) {
+                    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+                    const int64_t ncu           = GGML_CUDA_CC_IS_RDNA4(cc) ? 2 * (int64_t) dev.nsm : (int64_t) dev.nsm;
+                    const int64_t ntiles_dst_32 = Q->ne[1] * (gqa_ratio / 32) * K->ne[2] * Q->ne[3];
+                    const int64_t nbatch_fa_32  = use_rdna4_mma ? 64 : 32;
+                    const int64_t ntiles_kv_32  = (ggml_cuda_flash_attn_sparse_n_kv_max(dst) + nbatch_fa_32 - 1) / nbatch_fa_32;
+                    if (gqa_ratio >= 32 && gqa_ratio % 32 == 0 && logit_softcap == 0.0f &&
+                        ntiles_dst_32 >= 2 && ntiles_dst_32 * ntiles_kv_32 * 3 >= 2 * ncu) {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1, 32>(ctx, dst);
+                    } else if (use_16) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1, 16>(ctx, dst);
                     } else {
+#if !defined(GGML_USE_HIP)
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1,  8>(ctx, dst);
+#else
+                        GGML_ABORT("fatal error");
+#endif
                     }
                     return;
                 }
                 break;
             case 576:
                 if (V->ne[0] == 512 && V_is_K_view && !use_cdna_mma) {
-                    ggml_cuda_flash_attn_ext_mma_f16_sparse_case<576, 512, 1, 16>(ctx, dst);
+                    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+                    const int64_t ncu           = GGML_CUDA_CC_IS_RDNA4(cc) ? 2 * (int64_t) dev.nsm : (int64_t) dev.nsm;
+                    const int64_t ntiles_dst_32 = Q->ne[1] * (gqa_ratio / 32) * K->ne[2] * Q->ne[3];
+                    const int64_t nbatch_fa_32  = use_rdna4_mma ? 64 : 32;
+                    const int64_t ntiles_kv_32  = (ggml_cuda_flash_attn_sparse_n_kv_max(dst) + nbatch_fa_32 - 1) / nbatch_fa_32;
+                    if (gqa_ratio >= 32 && gqa_ratio % 32 == 0 &&
+                        ntiles_dst_32 >= 2 && ntiles_dst_32 * ntiles_kv_32 * 3 >= 2 * ncu) {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<576, 512, 1, 32>(ctx, dst);
+                    } else {
+                        ggml_cuda_flash_attn_ext_mma_f16_sparse_case<576, 512, 1, 16>(ctx, dst);
+                    }
                     return;
                 }
                 break;

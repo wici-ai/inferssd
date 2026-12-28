@@ -579,15 +579,30 @@ void launch_fattn_sparse_mma(
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
     GGML_ASSERT(max_blocks_per_sm > 0);
 
-    const int max_blocks = max_blocks_per_sm * nsm;
+    // On RDNA4, dev.nsm reports WGPs (2 CUs/WGP) while occupancy is per-CU; scale to 2*nsm CUs,
+    // use tile-parallel when ntiles_z_gqa == 1 and wave efficiency >= 75%, and retain Stream-K
+    // when ntiles_z_gqa > 1 to preserve L1/L2 reuse of sparse KV rows across head groups.
+    const int ncu = GGML_CUDA_CC_IS_RDNA4(cc) ? 2 * nsm : nsm;
+    const int max_blocks = max_blocks_per_sm * ncu;
     const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks * tiles_nwaves);
 
-    const bool use_stream_k = cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc) || tiles_efficiency_percent < 75;
+    const bool use_stream_k = (!GGML_CUDA_CC_IS_RDNA4(cc) && (cc >= GGML_CUDA_CC_ADA_LOVELACE || amd_wmma_available(cc))) ||
+                              (GGML_CUDA_CC_IS_RDNA4(cc) && ntiles_z_gqa > 1) ||
+                              tiles_efficiency_percent < 75;
 
     dim3 blocks_num(ntiles_dst, 1, 1);
     if (use_stream_k) {
-        const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV * ntiles_dst);
+        const int ntiles_KV_sk = (GGML_CUDA_CC_IS_NVIDIA(cc) && DV <= 256 && nbatch_fa <= 32 && ntiles_KV >= 2 && ntiles_KV * ntiles_dst * 2 > nsm)
+            ? (ntiles_KV / 2)
+            : ntiles_KV;
+        const int max_blocks_sk =
+            (GGML_CUDA_CC_IS_RDNA4(cc) && ntiles_dst < ncu)
+                ? std::min(max_blocks, ncu)
+            : (GGML_CUDA_CC_IS_NVIDIA(cc) && DV <= 256 && max_blocks > nsm && ntiles_dst * 4 <= nsm)
+                ? std::min(max_blocks, nsm)
+            : max_blocks;
+        const int nblocks_stream_k_raw = std::min(max_blocks_sk, ntiles_KV_sk * ntiles_dst);
         const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;
         const int max_efficiency_loss_percent = 5;
         const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
@@ -693,12 +708,16 @@ void launch_fattn_sparse_mma(
 template <int DKQ, int DV, int ncols1, int ncols2>
 void ggml_cuda_flash_attn_ext_mma_f16_sparse_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+#if !defined(GGML_USE_HIP)
 extern DECL_FATTN_MMA_F16_SPARSE_CASE( 64,  64, 1,  8);
-extern DECL_FATTN_MMA_F16_SPARSE_CASE( 64,  64, 1, 16);
 extern DECL_FATTN_MMA_F16_SPARSE_CASE(128, 128, 1,  8);
-extern DECL_FATTN_MMA_F16_SPARSE_CASE(128, 128, 1, 16);
 extern DECL_FATTN_MMA_F16_SPARSE_CASE(256, 256, 1,  8);
-extern DECL_FATTN_MMA_F16_SPARSE_CASE(256, 256, 1, 16);
 extern DECL_FATTN_MMA_F16_SPARSE_CASE(512, 512, 1,  8);
+#endif
+extern DECL_FATTN_MMA_F16_SPARSE_CASE( 64,  64, 1, 16);
+extern DECL_FATTN_MMA_F16_SPARSE_CASE(128, 128, 1, 16);
+extern DECL_FATTN_MMA_F16_SPARSE_CASE(256, 256, 1, 16);
 extern DECL_FATTN_MMA_F16_SPARSE_CASE(512, 512, 1, 16);
+extern DECL_FATTN_MMA_F16_SPARSE_CASE(512, 512, 1, 32);
 extern DECL_FATTN_MMA_F16_SPARSE_CASE(576, 512, 1, 16);
+extern DECL_FATTN_MMA_F16_SPARSE_CASE(576, 512, 1, 32);
