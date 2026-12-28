@@ -26,9 +26,12 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-ext.h"
-#include "llama-model-loader.h"
 #include "llama-ssd.h"
 #include "llama.h"
+
+#if !defined(_WIN32) || !defined(LLAMA_SHARED)
+#include "llama-model-loader.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -1031,6 +1034,8 @@ int main() {
                 std::to_string(host_ctx) + " B)");
     }
 
+#if !defined(_WIN32) || !defined(LLAMA_SHARED)
+    // The Windows DLL does not export llama_model_loader.
     // Case 12: Dense layer matrices homed in host memory (homed_matrices) sit between layer norms
     // in the GGUF file. mapping_range_encloses_unpinned(gpu_ctx) must report true so Metal uses
     // compact GPU allocation instead of wrapping the entire GGUF range in one MTL0_Mapped buffer,
@@ -1082,6 +1087,7 @@ int main() {
         require(!ml.mapping_range_encloses_unpinned(host_ctx.get()),
                 "Case 12: host context owning the homed matrix must not report it as outside ctx");
     }
+#endif
 
     llama_backend_free();
     std::printf("test-ssd-dense-fit: PASS\n");
