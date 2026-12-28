@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 static void require(bool condition) {
     if (!condition) { std::abort(); }
@@ -150,7 +151,7 @@ static void unarmed_discrete_raw_free_reclaim_policy() {
     require(ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4 * mib, true, 4 * mib));
     require(ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4096, true, 2 * mib));
 
-    // Discrete GPU: raw_free < requested must NOT defer (RECLAIM_LATER would fail immediately).
+    // A quiescent discrete tier must reclaim when it sees a physical shortfall.
     require(!ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4 * mib + 327680, true, 0));
     require(!ssd::gpu::cuda_unarmed_reclaim_can_defer(/*unified=*/false, 4 * mib + 327680, true, 4 * mib));
 
@@ -184,17 +185,17 @@ static void deferred_reclaim_refreshes_stale_free_memory() {
         require(ok && refresh_calls == 0 && free_b == 64 * mib && total_b == 16384 * mib);
     }
 
-    // Stale zero free before reclaim_one saw released memory -> refresh sees free >= request -> admit.
-    {
+    // The refresh sees enough released memory, including an exact fit.
+    for (const size_t released : {request, 35 * mib}) {
         size_t free_b = 0, total_b = 16384 * mib;
         int refresh_calls = 0;
         const bool ok = ssd::gpu::cuda_admit_deferred_reclaim(request, &free_b, &total_b, [&](size_t * f, size_t * t) {
             ++refresh_calls;
-            *f = 35 * mib;
+            *f = released;
             *t = 16384 * mib;
             return true;
         });
-        require(ok && refresh_calls == 1 && free_b == 35 * mib && total_b == 16384 * mib);
+        require(ok && refresh_calls == 1 && free_b == released && total_b == 16384 * mib);
     }
 
     // Live-layer refusal or persistently exhausted VRAM -> refresh remains below request -> reject.
@@ -217,7 +218,7 @@ static void deferred_reclaim_refreshes_stale_free_memory() {
         const bool ok = ssd::gpu::cuda_admit_deferred_reclaim(request, &free_b, &total_b, [&](size_t * f, size_t * t) {
             ++refresh_calls;
             *f = 512 * mib;
-            *t = 16384 * mib;
+            *t = 0;
             return false;
         });
         require(!ok && refresh_calls == 1 && free_b == 1 * mib && total_b == 16384 * mib);

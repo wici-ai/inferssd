@@ -1099,8 +1099,7 @@ struct tier {
         // On unified memory every allocation comes out of the DRAM the tier holds, whatever the phase: its blocks answer
         // any that would fail while no layer holds them. On a discrete GPU, an unarmed decode allocation that still fits
         // in raw physical free memory (dipping only into the reserve) defers to the next quiescent token boundary
-        // (watermark_tick, owed); once raw free memory is below the request, deferring would fail immediately in
-        // ggml_cuda_reserve_memory(), so a quiescent tier reclaims blocks synchronously instead.
+        // (watermark_tick, owed). If the tier sees a physical shortfall, it reclaims synchronously when quiescent.
         if(!elastic_active || poisoned)return poisoned?-1:0;
         const int later=!unified && blocks.size()>1?GGML_CUDA_RECLAIM_LATER:0;
         size_t raw_free=0,raw_total=0;

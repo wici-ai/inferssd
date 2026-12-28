@@ -79,9 +79,9 @@ inline void cuda_admission_headroom(
 }
 
 // On a discrete GPU, an unarmed elastic tier defers decode allocations that only dip into the
-// context reserve (leaving GGML_CUDA_RECLAIM_LATER to the next quiescent token boundary). Once
-// raw physical free VRAM is below `requested`, ggml_cuda_reserve_memory() cannot accept
-// RECLAIM_LATER (its guard requires `size <= free`), so deferring would fail immediately.
+// context reserve until the next quiescent token boundary. If the tier sees less than
+// `requested` free, reclaim synchronously when possible. A deferred allocation still
+// needs enough physical memory at admission.
 [[nodiscard]] inline bool cuda_unarmed_reclaim_can_defer(
         bool   unified,
         size_t requested,
