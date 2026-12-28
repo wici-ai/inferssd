@@ -114,4 +114,26 @@ inline void cuda_admission_headroom(
     return shortfall;
 }
 
+// Admit a deferred reclaim (RECLAIM_LATER) against raw physical free memory.
+// When the pre-reclaim reading was below `size`, refresh device memory once so a
+// concurrent or just-completed free observed by the reclaimer does not spuriously
+// reject the allocation on a stale pre-call reading.
+template <typename RefreshMemory>
+[[nodiscard]] inline bool cuda_admit_deferred_reclaim(
+        size_t           size,
+        size_t *         free_bytes,
+        size_t *         total_bytes,
+        RefreshMemory && refresh_memory) noexcept(noexcept(refresh_memory(free_bytes, total_bytes))) {
+    if (size <= *free_bytes) {
+        return true;
+    }
+    size_t refreshed_free = 0, refreshed_total = 0;
+    if (!refresh_memory(&refreshed_free, &refreshed_total)) {
+        return false;
+    }
+    *free_bytes  = refreshed_free;
+    *total_bytes = refreshed_total;
+    return size <= *free_bytes;
+}
+
 }} // namespace ssd::gpu

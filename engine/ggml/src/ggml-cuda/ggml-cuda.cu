@@ -209,7 +209,10 @@ static cudaError_t ggml_cuda_reserve_memory(
         }
         size_t freed = 0;
         const int reclaimed = ggml_cuda_oom_reclaimer_invoke(device, size, &freed);
-        if (reclaimed == GGML_CUDA_RECLAIM_LATER && size <= free) {
+        if (reclaimed == GGML_CUDA_RECLAIM_LATER &&
+                ssd::gpu::cuda_admit_deferred_reclaim(size, &free, &total, [&](size_t * f, size_t * t) {
+                    return ggml_cuda_memory_info(device, f, t) == cudaSuccess;
+                })) {
             return cudaSuccess;
         }
         if (reclaimed <= 0 || freed == 0) {

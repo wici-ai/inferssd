@@ -165,11 +165,71 @@ static void unarmed_discrete_raw_free_reclaim_policy() {
     require(ssd::gpu::cuda_reclaim_shortfall(SIZE_MAX, 1024 * mib, true, 1024 * mib, 0, true) == SIZE_MAX);
 }
 
+// A deferred reclaim (RECLAIM_LATER) can fire right after a previous block free or concurrent
+// release makes physical memory available between ggml_cuda_reserve_memory()'s pre-call query
+// and tier::reclaim_one()'s own raw memory query. Refresh free memory once before rejecting on
+// a stale pre-call reading, while still rejecting when refreshed free memory remains below size.
+static void deferred_reclaim_refreshes_stale_free_memory() {
+    constexpr size_t mib = size_t{1} << 20;
+    const size_t request = 4 * mib + 216704;
+
+    // Fast path: pre-call free already covers request -> admit without an extra memory query.
+    {
+        size_t free_b = 64 * mib, total_b = 16384 * mib;
+        int refresh_calls = 0;
+        const bool ok = ssd::gpu::cuda_admit_deferred_reclaim(request, &free_b, &total_b, [&](size_t *, size_t *) {
+            ++refresh_calls;
+            return true;
+        });
+        require(ok && refresh_calls == 0 && free_b == 64 * mib && total_b == 16384 * mib);
+    }
+
+    // Stale zero free before reclaim_one saw released memory -> refresh sees free >= request -> admit.
+    {
+        size_t free_b = 0, total_b = 16384 * mib;
+        int refresh_calls = 0;
+        const bool ok = ssd::gpu::cuda_admit_deferred_reclaim(request, &free_b, &total_b, [&](size_t * f, size_t * t) {
+            ++refresh_calls;
+            *f = 35 * mib;
+            *t = 16384 * mib;
+            return true;
+        });
+        require(ok && refresh_calls == 1 && free_b == 35 * mib && total_b == 16384 * mib);
+    }
+
+    // Live-layer refusal or persistently exhausted VRAM -> refresh remains below request -> reject.
+    {
+        size_t free_b = 0, total_b = 16384 * mib;
+        int refresh_calls = 0;
+        const bool ok = ssd::gpu::cuda_admit_deferred_reclaim(request, &free_b, &total_b, [&](size_t * f, size_t * t) {
+            ++refresh_calls;
+            *f = 2 * mib;
+            *t = 16384 * mib;
+            return true;
+        });
+        require(!ok && refresh_calls == 1 && free_b == 2 * mib && total_b == 16384 * mib);
+    }
+
+    // Failed refresh query leaves pre-call readings untouched and rejects safely.
+    {
+        size_t free_b = 1 * mib, total_b = 16384 * mib;
+        int refresh_calls = 0;
+        const bool ok = ssd::gpu::cuda_admit_deferred_reclaim(request, &free_b, &total_b, [&](size_t * f, size_t * t) {
+            ++refresh_calls;
+            *f = 512 * mib;
+            *t = 16384 * mib;
+            return false;
+        });
+        require(!ok && refresh_calls == 1 && free_b == 1 * mib && total_b == 16384 * mib);
+    }
+}
+
 int main() {
     reserve_is_kept_against_what_this_process_holds();
     two_reserve_admission_deficit();
     unified_and_discrete_admission_headroom();
     unarmed_discrete_raw_free_reclaim_policy();
+    deferred_reclaim_refreshes_stale_free_memory();
     ssd::gpu::reserve_registry<2> registry;
     const int first = 1, second = 2, other = 3, zero = 4;
     constexpr size_t mib = size_t{1} << 20;
