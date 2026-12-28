@@ -760,13 +760,14 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
                 break;
             case 512:
                 if (V->ne[0] == 512 && !use_cdna_mma) {
+                    // On RDNA4, ncols2=32 uses nbatch_fa=64 vs ncols2=16's 128, keeping total Stream-K tiles
+                    // unchanged while halving KV reads per Q head. On CUDA, both use nbatch_fa=32, so switch
+                    // to ncols2=32 once ncols2=16 spills past 1 block/SM (ntiles_dst_16 * ntiles_kv_16 > nsm).
                     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
-                    const int64_t ncu           = GGML_CUDA_CC_IS_RDNA4(cc) ? 2 * (int64_t) dev.nsm : (int64_t) dev.nsm;
-                    const int64_t ntiles_dst_32 = Q->ne[1] * (gqa_ratio / 32) * K->ne[2] * Q->ne[3];
-                    const int64_t nbatch_fa_32  = use_rdna4_mma ? 64 : 32;
-                    const int64_t ntiles_kv_32  = (ggml_cuda_flash_attn_sparse_n_kv_max(dst) + nbatch_fa_32 - 1) / nbatch_fa_32;
-                    if (gqa_ratio >= 32 && gqa_ratio % 32 == 0 && logit_softcap == 0.0f &&
-                        ntiles_dst_32 >= 2 && ntiles_dst_32 * ntiles_kv_32 * 3 >= 2 * ncu) {
+                    const int64_t ntiles_dst_16 = Q->ne[1] * (gqa_ratio / 16) * K->ne[2] * Q->ne[3];
+                    const int64_t ntiles_kv_16  = (ggml_cuda_flash_attn_sparse_n_kv_max(dst) + 31) / 32;
+                    if (gqa_ratio % 32 == 0 && logit_softcap == 0.0f &&
+                        (use_rdna4_mma || ntiles_dst_16 * ntiles_kv_16 > (int64_t) dev.nsm)) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1, 32>(ctx, dst);
                     } else if (use_16) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1, 16>(ctx, dst);
@@ -783,12 +784,10 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
             case 576:
                 if (V->ne[0] == 512 && V_is_K_view && !use_cdna_mma) {
                     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
-                    const int64_t ncu           = GGML_CUDA_CC_IS_RDNA4(cc) ? 2 * (int64_t) dev.nsm : (int64_t) dev.nsm;
-                    const int64_t ntiles_dst_32 = Q->ne[1] * (gqa_ratio / 32) * K->ne[2] * Q->ne[3];
-                    const int64_t nbatch_fa_32  = use_rdna4_mma ? 64 : 32;
-                    const int64_t ntiles_kv_32  = (ggml_cuda_flash_attn_sparse_n_kv_max(dst) + nbatch_fa_32 - 1) / nbatch_fa_32;
-                    if (gqa_ratio >= 32 && gqa_ratio % 32 == 0 &&
-                        ntiles_dst_32 >= 2 && ntiles_dst_32 * ntiles_kv_32 * 3 >= 2 * ncu) {
+                    const int64_t ntiles_dst_16 = Q->ne[1] * (gqa_ratio / 16) * K->ne[2] * Q->ne[3];
+                    const int64_t ntiles_kv_16  = (ggml_cuda_flash_attn_sparse_n_kv_max(dst) + 31) / 32;
+                    if (gqa_ratio % 32 == 0 &&
+                        (use_rdna4_mma || ntiles_dst_16 * ntiles_kv_16 > (int64_t) dev.nsm)) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<576, 512, 1, 32>(ctx, dst);
                     } else {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<576, 512, 1, 16>(ctx, dst);

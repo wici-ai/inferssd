@@ -1163,15 +1163,14 @@ void launch_fattn(
         blocks_num.z = 1;
 
         if(use_stream_k) {
-            // Avoid over-splitting small-ntiles_dst decode across excessive partials (cuts fixup latency).
-            const int ntiles_KV_sk = (GGML_CUDA_CC_IS_NVIDIA(cc) && DV <= 256 && nbatch_fa <= 32 && ntiles_KV >= 2 && ntiles_KV * ntiles_dst * 2 > nsm)
-                ? (ntiles_KV / 2)
+            // Balance main-loop KV work (KV / bpt) against serial Stream-K fixup reduction (2 * bpt):
+            // optimal splits per output tile is bpt_opt = sqrt(KV / 2) = sqrt((nbatch_fa / 2) * ntiles_KV),
+            // strictly monotonic in ntiles_KV and ntiles_dst, GPU-size independent, and invariant to nbatch_fa.
+            const int ntiles_KV_sk = GGML_CUDA_CC_IS_NVIDIA(cc)
+                ? std::min(ntiles_KV, std::max(1, (int) std::sqrt((double) (nbatch_fa / 2) * (double) ntiles_KV)))
                 : ntiles_KV;
-            const int max_blocks_sk =
-                (GGML_CUDA_CC_IS_RDNA4(cc) && ntiles_dst < ncu)
-                    ? std::min(max_blocks, ncu)
-                : (GGML_CUDA_CC_IS_NVIDIA(cc) && DV <= 256 && max_blocks > nsm && ntiles_dst * 4 <= nsm)
-                    ? std::min(max_blocks, nsm)
+            const int max_blocks_sk = (GGML_CUDA_CC_IS_RDNA4(cc) && ntiles_dst < ncu)
+                ? std::min(max_blocks, ncu)
                 : max_blocks;
             const int nblocks_stream_k_raw = std::min(max_blocks_sk, ntiles_KV_sk*ntiles_dst);
             // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
