@@ -440,7 +440,8 @@ static void test_moe_reduce_supported_types() {
     };
     for (enum ggml_type t : supported) {
         CHECK(ggml_cuda_mmvq_type_supported(t));
-        const bool expected_sum = (t != GGML_TYPE_MXFP4 && t != GGML_TYPE_NVFP4 && t != GGML_TYPE_IQ4_XS);
+        const bool expected_sum = (t != GGML_TYPE_MXFP4 && t != GGML_TYPE_NVFP4 &&
+                                   t != GGML_TYPE_IQ4_XS && t != GGML_TYPE_IQ4_NL && t != GGML_TYPE_IQ1_M);
         CHECK(ggml_cuda_q8_1_type_needs_sum(t) == expected_sum);
     }
     CHECK(!ggml_cuda_mmvq_type_supported(GGML_TYPE_F32));

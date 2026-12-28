@@ -267,6 +267,167 @@ static bool test_odd_rows_accuracy(
     return true;
 }
 
+static bool test_mmq_strided_and_transposed_f32(ggml_backend_t gpu, ggml_type tp, int64_t M, int64_t K, int64_t N) {
+    const int64_t blck_size = ggml_blck_size(tp);
+    const size_t  type_size = ggml_type_size(tp);
+    GGML_ASSERT(K % blck_size == 0);
+    std::mt19937 rng(2026 + (uint32_t) tp * 17u + (uint32_t) N);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    const size_t row_bytes = ggml_row_size(tp, K);
+    std::vector<uint8_t> a_q((size_t) M * row_bytes, 0);
+    if (tp == GGML_TYPE_IQ1_M) {
+        // Row 0..M/2-1: exact -0.875 weights (grid 0, positive delta, unit sub-block scales, f16 d = 1.0 = 0x3C00)
+        // Row M/2..M-1: quantized random weights
+        const int64_t half_m = M / 2;
+        const int64_t nblocks = K / blck_size;
+        for (int64_t r = 0; r < half_m; ++r) {
+            for (int64_t b = 0; b < nblocks; ++b) {
+                uint8_t * blk = a_q.data() + (size_t) r * row_bytes + (size_t) b * type_size;
+                // qs[0..31] = 0, qh[0..15] = 0 -> grid index 0 (all nibbles 0 -> g - 1 = -1), positive delta (+0.125)
+                // scales[0..7] -> f16 0x3C00 packed into top nibbles of the four u16s:
+                //   u16[0] bits 15..12 = 0x0, u16[1] bits 15..12 = 0x0, u16[2] bits 15..12 = 0xC, u16[3] bits 15..12 = 0x3
+                //   sub-block 3-bit scales = 0 -> (2*0 + 1) = 1
+                uint16_t sc[4] = { 0x0000u, 0x0000u, 0xC000u, 0x3000u };
+                std::memcpy(blk + 48, sc, sizeof(sc));
+            }
+        }
+        std::vector<float> a_rand((size_t) (M - half_m) * K);
+        for (float & v : a_rand) v = dist(rng);
+        ggml_quantize_chunk(tp, a_rand.data(), a_q.data() + (size_t) half_m * row_bytes, 0, M - half_m, K, nullptr);
+    } else {
+        std::vector<float> a_rand((size_t) M * K);
+        for (float & v : a_rand) v = dist(rng);
+        std::vector<float> imatrix((size_t) K, 1.0f);
+        ggml_quantize_chunk(tp, a_rand.data(), a_q.data(), 0, M, K, imatrix.data());
+    }
+
+    auto eval_graph = [&](auto build_b) {
+        ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, tp, K, M);
+        std::vector<float> b_host;
+        ggml_tensor * b_backing = nullptr;
+        ggml_tensor * b_input = build_b(ctx, b_backing, b_host);
+
+        ggml_init_params gp = { 8 * 1024 * 1024, nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * c = ggml_mul_mat(gctx, a, b_input);
+        ggml_set_output(c);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, c);
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        GGML_ASSERT(wbuf != nullptr);
+        ggml_backend_tensor_set(a, a_q.data(), 0, a_q.size());
+        ggml_backend_tensor_set(b_backing, b_host.data(), 0, b_host.size() * sizeof(float));
+
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+        GGML_ASSERT(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(gpu);
+
+        std::vector<float> out((size_t) (M * N));
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+
+        ggml_gallocr_free(alloc);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+        return out;
+    };
+
+    // Logical F32 activations: col 0..3 = +1.0f (exact reproducer), col 4..N-1 = random
+    std::vector<float> b_logical((size_t) (N * K));
+    for (int64_t col = 0; col < N; ++col) {
+        for (int64_t k = 0; k < K; ++k) {
+            b_logical[(size_t) col * K + k] = (col < 4) ? 1.0f : dist(rng);
+        }
+    }
+
+    auto ref = eval_graph([&](ggml_context * ctx, ggml_tensor *& backing, std::vector<float> & host) {
+        backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        host = b_logical;
+        return backing;
+    });
+
+    // For IQ1_M deterministic rows (0..M/2-1) and +1.0f cols (0..3), exact dot product is K * (-0.875).
+    if (tp == GGML_TYPE_IQ1_M) {
+        const float expected = -0.875f * (float) K;
+        for (int64_t col = 0; col < std::min<int64_t>(N, 4); ++col) {
+            for (int64_t r = 0; r < M / 2; ++r) {
+                const float v = ref[(size_t) col * M + r];
+                if (std::fabs(v - expected) > 1e-3f) {
+                    std::fprintf(stderr, "FAIL [mmq-ref %s M=%lld K=%lld N=%lld]: row=%lld col=%lld got=%.4f expected=%.4f\n",
+                                 ggml_type_name(tp), (long long) M, (long long) K, (long long) N,
+                                 (long long) r, (long long) col, v, expected);
+                    return false;
+                }
+            }
+        }
+    }
+
+    auto check_exact = [&](const char * label, const std::vector<float> & got) -> bool {
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(got[i])) {
+                std::fprintf(stderr, "FAIL [%s %s M=%lld K=%lld N=%lld]: non-finite at %zu\n",
+                             label, ggml_type_name(tp), (long long) M, (long long) K, (long long) N, i);
+                return false;
+            }
+            const float d = std::fabs(got[i] - ref[i]);
+            if (d > max_diff) max_diff = d;
+        }
+        if (max_diff > 1e-5f) {
+            std::fprintf(stderr, "FAIL [%s %s M=%lld K=%lld N=%lld]: max_abs_diff=%.6e\n",
+                         label, ggml_type_name(tp), (long long) M, (long long) K, (long long) N, max_diff);
+            return false;
+        }
+        std::printf("PASS [%s]: %-6s M=%3lld K=%3lld N=%3lld max_abs_diff=%.3e\n",
+                    label, ggml_type_name(tp), (long long) M, (long long) K, (long long) N, max_diff);
+        return true;
+    };
+
+    bool ok = true;
+
+    // 1. Padded row stride: K+1 floats (not divisible by 4) with -1.0f sentinel padding
+    const int64_t K_pad = K + 1;
+    auto padded = eval_graph([&](ggml_context * ctx, ggml_tensor *& backing, std::vector<float> & host) {
+        backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_pad, N);
+        host.assign((size_t) (N * K_pad), -1.0f);
+        for (int64_t col = 0; col < N; ++col) {
+            std::memcpy(host.data() + (size_t) col * K_pad, b_logical.data() + (size_t) col * K, (size_t) K * sizeof(float));
+        }
+        return ggml_view_2d(ctx, backing, K, N, backing->nb[1], 0);
+    });
+    ok &= check_exact("mmq-padded-stride", padded);
+
+    // 2. Transposed F32 activation matrix: ggml_transpose of [N, K]
+    auto transposed = eval_graph([&](ggml_context * ctx, ggml_tensor *& backing, std::vector<float> & host) {
+        backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, K);
+        host.resize((size_t) (N * K));
+        for (int64_t col = 0; col < N; ++col) {
+            for (int64_t k = 0; k < K; ++k) {
+                host[(size_t) k * N + col] = b_logical[(size_t) col * K + k];
+            }
+        }
+        return ggml_transpose(ctx, backing);
+    });
+    ok &= check_exact("mmq-transposed-f32", transposed);
+
+    // 3. Contiguous F32 view with 4-byte (non-float4) base offset
+    auto unaligned = eval_graph([&](ggml_context * ctx, ggml_tensor *& backing, std::vector<float> & host) {
+        backing = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1 + N * K);
+        host.resize((size_t) (1 + N * K));
+        host[0] = -1000.0f;
+        std::memcpy(host.data() + 1, b_logical.data(), b_logical.size() * sizeof(float));
+        return ggml_view_2d(ctx, backing, K, N, (size_t) K * sizeof(float), sizeof(float));
+    });
+    ok &= check_exact("mmq-unaligned-offset", unaligned);
+
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_dev_t dev = find_cuda_or_rocm_dev();
@@ -303,6 +464,12 @@ int main() {
             for (int64_t N : { int64_t(2), int64_t(8) }) {
                 ok &= test_odd_rows_accuracy(gpu, cpu, tp, M, 4096, N);
             }
+        }
+    }
+
+    for (ggml_type tp : { GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, GGML_TYPE_Q4_K }) {
+        for (int64_t N : { int64_t(16), int64_t(128) }) {
+            ok &= test_mmq_strided_and_transposed_f32(gpu, tp, 64, 256, N);
         }
     }
 

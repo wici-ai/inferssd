@@ -4539,7 +4539,15 @@ struct mmq_launch_plan {
 
 template <ggml_type type>
 static inline int mmq_select_x(const int64_t ncols_max, const int cc, const size_t smpbo, const int warp_size, const int nwarps) {
-    const int mmq_x_max = get_mmq_x_max_host(cc);
+    int mmq_x_max = get_mmq_x_max_host(cc);
+    if constexpr (type == GGML_TYPE_IQ1_M) {
+        // IQ1_M uses 16-element FP32 sub-block scaling (vec_dot_q8_0_16_q8_1_mma), where mmq_x > 64
+        // hits the 255-register ceiling with local spills and halves X-tile parallelism; capping
+        // mmq_x <= 64 for ncols_max <= 256 improves N=128..256 while preserving mmq_x=128 reuse at N > 256.
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && ncols_max <= 256) {
+            mmq_x_max = std::min(mmq_x_max, 64);
+        }
+    }
     const int mmq_y = get_mmq_y_host(cc);
 
     int mmq_x_best = 0;
