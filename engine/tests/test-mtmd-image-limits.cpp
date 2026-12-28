@@ -527,6 +527,67 @@ bool test_hy_v4_flash_limits() {
     return ok;
 }
 
+clip_hparams muse_glimmer_hparams(int min_tok, int max_tok) {
+    clip_hparams hp;
+    hp.patch_size = 14;
+    hp.n_merge = 2;
+    hp.image_resize_algo = RESIZE_ALGO_LANCZOS;
+    hp.image_resize_pad = false;
+    hp.custom_image_min_tokens = min_tok;
+    hp.custom_image_max_tokens = max_tok;
+    hp.set_limit_image_tokens(1, 4096);
+    return hp;
+}
+
+int muse_glimmer_tokens(const clip_hparams & hp, const clip_image_size & input) {
+    const int cell = hp.patch_size * hp.n_merge;
+    const clip_image_size target = mtmd_image_preprocessor_muse_glimmer::get_target_size(hp, input);
+    return cells(target, cell);
+}
+
+bool test_muse_glimmer_limits() {
+    bool ok = true;
+    const clip_hparams def_hp = muse_glimmer_hparams(-1, -1);
+    const clip_image_size def_sz = mtmd_image_preprocessor_muse_glimmer::get_target_size(def_hp, {640, 488});
+    ok &= check(def_sz.width == 616 && def_sz.height == 476 && muse_glimmer_tokens(def_hp, {640, 488}) == 374,
+                "muse_glimmer default 640x488 gives " + size_str(def_sz) + ", expected 616x476 (374 tokens)");
+
+    // Thin strips under --image-max-tokens must never exceed the cap
+    for (const clip_image_size & s : {clip_image_size{3000, 10}, clip_image_size{10, 3000}}) {
+        const int tok = muse_glimmer_tokens(muse_glimmer_hparams(-1, 40), s);
+        ok &= check(tok >= 1 && tok <= 40,
+                    "muse_glimmer " + size_str(s) + " with --image-max-tokens 40 gives " + std::to_string(tok) + " tokens");
+    }
+    // Explicit --image-min-tokens upscales small images to at least the minimum
+    const int up = muse_glimmer_tokens(muse_glimmer_hparams(64, -1), {112, 112});
+    ok &= check(up == 64,
+                "muse_glimmer 112x112 with --image-min-tokens 64 gives " + std::to_string(up) + " tokens, expected 64");
+
+    // Sweep caps and min/max pairs across all image aspect ratios
+    for (int cap : {1, 2, 4, 8, 16, 40, 64}) {
+        const clip_hparams hp = muse_glimmer_hparams(-1, cap);
+        for (const clip_image_size & s : deepseek_sweep_sizes()) {
+            const int n = muse_glimmer_tokens(hp, s);
+            ok &= check(n >= 1 && n <= cap,
+                        "muse_glimmer " + size_str(s) + " with --image-max-tokens " + std::to_string(cap) +
+                        " gives " + std::to_string(n) + " tokens");
+        }
+    }
+    for (const auto & [min_t, max_t] : std::vector<std::pair<int, int>>{{6, 6}, {10, 12}, {60, 64}}) {
+        const clip_hparams hp = muse_glimmer_hparams(min_t, max_t);
+        for (const clip_image_size & s : deepseek_sweep_sizes()) {
+            const int n = muse_glimmer_tokens(hp, s);
+            ok &= check(n >= min_t && n <= max_t,
+                        "muse_glimmer " + size_str(s) + " with limits " + std::to_string(min_t) + "-" +
+                        std::to_string(max_t) + " gives " + std::to_string(n) + " tokens");
+        }
+    }
+
+    ok &= check(throws_runtime_error([] { muse_glimmer_hparams(-1, std::numeric_limits<int32_t>::max()); }, "at most"),
+                "muse_glimmer accepts overflowing --image-max-tokens");
+    return ok;
+}
+
 } // namespace
 
 bool test_mtmd_image_token_limits() {
@@ -539,5 +600,6 @@ bool test_mtmd_image_token_limits() {
     ok &= test_deepseek_thin_strips();
     ok &= test_oversized_overrides();
     ok &= test_hy_v4_flash_limits();
+    ok &= test_muse_glimmer_limits();
     return ok;
 }

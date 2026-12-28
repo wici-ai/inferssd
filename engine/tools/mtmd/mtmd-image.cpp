@@ -2242,3 +2242,75 @@ bool mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & input, 
     output.entries.push_back(std::move(padded));
     return true;
 }
+
+//
+// mtmd_image_preprocessor_muse_glimmer
+//
+
+// Replicates transformers' get_aspect_ratio_preserving_size for Muse Glimmer.
+static clip_image_size muse_glimmer_grid_size(int img_w, int img_h, int patch_hw, int max_tokens) {
+    double i_nph = static_cast<double>(img_h) / patch_hw;
+    double i_npw = static_cast<double>(img_w) / patch_hw;
+    const double ratio = i_nph > 0.0 ? i_npw / i_nph : 1.0;
+    if (i_nph * i_npw > static_cast<double>(max_tokens)) {
+        i_nph = std::sqrt(static_cast<double>(max_tokens) / ratio);
+        i_npw = i_nph * ratio;
+    }
+    const int hs[2] = { static_cast<int>(std::floor(i_nph)), static_cast<int>(std::ceil(i_nph)) };
+    const int ws[2] = { static_cast<int>(std::floor(i_npw)), static_cast<int>(std::ceil(i_npw)) };
+    const double target_ar = static_cast<double>(img_h) / static_cast<double>(img_w);
+    int    best_nph = -1;
+    int    best_npw = -1;
+    double best_d   = 0.0;
+    for (int a = 0; a < 2; ++a) {
+        for (int b = 0; b < 2; ++b) {
+            const int nph = hs[a];
+            const int npw = ws[b];
+            if (nph < 1 || npw < 1 || nph * npw > max_tokens) {
+                continue;
+            }
+            const double d = std::fabs(static_cast<double>(nph) / static_cast<double>(npw) - target_ar);
+            const int n_tokens      = nph * npw;
+            const int best_n_tokens = best_nph * best_npw;
+            if (best_nph < 0 || d < best_d || (d == best_d && n_tokens > best_n_tokens)) {
+                best_nph = nph;
+                best_npw = npw;
+                best_d   = d;
+            }
+        }
+    }
+    if (best_nph < 0) { // no floor/ceil candidate fit under the cap: round and clamp
+        best_nph = std::max(1, static_cast<int>(std::lround(i_nph)));
+        best_npw = std::max(1, static_cast<int>(std::lround(i_npw)));
+    }
+    return clip_image_size{ best_npw * patch_hw, best_nph * patch_hw };
+}
+
+clip_image_size mtmd_image_preprocessor_muse_glimmer::get_target_size(const clip_hparams & hparams, const clip_image_size & original_size) {
+    const int patch_hw   = hparams.patch_size * hparams.n_merge;
+    const int64_t patch_area = static_cast<int64_t>(patch_hw) * patch_hw;
+    GGML_ASSERT(patch_area > 0 && hparams.image_max_pixels > 0);
+    const int max_tokens = static_cast<int>(hparams.image_max_pixels / patch_area);
+
+    clip_image_size target_size = muse_glimmer_grid_size(
+        original_size.width, original_size.height, patch_hw, max_tokens);
+    const int64_t grid_pixels = static_cast<int64_t>(target_size.width) * target_size.height;
+    if ((hparams.image_min_pixels > 0 && grid_pixels < hparams.image_min_pixels) ||
+            (hparams.image_max_pixels > 0 && grid_pixels > hparams.image_max_pixels)) {
+        target_size = img_tool::calc_size_within_pixels(original_size, patch_hw, hparams.image_min_pixels, hparams.image_max_pixels);
+    }
+    return target_size;
+}
+
+bool mtmd_image_preprocessor_muse_glimmer::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
+    const clip_image_size target_size = get_target_size(hparams, {img.nx, img.ny});
+
+    // PIL resizes directly to (target_w, target_h) -- a stretch, no padding.
+    clip_image_u8 resized_image;
+    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, false);
+
+    clip_image_f32_ptr img_f32(clip_image_f32_init());
+    img_u8_to_f32(resized_image, *img_f32, hparams.image_mean, hparams.image_std);
+    output.entries.push_back(std::move(img_f32));
+    return true;
+}

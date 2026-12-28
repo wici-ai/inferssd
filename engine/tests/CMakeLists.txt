@@ -1924,6 +1924,10 @@ llama_build_and_test(test-hy-v4-flash-mtmd.cpp)
 target_link_libraries(test-hy-v4-flash-mtmd PRIVATE mtmd)
 inferssd_ci_test(test-hy-v4-flash-mtmd test-hy-v4-flash-mtmd)
 
+llama_build_and_test(test-muse-glimmer-mtmd.cpp)
+target_link_libraries(test-muse-glimmer-mtmd PRIVATE mtmd)
+inferssd_ci_test(test-muse-glimmer-mtmd test-muse-glimmer-mtmd)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)

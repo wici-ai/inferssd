@@ -229,3 +229,11 @@ struct mtmd_image_preprocessor_inkling2v : mtmd_image_preprocessor {
     // size the image is resized to before the padding (the input size when no resize is needed), exposed for tests
     static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & input);
 };
+
+// Muse Glimmer: aspect-ratio-preserving grid resize directly stretched with Lanczos (no padding)
+struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
+    using mtmd_image_preprocessor::mtmd_image_preprocessor;
+    bool preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) override;
+    // resized pixel dimensions (multiples of patch_size*n_merge), exposed for tests
+    static clip_image_size get_target_size(const clip_hparams & hparams, const clip_image_size & original_size);
+};
