@@ -285,7 +285,7 @@ int main() {
     const gpu_host_reg_api api = gpu_host_reg_api::resolve(is_rocm);
     if (api.valid()) {
         // RDNA4 processes two Q8_0 rows per block only at N=8.
-        for (ggml_type tp : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_XS }) {
+        for (ggml_type tp : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ1_M }) {
             for (int64_t N : { int64_t(2), int64_t(4), int64_t(8) }) {
                 ok &= test_guard_page_oob(gpu, cpu, api, tp, 4097, 4096, N);
             }
@@ -298,7 +298,7 @@ int main() {
     (void) is_rocm;
 #endif
 
-    for (ggml_type tp : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0 }) {
+    for (ggml_type tp : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ1_M, GGML_TYPE_Q8_0 }) {
         for (int64_t M : { int64_t(1), int64_t(3), int64_t(129), int64_t(4097) }) {
             for (int64_t N : { int64_t(2), int64_t(8) }) {
                 ok &= test_odd_rows_accuracy(gpu, cpu, tp, M, 4096, N);

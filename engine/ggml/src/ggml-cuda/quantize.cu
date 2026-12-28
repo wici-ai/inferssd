@@ -474,7 +474,8 @@ static void quantize_row_q8_1_launch(
     const dim3 num_blocks(block_num_x, block_num_y, block_num_z);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     if (type_src0 == GGML_TYPE_MXFP4 || type_src0 == GGML_TYPE_NVFP4 ||
-            type_src0 == GGML_TYPE_IQ4_XS) {
+            type_src0 == GGML_TYPE_IQ4_XS || type_src0 == GGML_TYPE_IQ4_NL ||
+            type_src0 == GGML_TYPE_IQ1_M) {
         quantize_q8_1<false><<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv, ne23);
     } else {
         quantize_q8_1<true, quantized_sums><<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv, ne23);

@@ -65,6 +65,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_IQ1_S:
             mul_mat_q_case<GGML_TYPE_IQ1_S>(ctx, args, stream);
             break;
+        case GGML_TYPE_IQ1_M:
+            mul_mat_q_case<GGML_TYPE_IQ1_M>(ctx, args, stream);
+            break;
         case GGML_TYPE_IQ4_XS:
             mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, args, stream);
             break;
@@ -108,6 +111,7 @@ static size_t ggml_cuda_mul_mat_q_scratch_pool_size_switch_type(
         case GGML_TYPE_IQ3_XXS: return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ3_XXS>(id, in);
         case GGML_TYPE_IQ3_S:   return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ3_S>(id, in);
         case GGML_TYPE_IQ1_S:   return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ1_S>(id, in);
+        case GGML_TYPE_IQ1_M:   return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ1_M>(id, in);
         case GGML_TYPE_IQ4_XS:  return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ4_XS>(id, in);
         case GGML_TYPE_IQ4_NL:  return mul_mat_q_scratch_pool_size<GGML_TYPE_IQ4_NL>(id, in);
         default:
@@ -476,6 +480,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_NL:
             mmq_supported = true;
@@ -537,6 +542,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             //     so it's only faster for sufficiently small batch sizes:
             switch (type) {
                 case GGML_TYPE_Q2_K:
+                case GGML_TYPE_IQ1_M:
                     return ne11 <= 128;
                 case GGML_TYPE_Q6_K:
                     return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
@@ -546,6 +552,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                 default:
                     return true;
             }
+        }
+
+        // IQ1_M uses 16-element FP32 sub-block scaling (vec_dot_q8_0_16_q8_1_mma);
+        // on RDNA4 dense GEMMs at N >= 128 hipBLAS FP16 WMMA is faster, while small-batch
+        // dense GEMMs (N <= 64) and MoE MUL_MAT_ID (n_experts > 0) benefit from MMQ.
+        if (type == GGML_TYPE_IQ1_M && n_experts == 0) {
+            return ne11 <= 64;
         }
 
         // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:

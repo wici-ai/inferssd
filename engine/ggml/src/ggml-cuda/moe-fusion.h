@@ -45,9 +45,10 @@ static inline bool ggml_cuda_mmvq_type_supported(enum ggml_type type) {
     }
 }
 
-// Matches quantize_row_q8_1_launch() in quantize.cu: only MXFP4/NVFP4/IQ4_XS omit ds.y (sum).
+// Matches quantize_row_q8_1_launch() in quantize.cu: MXFP4/NVFP4/IQ4_XS/IQ4_NL/IQ1_M omit ds.y (sum).
 static inline bool ggml_cuda_q8_1_type_needs_sum(enum ggml_type type) {
-    return type != GGML_TYPE_MXFP4 && type != GGML_TYPE_NVFP4 && type != GGML_TYPE_IQ4_XS;
+    return type != GGML_TYPE_MXFP4 && type != GGML_TYPE_NVFP4 && type != GGML_TYPE_IQ4_XS &&
+           type != GGML_TYPE_IQ4_NL && type != GGML_TYPE_IQ1_M;
 }
 
 static inline const struct ggml_tensor * ggml_cuda_tensor_root(

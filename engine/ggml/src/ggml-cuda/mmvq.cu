@@ -67,6 +67,14 @@ static constexpr __device__ bool mmvq_supports_hoisted_ncols(ggml_type type, int
             // grid unpacks improves latency; at ncols_dst >= 5 (nwarps=2), the 2-warp hoisted
             // i-outer loop regresses vs the 2-warp j-outer loop (matching IQ4_XS).
             return ncols_dst == 4;
+        case GGML_TYPE_IQ1_M:
+#if defined(RDNA4)
+            // On RDNA4, pairing (rows_per_block=2, nwarps=2) with hoisted grid unpacks
+            // wins across N=2..8; on CUDA, the unhoisted loop is faster at N=7..8.
+            return true;
+#else
+            return false;
+#endif
         default:
             return false;
     }
@@ -90,6 +98,8 @@ static __device__ __forceinline__ void vec_dot_q_cuda_ncols(
         vec_dot_iq4_xs_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
     } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
         vec_dot_iq2_xxs_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
+    } else if constexpr (type == GGML_TYPE_IQ1_M) {
+        vec_dot_iq1_m_q8_1_ncols<ncols_dst, stream>(vbq, y, kby, stride_col_y, kbx, iqs, acc);
     }
 }
 
@@ -271,7 +281,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna3(ggml_type
 static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ1_S:   return 7;
-        case GGML_TYPE_IQ1_M:   return 7;
+        case GGML_TYPE_IQ1_M:   return 8;
         case GGML_TYPE_IQ2_S:   return 4;
         case GGML_TYPE_IQ2_XS:  return 4;
         case GGML_TYPE_IQ2_XXS: return 4;
@@ -423,6 +433,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:
             case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ1_M:
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_IQ4_XS:
                 return 2;
@@ -468,6 +479,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 case GGML_TYPE_Q4_K:
                 case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ1_M:
                 case GGML_TYPE_IQ4_NL:
                 case GGML_TYPE_IQ4_XS:
                     return 2;
