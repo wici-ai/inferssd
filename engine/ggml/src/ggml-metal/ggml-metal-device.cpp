@@ -854,10 +854,67 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
+    const bool has_tensor = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_tensor;
+
+    const int64_t ne0 = op->ne[0];
+    const int64_t ne1 = op->ne[1];
+
+    // Use specialized double-buffered narrow tiles on Metal 4 tensor_ops when N <= 192 or M < 2048
+    // to avoid dead OOB columns and maximize GPU core occupancy while keeping <= 8 KiB shmem:
+    //   cfg 1: 64x64x32 (4 sg, 8 KiB double-buf) - narrow-M large-N prefill (M < 2048, N > 192)
+    //   cfg 2: 32x64x64 (2 sg, 8 KiB double-buf) - mid-batch prefill (M > 2048, 64 < N <= 192)
+    //   cfg 3: 32x32x64 (2 sg, 8 KiB double-buf) - narrow/MoE prefill (16 < N <= 64, or M <= 2048 && N <= 192)
+    //   cfg 4: 32x16x64 (2 sg, 8 KiB double-buf) - very narrow N <= 16 when few-row MMA does not apply
+    // Large dense prefill (M >= 2048 && N > 192) keeps the untouched 64x128x32 kernel_mul_mm path.
+    const bool use_narrow = has_tensor && (ne1 <= 192 || ne0 < 2048);
+
+    if (use_narrow) {
+        int nra = 32;
+        int nrb = 32;
+        int nk  = 64;
+        int nsg = 2;
+        int cfg = 3;
+
+        if (ne1 <= 16) {
+            cfg = 4; nra = 32; nrb = 16; nk = 64; nsg = 2;
+        } else if (ne1 <= 64 || (ne1 <= 192 && ne0 <= 2048)) {
+            cfg = 3; nra = 32; nrb = 32; nk = 64; nsg = 2;
+        } else if (ne1 <= 192) {
+            cfg = 2; nra = 32; nrb = 64; nk = 64; nsg = 2;
+        } else {
+            cfg = 1; nra = 64; nrb = 64; nk = 32; nsg = 4;
+        }
+
+        const bool bc_out = op->ne[0] % nra != 0;
+        const bool bc_k   = op->src[0]->ne[0] % nk != 0;
+
+        snprintf(base, 256, "kernel_mul_mm_narrow_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+        snprintf(name, 256, "%s_bci=%d_bco=%d_bck=%d_cfg=%d", base, bc_inp, bc_out, bc_k, cfg);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+            ggml_metal_cv_set_bool(cv, bc_inp, FC_MUL_MM + 0);
+            ggml_metal_cv_set_bool(cv, bc_out, FC_MUL_MM + 1);
+            ggml_metal_cv_set_bool(cv, bc_k,   FC_MUL_MM + 2);
+            ggml_metal_cv_set_int16(cv, (int16_t) cfg, FC_MUL_MM + 3);
+
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+            ggml_metal_cv_free(cv);
+        }
+
+        res.nr0  = nra;
+        res.nr1  = nrb;
+        res.nsg  = nsg;
+        res.smem = 2 * (size_t) nra * nk * sizeof(ggml_fp16_t);
+
+        return res;
+    }
+
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
-
-    const bool has_tensor = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_tensor;
 
     const bool bc_out = has_tensor
         ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)

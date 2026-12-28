@@ -85,7 +85,7 @@ static bool ggml_metal_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
 
 // the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels: upstream's, from an M3 Ultra, raised
 // where an M5 Max was slower with them (m=4096, k=14336: Q8_0 1.20x the mat-vec time at 2 rows and 1.00x at 4, Q5_K
-// 1.08x at 2 rows, BF16 1.08x at 4 rows)
+// 1.08x at 2 rows, Q6_K 1.25x at 2 rows vs mul_mv_ext, BF16 1.08x at 4 rows)
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
@@ -98,6 +98,7 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
             return 3;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q2_K:

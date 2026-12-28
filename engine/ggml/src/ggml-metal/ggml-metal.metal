@@ -11296,6 +11296,28 @@ constant bool FC_mul_mm_bc_inp [[function_constant(FC_MUL_MM + 0)]];
 constant bool FC_mul_mm_bc_out [[function_constant(FC_MUL_MM + 1)]];
 constant bool FC_mul_mm_bc_k   [[function_constant(FC_MUL_MM + 2)]];
 
+// Fast 32-bit-word unpack of (sc0, mn0, sc1, mn1) for K-quant sub-block pair (2*iq, 2*iq+1)
+static inline uchar4 unpack_k4_scales_pair(device const uint8_t * scales, short iq) {
+    device const uint32_t * sp = (device const uint32_t *) scales;
+    const uint32_t w0 = sp[0];
+    const uint32_t w1 = sp[1];
+    if (iq < 2) {
+        const short sh = 16 * iq;
+        return uchar4(
+            (uchar) ((w0 >> (sh + 0)) & 63u),
+            (uchar) ((w1 >> (sh + 0)) & 63u),
+            (uchar) ((w0 >> (sh + 8)) & 63u),
+            (uchar) ((w1 >> (sh + 8)) & 63u));
+    }
+    const uint32_t w2 = sp[2];
+    const short sh = 16 * (iq - 2);
+    return uchar4(
+        (uchar) (((w2 >> (sh +  0)) & 0xFu) | (((w0 >> (sh +  6)) & 3u) << 4)),
+        (uchar) (((w2 >> (sh +  4)) & 0xFu) | (((w1 >> (sh +  6)) & 3u) << 4)),
+        (uchar) (((w2 >> (sh +  8)) & 0xFu) | (((w0 >> (sh + 14)) & 3u) << 4)),
+        (uchar) (((w2 >> (sh + 12)) & 0xFu) | (((w1 >> (sh + 14)) & 3u) << 4)));
+}
+
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
 template<
@@ -11446,6 +11468,404 @@ kernel void kernel_mul_mm(
 
     auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
     cT.store(tD);
+}
+
+// Specialized double-buffered narrow-tile Metal 4 tensor_ops matmul (cfg 1..4)
+constant short FC_mul_mm_cfg [[function_constant(FC_MUL_MM + 3)]];
+
+static inline uchar2 mul_mm_k4_scale_min(short idx, device const uchar * q) {
+    return idx < 4 ? uchar2{uchar(q[idx] & 63), uchar(q[idx + 4] & 63)}
+                   : uchar2{uchar((q[idx + 4] & 0xF) | ((q[idx - 4] & 0xc0) >> 2)),
+                            uchar((q[idx + 4] >> 4)  | ((q[idx]     & 0xc0) >> 2))};
+}
+
+template <typename T> struct mul_mm_vec4;
+template <> struct mul_mm_vec4<half> { typedef half4 type; };
+#if defined(GGML_METAL_HAS_BF16)
+template <> struct mul_mm_vec4<bfloat> { typedef bfloat4 type; };
+#endif
+
+template <typename SA, int NK>
+inline void mul_mm_zero_row(threadgroup SA * sa_row, short t_k) {
+    typedef typename mul_mm_vec4<SA>::type SA4;
+    FOR_UNROLL (short c = 0; c < NK / 32; ++c) {
+        threadgroup SA4 * dst4 = (threadgroup SA4 *)(sa_row + (NK / 2) * t_k + 16 * c);
+        dst4[0] = SA4(0);
+        dst4[1] = SA4(0);
+        dst4[2] = SA4(0);
+        dst4[3] = SA4(0);
+    }
+}
+
+template <typename block_q, typename SA, typename SA_4x4, int NK>
+struct mul_mm_load_row {
+    template <short nl, void (*dequantize_func)(device const block_q *, short, thread SA_4x4 &), typename T0, typename T0_4x4>
+    static inline void load_full(device const char * row_src, int loop_k, short t_k, threadgroup SA * sa_row) {
+        typedef typename mul_mm_vec4<SA>::type SA4;
+        const int k_pos0 = loop_k + (NK / 2) * t_k;
+        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+            device const T0 * rp = (device const T0 *) row_src + k_pos0;
+            threadgroup SA * dst = sa_row + (NK / 2) * t_k;
+            FOR_UNROLL (short i = 0; i < NK / 2; ++i) {
+                dst[i] = (SA) rp[i];
+            }
+        } else {
+            device const block_q * bp = (device const block_q *) row_src;
+            FOR_UNROLL (short c = 0; c < NK / 32; ++c) {
+                const int k_pos = k_pos0 + 16 * c;
+                const int block_idx = k_pos / (16 * nl);
+                const short il = (k_pos / 16) % nl;
+                SA_4x4 temp_a;
+                dequantize_func(bp + block_idx, il, temp_a);
+                threadgroup SA4 * dst4 = (threadgroup SA4 *)(sa_row + (NK / 2) * t_k + 16 * c);
+                dst4[0] = temp_a[0];
+                dst4[1] = temp_a[1];
+                dst4[2] = temp_a[2];
+                dst4[3] = temp_a[3];
+            }
+        }
+    }
+};
+
+// Vectorized direct-to-threadgroup K-quant loaders for NK=32 (cfg 1: 64x64x32)
+template <>
+struct mul_mm_load_row<block_q4_K, half, half4x4, 32> {
+    template <short nl, void (*dequantize_func)(device const block_q4_K *, short, thread half4x4 &), typename T0, typename T0_4x4>
+    static inline void load_full(device const char * row_src, int loop_k, short t_k, threadgroup half * sa_row) {
+        device const block_q4_K * xb = (device const block_q4_K *) row_src + (loop_k >> 8);
+        const short il = (short)(((loop_k >> 4) & 15) + t_k);
+        const uchar2 sc = mul_mm_k4_scale_min(il >> 1, xb->scales);
+        const float2 dm = float2(xb->dm);
+        const float4 dl = float4(dm.x * sc[0]);
+        const float4 ml = float4(-dm.y * sc[1]);
+        device const uchar4 * q4 = (device const uchar4 *)(xb->qs + (il / 4) * 32 + 16 * t_k);
+        threadgroup half4 * dst4 = (threadgroup half4 *)(sa_row + 16 * t_k);
+        const uchar sh = (uchar)((il & 2) << 1);
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            dst4[i] = half4(fma(float4((q4[i] >> sh) & (uchar)0x0F), dl, ml));
+        }
+    }
+};
+
+template <>
+struct mul_mm_load_row<block_q5_K, half, half4x4, 32> {
+    template <short nl, void (*dequantize_func)(device const block_q5_K *, short, thread half4x4 &), typename T0, typename T0_4x4>
+    static inline void load_full(device const char * row_src, int loop_k, short t_k, threadgroup half * sa_row) {
+        device const block_q5_K * xb = (device const block_q5_K *) row_src + (loop_k >> 8);
+        const short il = (short)(((loop_k >> 4) & 15) + t_k);
+        const uchar ul_sh = (uchar)(il >> 1);
+        const uchar2 sc = mul_mm_k4_scale_min(il >> 1, xb->scales);
+        const float2 dm = float2(xb->dm);
+        const float4 dl = float4(dm.x * sc[0]);
+        const float4 ml = float4(-dm.y * sc[1]);
+        device const uchar4 * q4  = (device const uchar4 *)(xb->qs + (il / 4) * 32 + 16 * t_k);
+        device const uchar4 * qh4 = (device const uchar4 *)(xb->qh + 16 * t_k);
+        threadgroup half4 * dst4 = (threadgroup half4 *)(sa_row + 16 * t_k);
+        const uchar q_sh = (uchar)((il & 2) << 1);
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 ql = (q4[i] >> q_sh) & (uchar)0x0F;
+            const uchar4 hb = ((qh4[i] >> ul_sh) & (uchar)1) << (uchar)4;
+            dst4[i] = half4(fma(float4(ql | hb), dl, ml));
+        }
+    }
+};
+
+template <>
+struct mul_mm_load_row<block_q6_K, half, half4x4, 32> {
+    template <short nl, void (*dequantize_func)(device const block_q6_K *, short, thread half4x4 &), typename T0, typename T0_4x4>
+    static inline void load_full(device const char * row_src, int loop_k, short t_k, threadgroup half * sa_row) {
+        device const block_q6_K * xb = (device const block_q6_K *) row_src + (loop_k >> 8);
+        const short il0 = (short)(((loop_k >> 4) & 15) + t_k);
+        const float dl = (float) xb->d * (float) xb->scales[il0];
+        device const uint16_t * ql = (device const uint16_t *) xb->ql + 32 * (il0 / 8) + 16 * ((il0 / 2) & 1) + 8 * t_k;
+        device const uint16_t * qh = (device const uint16_t *) xb->qh + 16 * (il0 / 8) + 8 * t_k;
+        const short il = (il0 / 2) & 3;
+        const uint32_t sh_l = (uint32_t)((il & 2) << 1);
+        const uint32_t sh_h = (uint32_t)(il << 1);
+        threadgroup half4 * dst4 = (threadgroup half4 *)(sa_row + 16 * t_k);
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uint32_t low  = (((uint32_t) ql[2 * i] | ((uint32_t) ql[2 * i + 1] << 16)) >> sh_l) & 0x0F0F0F0Fu;
+            const uint32_t high = (((uint32_t) qh[2 * i] | ((uint32_t) qh[2 * i + 1] << 16)) >> sh_h) & 0x03030303u;
+            const uint32_t q    = low | (high << 4);
+            dst4[i] = half4(float4(as_type<char4>(q) - char4(32)) * dl);
+        }
+    }
+};
+
+// Paired 32-weight K-quant loaders for NK=64: read superblock header and packed nibbles/high-bits once per 32 weights
+template <>
+struct mul_mm_load_row<block_q4_K, half, half4x4, 64> {
+    template <short nl, void (*dequantize_func)(device const block_q4_K *, short, thread half4x4 &), typename T0, typename T0_4x4>
+    static inline void load_full(device const char * row_src, int loop_k, short t_k, threadgroup half * sa_row) {
+        device const block_q4_K * xb = (device const block_q4_K *) row_src + (loop_k >> 8);
+        const short g = (short)((loop_k >> 6) & 3);
+        const float2 dm = float2(xb->dm);
+        const uchar4 sm = unpack_k4_scales_pair(xb->scales, g);
+        const float4 dl0 = float4(dm.x * sm[0]);
+        const float4 ml0 = float4(-dm.y * sm[1]);
+        const float4 dl1 = float4(dm.x * sm[2]);
+        const float4 ml1 = float4(-dm.y * sm[3]);
+        device const uchar4 * q4 = (device const uchar4 *)(xb->qs + 32 * g + 16 * t_k);
+        threadgroup half4 * dst_lo = (threadgroup half4 *)(sa_row + 16 * t_k);
+        threadgroup half4 * dst_hi = (threadgroup half4 *)(sa_row + 32 + 16 * t_k);
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 q = q4[i];
+            dst_lo[i] = half4(fma(float4(q & (uchar)0x0F), dl0, ml0));
+            dst_hi[i] = half4(fma(float4(q >> (uchar)4  ), dl1, ml1));
+        }
+    }
+};
+
+template <>
+struct mul_mm_load_row<block_q5_K, half, half4x4, 64> {
+    template <short nl, void (*dequantize_func)(device const block_q5_K *, short, thread half4x4 &), typename T0, typename T0_4x4>
+    static inline void load_full(device const char * row_src, int loop_k, short t_k, threadgroup half * sa_row) {
+        device const block_q5_K * xb = (device const block_q5_K *) row_src + (loop_k >> 8);
+        const short g = (short)((loop_k >> 6) & 3);
+        const float2 dm = float2(xb->dm);
+        const uchar4 sm = unpack_k4_scales_pair(xb->scales, g);
+        const float4 dl0 = float4(dm.x * sm[0]);
+        const float4 ml0 = float4(-dm.y * sm[1]);
+        const float4 dl1 = float4(dm.x * sm[2]);
+        const float4 ml1 = float4(-dm.y * sm[3]);
+        device const uchar4 * q4  = (device const uchar4 *)(xb->qs + 32 * g + 16 * t_k);
+        device const uchar4 * qh4 = (device const uchar4 *)(xb->qh + 16 * t_k);
+        threadgroup half4 * dst_lo = (threadgroup half4 *)(sa_row + 16 * t_k);
+        threadgroup half4 * dst_hi = (threadgroup half4 *)(sa_row + 32 + 16 * t_k);
+        const uchar hsh = (uchar)(2 * g);
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uchar4 q = q4[i];
+            const uchar4 h = qh4[i] >> hsh;
+            const uchar4 lo = (q & (uchar)0x0F) | ((h & (uchar)1) << (uchar)4);
+            const uchar4 hi = (q >> (uchar)4  ) | ((h & (uchar)2) << (uchar)3);
+            dst_lo[i] = half4(fma(float4(lo), dl0, ml0));
+            dst_hi[i] = half4(fma(float4(hi), dl1, ml1));
+        }
+    }
+};
+
+template <>
+struct mul_mm_load_row<block_q6_K, half, half4x4, 64> {
+    template <short nl, void (*dequantize_func)(device const block_q6_K *, short, thread half4x4 &), typename T0, typename T0_4x4>
+    static inline void load_full(device const char * row_src, int loop_k, short t_k, threadgroup half * sa_row) {
+        device const block_q6_K * xb = (device const block_q6_K *) row_src + (loop_k >> 8);
+        const short g = (short)((loop_k >> 6) & 3);
+        const float d_all = (float) xb->d;
+        const float dl0 = d_all * (float) xb->scales[4 * g + t_k];
+        const float dl1 = d_all * (float) xb->scales[4 * g + 2 + t_k];
+        device const uint16_t * ql0 = (device const uint16_t *) xb->ql + 32 * (g >> 1) + 8 * t_k;
+        device const uint16_t * ql1 = ql0 + 16;
+        device const uint16_t * qh0 = (device const uint16_t *) xb->qh + 16 * (g >> 1) + 8 * t_k;
+        threadgroup half4 * dst_lo = (threadgroup half4 *)(sa_row + 16 * t_k);
+        threadgroup half4 * dst_hi = (threadgroup half4 *)(sa_row + 32 + 16 * t_k);
+        const uint32_t sh = (g & 1) ? 4u : 0u;
+        FOR_UNROLL (int i = 0; i < 4; ++i) {
+            const uint32_t l0 = (((uint32_t) ql0[2 * i] | ((uint32_t) ql0[2 * i + 1] << 16)) >> sh) & 0x0F0F0F0Fu;
+            const uint32_t l1 = (((uint32_t) ql1[2 * i] | ((uint32_t) ql1[2 * i + 1] << 16)) >> sh) & 0x0F0F0F0Fu;
+            const uint32_t hw = (((uint32_t) qh0[2 * i] | ((uint32_t) qh0[2 * i + 1] << 16)) >> sh);
+            const uint32_t q0 = l0 | ((hw & 0x03030303u) << 4);
+            const uint32_t q1 = l1 | ((hw & 0x0C0C0C0Cu) << 2);
+            dst_lo[i] = half4(float4(as_type<char4>(q0) - char4(32)) * dl0);
+            dst_hi[i] = half4(float4(as_type<char4>(q1) - char4(32)) * dl1);
+        }
+    }
+};
+
+template <
+    typename SA, typename SA_4x4, int NK,
+    typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread SA_4x4 &),
+    typename T0, typename T0_4x4>
+inline void mul_mm_load_row_tail(device const char * row_src, int loop_k, int K, short t_k, threadgroup SA * sa_row) {
+    typedef typename mul_mm_vec4<SA>::type SA4;
+    const int k_pos0 = loop_k + (NK / 2) * t_k;
+    if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+        device const T0 * rp = (device const T0 *) row_src;
+        threadgroup SA * dst = sa_row + (NK / 2) * t_k;
+        FOR_UNROLL (short i = 0; i < NK / 2; ++i) {
+            dst[i] = (k_pos0 + i < K) ? (SA) rp[k_pos0 + i] : (SA) 0;
+        }
+    } else {
+        device const block_q * bp = (device const block_q *) row_src;
+        FOR_UNROLL (short c = 0; c < NK / 32; ++c) {
+            const int k_pos = k_pos0 + 16 * c;
+            threadgroup SA * dst = sa_row + (NK / 2) * t_k + 16 * c;
+            threadgroup SA4 * dst4 = (threadgroup SA4 *) dst;
+            if (k_pos < K) {
+                const int block_idx = k_pos / (16 * nl);
+                const short il = (k_pos / 16) % nl;
+                SA_4x4 temp_a;
+                dequantize_func(bp + block_idx, il, temp_a);
+                if (k_pos + 16 <= K) {
+                    dst4[0] = temp_a[0];
+                    dst4[1] = temp_a[1];
+                    dst4[2] = temp_a[2];
+                    dst4[3] = temp_a[3];
+                } else {
+                    FOR_UNROLL (short i = 0; i < 16; ++i) {
+                        dst[i] = (k_pos + i < K) ? temp_a[i / 4][i % 4] : (SA) 0;
+                    }
+                }
+            } else {
+                dst4[0] = SA4(0);
+                dst4[1] = SA4(0);
+                dst4[2] = SA4(0);
+                dst4[3] = SA4(0);
+            }
+        }
+    }
+}
+
+template <
+    int NRA, int NRB, int NK, int NSG,
+    typename SA, typename SA_4x4,
+    typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread SA_4x4 &),
+    typename T0, typename T0_4x4, typename T1>
+inline void kernel_mul_mm_narrow_impl(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiitg) {
+    const int K = args.ne00;
+    const int M = args.ne0;
+    const int N = args.ne1;
+
+    const int im  = tgpig.z;
+    const int i12 = im % args.ne12;
+    const int i13 = im / args.ne12;
+
+    const uint64_t offset0 = (i12 / args.r2) * args.nb02 + (i13 / args.r3) * args.nb03;
+
+    const int ra = tgpig.y * NRA;
+    const int rb = tgpig.x * NRB;
+
+    threadgroup SA * sa0 = (threadgroup SA *)(shmem);
+    threadgroup SA * sa1 = sa0 + NRA * NK;
+
+    auto tA0 = tensor(sa0, dextents<int32_t, 2>(NK, NRA));
+    auto tA1 = tensor(sa1, dextents<int32_t, 2>(NK, NRA));
+
+    device T1 * ptrB = (device T1 *)(srcB + args.nb12 * i12 + args.nb13 * i13);
+    const int strideB = args.nb11 / sizeof(T1);
+    auto tB = tensor(ptrB + (uint64_t) rb * strideB, dextents<int32_t, 2>(K, N - rb), array<int, 2>({1, strideB}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            NRB, NRA, NK, false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<NSG>> mm;
+
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA0), float>();
+
+    const int   row       = tiitg >> 1;
+    const short t_k       = (short)(tiitg & 1);
+    const bool  row_valid = !FC_mul_mm_bc_out || (ra + row < M);
+    device const char * row_src = srcA + args.nb01 * (ra + row) + offset0;
+
+    if (!row_valid) {
+        mul_mm_zero_row<SA, NK>(sa0 + row * NK, t_k);
+        mul_mm_zero_row<SA, NK>(sa1 + row * NK, t_k);
+    }
+
+    const int k_full_end = FC_mul_mm_bc_k ? (K / NK) * NK : K;
+
+    if (k_full_end > 0) {
+        // Prologue: load first K tile into sa0
+        if (row_valid) {
+            mul_mm_load_row<block_q, SA, SA_4x4, NK>::template load_full<nl, dequantize_func, T0, T0_4x4>(
+                row_src, 0, t_k, sa0 + row * NK);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Ping-pong loop: 1 barrier per K-step, overlapping matmul2d on cur buffer with dequant into alt buffer
+        int loop_k = 0;
+        for (; loop_k + 2 * NK <= k_full_end; loop_k += 2 * NK) {
+            auto mA0 = tA0.slice(0, 0);
+            auto mB0 = tB.slice(loop_k, 0);
+            mm.run(mB0, mA0, cT);
+            if (row_valid) {
+                mul_mm_load_row<block_q, SA, SA_4x4, NK>::template load_full<nl, dequantize_func, T0, T0_4x4>(
+                    row_src, loop_k + NK, t_k, sa1 + row * NK);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto mA1 = tA1.slice(0, 0);
+            auto mB1 = tB.slice(loop_k + NK, 0);
+            mm.run(mB1, mA1, cT);
+            if (loop_k + 2 * NK < k_full_end) {
+                if (row_valid) {
+                    mul_mm_load_row<block_q, SA, SA_4x4, NK>::template load_full<nl, dequantize_func, T0, T0_4x4>(
+                        row_src, loop_k + 2 * NK, t_k, sa0 + row * NK);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (loop_k < k_full_end) {
+            auto mA0 = tA0.slice(0, 0);
+            auto mB0 = tB.slice(loop_k, 0);
+            mm.run(mB0, mA0, cT);
+        }
+    }
+
+    if (FC_mul_mm_bc_k && k_full_end < K) {
+        if (k_full_end > 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (row_valid) {
+            mul_mm_load_row_tail<SA, SA_4x4, NK, block_q, nl, dequantize_func, T0, T0_4x4>(
+                row_src, k_full_end, K, t_k, sa0 + row * NK);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int kExt = K - k_full_end;
+        auto tAk = tensor(sa0, dextents<int32_t, 2>(kExt, NRA), array<int, 2>({1, NK}));
+        auto tBk = tensor(ptrB + (uint64_t) rb * strideB + k_full_end, dextents<int32_t, 2>(kExt, N - rb), array<int, 2>({1, strideB}));
+
+        mpp::tensor_ops::matmul2d<
+            mpp::tensor_ops::matmul2d_descriptor(
+                NRB, NRA, static_cast<int>(dynamic_extent), false, true, true,
+                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+            execution_simdgroups<NSG>> mm_k;
+
+        mm_k.run(tBk, tAk, cT);
+    }
+
+    const int tileM = min(NRA, M - ra);
+    const int tileN = min(NRB, N - rb);
+
+    device float * dstTile = (device float *) dst + (uint64_t) im * N * M + (uint64_t) rb * M + ra;
+
+    auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
+    cT.store(tD);
+}
+
+template<
+    typename SA, typename SA_4x4,
+    typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread SA_4x4 &),
+    typename T0, typename T0_4x4, typename T1>
+kernel void kernel_mul_mm_narrow(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    (void) sgitg;
+
+    if (FC_mul_mm_cfg == 1) {
+        kernel_mul_mm_narrow_impl<64, 64, 32, 4, SA, SA_4x4, block_q, nl, dequantize_func, T0, T0_4x4, T1>(args, srcA, srcB, dst, shmem, tgpig, tiitg);
+    } else if (FC_mul_mm_cfg == 2) {
+        kernel_mul_mm_narrow_impl<32, 64, 64, 2, SA, SA_4x4, block_q, nl, dequantize_func, T0, T0_4x4, T1>(args, srcA, srcB, dst, shmem, tgpig, tiitg);
+    } else if (FC_mul_mm_cfg == 3) {
+        kernel_mul_mm_narrow_impl<32, 32, 64, 2, SA, SA_4x4, block_q, nl, dequantize_func, T0, T0_4x4, T1>(args, srcA, srcB, dst, shmem, tgpig, tiitg);
+    } else {
+        kernel_mul_mm_narrow_impl<32, 16, 64, 2, SA, SA_4x4, block_q, nl, dequantize_func, T0, T0_4x4, T1>(args, srcA, srcB, dst, shmem, tgpig, tiitg);
+    }
 }
 
 #else
@@ -12167,6 +12587,63 @@ template [[host_name("kernel_mul_mm_iq1_s_f16")]]   kernel mul_mm_t kernel_mul_m
 template [[host_name("kernel_mul_mm_iq1_m_f16")]]   kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq1_m,   QK_NL, dequantize_iq1_m,   float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_iq4_nl_f16")]]  kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_iq4_xs_f16")]]  kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  half, half2x4>;
+
+#ifdef GGML_METAL_HAS_TENSOR
+typedef decltype(kernel_mul_mm_narrow<half, half4x4, float4x4, 1, dequantize_f32, float, float4x4, float>) mul_mm_narrow_t;
+
+template [[host_name("kernel_mul_mm_narrow_f32_f32")]]     kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   float4x4,      1,     dequantize_f32,     float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_f16_f32")]]     kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   half4x4,       1,     dequantize_f16,     half,   half4x4,   float>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mm_narrow_bf16_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<bfloat, bfloat4x4, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, float>;
+#endif
+template [[host_name("kernel_mul_mm_narrow_q1_0_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q1_0,    8,     dequantize_q1_0,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q2_0_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q2_0,    4,     dequantize_q2_0,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q4_0_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q4_0,    2,     dequantize_q4_0,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q4_1_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q4_1,    2,     dequantize_q4_1,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q5_0_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q5_0,    2,     dequantize_q5_0,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q5_1_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q5_1,    2,     dequantize_q5_1,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q8_0_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q8_0,    2,     dequantize_q8_0,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_mxfp4_f32")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_mxfp4,   2,     dequantize_mxfp4,   float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_nvfp4_f32")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_nvfp4,   4,     dequantize_nvfp4,   float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q2_K_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q2_K,    QK_NL, dequantize_q2_K,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q3_K_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q3_K,    QK_NL, dequantize_q3_K,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q4_K_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q4_K,    QK_NL, dequantize_q4_K,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q5_K_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q5_K,    QK_NL, dequantize_q5_K,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_q6_K_f32")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q6_K,    QK_NL, dequantize_q6_K,    float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq2_xxs_f32")]] kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq2_xs_f32")]]  kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq2_xs,  QK_NL, dequantize_iq2_xs,  float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq3_xxs_f32")]] kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq3_xxs, QK_NL, dequantize_iq3_xxs, float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq3_s_f32")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq3_s,   QK_NL, dequantize_iq3_s,   float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq2_s_f32")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq2_s,   QK_NL, dequantize_iq2_s,   float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq1_s_f32")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq1_s,   QK_NL, dequantize_iq1_s,   float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq1_m_f32")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq1_m,   QK_NL, dequantize_iq1_m,   float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq4_nl_f32")]]  kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  float>;
+template [[host_name("kernel_mul_mm_narrow_iq4_xs_f32")]]  kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  float>;
+
+template [[host_name("kernel_mul_mm_narrow_f32_f16")]]     kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   float4x4,      1,     dequantize_f32,     float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_f16_f16")]]     kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   half4x4,       1,     dequantize_f16,     half,   half4x4,   half>;
+template [[host_name("kernel_mul_mm_narrow_q1_0_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q1_0,    8,     dequantize_q1_0,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q4_0_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q4_0,    2,     dequantize_q4_0,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q4_1_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q4_1,    2,     dequantize_q4_1,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q5_0_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q5_0,    2,     dequantize_q5_0,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q5_1_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q5_1,    2,     dequantize_q5_1,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q8_0_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q8_0,    2,     dequantize_q8_0,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_mxfp4_f16")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_mxfp4,   2,     dequantize_mxfp4,   float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q2_K_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q2_K,    QK_NL, dequantize_q2_K,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q3_K_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q3_K,    QK_NL, dequantize_q3_K,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q4_K_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q4_K,    QK_NL, dequantize_q4_K,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q5_K_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q5_K,    QK_NL, dequantize_q5_K,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_q6_K_f16")]]    kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_q6_K,    QK_NL, dequantize_q6_K,    float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq2_xxs_f16")]] kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq2_xs_f16")]]  kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq2_xs,  QK_NL, dequantize_iq2_xs,  float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq3_xxs_f16")]] kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq3_xxs, QK_NL, dequantize_iq3_xxs, float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq3_s_f16")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq3_s,   QK_NL, dequantize_iq3_s,   float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq2_s_f16")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq2_s,   QK_NL, dequantize_iq2_s,   float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq1_s_f16")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq1_s,   QK_NL, dequantize_iq1_s,   float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq1_m_f16")]]   kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq1_m,   QK_NL, dequantize_iq1_m,   float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq4_nl_f16")]]  kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  half>;
+template [[host_name("kernel_mul_mm_narrow_iq4_xs_f16")]]  kernel mul_mm_narrow_t kernel_mul_mm_narrow<half,   half4x4,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  half>;
+#endif
 
 //
 // few-row matrix-matrix multiplication (2..16 src1 rows) on 8x8 simdgroup matrices
@@ -13065,28 +13542,6 @@ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t
             } \
         } \
     } while (0)
-
-// Fast 32-bit-word unpack of (sc0, mn0, sc1, mn1) for K-quant sub-block pair (2*iq, 2*iq+1)
-static inline uchar4 unpack_k4_scales_pair(device const uint8_t * scales, short iq) {
-    device const uint32_t * sp = (device const uint32_t *) scales;
-    const uint32_t w0 = sp[0];
-    const uint32_t w1 = sp[1];
-    if (iq < 2) {
-        const short sh = 16 * iq;
-        return uchar4(
-            (uchar) ((w0 >> (sh + 0)) & 63u),
-            (uchar) ((w1 >> (sh + 0)) & 63u),
-            (uchar) ((w0 >> (sh + 8)) & 63u),
-            (uchar) ((w1 >> (sh + 8)) & 63u));
-    }
-    const uint32_t w2 = sp[2];
-    const short sh = 16 * (iq - 2);
-    return uchar4(
-        (uchar) (((w2 >> (sh +  0)) & 0xFu) | (((w0 >> (sh +  6)) & 3u) << 4)),
-        (uchar) (((w2 >> (sh +  4)) & 0xFu) | (((w1 >> (sh +  6)) & 3u) << 4)),
-        (uchar) (((w2 >> (sh +  8)) & 0xFu) | (((w0 >> (sh + 14)) & 3u) << 4)),
-        (uchar) (((w2 >> (sh + 12)) & 0xFu) | (((w1 >> (sh + 14)) & 3u) << 4)));
-}
 
 struct mul_mv_id_k_q4_K {
     typedef block_q4_K block;
