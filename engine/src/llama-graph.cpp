@@ -3564,7 +3564,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool prefer_pageable = is_spilled_fa && mctx != nullptr &&
         !(mctx->is_kv_tensor_host_pinned(k) && mctx->is_kv_tensor_host_pinned(v));
     bool pinned_eligible = false;
-    const bool cpu_spilled_decode = use_flash_attn && cparams.offload_kqv &&
+    const bool cpu_spilled_decode = use_flash_attn && !cparams.auto_fa && cparams.offload_kqv &&
         llm_spilled_kv_should_use_cpu_decode(
             sched, backend_cpu, q, k, v, kq_mask, v_mla, n_kv_max, v_trans, &has_unified_gpu,
             LLAMA_SPILLED_KV_CPU_ATTN_MIN_BYTES, &kv_cpu_decode_costs,

@@ -68,6 +68,10 @@ struct llama_kv_spill_budget {
     // Whether each GPU device exceeds its limit even at the initial growth step (so early
     // sub-caches sharing this budget reserve single-layer staging room during create_memory).
     std::map<ggml_backend_dev_t, bool> device_initial_spill;
+    // Remaining unallocated minimum initial-step growable footprint (Q8 when dynamic_q8,
+    // else uncompressed) across sub-caches sharing this budget during create_memory().
+    size_t initial_pending_host = 0;
+    std::map<ggml_backend_dev_t, size_t> initial_pending_dev;
     // Max single-layer K+V staging bytes per logical cell on each GPU device.
     std::map<ggml_backend_dev_t, size_t> stage_row_bytes;
     // Current logical cell count of the active growable caches sharing this budget.

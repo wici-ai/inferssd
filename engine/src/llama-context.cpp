@@ -776,10 +776,6 @@ llama_context::llama_context(
                 return true;
             };
 #endif
-            spill_budget->should_enable_ssd_page_cache = [this](uint64_t ssd_active_bytes) -> bool {
-                llama_ssd_kv_page_cache_input in{};
-                return eval_ssd_kv_page_cache(ssd_active_bytes, ggml_time_us(), in).allow;
-            };
             params_mem.spill_budget = spill_budget;
         }
 
@@ -819,6 +815,12 @@ llama_context::llama_context(
                 GGML_ASSERT(spilled_delta >= 0 || kv_spilled_layers >= uint32_t(-spilled_delta));
                 kv_spilled_layers = uint32_t(int64_t(kv_spilled_layers) + spilled_delta);
                 cparams.pipeline_parallel = kv_spilled_layers == 0 && kv_default_pipeline;
+            };
+            // Initial SSD backings created during create_memory() start in direct mode; defer page-cache
+            // evaluation until kv_spill_budget, kv_page_cache_is_discrete, and weight-streaming state exist.
+            spill_budget->should_enable_ssd_page_cache = [this](uint64_t ssd_active_bytes) -> bool {
+                llama_ssd_kv_page_cache_input in{};
+                return eval_ssd_kv_page_cache(ssd_active_bytes, ggml_time_us(), in).allow;
             };
             if (!memory || !memory->set_kv_spill(spill_budget)) {
                 if (!spill_directory.empty()) {
@@ -960,8 +962,8 @@ llama_context::llama_context(
             }
         }
 
-        cparams.pipeline_parallel = pipeline_parallel;
         kv_default_pipeline = pipeline_parallel;
+        cparams.pipeline_parallel = kv_spilled_layers == 0 && kv_default_pipeline;
 
         if (cparams.pipeline_parallel) {
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
@@ -1937,7 +1939,8 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             budget->dynamic_q8      = has_dynamic_q8;
             budget->resident_cells  = logical > n ? n : 0;
             const double host_fixed = std::max(0.0, host.fixed);
-            budget->host_limit      = host.room > host_fixed ? size_t(host.room - host_fixed) : 0;
+            budget->host_limit           = host.room > host_fixed ? size_t(host.room - host_fixed) : 0;
+            budget->initial_pending_host = size_t(std::max(0.0, std::ceil(eff_host.cell * step)));
             for (const auto & [dev, t] : devices) {
                 const double dev_fixed = std::max(0.0, t.fixed);
                 budget->device_limit[dev] = std::isfinite(t.room)
@@ -1947,6 +1950,7 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
                 budget->device_shared[dev] = is_shared;
                 const auto eff_it = eff_devices.find(dev);
                 const term & eff_t = eff_it != eff_devices.end() ? eff_it->second : t;
+                budget->initial_pending_dev[dev] = size_t(std::max(0.0, std::ceil(eff_t.cell * step)));
                 const bool dev_overflows = std::isfinite(eff_t.room) && eff_t.fixed + eff_t.cell * step > eff_t.room;
                 const bool shared_host_overflows = is_shared && !spill_directory.empty() &&
                     eff_host.fixed + eff_host.cell * step > eff_host.room;
@@ -3486,6 +3490,25 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
+    auto rebuild_sched = [&]() {
+        sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes,
+                cparams.pipeline_parallel, cparams.op_offload));
+        if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
+        if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
+            ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
+        }
+        if (kv_spill_budget && !kv_spill_budget->spill_directory.empty()) {
+            if (!kv_stage_cache) {
+                kv_stage_cache.reset(ggml_backend_kv_stage_cache_new());
+            }
+            ggml_backend_sched_set_kv_stage_cache(sched.get(), kv_stage_cache.get());
+            const auto reader = llama_kv_cache::make_kv_direct_reader(kv_spill_budget.get());
+            ggml_backend_sched_set_kv_direct_reader(sched.get(), &reader);
+        }
+        ggml_backend_sched_set_uma_input_zero_copy(sched.get(), !cparams.pipeline_parallel);
+        ggml_backend_sched_set_abort_callback(sched.get(), abort_callback, abort_callback_data);
+    };
+
     // resolve automatic Flash Attention use
     if (cparams.auto_fa) {
         auto * gf = graph_reserve(1, n_seqs, n_outputs, mctx.get(), true);
@@ -3507,6 +3530,16 @@ void llama_context::sched_reserve() {
             const int il = std::stoi(n->name + prefix_len);
             ggml_backend_dev_t device_kv = model.dev_layer(il);
             if (device_fa != device_kv) {
+                auto is_spilled_kv_src = [](const ggml_tensor * t) {
+                    return ggml_backend_tensor_is_ssd_kv(t) ||
+                           (t && t->op == GGML_OP_CPY && ggml_backend_tensor_is_ssd_kv(t->src[0]));
+                };
+                const bool on_cpu = backend_cpu && device_fa == ggml_backend_get_device(backend_cpu);
+                if (on_cpu && (is_spilled_kv_src(n->src[1]) || is_spilled_kv_src(n->src[2])) &&
+                        ggml_backend_dev_supports_op(device_kv, n)) {
+                    // Spilled KV layers may execute Flash Attention on CPU even when device_kv supports FA.
+                    continue;
+                }
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but the Flash Attention tensor "
                         "is assigned to device %s (usually due to missing support)\n",
                         __func__, il, ggml_backend_dev_name(device_kv), ggml_backend_dev_name(device_fa));
@@ -3526,7 +3559,16 @@ void llama_context::sched_reserve() {
 
         cparams.auto_fa = false;
         if (kv_spill_budget && !cparams.flash_attn) {
-            kv_spill_budget->dynamic_q8 = false;
+            const bool prev_pp = cparams.pipeline_parallel;
+            if (!llama_kv_cache::disable_dynamic_q8_for_budget(kv_spill_budget)) {
+                throw std::runtime_error("failed to allocate uncompressed KV cache after disabling Flash Attention");
+            }
+            if (memory) {
+                memory_generation_reserved = memory->get_generation();
+            }
+            if (cparams.pipeline_parallel != prev_pp) {
+                rebuild_sched();
+            }
         }
     }
 
@@ -3637,25 +3679,6 @@ void llama_context::sched_reserve() {
 
     int n_splits_tg = -1;
     int n_nodes_tg  = -1;
-
-    auto rebuild_sched = [&]() {
-        sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes,
-                cparams.pipeline_parallel, cparams.op_offload));
-        if (ssd_runtime) { ssd_runtime->stream.attach(sched.get()); }
-        if (cpu_sink_runtime && cpu_sink_runtime->uses_gpu_residency_tier()) {
-            ggml_backend_sched_set_cpu_gpu_overlap(sched.get(), false);
-        }
-        if (kv_spill_budget && !kv_spill_budget->spill_directory.empty()) {
-            if (!kv_stage_cache) {
-                kv_stage_cache.reset(ggml_backend_kv_stage_cache_new());
-            }
-            ggml_backend_sched_set_kv_stage_cache(sched.get(), kv_stage_cache.get());
-            const auto reader = llama_kv_cache::make_kv_direct_reader(kv_spill_budget.get());
-            ggml_backend_sched_set_kv_direct_reader(sched.get(), &reader);
-        }
-        ggml_backend_sched_set_uma_input_zero_copy(sched.get(), !cparams.pipeline_parallel);
-        ggml_backend_sched_set_abort_callback(sched.get(), abort_callback, abort_callback_data);
-    };
 
     auto reserve_with_recovery = [&](uint32_t nt, uint32_t ns, uint32_t no, bool split_only, size_t * sizes, bool dflash_ingest = false) -> ggml_cgraph * {
         const bool refit_before_evict = nt > ns && !cpu_sink_decode_active &&
