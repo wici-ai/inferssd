@@ -2296,14 +2296,8 @@ int main() {
 
     // ---- Test 14: Multi-chunk prefill retains prefill buffers when decode blocks are empty ----
     {
-        ssd::gpu::testing::tier_options empty_opts = opts;
-        empty_opts.keep_across_requests = true;
-        empty_opts.elastic = true;
-        empty_opts.demand_reclaim = true;
-        empty_opts.global = true;
-        // Safety floor above device VRAM defers decode block creation so blocks.empty() (!has_storage()).
-        empty_opts.safety_mib = 1024ull * 1024;
-        void * ptier = provider->testing->create(UINT64_MAX, &empty_opts, err, sizeof(err));
+        // Reserve only the prefill pass on a fresh tier, leaving the decode cache unallocated.
+        void * ptier = provider->testing->create(UINT64_MAX, &opts, err, sizeof(err));
         if (!ptier) { fail(err); }
         if (provider->api->declare(ptier, &layout.c, err, sizeof(err))) { fail(err); }
         if (provider->api->begin(ptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
@@ -2315,7 +2309,10 @@ int main() {
             fail("expected Vulkan prefill transient buffer reserved before chunk 2");
         }
         if (provider->elastic->phase_complete(ptier, 0, err, sizeof(err))) { fail(err); }
-        // Chunk 2 prefill begin() with !has_storage() must retain prefill buffers instead of calling release().
+        if (provider->policy->device_bytes(ptier) != 0) {
+            provider->api->destroy(ptier);
+            fail("expected no Vulkan decode blocks before chunk 2");
+        }
         if (provider->api->begin(ptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
         ssd_vram_prefill_lane lane2 = {};
         provider->prefill->lane(ptier, &lane2);
