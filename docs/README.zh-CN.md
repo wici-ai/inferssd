@@ -62,7 +62,7 @@ irm https://github.com/wici-ai/inferssd/releases/latest/download/install.ps1 | i
 
 macOS 和 Windows 预编译包无需开发工具。Windows 版 ROCm 支持仍在开发中。
 
-Linux 安装程序在独立环境中编译，通常需要 2 到 12 分钟，无需 `sudo`。请准备 Git、Python 3.9 或更高版本、C/C++ 编译器和启用了 cgroup v2 的 systemd。使用 GPU 时还需安装对应的 CUDA 工具包、ROCm HIP SDK 或 Vulkan SDK。
+Linux 安装程序在独立环境中编译，通常需要 2 到 12 分钟，无需 `sudo`。请准备 Git、Python 3.9 或更高版本（含 `venv` 模块）、C/C++ 编译器和启用了 cgroup v2 的 systemd。使用 GPU 时还需安装对应的 CUDA 工具包、ROCm HIP SDK 或 Vulkan SDK。
 
 </details>
 

@@ -61,7 +61,7 @@ Follow any `PATH` instructions the installer prints. On Linux, check the [system
 
 The macOS and Windows packages need no developer tools. Windows support for ROCm is in development.
 
-On Linux, the installer builds in a private environment without `sudo`, typically in 2–12 minutes. Install Git, Python 3.9 or later, a C/C++ compiler and systemd with cgroup v2. GPU builds also need the matching CUDA toolkit, ROCm HIP SDK or Vulkan SDK.
+On Linux, the installer builds in a private environment without `sudo`, typically in 2–12 minutes. Install Git, Python 3.9 or later with `venv`, a C/C++ compiler and systemd with cgroup v2. GPU builds also need the matching CUDA toolkit, ROCm HIP SDK or Vulkan SDK.
 
 </details>
 
