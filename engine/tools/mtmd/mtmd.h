@@ -117,6 +117,10 @@ MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_in
 // whether the current model use M-RoPE for llama_decode
 MTMD_API bool mtmd_decode_use_mrope(const mtmd_context * ctx);
 
+// M-RoPE input position section order required when decoding this chunk
+// (if chunk is nullptr, returns the order required for image chunks of this context)
+MTMD_API enum llama_rope_section_order mtmd_decode_rope_section_order(const mtmd_context * ctx, const mtmd_input_chunk * chunk);
+
 // whether the current model supports vision input
 MTMD_API bool mtmd_support_vision(const mtmd_context * ctx);
 

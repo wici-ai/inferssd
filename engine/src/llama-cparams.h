@@ -54,7 +54,8 @@ struct llama_cparams {
 
     std::vector<bool> embeddings_layer_inp; // [n_layer + 1], extract layer input embeddings
 
-    enum llama_pooling_type pooling_type;
+    enum llama_pooling_type       pooling_type;
+    enum llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;

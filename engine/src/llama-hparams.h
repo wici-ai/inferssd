@@ -393,6 +393,7 @@ struct llama_hparams {
     enum llama_pooling_type      pooling_type            = LLAMA_POOLING_TYPE_NONE;
     enum llama_rope_type         rope_type               = LLAMA_ROPE_TYPE_NONE;
     enum llama_rope_scaling_type rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_NONE;
+    enum llama_rope_section_order rope_section_order     = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 
 
     // Step35: optional per-layer clamps for (Swi)GLU

@@ -260,6 +260,25 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
                 pos_data[3 * n_tokens + i] = 0; // 4th dim is 0
             }
             ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size()*ggml_element_size(pos));
+        } else if (rope_section_order != LLAMA_ROPE_SECTION_ORDER_TYXZ && n_pos_per_embd == 4) {
+            // input is always [t, y, x, z]; permute slots to match the model's RoPE section order
+            // slot indices: t = 0, y = 1, x = 2, z = 3
+            std::array<int64_t, 4> slot_of_section = { 0, 1, 2, 3 };
+            switch (rope_section_order) {
+                case LLAMA_ROPE_SECTION_ORDER_TYXZ: break;
+                case LLAMA_ROPE_SECTION_ORDER_ZYXT: slot_of_section = { 3, 1, 2, 0 }; break;
+                default: GGML_ABORT("unsupported rope section order");
+            }
+
+            std::vector<llama_pos> pos_data(n_tokens*n_pos_per_embd);
+            for (int64_t s = 0; s < 4; ++s) {
+                const int64_t slot = slot_of_section[s];
+                std::memcpy(
+                    pos_data.data() + s*n_tokens,
+                    ubatch->pos + slot*n_tokens,
+                    (size_t) n_tokens * sizeof(llama_pos));
+            }
+            ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size()*ggml_element_size(pos));
         } else {
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
         }
@@ -270,6 +289,7 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
     res &= pos->ne[0] == params.ubatch.n_tokens*n_pos_per_embd;
+    res &= rope_section_order == params.cparams.rope_section_order;
 
     return res;
 }
@@ -3217,7 +3237,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
 }
 
 ggml_tensor * llm_graph_context::build_inp_pos() const {
-    auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd());
+    auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd(), cparams.rope_section_order);
 
     auto & cur = inp->pos;
 

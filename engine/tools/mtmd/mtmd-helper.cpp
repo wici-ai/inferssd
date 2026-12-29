@@ -296,6 +296,16 @@ static int32_t decode_media_chunk(
         // TODO @ngxson : need to make sure only one image is processed at a time
     }
 
+    const auto prev_rope_order = llama_get_rope_section_order(lctx);
+    const auto req_rope_order  = mtmd_decode_rope_section_order(ctx, chunk);
+    const bool override_rope_order =
+        mtmd_decode_use_mrope(ctx) &&
+        req_rope_order != LLAMA_ROPE_SECTION_ORDER_TYXZ &&
+        prev_rope_order != req_rope_order;
+    if (override_rope_order) {
+        llama_set_rope_section_order(lctx, req_rope_order);
+    }
+
     while (i_batch < n_img_batches) { // split into batches
         int pos_offset = i_batch*n_batch;
         int n_tokens_batch = std::min(n_batch, n_tokens - pos_offset);
@@ -311,7 +321,12 @@ static int32_t decode_media_chunk(
         }
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
-            llama_set_causal_attn(lctx, true); // restore causal attn
+            if (use_non_causal) {
+                llama_set_causal_attn(lctx, true); // restore causal attn
+            }
+            if (override_rope_order) {
+                llama_set_rope_section_order(lctx, prev_rope_order);
+            }
             return ret;
         }
 
@@ -325,6 +340,9 @@ static int32_t decode_media_chunk(
 
     if (use_non_causal) {
         llama_set_causal_attn(lctx, true);
+    }
+    if (override_rope_order) {
+        llama_set_rope_section_order(lctx, prev_rope_order);
     }
     return 0;
 }

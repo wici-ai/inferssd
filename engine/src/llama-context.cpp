@@ -258,6 +258,7 @@ llama_context::llama_context(
     } else {
         cparams.causal_attn = params.attention_type == LLAMA_ATTENTION_TYPE_CAUSAL;
     }
+    cparams.rope_section_order = hparams.rope_section_order;
 
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
@@ -5887,6 +5888,16 @@ void llama_context::set_causal_attn(bool value) {
     sched_need_reserve = true;
 }
 
+void llama_context::set_rope_section_order(llama_rope_section_order value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, (int) value);
+
+    if (value != LLAMA_ROPE_SECTION_ORDER_TYXZ && value != LLAMA_ROPE_SECTION_ORDER_ZYXT) {
+        return;
+    }
+
+    cparams.rope_section_order = value;
+}
+
 void llama_context::set_warmup(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -11481,6 +11492,14 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_cparams().causal_attn;
+}
+
+void llama_set_rope_section_order(llama_context * ctx, enum llama_rope_section_order order) {
+    ctx->set_rope_section_order(order);
+}
+
+enum llama_rope_section_order llama_get_rope_section_order(const llama_context * ctx) {
+    return ctx->get_cparams().rope_section_order;
 }
 
 int32_t llama_rope_factors_long(const llama_context * ctx) {

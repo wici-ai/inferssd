@@ -88,6 +88,13 @@ extern "C" {
         LLAMA_ROPE_TYPE_VISION = GGML_ROPE_TYPE_VISION,
     };
 
+    // M-RoPE: which input position slot (t=0, y=1, x=2, z=3) feeds each RoPE section
+    enum llama_rope_section_order {
+        LLAMA_ROPE_SECTION_ORDER_UNSPECIFIED = -1,
+        LLAMA_ROPE_SECTION_ORDER_TYXZ        = 0,
+        LLAMA_ROPE_SECTION_ORDER_ZYXT        = 1,
+    };
+
     enum llama_token_type { //TODO: remove, required until per token attributes are available from GGUF file
         LLAMA_TOKEN_TYPE_UNDEFINED    = 0,
         LLAMA_TOKEN_TYPE_NORMAL       = 1,
@@ -1057,6 +1064,17 @@ extern "C" {
 
     // Whether the context uses causal attention.
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+
+    // Set/get M-RoPE input position section order for embedding batches.
+    LLAMA_API void llama_set_rope_section_order(struct llama_context * ctx, enum llama_rope_section_order order);
+    LLAMA_API enum llama_rope_section_order llama_get_rope_section_order(const struct llama_context * ctx);
+
+    // Copy and dequantize one row of the model's input token embedding table into out[0..n_embd).
+    LLAMA_API bool llama_model_get_token_embd_row(
+            const struct llama_model * model,
+                         llama_token   token,
+                               float * out,
+                              size_t   n_embd);
 
     // Selected LongRoPE frequency factors: 1 for long factors, 0 for short factors,
     // and -1 when the model's RoPE factors do not depend on context length.

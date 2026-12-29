@@ -1928,6 +1928,10 @@ llama_build_and_test(test-muse-glimmer-mtmd.cpp)
 target_link_libraries(test-muse-glimmer-mtmd PRIVATE mtmd)
 inferssd_ci_test(test-muse-glimmer-mtmd test-muse-glimmer-mtmd)
 
+llama_build_and_test(test-minicpmo5-mtmd.cpp)
+target_link_libraries(test-minicpmo5-mtmd PRIVATE mtmd)
+inferssd_ci_test(test-minicpmo5-mtmd test-minicpmo5-mtmd)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)

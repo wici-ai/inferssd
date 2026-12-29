@@ -305,6 +305,7 @@ struct llama_context {
             const int32_t      * tap_lids,
             size_t               n_taps);
     void set_causal_attn(bool value);
+    void set_rope_section_order(enum llama_rope_section_order value);
     void set_warmup(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);

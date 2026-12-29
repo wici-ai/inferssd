@@ -190,6 +190,8 @@ struct clip_hparams {
     bool has_llava_projector = false;
     int minicpmv_version = 0;
     int32_t minicpmv_query_num = 0;         // MiniCPM-V query number
+    int32_t insert_layer_id    = 0;         // MiniCPM-V 4.6/4.7 / MiniCPM-o 5.5 ViT merger insertion layer
+    int32_t max_slice_nums     = 0;         // llava-uhd / minicpmv max slice count (0 = default 9)
 
     // custom value provided by user, can be undefined if not set
     int32_t custom_image_min_tokens = -1;
@@ -353,6 +355,17 @@ struct clip_hparams {
         const int cur_merge = n_merge == 0 ? 1 : n_merge;
         warmup_image_size = n_tok_per_side * patch_size * cur_merge;
         // TODO: support warmup size for custom token numbers
+    }
+
+    // llava-uhd: max pixels of a slice (or of the overview) with an area of slice_size^2 before its edges are rounded to align_size
+    // the worst case is a short edge of 1.5*align_size, rounded up to 2*align_size
+    static int uhd_max_pixels(int slice_size, int align_size) {
+        return slice_size * slice_size / 3 * 4 + align_size * align_size;
+    }
+
+    void set_warmup_uhd(int align_size) {
+        const double side = std::sqrt((double) uhd_max_pixels(image_size, align_size));
+        warmup_image_size = static_cast<int>(std::ceil(side / align_size)) * align_size;
     }
     // sam vit deepseek-ocr
     std::vector<int32_t> global_attn_indices() const {
@@ -633,6 +646,25 @@ struct clip_model {
     ggml_tensor * mm_model_ln_kv_b = nullptr;
     ggml_tensor * mm_model_ln_post_w = nullptr;
     ggml_tensor * mm_model_ln_post_b = nullptr;
+
+    // MiniCPM-V 4.6/4.7 / MiniCPM-o 5.5 ViT merger (window self-attention + ViT MLP downsample)
+    ggml_tensor * vit_merger_ln1_w     = nullptr;
+    ggml_tensor * vit_merger_ln1_b     = nullptr;
+    ggml_tensor * vit_merger_attn_q_w  = nullptr;
+    ggml_tensor * vit_merger_attn_q_b  = nullptr;
+    ggml_tensor * vit_merger_attn_k_w  = nullptr;
+    ggml_tensor * vit_merger_attn_k_b  = nullptr;
+    ggml_tensor * vit_merger_attn_v_w  = nullptr;
+    ggml_tensor * vit_merger_attn_v_b  = nullptr;
+    ggml_tensor * vit_merger_attn_o_w  = nullptr;
+    ggml_tensor * vit_merger_attn_o_b  = nullptr;
+    ggml_tensor * vit_merger_ds_ln_w   = nullptr;
+    ggml_tensor * vit_merger_ds_ln_b   = nullptr;
+    ggml_tensor * vit_merger_ds_up_w   = nullptr;
+    ggml_tensor * vit_merger_ds_up_b   = nullptr;
+    ggml_tensor * vit_merger_ds_down_w = nullptr;
+    ggml_tensor * vit_merger_ds_down_b = nullptr;
+    ggml_tensor * tok_embd_sep         = nullptr;
 
     // gemma3
     ggml_tensor * mm_input_proj_w = nullptr;
