@@ -760,16 +760,16 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
                 break;
             case 512:
                 if (V->ne[0] == 512 && !use_cdna_mma) {
+#if defined(GGML_USE_HIP)
                     // On RDNA4, ncols2=32 uses nbatch_fa=64 vs ncols2=16's 128, keeping total Stream-K tiles
-                    // unchanged for full tiles while halving KV reads per Q head. On CUDA, both use nbatch_fa=32, so switch
-                    // to ncols2=32 once ncols2=16 spills past 1 block/SM (ntiles_dst_16 * ntiles_kv_16 > nsm).
-                    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
-                    const int64_t ntiles_dst_16 = Q->ne[1] * (gqa_ratio / 16) * K->ne[2] * Q->ne[3];
-                    const int64_t ntiles_kv_16  = (ggml_cuda_flash_attn_sparse_n_kv_max(dst) + 31) / 32;
-                    if (gqa_ratio % 32 == 0 && logit_softcap == 0.0f &&
-                        (use_rdna4_mma || ntiles_dst_16 * ntiles_kv_16 > (int64_t) dev.nsm)) {
+                    // unchanged for full tiles while halving KV reads per Q head. On CUDA, keep ncols2=16/8
+                    // so 512/512 preserves 2 blocks/SM occupancy and baseline Stream-K seam placement.
+                    if (use_rdna4_mma && gqa_ratio % 32 == 0 && logit_softcap == 0.0f) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1, 32>(ctx, dst);
-                    } else if (use_16) {
+                        return;
+                    }
+#endif
+                    if (use_16) {
                         ggml_cuda_flash_attn_ext_mma_f16_sparse_case<512, 512, 1, 16>(ctx, dst);
                     } else {
 #if !defined(GGML_USE_HIP)
@@ -783,6 +783,9 @@ static void ggml_cuda_flash_attn_ext_sparse_single(ggml_backend_cuda_context & c
                 break;
             case 576:
                 if (V->ne[0] == 512 && V_is_K_view && !use_cdna_mma) {
+                    // On RDNA4, ncols2=32 halves KV reads per Q head at unchanged Stream-K tile count.
+                    // On CUDA, both widths use nbatch_fa=32, so switch to ncols2=32 once ncols2=16
+                    // spills past 1 block/SM (ntiles_dst_16 * ntiles_kv_16 > nsm).
                     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
                     const int64_t ntiles_dst_16 = Q->ne[1] * (gqa_ratio / 16) * K->ne[2] * Q->ne[3];
                     const int64_t ntiles_kv_16  = (ggml_cuda_flash_attn_sparse_n_kv_max(dst) + 31) / 32;

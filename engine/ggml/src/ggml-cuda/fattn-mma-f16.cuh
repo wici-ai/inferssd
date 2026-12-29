@@ -573,8 +573,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         cp_async_wait_all();
         __syncthreads();
         if constexpr (v_k_2stage) {
-            flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check, sparse>
-                (sparse ? K_h2 : K_h2 + int64_t(k_VKQ_0)*stride_K, tile_V, nbatch_V2, stride_K, k_VKQ_sup,
+            flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, sparse>
+                (sparse ? K_h2 + nbatch_V2 : K_h2 + int64_t(k_VKQ_0)*stride_K + nbatch_V2, tile_K, nbatch_K2, stride_K, k_VKQ_sup,
                  sparse ? sp_row_idx + k_VKQ_0 : nullptr);
         } else {
             static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
@@ -591,15 +591,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 
-    // For MLA K and V have the same data.
-    // Therefore, iterate over K in reverse and later re-use the data if possible.
-    constexpr int k_loop_step = v_k_2stage ? nbatch_V2 : nbatch_K2;
-    constexpr int k_loop_init = v_k_2stage ? nbatch_V2 : ((DKQ/2-1) - (DKQ/2-1) % nbatch_K2);
+    // For single-stage MLA (nstages <= 1 && V_is_K_view), K and V share tile_K/tile_V,
+    // so iterate K in reverse to retain K[0..nbatch_K2] for V reuse.
+    // Otherwise iterate ascending so KQ accumulation order matches wider nbatch_K2 tiles.
+    constexpr bool k_ascending = v_k_2stage || !V_is_K_view;
+    constexpr int  k_n_iters   = v_k_2stage ? 2 : (DKQ/2 + nbatch_K2 - 1) / nbatch_K2;
 #pragma unroll
-    for (int k0_start = k_loop_init; k0_start >= 0; k0_start -= k_loop_step) {
-        const int k0_stop = v_k_2stage ? (k0_start > 0 ? DKQ/2 : nbatch_V2)
-                                       : (k0_start + nbatch_K2 < DKQ/2 ? k0_start + nbatch_K2 : DKQ/2);
-        const int k0_diff = k0_stop - k0_start;
+    for (int k_iter = 0; k_iter < k_n_iters; ++k_iter) {
+        const int k0_start = v_k_2stage
+            ? (k_iter == 0 ? 0 : nbatch_V2)
+            : (k_ascending ? k_iter * nbatch_K2 : (k_n_iters - 1 - k_iter) * nbatch_K2);
+        const int k0_stop  = v_k_2stage
+            ? (k_iter == 0 ? nbatch_V2 : DKQ/2)
+            : (k0_start + nbatch_K2 < DKQ/2 ? k0_start + nbatch_K2 : DKQ/2);
+        const int k0_diff  = k0_stop - k0_start;
 
         if constexpr (nstages <= 1) {
             constexpr bool use_cp_async = nstages == 1;
@@ -611,13 +616,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
             __syncthreads();
         } else if constexpr (v_k_2stage) {
-            if (k0_start == 0) {
+            if (k_iter > 0) {
                 cp_async_wait_all();
                 __syncthreads();
             }
         }
-        const half2 * tile_K_cur   = (v_k_2stage && k0_start == 0) ? tile_V : tile_K;
-        const int     stride_K_cur = (v_k_2stage && k0_start == 0) ? stride_tile_V : stride_tile_K;
+        const half2 * tile_K_cur   = (v_k_2stage && k_iter == 0) ? tile_V : tile_K;
+        const int     stride_K_cur = (v_k_2stage && k_iter == 0) ? stride_tile_V : stride_tile_K;
 
         // Calculate tile of KQ:
         if constexpr (Q_in_reg) {
@@ -1071,11 +1076,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
     // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
 #pragma unroll
-    for (int i0_step = 0; i0_step < DV; i0_step += 2*nbatch_V2) {
+    for (int i0_start = 0; i0_start < DV; i0_start += 2*nbatch_V2) {
         static_assert(DV % (2*nbatch_V2) == 0, "bad loop size");
-        const int i0_start = v_k_2stage ? (DV - 2*nbatch_V2 - i0_step) : i0_step;
-        const int i0_stop  = i0_start + 2*nbatch_V2;
-        const int i0_diff  = i0_stop - i0_start;
+        const int i0_stop = i0_start + 2*nbatch_V2;
+        const int i0_diff = i0_stop - i0_start;
 
         if constexpr (nstages <= 1) {
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
@@ -1089,7 +1093,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 __syncthreads();
             }
         } else if constexpr (v_k_2stage) {
-            if (i0_step > 0) {
+            if (i0_start > 0) {
                 __syncthreads();
                 if (!last_iter) {
                     constexpr bool use_cp_async = true;
@@ -1097,8 +1101,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                         flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
                             (mask_h + k_VKQ_0 + nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
                     }
-                    flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, sparse>
-                        (sparse ? K_h2 + nbatch_V2 : K_h2 + int64_t(k_VKQ_0 + nbatch_fa)*stride_K + nbatch_V2, tile_K, nbatch_K2, stride_K, k_VKQ_sup,
+                    flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check, sparse>
+                        (sparse ? K_h2 : K_h2 + int64_t(k_VKQ_0 + nbatch_fa)*stride_K, tile_V, nbatch_V2, stride_K, k_VKQ_sup,
                          sparse ? sp_row_idx + k_VKQ_0 + nbatch_fa : nullptr);
                 }
             }
@@ -1437,8 +1441,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                     flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
                         (mask_h + kb0*nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
                 }
-                flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, true>
-                    (v_k_2stage ? K_h2 + nbatch_V2 : K_h2, tile_K, nbatch_K2, stride_K, k_VKQ_sup, sp_row_idx + kb0*nbatch_fa);
+                if constexpr (v_k_2stage) {
+                    flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check, true>
+                        (K_h2, tile_V, nbatch_V2, stride_K, k_VKQ_sup, sp_row_idx + kb0*nbatch_fa);
+                } else {
+                    flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, true>
+                        (K_h2, tile_K, nbatch_K2, stride_K, k_VKQ_sup, sp_row_idx + kb0*nbatch_fa);
+                }
             }
 
             constexpr bool oob_check = false;
@@ -1475,8 +1484,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
                     (mask_h + kb0*nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
             }
-            flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check>
-                (K_h2 + int64_t(kb0)*nbatch_fa*stride_K + (v_k_2stage ? nbatch_V2 : 0), tile_K, nbatch_K2, stride_K, k_VKQ_sup);
+            if constexpr (v_k_2stage) {
+                flash_attn_ext_f16_load_tile<stride_tile_V, nwarps, nbatch_fa, use_cp_async, oob_check>
+                    (K_h2 + int64_t(kb0)*nbatch_fa*stride_K, tile_V, nbatch_V2, stride_K, k_VKQ_sup);
+            } else {
+                flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check>
+                    (K_h2 + int64_t(kb0)*nbatch_fa*stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup);
+            }
         }
 
         if constexpr (ncols2 == 1) {

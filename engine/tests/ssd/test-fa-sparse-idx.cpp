@@ -1189,8 +1189,8 @@ static void test_gpu_fa_sparse_and_wide() {
         { "256_gqa8_sp_n32",      256, 256, 2,   8, 512, 32, 128, false, mode_kind::sparse_idx },
         { "256_gqa4_sp_n1",       256, 256, 2,   4, 256,  1, 128, false, mode_kind::sparse_idx },
         { "256_gqa4_sp_n16",      256, 256, 2,   4, 256, 16, 128, false, mode_kind::sparse_idx },
-        // 512/512: 2-stage V_is_K_view, ncols1=16 SMEM fallback, wide sparse ncols2=32,
-        // and SPARSE_IDX (50176 B) -> sparse_dense_mask (50256 B) dynamic SMEM limit raise
+        // 512/512: 2-stage V_is_K_view dense, ncols1=16 SMEM fallback, RDNA4 wide sparse ncols2=32,
+        // and SPARSE_IDX -> sparse_dense_mask dynamic SMEM limit raise
         { "512_gqa64_dense_vk_n2", 512, 512, 1,  64, 256,  2,   0, true,  mode_kind::dense },
         { "512_gqa64_dense_vk_n4", 512, 512, 1,  64, 256,  4,   0, true,  mode_kind::dense },
         { "512_gqa4_dense_vk_n16", 512, 512, 1,   4, 256, 16,   0, true,  mode_kind::dense },
