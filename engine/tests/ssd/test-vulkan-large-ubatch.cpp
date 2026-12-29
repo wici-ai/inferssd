@@ -1312,32 +1312,10 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
     return ok;
 }
 
-bool test_vulkan_coopmat_bf16_gating_unit() {
-    if (ssd::gpu::vk_coopmat_bf16_allowed(/*ext=*/false, /*feat=*/true, /*disable=*/false)) {
-        std::fprintf(stderr, "vk_coopmat_bf16_allowed: must reject unadvertised VK_KHR_shader_bfloat16\n");
-        return false;
-    }
-    if (ssd::gpu::vk_coopmat_bf16_allowed(/*ext=*/true, /*feat=*/false, /*disable=*/false)) {
-        std::fprintf(stderr, "vk_coopmat_bf16_allowed: must reject missing shaderBFloat16CooperativeMatrix\n");
-        return false;
-    }
-    if (ssd::gpu::vk_coopmat_bf16_allowed(/*ext=*/true, /*feat=*/true, /*disable=*/true)) {
-        std::fprintf(stderr, "vk_coopmat_bf16_allowed: must honor GGML_VK_DISABLE_BFLOAT16\n");
-        return false;
-    }
-    if (!ssd::gpu::vk_coopmat_bf16_allowed(/*ext=*/true, /*feat=*/true, /*disable=*/false)) {
-        std::fprintf(stderr, "vk_coopmat_bf16_allowed: must allow when extension and feature are present\n");
-        return false;
-    }
-    std::printf("  PASS %-32s\n", "coopmat_bf16_gating_unit");
-    return true;
-}
-
 } // namespace
 
 int main() {
-    if (!test_sync_staging_chunking_unit() || !test_vulkan_prealloc_admission_unit() ||
-            !test_vulkan_coopmat_bf16_gating_unit()) {
+    if (!test_sync_staging_chunking_unit() || !test_vulkan_prealloc_admission_unit()) {
         std::printf("FAIL\n");
         return 1;
     }
@@ -1376,23 +1354,77 @@ int main() {
     // 0b. graph_reserve prealloc sizing, structured scratch OOM failure, and ubatch-shrink refit
     ok = ok && test_vulkan_graph_reserve_prealloc(vk, cpu, vk_dev);
 
-    // 0c. Null vk::Device teardown safety after failed vkCreateDevice
+    // 0c. Production BF16 coopmat selection / extension request and null vk::Device teardown safety
     {
-        bool dtor_ok = true;
+        bool caps_ok = true;
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(vk_dev);
         using destroy_null_fn = void (*)();
+        using configure_cm_fn = bool (*)(bool, bool, bool, bool, bool, bool, bool *, bool *, int *, int *);
         auto destroy_null = reinterpret_cast<destroy_null_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_destroy_uninitialized_device"));
-        if (!destroy_null) {
-            std::fprintf(stderr, "ggml_vk_test_destroy_uninitialized_device hook missing\n");
-            dtor_ok = false;
+        auto configure_cm = reinterpret_cast<configure_cm_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_configure_coopmat_and_extensions"));
+        if (!destroy_null || !configure_cm) {
+            std::fprintf(stderr, "Vulkan coopmat/dtor test hooks missing\n");
+            caps_ok = false;
         } else {
             destroy_null();
+
+            bool cm_sup = false, bf16_sup = false;
+            int bf16_ext = -1, cm_ext = -1;
+
+            // Case 1: Driver reports matching BF16 coopmat shape without advertising VK_KHR_shader_bfloat16
+            // (override unset): must keep coopmat_bf16_support false and omit VK_KHR_shader_bfloat16.
+            const bool bf16_compiled = configure_cm(
+                /*coopmat_support=*/true, /*bfloat16_support=*/false, /*shader_bf16_coopmat_feature=*/false,
+                /*disable_bf16_env=*/false, /*include_f16_f32=*/true, /*include_bf16_f32=*/true,
+                &cm_sup, &bf16_sup, &bf16_ext, &cm_ext);
+            if (!cm_sup || bf16_sup || bf16_ext != 0 || cm_ext != 1) {
+                std::fprintf(stderr,
+                    "coopmat_bf16 Case 1 failed: cm_sup=%d bf16_sup=%d bf16_ext=%d cm_ext=%d\n",
+                    int(cm_sup), int(bf16_sup), bf16_ext, cm_ext);
+                caps_ok = false;
+            }
+
+            // Case 2: Extension advertised, but shaderBFloat16CooperativeMatrix is false:
+            // coopmat_bf16_support stays false while VK_KHR_shader_bfloat16 is requested once.
+            configure_cm(
+                true, true, false, false, true, true,
+                &cm_sup, &bf16_sup, &bf16_ext, &cm_ext);
+            if (!cm_sup || bf16_sup || bf16_ext != 1 || cm_ext != 1) {
+                std::fprintf(stderr,
+                    "coopmat_bf16 Case 2 failed: cm_sup=%d bf16_sup=%d bf16_ext=%d cm_ext=%d\n",
+                    int(cm_sup), int(bf16_sup), bf16_ext, cm_ext);
+                caps_ok = false;
+            }
+
+            // Case 3: Extension advertised + shaderBFloat16CooperativeMatrix true + matching BF16 shape:
+            // coopmat_bf16_support is enabled (when compiled with bf16 glslc support) and extension is pushed ONCE.
+            configure_cm(
+                true, true, true, false, true, true,
+                &cm_sup, &bf16_sup, &bf16_ext, &cm_ext);
+            if (!cm_sup || (bf16_compiled && !bf16_sup) || bf16_ext != 1 || cm_ext != 1) {
+                std::fprintf(stderr,
+                    "coopmat_bf16 Case 3 failed: compiled=%d cm_sup=%d bf16_sup=%d bf16_ext=%d cm_ext=%d\n",
+                    int(bf16_compiled), int(cm_sup), int(bf16_sup), bf16_ext, cm_ext);
+                caps_ok = false;
+            }
+
+            // Case 4: Only BF16 shape without F32-acc F16 shape disables matrix cores cleanly.
+            configure_cm(
+                true, true, true, false, false, true,
+                &cm_sup, &bf16_sup, &bf16_ext, &cm_ext);
+            if (cm_sup || bf16_sup || bf16_ext != 1 || cm_ext != 0) {
+                std::fprintf(stderr,
+                    "coopmat_bf16 Case 4 failed: cm_sup=%d bf16_sup=%d bf16_ext=%d cm_ext=%d\n",
+                    int(cm_sup), int(bf16_sup), bf16_ext, cm_ext);
+                caps_ok = false;
+            }
         }
-        if (dtor_ok) {
-            std::printf("  PASS %-32s\n", "null_device_dtor");
+        if (caps_ok) {
+            std::printf("  PASS %-32s\n", "coopmat_bf16_and_null_device_dtor");
         }
-        ok = ok && dtor_ok;
+        ok = ok && caps_ok;
     }
 
     // 1. RMS_NORM X-dim > 65535 (hidden-dim norm)

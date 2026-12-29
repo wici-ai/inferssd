@@ -689,16 +689,4 @@ inline bool vk_search_heap_assignments(
     return plan;
 }
 
-// BF16 cooperative matrix support requires the physical device to advertise
-// VK_KHR_shader_bfloat16 AND report shaderBFloat16CooperativeMatrix=VK_TRUE
-// (some drivers list BF16 shapes in vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR
-// without advertising VK_KHR_shader_bfloat16, causing vkCreateDevice to fail with
-// VK_ERROR_EXTENSION_NOT_PRESENT if requested unconditionally).
-[[nodiscard]] inline bool vk_coopmat_bf16_allowed(
-        bool bfloat16_ext_supported,
-        bool shader_bf16_coopmat_feature,
-        bool disable_bf16_env) noexcept {
-    return bfloat16_ext_supported && shader_bf16_coopmat_feature && !disable_bf16_env;
-}
-
 }} // namespace ssd::gpu
