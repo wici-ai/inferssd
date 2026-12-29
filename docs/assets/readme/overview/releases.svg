@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="80" height="21" viewBox="0 0 91 24">
+<title>Releases</title>
+<rect width="91" height="24" rx="5" fill="#0969DA"/>
+<g transform="translate(8 4.5) scale(0.625)" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none"><path d="M3 4h9l9 9-8 8-10-10Z"/><circle cx="8" cy="8.4" r="1.25"/></g>
+<text x="54.5" y="16.4" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="white" font-weight="600">Releases</text>
+</svg>
