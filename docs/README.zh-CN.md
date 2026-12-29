@@ -49,6 +49,7 @@
 - **NemoChonk-Nano-Preview**（95B，激活 6.7B）：[Unsloth](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) · [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF)
 - **Qwen3.6-35B-A3B**（35B，激活 3B）：[Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF)
 - **Qwen4-35B-A3B**（35B，激活 3B）：[Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+- **MiniCPM-o 5.5**（35B，激活 3B）：[OpenBMB](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf)
 - **Muse-Glimmer-1.5-30B**（30B）：[Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) · [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
 - **Inkling-2-Mini**（26B，激活 3.4B）：[Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
 - **Gemma 4 E4B**（7.5B）：[Google](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf)
@@ -89,7 +90,7 @@ inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
 inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 ```
 
-`-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`AngelSlim/Hy4.1-flash-GGUF`（Q4_K_M）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）、`unsloth/Qwen4-35B-A3B-GGUF`（UD-Q4_K_M）、`meta-models/Muse-Glimmer-1.5-30B-GGUF`（INT4-Q4_K）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。
+`-hf` 可以下载并运行 `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF`（Q8_0）、`unsloth/Muse-Spark-Open-816B-A42B-GGUF`（UD-Q4_K_XL）、`AngelSlim/Hy4.1-flash-GGUF`（Q4_K_M）、`unsloth/Qwen3.6-35B-A3B-GGUF`（UD-Q4_K_XL）、`bartowski/Qwen3.8-Flash-Next-GGUF`（IQ4_XS）、`unsloth/Qwen4-35B-A3B-GGUF`（UD-Q4_K_M）、`openbmb/MiniCPM-o-5_5-gguf`（Q4_K_M）、`meta-models/Muse-Glimmer-1.5-30B-GGUF`（INT4-Q4_K）和 `google/gemma-4-E4B-it-qat-q4_0-gguf`。
 
 用 `-m` 加载[模型](#模型)时，请将同一量化版本的所有分片下载到同一文件夹，并指定第一个分片。对于 ISTA-DASLab 提供的 Qwen4 和 DeepSeek，请按提供方的说明处理共享嵌入文件（使用 `--ple` 指定，或在需要时链接或复制为最后一个分片，文件名以 `-00002-of-00002.gguf`（Qwen4）或 `-00006-of-00006.gguf`（DeepSeek-V4.1-Flash-1017）结尾）。
 

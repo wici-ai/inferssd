@@ -29,6 +29,7 @@ ICONS = {
     "Gemma": "google",
     "Hy": "tencent",
     "Inkling": "thinkingmachines",
+    "MiniCPM": "openbmb",
     "Muse": "meta",
     "NemoChonk": "mistral",
     "Qwen": "qwen",

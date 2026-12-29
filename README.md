@@ -46,6 +46,7 @@ Tested models by published parameter count:
 - **NemoChonk-Nano-Preview** (95B, 6.7B active): [Unsloth](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) · [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF)
 - **Qwen3.6-35B-A3B** (35B, 3B active): [Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF)
 - **Qwen4-35B-A3B** (35B, 3B active): [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+- **MiniCPM-o 5.5** (35B, 3B active): [OpenBMB](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf)
 - **Muse-Glimmer-1.5-30B** (30B): [Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) · [Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
 - **Inkling-2-Mini** (26B, 3.4B active): [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
 - **Gemma 4 E4B** (7.5B): [Google](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf)
@@ -86,7 +87,7 @@ inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
 inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 ```
 
-`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `AngelSlim/Hy4.1-flash-GGUF` (Q4_K_M), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M), `meta-models/Muse-Glimmer-1.5-30B-GGUF` (INT4-Q4_K) and `google/gemma-4-E4B-it-qat-q4_0-gguf`.
+`-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `AngelSlim/Hy4.1-flash-GGUF` (Q4_K_M), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M), `openbmb/MiniCPM-o-5_5-gguf` (Q4_K_M), `meta-models/Muse-Glimmer-1.5-30B-GGUF` (INT4-Q4_K) and `google/gemma-4-E4B-it-qat-q4_0-gguf`.
 
 To load a [model](#models) with `-m`, download all shards of one quantization to the same folder and pass the first shard. For ISTA-DASLab's Qwen4 and DeepSeek builds, follow the provider's instructions for the shared embedding file (pass it with `--ple`, or link or copy it under the final shard name where required: `-00002-of-00002.gguf` for Qwen4, `-00006-of-00006.gguf` for DeepSeek-V4.1-Flash-1017).
 

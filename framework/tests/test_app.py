@@ -33,11 +33,13 @@ def test_catalog_tested_quantizations():
     assert hub.MODELS["unsloth/Qwen4-35B-A3B-GGUF"] == "UD-Q4_K_M"
     assert hub.MODELS["meta-models/Muse-Glimmer-1.5-30B-GGUF"] == "INT4-Q4_K"
     assert hub.MODELS["AngelSlim/Hy4.1-flash-GGUF"] == "Q4_K_M"
+    assert hub.MODELS["openbmb/MiniCPM-o-5_5-gguf"] == "Q4_K_M"
     assert (
         hub.HEADS["meta-models/Muse-Glimmer-1.5-30B-GGUF"]
         == "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
     )
     assert "AngelSlim/Hy4.1-flash-GGUF" not in hub.HEADS
+    assert "openbmb/MiniCPM-o-5_5-gguf" not in hub.HEADS
 
 
 def test_muse_glimmer_download_fetches_projector_and_dflash_head(tmp_path, fake_hub):
@@ -133,6 +135,36 @@ def test_hy41_flash_download_requests_catalog_quant_uniquely(tmp_path, fake_hub)
     hub.native_plan.assert_called_once_with("engine", names, quant, "", True, True)
     assert downloaded.model.name == "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"
     assert snapshot.call_args.kwargs["allow_patterns"] == shards
+
+
+def test_minicpm_o_55_download_requests_catalog_quant_uniquely(tmp_path, fake_hub):
+    api, snapshot = fake_hub
+    repo = "openbmb/MiniCPM-o-5_5-gguf"
+    quant = hub.MODELS[repo]
+    model = f"MiniCPM-o-5_5-{quant}.gguf"
+    vision = "vision/MiniCPM-o-5_5-vision-F16.gguf"
+    names = [
+        model,
+        "MiniCPM-o-5_5-Q8_0.gguf",
+        vision,
+        "audio/MiniCPM-o-5_5-audio-F16.gguf",
+        "tts/MiniCPM-o-5_5-projector-F16.gguf",
+        "tts/MiniCPM-o-5_5-tts-F16.gguf",
+        "token2wav-gguf/causal_hift.gguf",
+        "token2wav-gguf/encoder.gguf",
+        "token2wav-gguf/flow_extra.gguf",
+        "token2wav-gguf/flow_matching.gguf",
+        "token2wav-gguf/prompt_cache.gguf",
+        "README.md",
+    ]
+    api.model_info.return_value.siblings = [SimpleNamespace(rfilename=n, size=4) for n in names]
+    hub.native_plan.return_value = ([model], [vision])
+    downloaded = hub.download(repo, "main", tmp_path, binary="engine")
+    hub.native_plan.assert_called_once_with("engine", names, quant, "", True, True)
+    assert downloaded.model.name == model
+    assert downloaded.projector is not None
+    assert downloaded.projector.name == "MiniCPM-o-5_5-vision-F16.gguf"
+    assert snapshot.call_args.kwargs["allow_patterns"] == [model, vision]
 
 
 @pytest.fixture
