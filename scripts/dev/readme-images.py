@@ -3,8 +3,9 @@
 
 The model charts come from the GGUF download lists in the two files: edit the lists, keep them
 largest first, and run this script without arguments. A new model family also needs an icon in
-docs/assets/icons and an entry in ICONS. The links under the logo and the platform
-names in the introduction come from LINKS and SYSTEMS.
+docs/assets/icons and an entry in ICONS. SYSTEMS supplies the platform labels in the
+requirements table. LINKS generates the older link labels in docs/assets/readme/links.
+Edit the badges, download buttons and diagram directly in docs/assets/readme/overview.
 """
 
 import re
