@@ -2,7 +2,10 @@
 
 ggml_cgraph * clip_graph_whisper_enc::build() {
     const int n_frames = img.nx;
-    const int n_pos    = n_frames / 2;
+    const int n_pos    = proj_type == PROJECTOR_TYPE_MINICPMO5_AUDIO
+                             ? (n_frames + 1) / 2
+                             : n_frames / 2;
+    GGML_ASSERT(n_pos > 0);
     GGML_ASSERT(model.position_embeddings->ne[1] >= n_pos);
 
     ggml_tensor * inp = build_inp_raw(1);
@@ -36,12 +39,25 @@ ggml_cgraph * clip_graph_whisper_enc::build() {
         model.position_embeddings->ne[0], n_pos,
         model.position_embeddings->nb[1], 0
     );
+
+    std::vector<ggml_tensor *> attn_mask_layers;
+    if (proj_type == PROJECTOR_TYPE_MINICPMO5_AUDIO && hparams.audio_attn_chunk_size > 0) {
+        ggml_tensor * chunk_mask = ggml_new_tensor_2d(
+            ctx0,
+            flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED ? GGML_TYPE_F16 : GGML_TYPE_F32,
+            n_pos, n_pos);
+        ggml_set_name(chunk_mask, "audio_chunk_mask");
+        ggml_set_input(chunk_mask);
+        attn_mask_layers.assign(n_layer, chunk_mask);
+    }
+
     ggml_tensor * cur = build_vit(
                             inp, n_pos,
                             NORM_TYPE_NORMAL,
                             hparams.ffn_op,
                             pos_embd_selected,
-                            nullptr);
+                            nullptr,
+                            attn_mask_layers);
 
     cb(cur, "after_transformer", -1);
 
@@ -125,6 +141,18 @@ ggml_cgraph * clip_graph_whisper_enc::build() {
             cur = build_ffn(cur, model.mm_1_w, model.mm_1_b, nullptr, nullptr, model.mm_2_w, model.mm_2_b, hparams.ffn_op, 0);
             cur = ggml_concat(ctx0, model.mm_boi, cur, 1);
             cur = ggml_concat(ctx0, cur, model.mm_eoi, 1);
+    } else if (proj_type == PROJECTOR_TYPE_MINICPMO5_AUDIO) {
+        GGML_ASSERT(hparams.audio_pool_step > 0 && n_pos >= hparams.audio_pool_step);
+        cur = build_mm(model.mm_1_w, cur);
+        if (model.mm_1_b) {
+            cur = ggml_add(ctx0, cur, model.mm_1_b);
+        }
+        cur = ggml_relu(ctx0, cur);
+        cur = build_mm(model.mm_2_w, cur);
+        if (model.mm_2_b) {
+            cur = ggml_add(ctx0, cur, model.mm_2_b);
+        }
+        cur = ggml_pool_2d(ctx0, cur, GGML_OP_POOL_AVG, 1, hparams.audio_pool_step, 1, hparams.audio_pool_step, 0, 0);
     } else {
         GGML_ABORT("%s: unknown projector type", __func__);
     }

@@ -605,6 +605,86 @@ bool mtmd_audio_preprocessor_whisper::preprocess(const float *                 s
 }
 
 //
+// mtmd_audio_preprocessor_minicpmo
+//
+
+void mtmd_audio_preprocessor_minicpmo::initialize() {
+    cache.fill_sin_cos_table(hparams.audio_n_fft);
+    cache.fill_hann_window(hparams.audio_window_len, true);
+    const size_t n_fft_bins = 1 + (size_t) (hparams.audio_n_fft / 2);
+    if (hparams.audio_mel_filters.size() == (size_t) hparams.n_mel_bins * n_fft_bins) {
+        cache.filters.n_mel = hparams.n_mel_bins;
+        cache.filters.n_fft = hparams.audio_n_fft;
+        cache.filters.data  = hparams.audio_mel_filters;
+    } else {
+        cache.fill_mel_filterbank_matrix(hparams.n_mel_bins, hparams.audio_n_fft, hparams.audio_sample_rate);
+    }
+}
+
+bool mtmd_audio_preprocessor_minicpmo::preprocess(const float *                 samples,
+                                                  size_t                        n_samples,
+                                                  std::vector<mtmd_audio_mel> & output) {
+    if (n_samples == 0) {
+        return false;
+    }
+
+    filter_params params;
+    params.n_mel            = hparams.n_mel_bins;
+    params.n_fft_bins       = 1 + (hparams.audio_n_fft / 2);
+    params.hann_window_size = hparams.audio_window_len;
+    params.hop_length       = hparams.audio_hop_len;
+    params.sample_rate      = hparams.audio_sample_rate;
+    params.center_padding   = false;
+    params.preemph          = 0.0f;
+    params.use_natural_log  = false;
+    params.norm_per_feature = false;
+    params.mel_floor        = 1e-10f;
+
+    GGML_ASSERT(!cache.sin_vals.empty());
+    GGML_ASSERT(!cache.cos_vals.empty());
+    GGML_ASSERT(!cache.filters.data.empty());
+
+    const size_t max_chunk_samples = (size_t) hparams.audio_sample_rate * (size_t) hparams.audio_chunk_len;
+    const int    max_chunk_frames  = (int) (max_chunk_samples / (size_t) hparams.audio_hop_len);
+    const int    min_chunk_frames  = std::max(1, hparams.audio_pool_step * 2);
+
+    for (size_t off = 0; off < n_samples; off += max_chunk_samples) {
+        const size_t cur_samples = std::min(max_chunk_samples, n_samples - off);
+        const int    raw_frames  = (int) (cur_samples / (size_t) hparams.audio_hop_len);
+        const int    n_frames    = std::clamp(raw_frames, min_chunk_frames, max_chunk_frames);
+
+        // log_mel_spectrogram (Whisper mode) computes out.n_len = (n_samples_in - n_fft) / hop + 1
+        // and requires n_samples_in >= n_fft / 2 + 1 for left reflective padding, so zero-pad the tail.
+        const size_t needed_samples = std::max<size_t>(
+            cur_samples,
+            (size_t) n_frames * (size_t) hparams.audio_hop_len) + (size_t) hparams.audio_n_fft;
+        std::vector<float> padded(needed_samples, 0.0f);
+        std::memcpy(padded.data(), samples + off, cur_samples * sizeof(float));
+
+        mtmd_audio_mel out_full;
+        if (!log_mel_spectrogram(padded.data(), (int) padded.size(), 4, params, cache, out_full)) {
+            return false;
+        }
+        if (out_full.n_len < n_frames) {
+            return false;
+        }
+
+        mtmd_audio_mel out_chunk;
+        out_chunk.n_len     = n_frames;
+        out_chunk.n_mel     = out_full.n_mel;
+        out_chunk.n_len_org = n_frames;
+        out_chunk.data.reserve((size_t) out_chunk.n_mel * (size_t) n_frames);
+        for (int m = 0; m < out_full.n_mel; ++m) {
+            auto src = out_full.data.begin() + (size_t) m * (size_t) out_full.n_len;
+            out_chunk.data.insert(out_chunk.data.end(), src, src + n_frames);
+        }
+        output.push_back(std::move(out_chunk));
+    }
+
+    return !output.empty();
+}
+
+//
 // mtmd_audio_preprocessor_conformer
 //
 

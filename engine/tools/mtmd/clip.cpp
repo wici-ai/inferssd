@@ -915,6 +915,7 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
         case PROJECTOR_TYPE_GLMA:
         case PROJECTOR_TYPE_MERALION:
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
+        case PROJECTOR_TYPE_MINICPMO5_AUDIO:
             {
                 builder = std::make_unique<clip_graph_whisper_enc>(ctx, img);
             } break;
@@ -1015,6 +1016,7 @@ struct clip_model_loader {
 
     bool has_vision = false;
     bool has_audio  = false;
+    bool is_minicpmo5_whisper = false;
 
     // TODO @ngxson : we should not pass clip_ctx here, it should be clip_model
     clip_model_loader(const char * fname) : fname(fname) {
@@ -1054,6 +1056,15 @@ struct clip_model_loader {
             get_bool(KEY_HAS_VISION_ENC, has_vision, false);
             get_bool(KEY_HAS_AUDIO_ENC,  has_audio,  false);
 
+            if (!has_vision && !has_audio) {
+                std::string arch;
+                get_string("general.architecture", arch, false);
+                if (arch == "whisper" && ggml_get_tensor(meta, "audio_projector.linear1.weight") != nullptr) {
+                    has_audio = true;
+                    is_minicpmo5_whisper = true;
+                }
+            }
+
             if (has_vision) {
                 LOG_INF("%s: has vision encoder\n", __func__);
             }
@@ -1092,7 +1103,10 @@ struct clip_model_loader {
 
         // projector type
         std::string proj_type;
-        {
+        if (modality == CLIP_MODALITY_AUDIO && is_minicpmo5_whisper) {
+            proj_type = "minicpmo5_audio";
+            model.proj_type = PROJECTOR_TYPE_MINICPMO5_AUDIO;
+        } else {
             // default key
             get_string(KEY_PROJ_TYPE, proj_type, false);
 
@@ -1127,43 +1141,76 @@ struct clip_model_loader {
         // other hparams
         {
             const char * prefix = is_vision ? "vision" : "audio";
-            get_u32(string_format(KEY_N_EMBD,         prefix), hparams.n_embd);
-            get_u32(string_format(KEY_N_HEAD,         prefix), hparams.n_head);
-            get_u32(string_format(KEY_N_FF,           prefix), hparams.n_ff);
-            get_u32(string_format(KEY_N_BLOCK,        prefix), hparams.n_layer);
-            get_u32(string_format(KEY_PROJ_DIM,       prefix), hparams.projection_dim);
-            get_f32(string_format(KEY_LAYER_NORM_EPS, prefix), hparams.eps);
-
-            if (is_vision) {
-                get_u32(KEY_IMAGE_SIZE, hparams.image_size);
-                get_u32(KEY_PATCH_SIZE, hparams.patch_size);
-                get_u32(KEY_MAX_SLICE_NUMS, hparams.max_slice_nums, false);
-                get_i32(KEY_MINICPMV_VERSION, hparams.minicpmv_version, false); // legacy
-                get_u32(KEY_MINICPMV_QUERY_NUM, hparams.minicpmv_query_num, false);
-                if (hparams.minicpmv_query_num == 0) {
-                    // Fallback to hardcoded values for legacy models
-                    if (hparams.minicpmv_version == 3) {
-                        hparams.minicpmv_query_num = 64;
-                    } else if (hparams.minicpmv_version == 4) {
-                        hparams.minicpmv_query_num = 64;
-                    } else if (hparams.minicpmv_version == 5) {
-                        hparams.minicpmv_query_num = 64;
-                    } else if (hparams.minicpmv_version == 6) {
-                        hparams.minicpmv_query_num = 64;
-                    } else if (hparams.minicpmv_version == 100045) {
-                        hparams.minicpmv_query_num = 64;
-                    } else {
-                        hparams.minicpmv_query_num = 96;
-                    }
+            if (is_audio && model.proj_type == PROJECTOR_TYPE_MINICPMO5_AUDIO) {
+                get_u32("d_model",                 hparams.n_embd);
+                get_u32("encoder_attention_heads", hparams.n_head);
+                get_u32("encoder_ffn_dim",         hparams.n_ff);
+                get_u32("encoder_layers",          hparams.n_layer);
+                hparams.projection_dim = 0;
+                hparams.eps            = 1e-5f;
+                hparams.n_mel_bins     = 80;
+                get_u32("n_mel", hparams.n_mel_bins, false);
+                hparams.audio_pool_step = 5;
+                get_u32("audio_pool_step", hparams.audio_pool_step, false);
+                if (hparams.n_embd <= 0 || hparams.n_head <= 0 || hparams.n_ff <= 0 ||
+                        hparams.n_layer <= 0 || hparams.n_embd % hparams.n_head != 0 ||
+                        hparams.n_mel_bins <= 0 || hparams.audio_pool_step <= 0) {
+                    throw std::runtime_error(string_format(
+                        "%s: invalid MiniCPM-o audio hparams (n_embd=%d, n_head=%d, n_ff=%d, n_layer=%d, n_mel=%d, pool_step=%d)\n",
+                        __func__, hparams.n_embd, hparams.n_head, hparams.n_ff, hparams.n_layer,
+                        hparams.n_mel_bins, hparams.audio_pool_step));
                 }
-            } else if (is_audio) {
-                get_u32(KEY_A_NUM_MEL_BINS, hparams.n_mel_bins);
-                // some hparams are unused, but still need to set to avoid issues
+                const int idx_filters = gguf_find_key(ctx_gguf.get(), "filters");
+                if (idx_filters >= 0) {
+                    if (gguf_get_kv_type(ctx_gguf.get(), idx_filters) != GGUF_TYPE_ARRAY ||
+                            gguf_get_arr_type(ctx_gguf.get(), idx_filters) != GGUF_TYPE_FLOAT32) {
+                        throw std::runtime_error(string_format("%s: filters must be a float32 array\n", __func__));
+                    }
+                    const size_t n_filters = gguf_get_arr_n(ctx_gguf.get(), idx_filters);
+                    const float * data = static_cast<const float *>(gguf_get_arr_data(ctx_gguf.get(), idx_filters));
+                    hparams.audio_mel_filters.assign(data, data + n_filters);
+                }
                 hparams.image_size = 0;
                 hparams.patch_size = 1;
-
             } else {
-                GGML_ASSERT(false && "unknown modality");
+                get_u32(string_format(KEY_N_EMBD,         prefix), hparams.n_embd);
+                get_u32(string_format(KEY_N_HEAD,         prefix), hparams.n_head);
+                get_u32(string_format(KEY_N_FF,           prefix), hparams.n_ff);
+                get_u32(string_format(KEY_N_BLOCK,        prefix), hparams.n_layer);
+                get_u32(string_format(KEY_PROJ_DIM,       prefix), hparams.projection_dim);
+                get_f32(string_format(KEY_LAYER_NORM_EPS, prefix), hparams.eps);
+
+                if (is_vision) {
+                    get_u32(KEY_IMAGE_SIZE, hparams.image_size);
+                    get_u32(KEY_PATCH_SIZE, hparams.patch_size);
+                    get_u32(KEY_MAX_SLICE_NUMS, hparams.max_slice_nums, false);
+                    get_i32(KEY_MINICPMV_VERSION, hparams.minicpmv_version, false); // legacy
+                    get_u32(KEY_MINICPMV_QUERY_NUM, hparams.minicpmv_query_num, false);
+                    if (hparams.minicpmv_query_num == 0) {
+                        // Fallback to hardcoded values for legacy models
+                        if (hparams.minicpmv_version == 3) {
+                            hparams.minicpmv_query_num = 64;
+                        } else if (hparams.minicpmv_version == 4) {
+                            hparams.minicpmv_query_num = 64;
+                        } else if (hparams.minicpmv_version == 5) {
+                            hparams.minicpmv_query_num = 64;
+                        } else if (hparams.minicpmv_version == 6) {
+                            hparams.minicpmv_query_num = 64;
+                        } else if (hparams.minicpmv_version == 100045) {
+                            hparams.minicpmv_query_num = 64;
+                        } else {
+                            hparams.minicpmv_query_num = 96;
+                        }
+                    }
+                } else if (is_audio) {
+                    get_u32(KEY_A_NUM_MEL_BINS, hparams.n_mel_bins);
+                    // some hparams are unused, but still need to set to avoid issues
+                    hparams.image_size = 0;
+                    hparams.patch_size = 1;
+
+                } else {
+                    GGML_ASSERT(false && "unknown modality");
+                }
             }
 
             // for pinpoints, we need to convert it into a list of resolution candidates
@@ -1585,12 +1632,18 @@ struct clip_model_loader {
                 case PROJECTOR_TYPE_VOXTRAL:
                 case PROJECTOR_TYPE_MERALION:
                 case PROJECTOR_TYPE_MUSIC_FLAMINGO:
+                case PROJECTOR_TYPE_MINICPMO5_AUDIO:
                     {
                         bool require_stack = model.proj_type == PROJECTOR_TYPE_ULTRAVOX ||
                                              model.proj_type == PROJECTOR_TYPE_VOXTRAL ||
                                              model.proj_type == PROJECTOR_TYPE_MERALION ||
                                              model.proj_type == PROJECTOR_TYPE_GLMA;
-                        get_u32(KEY_A_PROJ_STACK_FACTOR, hparams.proj_stack_factor, require_stack);
+                        if (model.proj_type != PROJECTOR_TYPE_MINICPMO5_AUDIO) {
+                            get_u32(KEY_A_PROJ_STACK_FACTOR, hparams.proj_stack_factor, require_stack);
+                        } else {
+                            // 1-second streaming attention chunks (50 post-conv frames at 50 Hz)
+                            hparams.audio_attn_chunk_size = 50;
+                        }
                         hparams.ffn_op = FFN_GELU_ERF;
                         log_ffn_op = "gelu_erf"; // temporary solution for logging
 
@@ -1868,7 +1921,8 @@ struct clip_model_loader {
 
         // layers
         model.layers.resize(hparams.n_layer);
-        for (int il = 0; il < hparams.n_layer; ++il) {
+        const int n_std_layers = model.proj_type == PROJECTOR_TYPE_MINICPMO5_AUDIO ? 0 : hparams.n_layer;
+        for (int il = 0; il < n_std_layers; ++il) {
             auto & layer = model.layers[il];
             layer.k_w    = get_tensor(string_format(TN_ATTN_K,      prefix, il, "weight"), false);
             layer.q_w    = get_tensor(string_format(TN_ATTN_Q,      prefix, il, "weight"), false);
@@ -2508,6 +2562,61 @@ struct clip_model_loader {
                     model.mm_norm_pre_b = get_tensor(string_format(TN_MM_NORM_PRE, "bias"));
                     model.mm_boi = get_tensor(string_format(TN_TOK_BOI));
                     model.mm_eoi = get_tensor(string_format(TN_TOK_EOI));
+                } break;
+            case PROJECTOR_TYPE_MINICPMO5_AUDIO:
+                {
+                    model.conv1d_1_w          = get_tensor("encoder.conv1.weight");
+                    model.conv1d_1_b          = get_tensor("encoder.conv1.bias");
+                    model.conv1d_2_w          = get_tensor("encoder.conv2.weight");
+                    model.conv1d_2_b          = get_tensor("encoder.conv2.bias");
+                    model.position_embeddings = get_tensor("encoder.positional_embedding");
+                    model.post_ln_w           = get_tensor("encoder.ln_post.weight");
+                    model.post_ln_b           = get_tensor("encoder.ln_post.bias");
+
+                    for (int il = 0; il < hparams.n_layer; ++il) {
+                        auto & layer = model.layers[il];
+                        layer.ln_1_w    = get_tensor(string_format("encoder.blocks.%d.attn_ln.weight",    il));
+                        layer.ln_1_b    = get_tensor(string_format("encoder.blocks.%d.attn_ln.bias",      il));
+                        layer.q_w       = get_tensor(string_format("encoder.blocks.%d.attn.query.weight", il));
+                        layer.q_b       = get_tensor(string_format("encoder.blocks.%d.attn.query.bias",   il));
+                        layer.k_w       = get_tensor(string_format("encoder.blocks.%d.attn.key.weight",   il));
+                        layer.v_w       = get_tensor(string_format("encoder.blocks.%d.attn.value.weight", il));
+                        layer.v_b       = get_tensor(string_format("encoder.blocks.%d.attn.value.bias",   il));
+                        layer.o_w       = get_tensor(string_format("encoder.blocks.%d.attn.out.weight",   il));
+                        layer.o_b       = get_tensor(string_format("encoder.blocks.%d.attn.out.bias",     il));
+                        layer.ln_2_w    = get_tensor(string_format("encoder.blocks.%d.mlp_ln.weight",     il));
+                        layer.ln_2_b    = get_tensor(string_format("encoder.blocks.%d.mlp_ln.bias",       il));
+                        layer.ff_up_w   = get_tensor(string_format("encoder.blocks.%d.mlp.0.weight",      il));
+                        layer.ff_up_b   = get_tensor(string_format("encoder.blocks.%d.mlp.0.bias",        il));
+                        layer.ff_down_w = get_tensor(string_format("encoder.blocks.%d.mlp.2.weight",      il));
+                        layer.ff_down_b = get_tensor(string_format("encoder.blocks.%d.mlp.2.bias",        il));
+                    }
+
+                    model.mm_1_w = get_tensor("audio_projector.linear1.weight");
+                    model.mm_1_b = get_tensor("audio_projector.linear1.bias", false);
+                    model.mm_2_w = get_tensor("audio_projector.linear2.weight");
+                    model.mm_2_b = get_tensor("audio_projector.linear2.bias", false);
+
+                    const int64_t max_chunk_frames =
+                        (int64_t) hparams.audio_sample_rate * hparams.audio_chunk_len / hparams.audio_hop_len;
+                    if (model.conv1d_1_w->ne[1] != hparams.n_mel_bins ||
+                            model.conv1d_1_w->ne[2] != hparams.n_embd ||
+                            model.conv1d_2_w->ne[1] != hparams.n_embd ||
+                            model.conv1d_2_w->ne[2] != hparams.n_embd ||
+                            model.position_embeddings->ne[0] != hparams.n_embd ||
+                            model.position_embeddings->ne[1] < (max_chunk_frames + 1) / 2 ||
+                            (int64_t) hparams.audio_pool_step * 2 > max_chunk_frames ||
+                            model.mm_1_w->ne[0] != hparams.n_embd ||
+                            model.mm_2_w->ne[0] != model.mm_1_w->ne[1] ||
+                            model.mm_2_w->ne[1] <= 0) {
+                        throw std::runtime_error(string_format(
+                            "%s: inconsistent MiniCPM-o audio tensor dimensions\n", __func__));
+                    }
+                    const int32_t max_audio_frames = (int32_t) std::min<int64_t>(
+                        INT32_MAX, model.position_embeddings->ne[1] * 2);
+                    if (hparams.warmup_audio_size > max_audio_frames) {
+                        hparams.warmup_audio_size = max_audio_frames;
+                    }
                 } break;
             case PROJECTOR_TYPE_LLAMA4:
                 {
@@ -3471,6 +3580,13 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
                 // for BOI and EOI token embeddings
                 n_patches += 2;
             } break;
+        case PROJECTOR_TYPE_MINICPMO5_AUDIO:
+            {
+                const int n_pos = (img->nx + 1) / 2;
+                const int step  = ctx->model.hparams.audio_pool_step;
+                GGML_ASSERT(step > 0 && n_pos >= step);
+                n_patches = (n_pos - step) / step + 1;
+            } break;
         case PROJECTOR_TYPE_COGVLM:
             {
                 n_patches += 2; // for BOI and EOI token embeddings
@@ -4148,6 +4264,29 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 set_input_i32("rel_pos_indices_local", rel_pos_indices_local);
                 set_input_i32("rel_pos_indices_global", rel_pos_indices_global);
             } break;
+        case PROJECTOR_TYPE_MINICPMO5_AUDIO:
+            {
+                if (hparams.audio_attn_chunk_size > 0) {
+                    const int n_audio_pos = (image_size_width + 1) / 2;
+                    const int chunk_size  = hparams.audio_attn_chunk_size;
+                    auto * mask = get_inp_tensor("audio_chunk_mask");
+                    auto set_chunk_mask = [&](auto negative_infinity, auto zero) {
+                        std::vector<decltype(zero)> values(
+                            static_cast<size_t>(n_audio_pos) * n_audio_pos, negative_infinity);
+                        for (int q = 0; q < n_audio_pos; ++q) {
+                            const int end = std::min(((q / chunk_size) + 1) * chunk_size, n_audio_pos);
+                            std::fill_n(values.data() + static_cast<size_t>(q) * n_audio_pos, end, zero);
+                        }
+                        ggml_backend_tensor_set(mask, values.data(), 0, ggml_nbytes(mask));
+                    };
+                    const float negative_infinity = -std::numeric_limits<float>::infinity();
+                    if (mask->type == GGML_TYPE_F16) {
+                        set_chunk_mask(ggml_fp32_to_fp16(negative_infinity), ggml_fp32_to_fp16(0.0f));
+                    } else {
+                        set_chunk_mask(negative_infinity, 0.0f);
+                    }
+                }
+            } break;
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
         case PROJECTOR_TYPE_IDEFICS3:
@@ -4534,6 +4673,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_VOXTRAL:
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
+        case PROJECTOR_TYPE_MINICPMO5_AUDIO:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_MERALION:
             return ctx->model.mm_3_w->ne[1]; // out_proj output dim
@@ -4613,6 +4753,7 @@ bool clip_has_whisper_encoder(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_VOXTRAL:
         case PROJECTOR_TYPE_MERALION:
         case PROJECTOR_TYPE_MUSIC_FLAMINGO:
+        case PROJECTOR_TYPE_MINICPMO5_AUDIO:
             return true;
         default:
             return false;

@@ -178,6 +178,9 @@ struct clip_hparams {
     // audio
     int32_t n_mel_bins = 0; // whisper preprocessor
     int32_t proj_stack_factor = 0; // ultravox
+    int32_t audio_pool_step = 0; // minicpmo5_audio AvgPool1d kernel & stride
+    int32_t audio_attn_chunk_size = 0; // minicpmo5_audio subsequent_chunk_mask window in post-conv frames
+    std::vector<float> audio_mel_filters; // optional GGUF-embedded mel filterbank [n_mel_bins * (n_fft/2 + 1)]
 
     // audio-to-mel preprocessor params
     int32_t audio_chunk_len   = -1; // in seconds
