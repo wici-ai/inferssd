@@ -131,8 +131,11 @@ class NativeHost:
             for directory, _, names in os.walk(path):
                 for name in sorted(names):
                     full = os.path.join(directory, name)
-                    if os.path.isfile(full):
-                        found.append((os.path.realpath(full), os.stat(full).st_size))
+                    try:
+                        if os.path.isfile(full):
+                            found.append((os.path.realpath(full), os.stat(full).st_size))
+                    except OSError:
+                        continue
             return found
         if not os.path.isfile(path):
             raise FileNotFoundError("not a file or directory: " + path)
