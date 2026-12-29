@@ -1163,15 +1163,10 @@ void launch_fattn(
         blocks_num.z = 1;
 
         if(use_stream_k) {
-            // Balance main-loop KV work (KV / bpt) against serial Stream-K fixup reduction (2 * bpt):
-            // use floor(sqrt(padded KV rows / 2)) as a nondecreasing cap on splits per output tile.
-            const int ntiles_KV_sk = GGML_CUDA_CC_IS_NVIDIA(cc)
-                ? std::min(ntiles_KV, std::max(1, (int) std::sqrt((double) (nbatch_fa / 2) * (double) ntiles_KV)))
-                : ntiles_KV;
             const int max_blocks_sk = (GGML_CUDA_CC_IS_RDNA4(cc) && ntiles_dst < ncu)
                 ? std::min(max_blocks, ncu)
                 : max_blocks;
-            const int nblocks_stream_k_raw = std::min(max_blocks_sk, ntiles_KV_sk*ntiles_dst);
+            const int nblocks_stream_k_raw = std::min(max_blocks_sk, ntiles_KV*ntiles_dst);
             // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
             // Only do this if the occupancy loss from rounding is acceptable.
             const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;

@@ -1182,7 +1182,7 @@ static void test_gpu_fa_sparse_and_wide() {
         { "128_gqa4_sp_n1",       128, 128, 4,   4, 256,  1, 128, false, mode_kind::sparse_idx },
         { "128_gqa4_sp_n16",      128, 128, 4,   4, 256, 16, 128, false, mode_kind::sparse_idx },
         { "128_gqa8_dense_n32",   128, 128, 4,   8, 256, 32,   0, false, mode_kind::dense },
-        // 256/256: CUDA ncols=8 nbatch_fa=32 occupancy fix + RDNA4 gqa>=4 sparse MMA
+        // 256/256: dense/sparse GQA 4 and 8 (RDNA4 gqa>=4 sparse MMA)
         { "256_gqa8_dense_n1",    256, 256, 2,   8, 512,  1,   0, false, mode_kind::dense },
         { "256_gqa8_dense_n4",    256, 256, 2,   8, 512,  4,   0, false, mode_kind::dense },
         { "256_gqa8_sp_n1",       256, 256, 2,   8, 512,  1, 128, false, mode_kind::sparse_idx },
