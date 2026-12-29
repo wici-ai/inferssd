@@ -23,7 +23,7 @@ flowchart LR
 
 Source indexes locate expert byte ranges in the model's GGUF files, a matching v1 expert pack, or an alias index of other files. The engine indexes GGUF files from their headers with ggml's own reader, without copying the payload. The framework reads no GGUF file: before a launch it asks the server for the model's facts (`inferssd-server --ssd-model-facts MODEL`), which the engine builds by the steps of its load, the routed experts' layout among them, without reading a weight or starting a backend. Packs group expert slices by layer and expert with **4 KiB alignment**, preserving the existing quantized bytes. The v1 format has no checkpoint fingerprint, so keep each pack paired with its source checkpoint.
 
-The runtime owns immutable source metadata, readers, host-budget accounting and telemetry for each context. Executors borrow those services. Linux, macOS and Windows run configured experts on the same CPU sink, which reads through the OS read ring (`io_uring` on Linux, IoRing on Windows, persistent reader threads with `F_NOCACHE` on macOS) into its RAM cache. CUDA, ROCm and discrete Vulkan can add a resident GPU VRAM cache tier. On Metal, the GPU computes decode's experts [in the RAM cache](#decode-in-the-ram-cache), and on Metal and unified-memory Vulkan the sink can share routed expert work with [the GPU lane](#the-gpu-lane). Device and source validation remains necessary for the selected configuration.
+The runtime owns immutable source metadata, readers, host-budget accounting and telemetry for each context. Executors borrow those services. Linux, macOS and Windows run configured experts on the same CPU sink, which reads through the OS read ring (`io_uring` on Linux, IoRing on Windows when supported, or overlapped `ReadFile` when IoRing cannot be initialized, persistent reader threads with `F_NOCACHE` on macOS) into its RAM cache. CUDA, ROCm and discrete Vulkan can add a resident GPU VRAM cache tier. On Metal, the GPU computes decode's experts [in the RAM cache](#decode-in-the-ram-cache), and on Metal and unified-memory Vulkan the sink can share routed expert work with [the GPU lane](#the-gpu-lane). Device and source validation remains necessary for the selected configuration.
 
 ## Decode in the RAM cache
 
@@ -62,7 +62,7 @@ The runtime extends the llama.cpp snapshot bundled under `engine/`: commit `8884
 | Layer | Directory | Owns |
 | --- | --- | --- |
 | Core | `engine/ggml/src/ggml-ssd/store` | Immutable per-context source indexes (GGUF headers, packs, alias indexes) and the expert layout: each routed layer's format and every expert role's place, described once at load for every executor |
-| Core | `engine/ggml/src/ggml-ssd/io` | One read ring per OS (io_uring through system calls, IoRing, reader threads), an instance per reader; portable pread |
+| Core | `engine/ggml/src/ggml-ssd/io` | One read ring per OS (io_uring through system calls, IoRing or overlapped `ReadFile`, reader threads), an instance per reader; portable pread |
 | Core | `engine/ggml/src/ggml-ssd/host` | Process host arbiter, per-context leases, expert cache and page accounting |
 | Core | `engine/ggml/src/ggml-ssd/place` | Shared placement cost evaluation, learning state and prefetch decisions |
 | Core | `engine/ggml/src/ggml-ssd/stream` | The weights a context keeps in host memory or on the drive, streamed to its GPU for each graph: the device ring their copies land in, ahead of their use, and their counters |
