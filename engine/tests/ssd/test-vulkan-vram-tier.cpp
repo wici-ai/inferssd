@@ -2294,6 +2294,46 @@ int main() {
         std::printf("  PASS ungated_mxfp4_relu_sqr_and_clamp\n");
     }
 
+    // ---- Test 14: Multi-chunk prefill retains prefill buffers when decode blocks are empty ----
+    {
+        ssd::gpu::testing::tier_options empty_opts = opts;
+        empty_opts.keep_across_requests = true;
+        empty_opts.elastic = true;
+        empty_opts.demand_reclaim = true;
+        empty_opts.global = true;
+        // Safety floor above device VRAM defers decode block creation so blocks.empty() (!has_storage()).
+        empty_opts.safety_mib = 1024ull * 1024;
+        void * ptier = provider->testing->create(UINT64_MAX, &empty_opts, err, sizeof(err));
+        if (!ptier) { fail(err); }
+        if (provider->api->declare(ptier, &layout.c, err, sizeof(err))) { fail(err); }
+        if (provider->api->begin(ptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_pass(ptier, 8, err, sizeof(err))) { fail(err); }
+        ssd_vram_prefill_lane lane1 = {};
+        provider->prefill->lane(ptier, &lane1);
+        if (lane1.fixed_bytes == 0) {
+            provider->api->destroy(ptier);
+            fail("expected Vulkan prefill transient buffer reserved before chunk 2");
+        }
+        if (provider->elastic->phase_complete(ptier, 0, err, sizeof(err))) { fail(err); }
+        // Chunk 2 prefill begin() with !has_storage() must retain prefill buffers instead of calling release().
+        if (provider->api->begin(ptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        ssd_vram_prefill_lane lane2 = {};
+        provider->prefill->lane(ptier, &lane2);
+        if (lane2.fixed_bytes != lane1.fixed_bytes) {
+            provider->api->destroy(ptier);
+            fail("next prefill chunk begin() tore down Vulkan prefill buffers when decode blocks were empty");
+        }
+        // Transition to decode still releases prefill buffers.
+        if (provider->elastic->phase_complete(ptier, 1, err, sizeof(err))) { fail(err); }
+        ssd_vram_prefill_lane lane3 = {};
+        provider->prefill->lane(ptier, &lane3);
+        provider->api->destroy(ptier);
+        if (lane3.fixed_bytes != 0) {
+            fail("phase_complete(decode) did not release Vulkan prefill buffers");
+        }
+        std::printf("  PASS multi_chunk_prefill_retains_buffers_with_empty_decode_blocks\n");
+    }
+
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
         pre_err, pre_edge_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0,
         const8_costs.resident_call_us, const8_costs.resident_expert_us);

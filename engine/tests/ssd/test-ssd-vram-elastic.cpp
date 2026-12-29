@@ -760,6 +760,49 @@ int main() {
         inputs.unset("tier.safety_mib");
     }
 
+    // Multi-chunk prefill with keep_across_requests must retain reserved prefill buffers
+    // (grouped engine / transient arena) across chunk boundaries even when all elastic decode
+    // blocks have been reclaimed to 0 (!has_storage()); phase_complete(true) still releases them.
+    {
+        common_environment(inputs);
+        inputs.set("tier.global", "1");
+        inputs.set("tier.demand_reclaim", "1");
+        tier t(20 * stride, inputs.tier_policy());
+        int slot = -1;
+        t.begin(34, 1, true);
+        lifecycle_prepare(t, &key, 1, &slot);
+        t.finish(output.data(), 256);
+        if (unified) { t.begin(34, 2, true); }
+        t.prepare_prefill_reclaim();
+        while (!t.blocks.empty()) {
+            require(t.free_last_block("drain_for_prefill", false), "could not reclaim decode block");
+        }
+        require(!t.has_storage(), "expected zero decode blocks before multi-chunk prefill");
+        if (t.group) {
+            t.reserve_prefill_engine(64);
+            require(t.group_rows == 64 && t.has_prefill_storage(),
+                    "prefill grouped engine reservation did not mark prefill storage active");
+            t.phase_complete(false);
+            t.begin(34, 0, false);
+            require(t.group_rows == 64 && t.has_prefill_storage(),
+                    "next prefill chunk begin() tore down grouped prefill engine when decode blocks were empty");
+            t.phase_complete(true);
+            require(t.group_rows == 0 && !t.has_prefill_storage(),
+                    "phase_complete(decode) did not release grouped prefill engine");
+        } else {
+            t.allocate_prefill_transient(1);
+            require(t.prefill_transient_arena != nullptr && t.has_prefill_storage(),
+                    "prefill transient reservation did not mark prefill storage active");
+            t.phase_complete(false);
+            t.begin(34, 0, false);
+            require(t.prefill_transient_arena != nullptr && t.has_prefill_storage(),
+                    "next prefill chunk begin() tore down prefill transient arena when decode blocks were empty");
+            t.phase_complete(true);
+            require(t.prefill_transient_arena == nullptr && !t.has_prefill_storage(),
+                    "phase_complete(decode) did not release prefill transient arena");
+        }
+    }
+
     std::printf("REAL_CUDA_ELASTIC_PASS assertions=%d unified=%d\n",assertions,int(unified));
     return 0;
 } catch (const std::exception & e) {

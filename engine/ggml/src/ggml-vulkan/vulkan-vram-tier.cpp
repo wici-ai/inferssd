@@ -612,6 +612,12 @@ struct vk_tier {
     }
 
     bool has_storage() const { return !blocks.empty(); }
+    bool has_prefill_storage() const {
+        return prefill_reserved_rows > 0 || prefill_x_rows > 0 || prefill_acc_rows > 0 ||
+               prefill_in_buf || prefill_x_buf || prefill_acc_buf || prefill_idx_buf ||
+               prefill_w_buf || prefill_norm_buf || prefill_bias_buf || prefill_work_buf ||
+               prefill_out_buf || prefill_pinned_buf || prefill_transient_buf;
+    }
 
     size_t slot_bytes(size_t slot) const {
         if (class_bytes.empty()) { return stride; }
@@ -3800,7 +3806,7 @@ struct vk_tier {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);
             if (homed_dirty && quiescent() && deferred_empty()) { release_table_locked(); }
         }
-        if (!decode && keep_across_requests && has_storage()) {
+        if (!decode && keep_across_requests && (has_storage() || has_prefill_storage())) {
             drain();
             drain_deferred();
             if (failure.empty()) {

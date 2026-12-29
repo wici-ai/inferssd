@@ -689,6 +689,7 @@ struct tier {
         release_table_locked();
     }
     bool has_storage() const{return arena || !blocks.empty();}
+    bool has_prefill_storage() const{return group_rows>0 || prefill_transient_arena!=nullptr;}
     // A slot's bytes: its class's. Layer ranges (a fixture's table without a global pool) give a layer's range its
     // class; the global pool's slots follow pool_classes.
     size_t slot_bytes(size_t slot) const{
@@ -1625,7 +1626,7 @@ struct tier {
         }
         // Optional retention through prefill. A failure, or a decode token of a
         // different model/context epoch than the arena's, still releases it all.
-        if(!decode && keep_across_requests && has_storage()){
+        if(!decode && keep_across_requests && (has_storage() || has_prefill_storage())){
             drain();drain_deferred();
             if(failure.empty()){
                 have_token=false;active=false;
