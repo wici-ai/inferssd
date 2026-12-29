@@ -10317,13 +10317,11 @@ static bool test_initial_kv_spill_under_tight_vram(ggml_backend_t cpu, const std
                      budget2->host_used == 0 && budget2->total_spilled_layers == 0,
                      "init_spill 10c2: live VRAM refusal without SSD rejected 16 MiB > 13 MiB host_limit and rolled back") && ok;
     }
-    {
-        // 10d. F9: Integrated / shared-memory GPU (device_shared=true, 64 MiB device room, 27 MiB host room,
-        //      no HOST tier, no SSD, 8 x 4 MiB layers): startup at 8192 cells compresses 3 layers to Q8_0
-        //      (26.375 MiB <= 27 MiB); when AUTO FA disables dynamic Q8_0, rebuilding 8 F16 layers (32 MiB)
-        //      must enforce host_limit even without a live device allocation refusal, fail cleanly, and
-        //      roll back all VRAM and host accounting to zero.
-        fake_fit_gpu igpu("FakeSharedNoFaHostCapGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
+    // 10d. Either the host or the shared GPU limits KV to 27 MiB, with 64 MiB physically available.
+    // Three Q8_0 layers bring startup to 26.375 MiB. Without SSD, the 32 MiB F16 rebuild must fail
+    // and roll back even though the live allocator would accept it.
+    for (bool cap_device : { false, true }) {
+        fake_fit_gpu igpu("FakeSharedNoFaGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
         igpu.enforce_vram_limit = true;
         auto model = make_model(8);
         model->hparams.n_embd_head_k_full = 64;
@@ -10333,8 +10331,8 @@ static bool test_initial_kv_spill_under_tight_vram(ggml_backend_t cpu, const std
         auto budget = std::make_shared<llama_kv_spill_budget>();
         budget->host_spill                  = false;
         budget->dynamic_q8                  = true;
-        budget->host_limit                  = size_t(27) << 20;
-        budget->device_limit[&igpu.device]  = size_t(64) << 20;
+        budget->host_limit                  = size_t(cap_device ? 64 : 27) << 20;
+        budget->device_limit[&igpu.device]  = size_t(cap_device ? 27 : 64) << 20;
         budget->device_shared[&igpu.device] = true;
 
         {
@@ -10344,8 +10342,9 @@ static bool test_initial_kv_spill_under_tight_vram(ggml_backend_t cpu, const std
             ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
                          kv.get_n_layers_quantized() == 3 &&
                          budget->host_used <= budget->host_limit &&
+                         budget->device_used[&igpu.device] <= budget->device_limit[&igpu.device] &&
                          budget->total_spilled_layers == 0,
-                         "init_spill 10d-shared-nofa: Q8 startup compressed 3 layers (26.375 MiB <= 27 MiB host_limit)") && ok;
+                         "init_spill 10d-shared-nofa: Q8 startup compressed 3 layers within both limits") && ok;
             const bool decomp_ok = llama_kv_cache::disable_dynamic_q8_for_budget(budget);
             ok = require(!decomp_ok &&
                          igpu.committed_vram == 0 &&
@@ -10353,7 +10352,8 @@ static bool test_initial_kv_spill_under_tight_vram(ggml_backend_t cpu, const std
                          budget->host_used == 0 &&
                          budget->total_spilled_layers == 0 &&
                          budget->initial_pending_host == 0,
-                         "init_spill 10d-shared-nofa: disable_dynamic_q8_for_budget refused 32 MiB > 27 MiB host_limit and rolled back cleanly") && ok;
+                         cap_device ? "init_spill 10d-shared-nofa: refused F16 above device_limit and rolled back"
+                                    : "init_spill 10d-shared-nofa: refused F16 above host_limit and rolled back") && ok;
         }
         ok = require(igpu.committed_vram == 0 &&
                      budget->device_used[&igpu.device] == 0 &&

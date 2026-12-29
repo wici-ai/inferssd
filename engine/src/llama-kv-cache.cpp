@@ -4728,6 +4728,17 @@ bool llama_kv_cache::alloc_initial_spilled_layers(uint32_t n_cells, bool & any_i
             const ggml_type kt = q8_mode ? GGML_TYPE_Q8_0 : orig_k_type;
             const ggml_type vt = q8_mode ? GGML_TYPE_Q8_0 : orig_v_type;
             const size_t rb = q8_mode ? layer_q8_row_bytes(layer) : layer_f16_row_bytes(layer);
+            // With no lower tier, the planner can leave an over-budget layer resident.
+            // A shared GPU must fit its own working set even when host RAM is plentiful.
+            if (!layer.home_is_host && layer.home_dev) {
+                const auto limit = spill_budget->device_limit.find(layer.home_dev);
+                if (limit != spill_budget->device_limit.end() && limit->second != SIZE_MAX) {
+                    const size_t used = spill_budget->device_used[layer.home_dev];
+                    if (used > limit->second || rb * size_t(n_cells) > limit->second - used) {
+                        return false;
+                    }
+                }
+            }
             if (alloc_resident_store(layer.k_store, layer, k_home_buft, kt, k_ne0, k_name, n_cells, /*zero_init=*/true) &&
                     (!has_v || alloc_resident_store(layer.v_store, layer, v_home_buft, vt, v_ne0, v_name, n_cells, /*zero_init=*/true))) {
                 layer.tier        = kv_tier::RESIDENT;
@@ -6947,8 +6958,7 @@ void llama_kv_cache::memory_initial_breakdown(
         return;
     }
     if (bypassed_by_resident) {
-        // Reserve the cache's full non-spillable capacity (size_max cells) once in fixed_out,
-        // including realloc-backed caches whose no_alloc probe tensors only span grow_step cells.
+        // Reserve the full non-spillable capacity even when live stores grow by reallocation.
         for (const auto & layer : layers) {
             if (layer.k_store.buft) {
                 const size_t align = ggml_backend_buft_get_alignment(layer.k_store.buft);
