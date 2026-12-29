@@ -12,6 +12,7 @@
 // 6. Eligibility guards (head_dim != 64/128/256, non-square heads, MLA, v_trans, already quantized,
 //    LLAMA_KV_DYNAMIC_Q8=0, LLAMA_ATTN_ROT_DISABLE=1, budget->dynamic_q8=false) and end-to-end
 //    llama_context::fit_context dynamic Q8_0 admission + numeric 4096 unaffected check.
+// 11. A model with a fused QKV projection, whose Q, K and V are strided views, decodes with a rotated Q8_0 cache.
 
 #include "llama-batch.h"
 #include "llama-cpp.h"
@@ -7328,6 +7329,80 @@ bool test_q8_restore_rollback_fallback(ggml_backend_t cpu, fake_gpu_growable & g
     return ok;
 }
 
+// Test 11: Q8_0 cache rows are stored rotated. The rotation must take the strided V view that a fused QKV
+// projection gives (it is written without a norm or RoPE that would make it contiguous).
+void fused_qkv_init_tensor(ggml_tensor * t, void *) {
+    std::vector<float> values(size_t(ggml_nelements(t)));
+    const std::string name = t->name;
+    const bool norm = name.find("norm.weight") != std::string::npos;
+    uint32_t state = 2166136261u;
+    for (const char c : name) { state = (state ^ uint8_t(c)) * 16777619u; }
+    for (float & value : values) {
+        state = state * 1664525u + 1013904223u;
+        value = norm ? 1.0f : (float(state >> 8) / float(1u << 24) - 0.5f) * 0.25f;
+    }
+    GGML_ASSERT(t->type == GGML_TYPE_F32);
+    ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
+}
+
+bool test_fused_qkv_rotation() {
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_GPTNEOX, gguf.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_GPTNEOX));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,              uint32_t(256));
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(2));
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS,     1e-5f);
+    ms.add_kv(LLM_KV_USE_PARALLEL_RESIDUAL,       true);
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[] = { nullptr };
+    mp.devices = devs;
+    mp.n_gpu_layers = 0;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), fused_qkv_init_tensor, nullptr, mp));
+    if (!require(bool(model) && model->layers[0].wqkv && !model->layers[0].wv, "11: load a model with a fused QKV")) {
+        return false;
+    }
+
+    std::vector<llama_token> tokens(24);
+    for (size_t i = 0; i < tokens.size(); ++i) { tokens[i] = llama_token((i * 7 + 3) % 64); }
+    std::vector<float> logits[2];
+    const ggml_type types[2] = { GGML_TYPE_F16, GGML_TYPE_Q8_0 };
+    for (int k = 0; k < 2; ++k) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 64;
+        cp.n_batch = cp.n_ubatch = 32;
+        cp.n_threads = cp.n_threads_batch = 1;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k = cp.type_v = types[k];
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!require(bool(ctx), "11: create a context")) { return false; }
+        // a prompt, then one token that reads the cached rows
+        const int prompt = int(tokens.size()) - 1;
+        if (!require(llama_decode(ctx.get(), llama_batch_get_one(tokens.data(), prompt)) == 0 &&
+                     llama_decode(ctx.get(), llama_batch_get_one(tokens.data() + prompt, 1)) == 0,
+                     "11: decode with a fused QKV")) {
+            return false;
+        }
+        const float * out = llama_get_logits_ith(ctx.get(), -1);
+        if (!require(out != nullptr, "11: logits")) { return false; }
+        logits[k].assign(out, out + 64);
+    }
+    double error = 0.0, norm = 0.0;
+    for (size_t i = 0; i < logits[0].size(); ++i) {
+        const double d = double(logits[1][i]) - double(logits[0][i]);
+        error += d * d;
+        norm  += double(logits[0][i]) * double(logits[0][i]);
+    }
+    std::printf("11: fused QKV, Q8_0 against F16 cache: relative error %.5f\n", std::sqrt(error / norm));
+    return require(norm > 0.0 && std::sqrt(error / norm) < 0.02, "11: the rotated Q8_0 cache matches the F16 cache");
+}
+
 } // namespace
 
 int main() {
@@ -7358,6 +7433,7 @@ int main() {
         ok = test_ssd_q8_retention_and_recovery(cpu, gpu, directory) && ok;
         ok = test_ssd_moe_admission(directory) && ok;
         ok = test_q8_restore_rollback_fallback(cpu, gpu, directory) && ok;
+        ok = test_fused_qkv_rotation() && ok;
     }
 
     std::filesystem::remove_all(directory, error);
