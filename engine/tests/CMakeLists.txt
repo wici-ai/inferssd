@@ -252,6 +252,12 @@ add_test(NAME ssd_query_hub_plan_minicpmo55 COMMAND test-ssd-backend-free-query 
     [=[{"files":["MiniCPM-o-5_5-Q4_K_M.gguf","MiniCPM-o-5_5-Q8_0.gguf","vision/MiniCPM-o-5_5-vision-F16.gguf","audio/MiniCPM-o-5_5-audio-F16.gguf","tts/MiniCPM-o-5_5-tts-F16.gguf","token2wav-gguf/encoder.gguf"],"quant":"Q4_K_M","filename":"","auto_projector":true,"require_unique":true}]=])
 add_test(NAME ssd_query_hub_options_vision_name_preserved COMMAND test-ssd-backend-free-query --ssd-hub-options
     [=[{"files":["Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf","Llama-3.2-11B-Vision-Instruct-mmproj-F16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_nested_modality_models COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["vision/Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf","vision/Llama-3.2-11B-Vision-Instruct-mmproj-F16.gguf","audio/Qwen2-Audio-7B-Instruct-Q4_K_M.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_vision_depth_order_a COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Model-Q4_K_M.gguf","Model-mmproj-Q8_0-00001-of-00002.gguf","vision/Model-vision-F16.gguf"]}]=])
+add_test(NAME ssd_query_hub_options_vision_depth_order_b COMMAND test-ssd-backend-free-query --ssd-hub-options
+    [=[{"files":["Model-Q4_K_M.gguf","vision/Model-vision-F16.gguf","Model-mmproj-Q8_0-00001-of-00002.gguf"]}]=])
 add_test(NAME ssd_query_version COMMAND test-ssd-backend-free-query --version)
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore PROPERTIES PASS_REGULAR_EXPRESSION "InferSSD settings v1")
 set_tests_properties(ssd_query_model_facts PROPERTIES PASS_REGULAR_EXPRESSION "absent[.]gguf: ")
@@ -298,6 +304,12 @@ set_tests_properties(ssd_query_hub_plan_minicpmo55 PROPERTIES PASS_REGULAR_EXPRE
     [=[{"model":\["MiniCPM-o-5_5-Q4_K_M\.gguf"\],"projector":\["vision/MiniCPM-o-5_5-vision-F16\.gguf"\]}]=])
 set_tests_properties(ssd_query_hub_options_vision_name_preserved PROPERTIES PASS_REGULAR_EXPRESSION
     [=[{"options":\[{"quant":"Q4_K_M","model":\["Llama-3\.2-11B-Vision-Instruct-Q4_K_M\.gguf"\],"projector":\["Llama-3\.2-11B-Vision-Instruct-mmproj-F16\.gguf"\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_nested_modality_models PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Llama-3\.2-11B-Vision-Instruct-Q4_K_M","model":\["vision/Llama-3\.2-11B-Vision-Instruct-Q4_K_M\.gguf"\],"projector":\["vision/Llama-3\.2-11B-Vision-Instruct-mmproj-F16\.gguf"\]},{"quant":"Qwen2-Audio-7B-Instruct-Q4_K_M","model":\["audio/Qwen2-Audio-7B-Instruct-Q4_K_M\.gguf"\],"projector":\[\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_vision_depth_order_a PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Q4_K_M","model":\["Model-Q4_K_M\.gguf"\],"projector":\["vision/Model-vision-F16\.gguf"\]}\],"drafts":\[\]}]=])
+set_tests_properties(ssd_query_hub_options_vision_depth_order_b PROPERTIES PASS_REGULAR_EXPRESSION
+    [=[{"options":\[{"quant":"Q4_K_M","model":\["Model-Q4_K_M\.gguf"\],"projector":\["vision/Model-vision-F16\.gguf"\]}\],"drafts":\[\]}]=])
 set_tests_properties(ssd_query_version PROPERTIES PASS_REGULAR_EXPRESSION "built with ")
 set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_model_facts
     ssd_query_hub_plan ssd_query_hub_plan_ambiguous ssd_query_hub_plan_quant_boundary
@@ -310,7 +322,8 @@ set_tests_properties(ssd_query_schema ssd_query_schema_underscore ssd_query_mode
     ssd_query_hub_options_projector_llava_model ssd_query_hub_options_projector_prefixed_base
     ssd_query_hub_options_projector_variant_order_a ssd_query_hub_options_projector_variant_order_b
     ssd_query_hub_options_minicpmo55 ssd_query_hub_plan_minicpmo55
-    ssd_query_hub_options_vision_name_preserved
+    ssd_query_hub_options_vision_name_preserved ssd_query_hub_options_nested_modality_models
+    ssd_query_hub_options_vision_depth_order_a ssd_query_hub_options_vision_depth_order_b
     ssd_query_version PROPERTIES
     FAIL_REGULAR_EXPRESSION "attempted to load;unexpected backend")
 # with other arguments, the same options reach the parser, which loads the backends first
@@ -329,7 +342,8 @@ inferssd_ci_test(test-ssd-backend-free-query
     ssd_query_hub_options_projector_llava_model ssd_query_hub_options_projector_prefixed_base
     ssd_query_hub_options_projector_variant_order_a ssd_query_hub_options_projector_variant_order_b
     ssd_query_hub_options_minicpmo55 ssd_query_hub_plan_minicpmo55
-    ssd_query_hub_options_vision_name_preserved
+    ssd_query_hub_options_vision_name_preserved ssd_query_hub_options_nested_modality_models
+    ssd_query_hub_options_vision_depth_order_a ssd_query_hub_options_vision_depth_order_b
     ssd_query_version
     ssd_query_option_value ssd_query_mixed_args ssd_query_facts_mixed)
 

@@ -603,22 +603,6 @@ static std::string gguf_parent_dir_lower(const std::string & path) {
     return gguf_lower(path.substr(start, slash - start));
 }
 
-static bool gguf_has_delimited_token(const std::string & lower_name, const std::string & token) {
-    size_t pos = 0;
-    while ((pos = lower_name.find(token, pos)) != std::string::npos) {
-        const bool left_ok = pos == 0 ||
-            lower_name[pos - 1] == '-' || lower_name[pos - 1] == '_' || lower_name[pos - 1] == '.';
-        const size_t end = pos + token.size();
-        const bool right_ok = end == lower_name.size() ||
-            lower_name[end] == '-' || lower_name[end] == '_' || lower_name[end] == '.';
-        if (left_ok && right_ok) {
-            return true;
-        }
-        ++pos;
-    }
-    return false;
-}
-
 static bool gguf_is_single_quant_token(const std::string & token) {
     static const std::regex re_single("^(f16|f32|f64|bf16|fp8|fp16|fp32|mxfp4|nvfp4|q[1-8])$");
     return std::regex_match(token, re_single);
@@ -682,7 +666,7 @@ static size_t gguf_quant_token_span(const std::vector<std::string> & raw, size_t
     return 0;
 }
 
-static std::vector<std::string> gguf_family_tokens(const std::string & path, bool projector) {
+static std::vector<std::string> gguf_split_name_tokens(const std::string & path) {
     const auto split = get_gguf_split_info(path);
     const std::string name = gguf_basename_lower(split.prefix);
 
@@ -698,8 +682,30 @@ static std::vector<std::string> gguf_family_tokens(const std::string & path, boo
         }
         pos = end + 1;
     }
+    return raw;
+}
 
-    const bool in_vision_dir = projector && gguf_parent_dir_lower(path) == "vision";
+static std::string gguf_trailing_stem_token(const std::string & path) {
+    const auto raw = gguf_split_name_tokens(path);
+    std::string last;
+    for (size_t i = 0; i < raw.size(); ) {
+        if (const size_t qspan = gguf_quant_token_span(raw, i); qspan > 0) {
+            i += qspan;
+            continue;
+        }
+        last = raw[i];
+        ++i;
+    }
+    return last;
+}
+
+static std::vector<std::string> gguf_family_tokens(const std::string & path, bool projector) {
+    const auto raw = gguf_split_name_tokens(path);
+    const std::string filename = gguf_basename_lower(path);
+    const bool strip_trailing_vision = projector &&
+        filename.find("mmproj") == std::string::npos &&
+        gguf_parent_dir_lower(path) == "vision";
+
     std::vector<std::string> tokens;
     for (size_t i = 0; i < raw.size(); ) {
         if (projector && raw[i] == "mmproj") {
@@ -711,16 +717,15 @@ static std::vector<std::string> gguf_family_tokens(const std::string & path, boo
             }
             continue;
         }
-        if (in_vision_dir && raw[i] == "vision") {
-            ++i;
-            continue;
-        }
         if (const size_t qspan = gguf_quant_token_span(raw, i); qspan > 0) {
             i += qspan;
             continue;
         }
         tokens.push_back(raw[i]);
         ++i;
+    }
+    if (strip_trailing_vision && !tokens.empty() && tokens.back() == "vision") {
+        tokens.pop_back();
     }
     return tokens;
 }
@@ -805,7 +810,7 @@ static hf_cache::hf_file find_best_mmproj(const hf_cache::hf_files & files,
             continue;
         }
 
-        size_t depth = dir - mmproj_parts.begin();
+        size_t depth = mmproj_dir - mmproj_parts.begin();
         auto bits = extract_quant_bits(f.path);
         auto diff = std::abs(bits - model_bits);
 
@@ -834,11 +839,9 @@ static bool gguf_filename_is_model(const std::string & filepath) {
 static common_hf_file_role gguf_filename_role(const std::string & path) {
     const auto filename = gguf_basename_lower(path);
     const auto parent_dir = gguf_parent_dir_lower(path);
-    const auto stem = string_ends_with(filename, ".gguf")
-        ? filename.substr(0, filename.size() - 5)
-        : filename;
+    const auto trailing = gguf_trailing_stem_token(path);
     if (filename.find("mmproj") != std::string::npos ||
-            (parent_dir == "vision" && gguf_has_delimited_token(stem, "vision"))) {
+            (parent_dir == "vision" && trailing == "vision")) {
         return common_hf_file_role::projector;
     }
     if (string_starts_with(filename, "vocoder-") || string_starts_with(filename, "wavtokenizer-")) {
@@ -853,10 +856,8 @@ static common_hf_file_role gguf_filename_role(const std::string & path) {
     }
     if (string_starts_with(filename, "engram-") || string_starts_with(filename, "ple-") ||
             string_starts_with(filename, "lora-") ||
-            parent_dir == "tts" ||
-            (parent_dir == "audio" && (gguf_has_delimited_token(stem, "audio") ||
-                                       gguf_has_delimited_token(stem, "whisper") ||
-                                       gguf_has_delimited_token(stem, "projector")))) {
+            (parent_dir == "tts" && (trailing == "tts" || trailing == "projector")) ||
+            (parent_dir == "audio" && (trailing == "audio" || trailing == "whisper" || trailing == "projector"))) {
         return common_hf_file_role::attachment;
     }
     if (string_starts_with(filename, "mtp-") || string_starts_with(filename, "draft-") ||
