@@ -521,9 +521,16 @@ static void launch_iq1m_mmf_switch_bn(
     }
 }
 
-static bool iq1m_layout_supported(const ggml_tensor * src0, const ggml_tensor * src1) {
+static bool iq1m_layout_supported(const ggml_tensor * src0, const ggml_tensor * src1, bool mul_mat_id) {
     const size_t ts_src0 = sizeof(block_iq1_m);
-    return src0->nb[0] == ts_src0 &&
+    const size_t row_bytes_src0 = (size_t) (src0->ne[0] / QK_K) * ts_src0;
+    // Match baseline ggml_cuda_op_mul_mat_cublas FP16 contiguity contract:
+    // non-contiguous dense weights or padded expert rows fall back to FP32 dequant + SGEMM.
+    const bool src0_cont_ok = mul_mat_id
+        ? (src0->ne[1] <= 1 || src0->nb[1] == row_bytes_src0)
+        : ggml_is_contiguous(src0);
+    return src0_cont_ok &&
+           src0->nb[0] == ts_src0 &&
            (uintptr_t) src0->data % sizeof(uint32_t) == 0 &&
            src0->view_offs % sizeof(uint32_t) == 0 &&
            src0->nb[1] % ts_src0 == 0 &&
@@ -544,7 +551,8 @@ bool ggml_cuda_mmf_iq1m_supported(int cc) {
     GGML_UNUSED(cc);
     return false;
 #else
-    return turing_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
+    return fast_fp16_hardware_available(cc) &&
+           (turing_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc));
 #endif
 }
 
@@ -566,7 +574,7 @@ bool ggml_cuda_should_use_mmf_iq1m(
         ncols <= 0 || ncols > INT_MAX || (ncols + 15) / 16 > UINT16_MAX) {
         return false;
     }
-    if (!iq1m_layout_supported(src0, src1)) {
+    if (!iq1m_layout_supported(src0, src1, mul_mat_id)) {
         return false;
     }
     if (dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 ||

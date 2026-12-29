@@ -563,9 +563,10 @@ static bool test_iq1m_mmid_and_transposed_ids(
 
     const auto out_contig = eval_mmid(false);
     const double nmse_contig = compute_nmse(out_contig, ref);
-    if (!std::isfinite(nmse_contig) || nmse_contig > 1e-8) {
-        std::fprintf(stderr, "FAIL [iq1m-mmid-contig M=%lld K=%lld E=%lld U=%lld N=%lld ne11=%lld]: nmse=%.3e\n",
-                     (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ne11, nmse_contig);
+    const double contig_tol = (N > 8) ? 1e-8 : 5e-4;
+    if (!std::isfinite(nmse_contig) || nmse_contig > contig_tol) {
+        std::fprintf(stderr, "FAIL [iq1m-mmid-contig M=%lld K=%lld E=%lld U=%lld N=%lld ne11=%lld]: nmse=%.3e (tol=%.1e)\n",
+                     (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ne11, nmse_contig, contig_tol);
         return false;
     }
     std::printf("PASS [iq1m-mmid-contig]: iq1_m  M=%3lld K=%3lld E=%lld U=%lld N=%3lld ne11=%lld nmse=%.3e\n",
@@ -583,6 +584,393 @@ static bool test_iq1m_mmid_and_transposed_ids(
     }
     std::printf("PASS [iq1m-mmid-transposed-ids]: iq1_m  M=%3lld K=%3lld E=%lld U=%lld N=%3lld ne11=%lld nmse=%.3e\n",
                 (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ne11, nmse_trans);
+    return true;
+}
+
+static void fill_iq1m_const_block(uint8_t * blk, uint16_t d_f16_bits) {
+    // qs=0, qh=0 -> grid 0 (-1 + 0.125 = -0.875), unit sub-block scales (sc_odd = 1), block scale d_f16
+    std::memset(blk, 0, 48);
+    uint16_t sc[4] = {
+        uint16_t((d_f16_bits & 0x000Fu) << 12),
+        uint16_t((d_f16_bits & 0x00F0u) << 8),
+        uint16_t((d_f16_bits & 0x0F00u) << 4),
+        uint16_t( d_f16_bits & 0xF000u),
+    };
+    std::memcpy(blk + 48, sc, sizeof(sc));
+}
+
+// F4: Padded IQ1_M weight rows (non-contiguous src0) must keep baseline FP32 dequant + SGEMM precision
+// rather than rounding FP16-underflowing activations (2^-26) to zero, for both dense and expert slices.
+static bool test_iq1m_padded_weight_rows_fp32_precision(ggml_backend_t gpu) {
+    const ggml_type tp = GGML_TYPE_IQ1_M;
+    const int64_t K = 256;
+    const int64_t K_backing = 512;
+    const int64_t M = 64;
+    const int64_t N = 16;
+    const size_t  type_size = ggml_type_size(tp); // 56 bytes
+    const size_t  backing_row_bytes = ggml_row_size(tp, K_backing); // 112 bytes
+    const float   act_val = std::ldexp(1.0f, -26); // underflows FP16 subnormal min (2^-24) to 0
+    const float   expected = -0.875f * (float) K * act_val; // -3.337860107421875e-6f
+
+    bool ok = true;
+
+    // 1. Dense [256, 64] view from [512, 64] with 112-byte row pitch, aligned F32 [256, 16] activations
+    {
+        std::vector<uint8_t> w_host((size_t) M * backing_row_bytes, 0xFF);
+        for (int64_t r = 0; r < M; ++r) {
+            fill_iq1m_const_block(w_host.data() + (size_t) r * backing_row_bytes, 0x3C00u); // d = 1.0
+            fill_iq1m_const_block(w_host.data() + (size_t) r * backing_row_bytes + type_size, 0x4000u); // padded col = 2.0
+        }
+        std::vector<float> b_host((size_t) (N * K), act_val);
+
+        ggml_init_params ip = { 8 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a_backing = ggml_new_tensor_2d(ctx, tp, K_backing, M);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+
+        ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * a_view = ggml_view_2d(gctx, a_backing, K, M, backing_row_bytes, 0);
+        ggml_tensor * c = ggml_mul_mat(gctx, a_view, b);
+        ggml_set_output(c);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, c);
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        GGML_ASSERT(wbuf != nullptr);
+        ggml_backend_tensor_set(a_backing, w_host.data(), 0, w_host.size());
+        ggml_backend_tensor_set(b, b_host.data(), 0, b_host.size() * sizeof(float));
+
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+        GGML_ASSERT(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(gpu);
+
+        std::vector<float> out((size_t) (M * N));
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+
+        ggml_gallocr_free(alloc);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+
+        float max_err = 0.0f;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (!std::isfinite(out[i]) || std::fabs(out[i] - expected) > 1e-10f) {
+                std::fprintf(stderr, "FAIL [iq1m-padded-w-dense]: idx=%zu got=%.9e expected=%.9e\n",
+                             i, out[i], expected);
+                ok = false;
+                break;
+            }
+            max_err = std::max(max_err, std::fabs(out[i] - expected));
+        }
+        if (ok) {
+            std::printf("PASS [iq1m-padded-w-dense]: iq1_m M=%lld K=%lld pitch=%zu N=%lld got=%.7e max_err=%.3e\n",
+                        (long long) M, (long long) K, backing_row_bytes, (long long) N, out[0], max_err);
+        }
+    }
+
+    // 2. MUL_MAT_ID [256, 64, 2] view from [512, 64, 2] with 112-byte row pitch, N=16 (each expert gets 16 > 8 tokens)
+    {
+        const int64_t E = 2;
+        const int64_t U = 2;
+        const size_t  expert_bytes = (size_t) M * backing_row_bytes;
+        std::vector<uint8_t> w_host((size_t) E * expert_bytes, 0xFF);
+        for (int64_t e = 0; e < E; ++e) {
+            for (int64_t r = 0; r < M; ++r) {
+                uint8_t * row = w_host.data() + (size_t) e * expert_bytes + (size_t) r * backing_row_bytes;
+                fill_iq1m_const_block(row, 0x3C00u);
+                fill_iq1m_const_block(row + type_size, 0x4000u);
+            }
+        }
+        std::vector<float> b_host((size_t) (N * K), act_val);
+        std::vector<int32_t> ids_host((size_t) (N * U));
+        for (int64_t t = 0; t < N; ++t) {
+            ids_host[(size_t) t * U + 0] = 0;
+            ids_host[(size_t) t * U + 1] = 1;
+        }
+
+        ggml_init_params ip = { 8 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * a_backing = ggml_new_tensor_3d(ctx, tp, K_backing, M, E);
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, N);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, U, N);
+
+        ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * a_view = ggml_view_3d(gctx, a_backing, K, M, E, backing_row_bytes, expert_bytes, 0);
+        ggml_tensor * c = ggml_mul_mat_id(gctx, a_view, b, ids);
+        ggml_set_output(c);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, c);
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        GGML_ASSERT(wbuf != nullptr);
+        ggml_backend_tensor_set(a_backing, w_host.data(), 0, w_host.size());
+        ggml_backend_tensor_set(b, b_host.data(), 0, b_host.size() * sizeof(float));
+        ggml_backend_tensor_set(ids, ids_host.data(), 0, ids_host.size() * sizeof(int32_t));
+
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+        GGML_ASSERT(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(gpu);
+
+        std::vector<float> out((size_t) (N * U * M));
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+
+        ggml_gallocr_free(alloc);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+
+        bool mmid_ok = true;
+        float max_err = 0.0f;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (!std::isfinite(out[i]) || std::fabs(out[i] - expected) > 1e-10f) {
+                std::fprintf(stderr, "FAIL [iq1m-padded-w-mmid]: idx=%zu got=%.9e expected=%.9e\n",
+                             i, out[i], expected);
+                mmid_ok = false;
+                break;
+            }
+            max_err = std::max(max_err, std::fabs(out[i] - expected));
+        }
+        ok &= mmid_ok;
+        if (mmid_ok) {
+            std::printf("PASS [iq1m-padded-w-mmid]: iq1_m M=%lld K=%lld E=%lld pitch=%zu N=%lld got=%.7e max_err=%.3e\n",
+                        (long long) M, (long long) K, (long long) E, backing_row_bytes, (long long) N, out[0], max_err);
+        }
+    }
+
+    return ok;
+}
+
+// F9: Contiguous IQ1_M view at non-4-byte-aligned offset (e.g. byte offset 2 or 1) must fall back
+// cleanly to alignment-safe dequantize_block_iq1_m without misaligned-address faults.
+static bool test_iq1m_unaligned_weight_offset(ggml_backend_t gpu, size_t byte_offset) {
+    const ggml_type tp = GGML_TYPE_IQ1_M;
+    const int64_t K = 256;
+    const int64_t M = 64;
+    const int64_t N = 16;
+    const size_t  row_bytes = ggml_row_size(tp, K); // 56 bytes
+    const size_t  nbytes = (size_t) M * row_bytes;
+
+    std::mt19937 rng(9001 + (uint32_t) byte_offset * 17u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<uint8_t> a_q(nbytes, 0);
+    for (int64_t r = 0; r < M / 2; ++r) {
+        fill_iq1m_const_block(a_q.data() + (size_t) r * row_bytes, 0x3C00u);
+    }
+    std::vector<float> a_rand((size_t) (M - M / 2) * K);
+    for (float & v : a_rand) v = dist(rng);
+    ggml_quantize_chunk(tp, a_rand.data(), a_q.data() + (size_t) (M / 2) * row_bytes, 0, M - M / 2, K, nullptr);
+
+    std::vector<float> b_host((size_t) (N * K));
+    for (int64_t col = 0; col < N; ++col) {
+        for (int64_t k = 0; k < K; ++k) {
+            b_host[(size_t) col * K + k] = (col < 4) ? 1.0f : dist(rng);
+        }
+    }
+
+    // Backing allocation has 1 extra row (56 bytes) so byte_offset in [1..55] fits cleanly.
+    GGML_ASSERT(byte_offset > 0 && byte_offset < row_bytes);
+    std::vector<uint8_t> backing_host((size_t) (M + 1) * row_bytes, 0xFF);
+    std::memcpy(backing_host.data() + byte_offset, a_q.data(), nbytes);
+
+    ggml_init_params ip = { 8 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * a_backing = ggml_new_tensor_2d(ctx, tp, K, M + 1);
+    ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+
+    ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+    ggml_context * gctx = ggml_init(gp);
+    ggml_tensor * a_view = ggml_view_2d(gctx, a_backing, K, M, row_bytes, byte_offset);
+    ggml_tensor * c = ggml_mul_mat(gctx, a_view, b);
+    ggml_set_output(c);
+    ggml_cgraph * gf = ggml_new_graph(gctx);
+    ggml_build_forward_expand(gf, c);
+
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+    GGML_ASSERT(wbuf != nullptr);
+    ggml_backend_tensor_set(a_backing, backing_host.data(), 0, backing_host.size());
+    ggml_backend_tensor_set(b, b_host.data(), 0, b_host.size() * sizeof(float));
+
+    ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+    GGML_ASSERT(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(gpu);
+
+    std::vector<float> out((size_t) (M * N));
+    ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+
+    ggml_gallocr_free(alloc);
+    ggml_free(gctx);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(ctx);
+
+    const auto ref = cpu_iq1m_fp16_ref(a_q, b_host, M, K, N);
+    const float expected_det = -0.875f * (float) K;
+    for (int64_t col = 0; col < 4; ++col) {
+        for (int64_t r = 0; r < M / 2; ++r) {
+            const float v = out[(size_t) col * M + r];
+            if (!std::isfinite(v) || std::fabs(v - expected_det) > 1e-3f) {
+                std::fprintf(stderr, "FAIL [iq1m-unaligned-w offs=%zu]: det row=%lld col=%lld got=%.4f expected=%.4f\n",
+                             byte_offset, (long long) r, (long long) col, v, expected_det);
+                return false;
+            }
+        }
+    }
+    const double nmse = compute_nmse(out, ref);
+    if (!std::isfinite(nmse) || nmse > 1e-5) {
+        std::fprintf(stderr, "FAIL [iq1m-unaligned-w offs=%zu]: nmse=%.3e\n", byte_offset, nmse);
+        return false;
+    }
+    std::printf("PASS [iq1m-unaligned-w]: iq1_m M=%lld K=%lld N=%lld offset=%zu nmse=%.3e\n",
+                (long long) M, (long long) K, (long long) N, byte_offset, nmse);
+    return true;
+}
+
+struct pool_growth_log_state {
+    int warnings = 0;
+};
+
+static void pool_growth_log_cb(enum ggml_log_level level, const char * text, void * user_data) {
+    auto * st = static_cast<pool_growth_log_state *>(user_data);
+    if ((level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR) && text != nullptr) {
+        if (std::strstr(text, "past its") != nullptr ||
+            std::strstr(text, "reservation") != nullptr ||
+            std::strstr(text, "grows by") != nullptr) {
+            st->warnings++;
+            std::fprintf(stderr, "POOL_GROWTH_WARN: %s", text);
+        }
+    }
+}
+
+// F8: Verify graph_reserve covers every reachable per-expert dispatch (MMVQ, fused IQ1_M Split-K, BLAS)
+// in the sorted MUL_MAT_ID fallback with zero pool growth during execution.
+static bool test_iq1m_mmid_reserve_no_pool_growth(
+        ggml_backend_dev_t dev, ggml_backend_t cpu, int64_t M, int64_t K, int64_t E, int64_t U, int64_t N) {
+    const ggml_type tp = GGML_TYPE_IQ1_M;
+    const size_t row_bytes = ggml_row_size(tp, K);
+    const size_t type_size = ggml_type_size(tp);
+    const int64_t nblocks = K / ggml_blck_size(tp);
+
+    // Deterministic blocks: expert e uses scale d = 1.0 (0x3C00) for even experts, 0.5 (0x3800) for odd experts.
+    std::vector<uint8_t> w_q((size_t) (E * M) * row_bytes);
+    uint8_t blk_even[56], blk_odd[56];
+    fill_iq1m_const_block(blk_even, 0x3C00u);
+    fill_iq1m_const_block(blk_odd,  0x3800u);
+    for (int64_t e = 0; e < E; ++e) {
+        const uint8_t * pat = (e & 1) ? blk_odd : blk_even;
+        uint8_t * base = w_q.data() + (size_t) (e * M) * row_bytes;
+        for (int64_t r = 0; r < M; ++r) {
+            uint8_t * row = base + (size_t) r * row_bytes;
+            for (int64_t b = 0; b < nblocks; ++b) {
+                std::memcpy(row + (size_t) b * type_size, pat, type_size);
+            }
+        }
+    }
+
+    std::vector<float> b_host((size_t) (N * K), 1.0f);
+    // Balanced routing: every expert receives exactly (N * U) / E tokens.
+    GGML_ASSERT(U <= E && (N * U) % E == 0);
+    std::vector<int32_t> ids_trans((size_t) (N * U));
+    for (int64_t t = 0; t < N; ++t) {
+        for (int64_t u = 0; u < U; ++u) {
+            const int32_t e = (int32_t) ((t * U + u) % E);
+            ids_trans[(size_t) u * N + t] = e;
+        }
+    }
+
+    // Use a fresh backend instance so prior tests cannot leave an oversized pool reservation.
+    ggml_backend_t gpu_case = ggml_backend_dev_init(dev, nullptr);
+    GGML_ASSERT(gpu_case != nullptr);
+
+    pool_growth_log_state log_state;
+    ggml_log_set(pool_growth_log_cb, &log_state);
+
+    ggml_init_params ip = { 8 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * a = ggml_new_tensor_3d(ctx, tp, K, M, E);
+    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, N);
+    ggml_tensor * ids_backing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, N, U);
+
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx, gpu_case);
+    GGML_ASSERT(wbuf != nullptr);
+    ggml_backend_tensor_set(a, w_q.data(), 0, w_q.size());
+    ggml_backend_tensor_set(b, b_host.data(), 0, b_host.size() * sizeof(float));
+    ggml_backend_tensor_set(ids_backing, ids_trans.data(), 0, ids_trans.size() * sizeof(int32_t));
+
+    ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+    ggml_context * gctx = ggml_init(gp);
+    ggml_tensor * ids_in = ggml_transpose(gctx, ids_backing);
+    ggml_tensor * c = ggml_mul_mat_id(gctx, a, b, ids_in);
+    ggml_set_output(c);
+    ggml_cgraph * gf = ggml_new_graph(gctx);
+    ggml_build_forward_expand(gf, c);
+
+    ggml_backend_t backends[2] = { gpu_case, cpu };
+    ggml_backend_buffer_type_t bufts[2] = {
+        ggml_backend_get_default_buffer_type(gpu_case),
+        ggml_backend_get_default_buffer_type(cpu),
+    };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+    GGML_ASSERT(sched != nullptr);
+    ggml_backend_sched_set_tensor_backend(sched, c, gpu_case);
+
+    bool ok = ggml_backend_sched_reserve(sched, gf);
+    if (!ok) {
+        std::fprintf(stderr, "FAIL [iq1m-mmid-reserve M=%lld K=%lld E=%lld U=%lld N=%lld]: sched_reserve failed\n",
+                     (long long) M, (long long) K, (long long) E, (long long) U, (long long) N);
+    }
+    if (ok) {
+        ok = ggml_backend_sched_alloc_graph(sched, gf);
+    }
+    if (ok) {
+        ok = ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
+        ggml_backend_synchronize(gpu_case);
+    }
+
+    std::vector<float> out((size_t) (N * U * M));
+    if (ok) {
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+    }
+
+    ggml_log_set(nullptr, nullptr);
+    ggml_backend_sched_free(sched);
+    ggml_free(gctx);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(ctx);
+    ggml_backend_free(gpu_case);
+
+    if (log_state.warnings != 0) {
+        std::fprintf(stderr, "FAIL [iq1m-mmid-reserve M=%lld K=%lld E=%lld U=%lld N=%lld]: %d pool growth warning(s)\n",
+                     (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, log_state.warnings);
+        return false;
+    }
+    if (!ok) {
+        return false;
+    }
+
+    // Check sampled rows across every (token, slot) against exact deterministic product.
+    for (int64_t t = 0; t < N; ++t) {
+        for (int64_t u = 0; u < U; ++u) {
+            const int32_t e = ids_trans[(size_t) u * N + t];
+            const float expected = ((e & 1) ? -0.4375f : -0.875f) * (float) K;
+            const float tol = std::fabs(expected) * 5e-3f + 1e-2f;
+            for (int64_t r : { int64_t(0), M / 2, M - 1 }) {
+                const float v = out[((size_t) t * U + u) * M + r];
+                if (!std::isfinite(v) || std::fabs(v - expected) > tol) {
+                    std::fprintf(stderr, "FAIL [iq1m-mmid-reserve M=%lld K=%lld N=%lld]: t=%lld u=%lld r=%lld got=%.4f expected=%.4f\n",
+                                 (long long) M, (long long) K, (long long) N, (long long) t, (long long) u, (long long) r, v, expected);
+                    return false;
+                }
+            }
+        }
+    }
+
+    std::printf("PASS [iq1m-mmid-reserve]: iq1_m M=%4lld K=%4lld E=%lld U=%lld N=%2lld (per-expert=%lld) pool_growth_warns=0\n",
+                (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ((N * U) / E));
     return true;
 }
 
@@ -632,13 +1020,28 @@ int main() {
     ok &= test_iq1m_fp16_precision_and_layouts(gpu, 1027, 2048, 128, false);
     ok &= test_iq1m_fp16_precision_and_layouts(gpu, 131, 1024, 16, false);
 
-    // F7: IQ1_M MUL_MAT_ID contiguous + transposed ids (both ne11=1 broadcast and ne11=U; E=2 hits FP16 fallback, E=8 hits MMVQ fallback at N=16)
+    // F4: padded IQ1_M weight rows must preserve FP32 dequant + SGEMM precision (dense + expert slices)
+    ok &= test_iq1m_padded_weight_rows_fp32_precision(gpu);
+
+    // F9: contiguous IQ1_M weight views at non-4-byte-aligned byte offsets (offset 2 and odd offset 1)
+    ok &= test_iq1m_unaligned_weight_offset(gpu, 2);
+    ok &= test_iq1m_unaligned_weight_offset(gpu, 1);
+
+    // F7: IQ1_M MUL_MAT_ID contiguous + transposed ids at N=8 (RDNA4 MMVQ boundary) and N=16, 64
+    ok &= test_iq1m_mmid_and_transposed_ids(gpu, 64, 256, 2, 2, 8, 1);
     for (int64_t N : { int64_t(16), int64_t(64) }) {
         for (int64_t ne11 : { int64_t(1), int64_t(2) }) {
             ok &= test_iq1m_mmid_and_transposed_ids(gpu, 67, 256, 8, 2, N, ne11);
         }
     }
     ok &= test_iq1m_mmid_and_transposed_ids(gpu, 67, 256, 2, 2, 16, 1);
+
+    // F8: Graph reserve followed by execution with zero pool growth across MMVQ & Split-K fallback regimes
+    ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu,   67,  256, 8, 2, 16); // 4-tok MMVQ slices
+    ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu,   64,  256, 2, 2,  8); // N=8 transposed-ID fallback
+    ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu, 4032, 4096, 8, 2, 64); // 82-SM Split-K reproducer
+    ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu, 2048, 4096, 8, 2, 64); // 64-CU RDNA4 Split-K reproducer
+    ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu, 6144, 4096, 8, 2, 64); // 170-SM VMM-boundary Split-K reproducer
 
     ggml_backend_free(cpu);
     ggml_backend_free(gpu);
