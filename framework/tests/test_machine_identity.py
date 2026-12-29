@@ -666,25 +666,21 @@ def test_memory_probe_wherever_cuda_runs():
 
 
 def test_regular_files_skips_unreadable_entries_during_directory_walk(tmp_path, monkeypatch):
-    good = tmp_path / "model.gguf"
-    good.write_bytes(b"weights")
-    broken = tmp_path / "sub" / "vanished.bin"
+    broken = tmp_path / "sub" / "disappearing.bin"
     broken.parent.mkdir()
     broken.write_bytes(b"temp")
+    good = broken.parent / "model.gguf"
+    good.write_bytes(b"weights")
 
-    real_stat = os.stat
-    broken_calls = 0
+    real_isfile = os.path.isfile
 
-    def flaky_stat(path, *args, **kwargs):
-        nonlocal broken_calls
-        if os.fspath(path) == str(broken):
-            broken_calls += 1
-            # Let os.path.isfile() succeed on the first stat, then fail on os.stat(real).
-            if broken_calls >= 2:
-                raise FileNotFoundError(2, "No such file or directory", str(path))
-        return real_stat(path, *args, **kwargs)
+    def remove_after_check(path):
+        is_file = real_isfile(path)
+        if is_file and path == str(broken):
+            broken.unlink()
+        return is_file
 
-    monkeypatch.setattr(os, "stat", flaky_stat)
+    monkeypatch.setattr(os.path, "isfile", remove_after_check)
     found = NativeHost().regular_files(str(tmp_path))
     assert found == [(os.path.realpath(str(good)), 7)]
 
