@@ -1358,7 +1358,7 @@ int main() {
     {
         bool caps_ok = true;
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(vk_dev);
-        using destroy_null_fn = void (*)();
+        using destroy_null_fn = bool (*)();
         using configure_cm_fn = bool (*)(bool, bool, bool, bool, bool, bool, bool *, bool *, int *, int *);
         auto destroy_null = reinterpret_cast<destroy_null_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_destroy_uninitialized_device"));
@@ -1368,7 +1368,10 @@ int main() {
             std::fprintf(stderr, "Vulkan coopmat/dtor test hooks missing\n");
             caps_ok = false;
         } else {
-            destroy_null();
+            if (!destroy_null()) {
+                std::fprintf(stderr, "failed device creation must clear the cached device and propagate the error\n");
+                caps_ok = false;
+            }
 
             bool cm_sup = false, bf16_sup = false;
             int bf16_ext = -1, cm_ext = -1;
@@ -1403,7 +1406,7 @@ int main() {
             configure_cm(
                 true, true, true, false, true, true,
                 &cm_sup, &bf16_sup, &bf16_ext, &cm_ext);
-            if (!cm_sup || (bf16_compiled && !bf16_sup) || bf16_ext != 1 || cm_ext != 1) {
+            if (!cm_sup || bf16_sup != bf16_compiled || bf16_ext != 1 || cm_ext != 1) {
                 std::fprintf(stderr,
                     "coopmat_bf16 Case 3 failed: compiled=%d cm_sup=%d bf16_sup=%d bf16_ext=%d cm_ext=%d\n",
                     int(bf16_compiled), int(cm_sup), int(bf16_sup), bf16_ext, cm_ext);
@@ -1417,6 +1420,17 @@ int main() {
             if (cm_sup || bf16_sup || bf16_ext != 1 || cm_ext != 0) {
                 std::fprintf(stderr,
                     "coopmat_bf16 Case 4 failed: cm_sup=%d bf16_sup=%d bf16_ext=%d cm_ext=%d\n",
+                    int(cm_sup), int(bf16_sup), bf16_ext, cm_ext);
+                caps_ok = false;
+            }
+
+            // Case 5: GGML_VK_DISABLE_BFLOAT16 suppresses BF16 even with matching shapes and features.
+            configure_cm(
+                true, true, true, true, true, true,
+                &cm_sup, &bf16_sup, &bf16_ext, &cm_ext);
+            if (!cm_sup || bf16_sup || bf16_ext != 0 || cm_ext != 1) {
+                std::fprintf(stderr,
+                    "coopmat_bf16 Case 5 failed: cm_sup=%d bf16_sup=%d bf16_ext=%d cm_ext=%d\n",
                     int(cm_sup), int(bf16_sup), bf16_ext, cm_ext);
                 caps_ok = false;
             }

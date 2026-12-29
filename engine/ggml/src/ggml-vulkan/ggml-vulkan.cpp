@@ -6310,6 +6310,18 @@ static void ggml_vk_configure_coopmat_and_extensions(
 #endif
 }
 
+// A refused device must not satisfy the next lookup. The caller keeps its local
+// reference for logging while the exception propagates.
+template <typename Create>
+static vk::Device ggml_vk_create_device(vk_device & cached, Create create) {
+    try {
+        return create();
+    } catch (const vk::SystemError &) {
+        cached.reset();
+        throw;
+    }
+}
+
 static vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -6885,10 +6897,11 @@ static vk_device ggml_vk_get_device(size_t idx) {
             .setPEnabledExtensionNames(device_extensions);
         device_create_info.setPNext(&device_features2);
         try {
-            device->device = device->physical_device.createDevice(device_create_info);
+            device->device = ggml_vk_create_device(vk_instance.devices[idx], [&] {
+                return device->physical_device.createDevice(device_create_info);
+            });
         } catch (const vk::SystemError & e) {
             ggml_vk_log_device_refused(idx, device->properties, driver_props, ext_props, device_extensions, e.what());
-            vk_instance.devices[idx].reset();
             throw;
         }
 
@@ -22480,9 +22493,17 @@ static void ggml_backend_vk_test_get_sync_staging_stats(
     if (transfer_cmds) { *transfer_cmds = ctx->transfer_cmd_pool.cmd_buffers.size(); }
 }
 
-static void ggml_backend_vk_test_destroy_uninitialized_device() {
-    vk_device_struct dev;
-    dev.name = "VulkanTestNull";
+static bool ggml_backend_vk_test_destroy_uninitialized_device() {
+    vk_device cached = std::make_shared<vk_device_struct>();
+    cached->name = "VulkanTestNull";
+    try {
+        ggml_vk_create_device(cached, []() -> vk::Device {
+            throw vk::SystemError(vk::Result::eErrorExtensionNotPresent, "test device creation refused");
+        });
+    } catch (const vk::SystemError & e) {
+        return !cached && e.code().value() == VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    return false;
 }
 
 static bool ggml_backend_vk_test_configure_coopmat_and_extensions(
