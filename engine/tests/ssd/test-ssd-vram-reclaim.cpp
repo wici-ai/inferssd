@@ -14,7 +14,8 @@
 //    in flight, and collect reports that upload as aborted;
 //  - with the host-memory ledger's envelope (a cgroup memory.max) tighter than the modeled DRAM: the ledger counts
 //    the tier's storage, which the cgroup does not charge, so auto grows to the envelope less the RAM cache's demand;
-//    a tier no phase armed gives a block back to an allocation that would fail.
+//    a tier no phase armed gives a block back to an allocation that would fail;
+//  - a prompt pass's transient scratch is admitted where the DRAM has no room left for the tier's own growth.
 // Shared lifecycle assertions use the retained explicit Q4_K format engine.
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
@@ -73,15 +74,16 @@ void card_hold(int, size_t bytes) { card_budget.hold(bytes); }
 void card_release(int, size_t bytes) { card_budget.release(bytes); }
 void card_anchor(int) { card_held_at_anchor = card_budget.held(); card_budget.anchor(card_free()); }
 void card_state(int, size_t * held_bytes, size_t * reachable) { *held_bytes = card_budget.held(); *reachable = card_budget.reachable(); }
-// The envelope the host-memory ledger reads: a cgroup memory.max, its usage, and a MemAvailable that never binds.
+// The envelope the host-memory ledger reads: a cgroup memory.max, its usage, and a MemAvailable that binds only when
+// a case lowers it.
 struct envelope_files {
-    uint64_t limit = 0, current = uint64_t(1) << 30;
+    uint64_t limit = 0, current = uint64_t(1) << 30, available = uint64_t(256) << 30;
     bool read(const std::string & path, std::string & text) const {
         if (path == "/proc/self/cgroup") { text = "0::/fixture\n"; }
         else if (path == "/sys/fs/cgroup/fixture/memory.max") { text = std::to_string(limit); }
         else if (path == "/sys/fs/cgroup/fixture/memory.current") { text = std::to_string(current); }
         else if (path == "/sys/fs/cgroup/fixture/memory.stat") { text = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n"; }
-        else if (path == "/proc/meminfo") { text = "MemAvailable: " + std::to_string((uint64_t(256) << 30) / 1024) + " kB\n"; }
+        else if (path == "/proc/meminfo") { text = "MemAvailable: " + std::to_string(available / 1024) + " kB\n"; }
         else { return false; }
         return true;
     }
@@ -350,6 +352,15 @@ int main() {
         require(t.reclaim_one(4096, &freed) == 1 && freed == 14 * stride && t.slot_locations.size() == 16 &&
                 client->state().value.device_held == 16 * stride && !t.poisoned,
                 "an unarmed tier did not give a block back on unified memory");
+        // The caches have filled the DRAM and the envelope has room: growth is refused, and the scratch without which
+        // the whole prompt would run on the CPU is not.
+        files.available = 0;
+        char * growth = nullptr;
+        require(t.allocate_dram(&growth, stride) == cudaErrorMemoryAllocation && !growth,
+                "the tier grew into a DRAM without room");
+        t.allocate_prefill_transient(t.prefill_transient_slots);
+        require(t.prefill_transient_arena && t.prefill_transient_bytes == t.prefill_transient_slots * t.stride,
+                "the prompt pass's scratch was refused as the tier's own growth is");
         modeled = nullptr;
     }
     // host_demand is published only while the unified elastic tier holds reclaimable blocks: deferred init,

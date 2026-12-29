@@ -972,9 +972,9 @@ struct tier {
     }
     // Allocation and physical first touch stay inside the pending reservation.
     // Only fresh storage is cleared; valid residents and uploads are untouched.
-    cudaError_t allocate_dram(char ** output, size_t bytes) {
+    cudaError_t allocate_dram(char ** output, size_t bytes, ssd::host::requester who = ssd::host::requester::gpu_tier) {
         ssd::host::allocation_ticket ticket;
-        try { ticket = take_unified(bytes); }
+        try { ticket = take_unified(bytes, who); }
         catch (const host_budget_refused &) { return cudaErrorMemoryAllocation; } // optional cache growth stops safely
         char * data = nullptr;
         cudaError_t rc = cudaMalloc(reinterpret_cast<void **>(&data), bytes);
@@ -1316,7 +1316,9 @@ struct tier {
         if(prefill_transient_arena || !stride || !slots)return;
         const size_t bytes=stride*slots;
         cuda_check(cudaSetDevice(device));
-        const cudaError_t rc=allocate_dram(&prefill_transient_arena,bytes);
+        // A prompt pass's memory, as its engine's is (reserve_group): on unified memory the caches give room for it.
+        // As the tier's own growth it was refused whenever they had filled the DRAM.
+        const cudaError_t rc=allocate_dram(&prefill_transient_arena,bytes,ssd::host::requester::pass);
         if(rc==cudaSuccess){
             prefill_transient_bytes=bytes;
             std::fprintf(stderr,"[ssd_vram_prefill_scratch] status=ready bytes=%zu slots=%zu ram_min_routes=%zu ssd_min_routes=%zu displacement_slots=0\n",
