@@ -124,10 +124,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdow
 
 void llama_kv_cache_dsa::memory_initial_breakdown(
         bool dynamic_q8,
+        uint32_t resident_cells,
         std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
         std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
-    kv_mla->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
-    kv_lid->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
+    kv_mla->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
+    kv_lid->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
 }
 
 void llama_kv_cache_dsa::set_commit(const commit_cb & commit) {

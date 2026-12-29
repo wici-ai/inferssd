@@ -1542,10 +1542,7 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
         const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n, bool * can_grow = nullptr,
         std::map<ggml_backend_dev_t, size_t> * staging = nullptr, bool * can_spill = nullptr,
         uint32_t * max_cells = nullptr,
-        std::map<ggml_backend_buffer_type_t, size_t> * sizes_q8 = nullptr,
-        std::map<ggml_backend_buffer_type_t, size_t> * init_grow_f16 = nullptr,
-        std::map<ggml_backend_buffer_type_t, size_t> * init_grow_q8 = nullptr,
-        std::map<ggml_backend_buffer_type_t, size_t> * init_fixed = nullptr) {
+        std::map<ggml_backend_buffer_type_t, size_t> * sizes_q8 = nullptr) {
     cparams.n_ctx = cparams.n_ctx_seq = n;
     cparams.n_batch = std::min(cparams.n_batch, n);
     cparams.n_ubatch = std::min(cparams.n_ubatch, n);
@@ -1561,17 +1558,6 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
         }
         if (sizes_q8 && memory) {
             *sizes_q8 = memory->memory_breakdown_dynamic_q8();
-        }
-        if ((init_grow_f16 || init_fixed) && memory) {
-            std::map<ggml_backend_buffer_type_t, size_t> gf16, fix;
-            memory->memory_initial_breakdown(/*dynamic_q8=*/false, gf16, fix);
-            if (init_grow_f16) { *init_grow_f16 = std::move(gf16); }
-            if (init_fixed)    { *init_fixed    = std::move(fix); }
-        }
-        if (init_grow_q8 && memory) {
-            std::map<ggml_backend_buffer_type_t, size_t> gq8, fix_unused;
-            memory->memory_initial_breakdown(/*dynamic_q8=*/true, gq8, fix_unused);
-            *init_grow_q8 = std::move(gq8);
         }
         if (can_grow) {
             *can_grow = memory && memory->get_can_grow();
@@ -1591,6 +1577,29 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
     }
     hparams.no_alloc = no_alloc;
     return sizes;
+}
+
+static void llama_memory_initial_breakdown(const llama_model & model,
+        const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n,
+        bool dynamic_q8, uint32_t resident_cells,
+        std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+        std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) {
+    cparams.n_ctx = cparams.n_ctx_seq = n;
+    cparams.n_batch = std::min(cparams.n_batch, n);
+    cparams.n_ubatch = std::min(cparams.n_ubatch, n);
+    auto & hparams = const_cast<llama_hparams &>(model.hparams);
+    const bool no_alloc = hparams.no_alloc;
+    hparams.no_alloc = true;
+    try {
+        std::unique_ptr<llama_memory_i> memory(model.create_memory(params_mem, cparams));
+        if (memory) {
+            memory->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
+        }
+    } catch (...) {
+        hparams.no_alloc = no_alloc;
+        throw;
+    }
+    hparams.no_alloc = no_alloc;
 }
 
 // Maximum cells a fixed (non-growable) KV cache allocates up front under SSD automatic context sizing.
@@ -1686,14 +1695,13 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
         return 0;
     }
     std::map<ggml_backend_buffer_type_t, size_t> small, large, small_q8, large_q8;
-    std::map<ggml_backend_buffer_type_t, size_t> init_grow_f16, init_grow_q8, init_fixed;
     std::map<ggml_backend_dev_t, size_t> staging;
     bool can_grow = false, can_spill = false;
     uint32_t backend_limit = UINT32_MAX;
     try {
         small = llama_memory_size(model, params_mem, cparams, step, nullptr, nullptr, nullptr, nullptr, &small_q8);
         large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill,
-                                  &backend_limit, &large_q8, &init_grow_f16, &init_grow_q8, &init_fixed);
+                                  &backend_limit, &large_q8);
     } catch (const std::exception & error) {
         LLAMA_LOG_WARN("%s: cannot size the KV cache: %s\n", __func__, error.what());
         return 0;
@@ -1954,10 +1962,20 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             budget->host_buft       = can_host_spill ? host_buft : nullptr;
             budget->dynamic_q8      = has_dynamic_q8;
             budget->resident_cells  = logical > n ? n : 0;
-            // Derive fixed non-growable storage and actual initial-step growable footprints directly
-            // from the sub-caches rather than linear interpolation between step and n_train, so
-            // capped growable caches (e.g. SWA with size_swa < n_train) are neither double-counted
-            // as fixed overhead nor under-reserved in initial_pending_dev.
+            // Derive fixed / bypassed non-spillable storage and actual initial-step growable footprints
+            // at the exact fitted context size and resident_cells threshold, so:
+            //   1. Capped growable caches registered on the budget (logical_size_max > resident_cells)
+            //      are neither double-counted as fixed overhead nor under-reserved in initial_pending_dev.
+            //   2. Capped growable caches bypassed by resident_cells >= logical_size_max reserve their
+            //      full non-spillable capacity once in device_limit / host_limit throughout growth.
+            const uint32_t fitted = logical > n ? logical : n;
+            const bool multi_seq_unified_explicit = !fit_requested && cparams.kv_unified && cparams.n_seq_max > 1;
+            const bool clamp_explicit_ssd = !multi_seq_unified_explicit && !spill_directory.empty() && budget->resident_cells > 0;
+            const uint32_t budget_ctx = (fitted > 0 && fitted < cparams.n_ctx && (fit_requested || clamp_explicit_ssd))
+                ? fitted : cparams.n_ctx_seq;
+            std::map<ggml_backend_buffer_type_t, size_t> init_grow_eff, init_fixed;
+            llama_memory_initial_breakdown(model, params_mem, cparams, budget_ctx,
+                    has_dynamic_q8, budget->resident_cells, init_grow_eff, init_fixed);
             std::map<ggml_backend_dev_t, size_t> dev_init_fixed, dev_init_min;
             size_t host_init_fixed = 0, host_init_min = 0;
             for (const auto & [buft, bytes] : init_fixed) {
@@ -1967,7 +1985,6 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
                 if (!is_dev || shared) { host_init_fixed += bytes; }
                 if (is_dev)            { dev_init_fixed[dev] += bytes; }
             }
-            const auto & init_grow_eff = has_dynamic_q8 ? init_grow_q8 : init_grow_f16;
             for (const auto & [buft, bytes] : init_grow_eff) {
                 ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
                 const bool is_dev = dev && !ggml_backend_buft_is_host(buft);

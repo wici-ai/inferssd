@@ -476,11 +476,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 
 void llama_memory_hybrid_idx::memory_initial_breakdown(
         bool dynamic_q8,
+        uint32_t resident_cells,
         std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
         std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
-    llama_memory_hybrid::memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
+    llama_memory_hybrid::memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
     if (mem_idx) {
-        mem_idx->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
+        mem_idx->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
     }
 }
 

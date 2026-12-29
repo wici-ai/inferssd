@@ -175,12 +175,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa_iswa::memory_bre
 
 void llama_kv_cache_dsa_iswa::memory_initial_breakdown(
         bool dynamic_q8,
+        uint32_t resident_cells,
         std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
         std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
-    kv_dsa->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
-    kv_swa->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
+    kv_dsa->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
+    kv_swa->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
     if (mem_mtp_h) {
-        mem_mtp_h->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
+        mem_mtp_h->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
     }
 }
 

@@ -9937,6 +9937,81 @@ static bool test_initial_kv_spill_under_tight_vram(ggml_backend_t cpu, const std
                      "init_spill 7b-iswa-capped: destroying capped-SWA context returns tracked fake GPU VRAM to zero") && ok;
     }
 
+    // 7c. F8: Capped growable SWA cache bypassed by resident_cells >= size_max (n_swa=8192, n_ubatch=512
+    //     -> size_swa=8704 <= resident_cells=16384 in a 64 MiB KV allowance with 32 MiB extra live VRAM
+    //     headroom simulating a 32 MiB reserve on 96 MiB free VRAM):
+    //     the bypassed SWA cache's full 12.75 MiB non-spillable capacity must be reserved once in device_limit
+    //     (not stranded in initial_pending_dev), so growing base to 24576 and 32768 compresses base layers
+    //     and keeps combined base+SWA VRAM within the 64 MiB allowance (preserving the 32 MiB reserve).
+    {
+        fake_fit_gpu dgpu("FakeIswaBypassedGrowthGPU", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(64) << 20, size_t(256) << 20);
+        dgpu.enforce_vram_limit = true;
+        gguf_context_ptr gguf(gguf_init_empty());
+        llama_model_saver ms(LLM_ARCH_COHERE2, gguf.get());
+        ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_COHERE2));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                  uint32_t(64));
+        ms.add_kv(LLM_KV_CONTEXT_LENGTH,              n_train);
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            uint32_t(128));
+        ms.add_kv(LLM_KV_BLOCK_COUNT,                 uint32_t(8));
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         uint32_t(192));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,    uint32_t(8192));
+        ms.add_kv(LLM_KV_LOGIT_SCALE,                 1.0f);
+        ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS,     1e-5f);
+        ms.add_kv(LLM_KV_TOKENIZER_MODEL,             "no_vocab");
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t devs[2] = { &dgpu.device, nullptr };
+        mparams.devices      = devs;
+        mparams.n_gpu_layers = 999;
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_init_from_user(gguf.get(), zero_init_tensor, nullptr, mparams), llama_model_free);
+        if (model) {
+            for (uint32_t il = 0; il < 8; ++il) {
+                model->hparams.swa_layers[il] = (il >= 5) ? 1u : 0u;
+            }
+        }
+        auto opts = make_opts(/*with_spill=*/false, /*force_zero_host=*/false);
+        ok = require(model != nullptr && opts != nullptr, "init_spill 7c-iswa-bypassed-growth: model created") && ok;
+        if (model && opts) {
+            llama_context_params cp = base_cparams(opts.get());
+            cp.swa_full = false;
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), cp), llama_free);
+            ok = require(ctx != nullptr, "init_spill 7c-iswa-bypassed-growth: context created") && ok;
+            if (ctx) {
+                auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory());
+                ok = require(iswa != nullptr && iswa->get_base() != nullptr && iswa->get_swa() != nullptr,
+                             "init_spill 7c-iswa-bypassed-growth: memory is llama_kv_cache_iswa") && ok;
+                if (iswa && iswa->get_base() && iswa->get_swa()) {
+                    auto b = iswa->get_base()->get_spill_budget();
+                    const size_t swa_full_cap = size_t(3) * 8704 * 512; // 12.75 MiB
+                    ok = require(b != nullptr &&
+                                 iswa->get_swa()->get_size_max() == 8704 &&
+                                 iswa->get_swa()->get_spill_budget() == nullptr &&
+                                 b->resident_cells == 16384 &&
+                                 b->initial_pending_dev[&dgpu.device] == 0 &&
+                                 b->device_limit[&dgpu.device] <= (size_t(64) << 20) - swa_full_cap,
+                                 "init_spill 7c-iswa-bypassed-growth: bypassed SWA reserved 12.75 MiB once with 0 pending") && ok;
+                    // Give 32 MiB extra live VRAM headroom (96 MiB total vs 64 MiB KV allowance) so growth
+                    // enforces the budget limit rather than hitting live OOM.
+                    dgpu.free_vram = size_t(96) << 20;
+                    ok = require(iswa->get_swa()->grow_cells(8704) &&
+                                 iswa->get_base()->grow_cells(24576),
+                                 "init_spill 7c-iswa-bypassed-growth: grew SWA to 8704 and base to 24576") && ok;
+                    ok = require(iswa->get_base()->get_n_layers_quantized() > 0 &&
+                                 dgpu.committed_vram <= (size_t(64) << 20),
+                                 "init_spill 7c-iswa-bypassed-growth: base compressed at 24576 and combined VRAM <= 64 MiB") && ok;
+                    ok = require(iswa->get_base()->grow_cells(32768) &&
+                                 dgpu.committed_vram <= (size_t(64) << 20),
+                                 "init_spill 7c-iswa-bypassed-growth: combined base+SWA VRAM stayed <= 64 MiB at 32768") && ok;
+                }
+            }
+        }
+        ok = require(dgpu.committed_vram == 0,
+                     "init_spill 7c-iswa-bypassed-growth: teardown returned tracked fake GPU VRAM to zero") && ok;
+    }
+
     // 8. F4: K-only (MLA) cache constructed with initial spill budget attached preserves per-stream null
     //    v_stream entries and round-trips a nonempty sequence through state_write / state_read.
     {
@@ -10241,6 +10316,50 @@ static bool test_initial_kv_spill_under_tight_vram(ggml_backend_t cpu, const std
         ok = require(threw && dgpu2.committed_vram == 0 &&
                      budget2->host_used == 0 && budget2->total_spilled_layers == 0,
                      "init_spill 10c2: live VRAM refusal without SSD rejected 16 MiB > 13 MiB host_limit and rolled back") && ok;
+    }
+    {
+        // 10d. F9: Integrated / shared-memory GPU (device_shared=true, 64 MiB device room, 27 MiB host room,
+        //      no HOST tier, no SSD, 8 x 4 MiB layers): startup at 8192 cells compresses 3 layers to Q8_0
+        //      (26.375 MiB <= 27 MiB); when AUTO FA disables dynamic Q8_0, rebuilding 8 F16 layers (32 MiB)
+        //      must enforce host_limit even without a live device allocation refusal, fail cleanly, and
+        //      roll back all VRAM and host accounting to zero.
+        fake_fit_gpu igpu("FakeSharedNoFaHostCapGPU", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(64) << 20, size_t(256) << 20);
+        igpu.enforce_vram_limit = true;
+        auto model = make_model(8);
+        model->hparams.n_embd_head_k_full = 64;
+        model->hparams.n_embd_head_v_full = 64;
+        for (uint32_t il = 0; il < 8; ++il) { model->hparams.n_head_kv_arr[il] = 2; }
+
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->host_spill                  = false;
+        budget->dynamic_q8                  = true;
+        budget->host_limit                  = size_t(27) << 20;
+        budget->device_limit[&igpu.device]  = size_t(64) << 20;
+        budget->device_shared[&igpu.device] = true;
+
+        {
+            llama_kv_cache::scoped_initial_spill_budget guard(budget);
+            llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true, 12288,
+                1, 1, 0, LLAMA_SWA_TYPE_NONE, {}, {}, "f9_", 8192, &igpu.device);
+            ok = require(kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT) == 8 &&
+                         kv.get_n_layers_quantized() == 3 &&
+                         budget->host_used <= budget->host_limit &&
+                         budget->total_spilled_layers == 0,
+                         "init_spill 10d-shared-nofa: Q8 startup compressed 3 layers (26.375 MiB <= 27 MiB host_limit)") && ok;
+            const bool decomp_ok = llama_kv_cache::disable_dynamic_q8_for_budget(budget);
+            ok = require(!decomp_ok &&
+                         igpu.committed_vram == 0 &&
+                         budget->device_used[&igpu.device] == 0 &&
+                         budget->host_used == 0 &&
+                         budget->total_spilled_layers == 0 &&
+                         budget->initial_pending_host == 0,
+                         "init_spill 10d-shared-nofa: disable_dynamic_q8_for_budget refused 32 MiB > 27 MiB host_limit and rolled back cleanly") && ok;
+        }
+        ok = require(igpu.committed_vram == 0 &&
+                     budget->device_used[&igpu.device] == 0 &&
+                     budget->host_used == 0 &&
+                     budget->total_spilled_layers == 0,
+                     "init_spill 10d-shared-nofa: teardown left all shared VRAM and host accounting at zero") && ok;
     }
 
     return ok;

@@ -4687,9 +4687,8 @@ bool llama_kv_cache::alloc_initial_spilled_layers(uint32_t n_cells, bool & any_i
     };
 
     std::map<ggml_backend_dev_t, bool> dev_oom;
-    bool host_oom         = false;
-    bool any_live_refusal = false;
-    uint32_t n_init_host  = 0;
+    bool host_oom        = false;
+    uint32_t n_init_host = 0;
     uint32_t n_init_ssd   = 0;
     uint32_t n_init_q8    = 0;
 
@@ -4749,10 +4748,10 @@ bool llama_kv_cache::alloc_initial_spilled_layers(uint32_t n_cells, bool & any_i
 
         // 1. Allocate RESIDENT when planned (with live OOM reconciliation to Q8_0 / HOST / SSD).
         if (target == kv_tier::RESIDENT) {
-            bool over_host_after_refusal = false;
-            if (any_live_refusal && (layer.home_is_host || layer_is_shared(layer))) {
+            bool over_host = false;
+            if (layer.home_is_host || layer_is_shared(layer)) {
                 const size_t host_oh  = calc_host_overhead(/*include_mask=*/false,
-                        layer_is_shared(layer) ? layer.home_dev : nullptr);
+                        (spill_budget->total_spilled_layers > 0 && layer_is_shared(layer)) ? layer.home_dev : nullptr);
                 const size_t cap_host = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
                 const size_t bytes    = layer_row * size_t(n_cells);
                 if (spill_budget->host_used > cap_host || bytes > cap_host - spill_budget->host_used) {
@@ -4764,15 +4763,15 @@ bool llama_kv_cache::alloc_initial_spilled_layers(uint32_t n_cells, bool & any_i
                             v_type    = GGML_TYPE_Q8_0;
                             layer_row = layer_q8_row_bytes(layer);
                         } else {
-                            over_host_after_refusal = true;
+                            over_host = true;
                         }
                     } else {
-                        over_host_after_refusal = true;
+                        over_host = true;
                     }
                 }
             }
 
-            const bool skipped_oom = over_host_after_refusal ||
+            const bool skipped_oom = over_host ||
                 (!layer.home_is_host && layer.home_dev && dev_oom[layer.home_dev]);
             if (!skipped_oom && try_resident(use_q8)) {
                 continue;
@@ -4780,8 +4779,7 @@ bool llama_kv_cache::alloc_initial_spilled_layers(uint32_t n_cells, bool & any_i
             if (!skipped_oom && !use_q8 && can_dynamic_q8() && try_resident(/*q8_mode=*/true)) {
                 continue;
             }
-            any_live_refusal = true;
-            if (!over_host_after_refusal && !layer.home_is_host && layer.home_dev) {
+            if (!over_host && !layer.home_is_host && layer.home_dev) {
                 dev_oom[layer.home_dev] = true;
             }
             if (layer_can_host_spill(layer)) {
@@ -4824,8 +4822,7 @@ bool llama_kv_cache::alloc_initial_spilled_layers(uint32_t n_cells, bool & any_i
                         continue;
                     }
                     restore_store_meta();
-                    host_oom         = true;
-                    any_live_refusal = true;
+                    host_oom = true;
                 }
             }
             target = kv_tier::SSD;
@@ -5011,6 +5008,46 @@ bool llama_kv_cache::disable_dynamic_q8_for_budget(const std::shared_ptr<llama_k
         }
         GGML_ASSERT(!any_q8);
         ++cache->generation;
+    }
+
+    if (!all_ok) {
+        for (auto & [cache, cur_n] : active) {
+            (void) cur_n;
+            for (auto & layer : cache->layers) {
+                if (layer.tier != kv_tier::RESIDENT || layer.n_committed > 0) {
+                    cache->budget_account(layer, layer.tier, layer.n_committed, kv_tier::RESIDENT, 0);
+                }
+                const ggml_backend_buffer_type_t k_home_buft = layer.k_store.buft;
+                const ggml_backend_buffer_type_t v_home_buft = layer.v_store.buft;
+                const int64_t k_ne0 = layer.k_store.ne0;
+                const int64_t v_ne0 = layer.v_store.ne0;
+                const std::string k_name = layer.k_store.name;
+                const std::string v_name = layer.v_store.name;
+                const bool has_v = !v_name.empty();
+
+                layer.k_store = {};
+                layer.k_store.buft = k_home_buft;
+                layer.k_store.type = cache->orig_type_k;
+                layer.k_store.ne0  = k_ne0;
+                layer.k_store.name = k_name;
+                layer.v_store = {};
+                if (has_v) {
+                    layer.v_store.buft = v_home_buft;
+                    layer.v_store.type = cache->orig_type_v;
+                    layer.v_store.ne0  = v_ne0;
+                    layer.v_store.name = v_name;
+                }
+                layer.tier        = kv_tier::RESIDENT;
+                layer.quantized   = false;
+                layer.n_committed = 0;
+                layer.row_bytes   = cache->layer_f16_row_bytes(layer);
+                cache->rebind_layer_views(layer);
+            }
+            cache->spill.reset();
+        }
+        budget->initial_pending_dev.clear();
+        budget->initial_pending_host = 0;
+        budget->device_initial_spill.clear();
     }
 
     if (budget->synchronize) {
@@ -6895,14 +6932,34 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown_dy
 
 void llama_kv_cache::memory_initial_breakdown(
         bool dynamic_q8,
+        uint32_t resident_cells,
         std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
         std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
     if (kv_shared) {
         return;
     }
+    const uint64_t logical_size_max = uint64_t(size_max) * uint64_t(cell_ratio);
+    const bool bypassed_by_resident = resident_cells > 0 && resident_cells >= logical_size_max;
     if (grow_step == 0) {
         for (const auto & [buft, bytes] : memory_breakdown()) {
             fixed_out[buft] += bytes;
+        }
+        return;
+    }
+    if (bypassed_by_resident) {
+        // Reserve the cache's full non-spillable capacity (size_max cells) once in fixed_out,
+        // including realloc-backed caches whose no_alloc probe tensors only span grow_step cells.
+        for (const auto & layer : layers) {
+            if (layer.k_store.buft) {
+                const size_t align = ggml_backend_buft_get_alignment(layer.k_store.buft);
+                const size_t bytes = ggml_row_size(orig_type_k, layer.k_store.ne0) * size_t(size_max) * size_t(n_stream);
+                fixed_out[layer.k_store.buft] += GGML_PAD(bytes, align);
+            }
+            if (!layer.v_store.name.empty() && layer.v_store.buft) {
+                const size_t align = ggml_backend_buft_get_alignment(layer.v_store.buft);
+                const size_t bytes = ggml_row_size(orig_type_v, layer.v_store.ne0) * size_t(size_max) * size_t(n_stream);
+                fixed_out[layer.v_store.buft] += GGML_PAD(bytes, align);
+            }
         }
         return;
     }

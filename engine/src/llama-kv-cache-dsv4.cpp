@@ -1591,12 +1591,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsv4::memory_breakdo
 
 void llama_kv_cache_dsv4::memory_initial_breakdown(
         bool dynamic_q8,
+        uint32_t resident_cells,
         std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
         std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
-    kv_raw->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
-    kv_csa->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
-    kv_hca->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
-    kv_lid->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
+    kv_raw->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
+    kv_csa->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
+    kv_hca->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
+    kv_lid->memory_initial_breakdown(dynamic_q8, resident_cells, growable_out, fixed_out);
     for (const auto & buft_size : csa_state->memory_breakdown()) {
         fixed_out[buft_size.first] += buft_size.second;
     }

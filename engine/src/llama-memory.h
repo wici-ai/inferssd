@@ -485,12 +485,15 @@ struct llama_memory_i {
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const { return {}; }
 
     // Initial-step breakdown separating growable sub-caches' actual first-step footprint (at
-    // Q8_0 when dynamic_q8 && eligible, else uncompressed) from fixed non-growable storage.
+    // Q8_0 when dynamic_q8 && eligible, else uncompressed) from fixed / non-spillable storage
+    // (including caches whose logical_size_max <= resident_cells and thus bypass the spill budget).
     virtual void memory_initial_breakdown(
             bool dynamic_q8,
+            uint32_t resident_cells,
             std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
             std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
         (void) dynamic_q8;
+        (void) resident_cells;
         (void) growable_out;
         for (const auto & [buft, bytes] : memory_breakdown()) {
             fixed_out[buft] += bytes;
