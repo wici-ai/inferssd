@@ -1312,10 +1312,32 @@ bool test_vulkan_graph_reserve_prealloc(ggml_backend_t vk, ggml_backend_t cpu, g
     return ok;
 }
 
+bool test_vulkan_coopmat_bf16_gating_unit() {
+    if (ssd::gpu::vk_coopmat_bf16_allowed(/*ext=*/false, /*feat=*/true, /*disable=*/false)) {
+        std::fprintf(stderr, "vk_coopmat_bf16_allowed: must reject unadvertised VK_KHR_shader_bfloat16\n");
+        return false;
+    }
+    if (ssd::gpu::vk_coopmat_bf16_allowed(/*ext=*/true, /*feat=*/false, /*disable=*/false)) {
+        std::fprintf(stderr, "vk_coopmat_bf16_allowed: must reject missing shaderBFloat16CooperativeMatrix\n");
+        return false;
+    }
+    if (ssd::gpu::vk_coopmat_bf16_allowed(/*ext=*/true, /*feat=*/true, /*disable=*/true)) {
+        std::fprintf(stderr, "vk_coopmat_bf16_allowed: must honor GGML_VK_DISABLE_BFLOAT16\n");
+        return false;
+    }
+    if (!ssd::gpu::vk_coopmat_bf16_allowed(/*ext=*/true, /*feat=*/true, /*disable=*/false)) {
+        std::fprintf(stderr, "vk_coopmat_bf16_allowed: must allow when extension and feature are present\n");
+        return false;
+    }
+    std::printf("  PASS %-32s\n", "coopmat_bf16_gating_unit");
+    return true;
+}
+
 } // namespace
 
 int main() {
-    if (!test_sync_staging_chunking_unit() || !test_vulkan_prealloc_admission_unit()) {
+    if (!test_sync_staging_chunking_unit() || !test_vulkan_prealloc_admission_unit() ||
+            !test_vulkan_coopmat_bf16_gating_unit()) {
         std::printf("FAIL\n");
         return 1;
     }
@@ -1353,6 +1375,25 @@ int main() {
 
     // 0b. graph_reserve prealloc sizing, structured scratch OOM failure, and ubatch-shrink refit
     ok = ok && test_vulkan_graph_reserve_prealloc(vk, cpu, vk_dev);
+
+    // 0c. Null vk::Device teardown safety after failed vkCreateDevice
+    {
+        bool dtor_ok = true;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(vk_dev);
+        using destroy_null_fn = void (*)();
+        auto destroy_null = reinterpret_cast<destroy_null_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_destroy_uninitialized_device"));
+        if (!destroy_null) {
+            std::fprintf(stderr, "ggml_vk_test_destroy_uninitialized_device hook missing\n");
+            dtor_ok = false;
+        } else {
+            destroy_null();
+        }
+        if (dtor_ok) {
+            std::printf("  PASS %-32s\n", "null_device_dtor");
+        }
+        ok = ok && dtor_ok;
+    }
 
     // 1. RMS_NORM X-dim > 65535 (hidden-dim norm)
     ok = ok && run_case(vk, cpu, "rms_norm_x_66k", [](ggml_context * ctx) {

@@ -1192,7 +1192,13 @@ struct vk_device_struct {
     ~vk_device_struct() {
         VK_LOG_DEBUG("destroy device " << name);
 
-        device.destroyFence(fence);
+        if (!device) {
+            return;
+        }
+
+        if (fence) {
+            device.destroyFence(fence);
+        }
 
         ggml_vk_destroy_buffer(sync_staging);
         for (auto & entry : kv_pinned_host) {
@@ -1213,7 +1219,9 @@ struct vk_device_struct {
         }
         all_pipelines.clear();
 
-        device.destroyDescriptorSetLayout(dsl);
+        if (dsl) {
+            device.destroyDescriptorSetLayout(dsl);
+        }
 
         device.destroy();
     }
@@ -1230,8 +1238,10 @@ void vk_command_pool::init(vk_device& device, vk_queue *q_) {
 }
 
 void vk_command_pool::destroy(vk::Device& device) {
-    device.destroyCommandPool(pool);
-    pool = nullptr;
+    if (pool) {
+        device.destroyCommandPool(pool);
+        pool = nullptr;
+    }
     cmd_buffers.clear();
 }
 
@@ -6794,7 +6804,11 @@ static vk_device ggml_vk_get_device(size_t idx) {
                     device->coopmat_int_k = prop.KSize;
                 }
 #if defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-                if (prop.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                if (ssd::gpu::vk_coopmat_bf16_allowed(
+                        bfloat16_support,
+                        bfloat16_features.shaderBFloat16CooperativeMatrix != 0,
+                        getenv("GGML_VK_DISABLE_BFLOAT16") != nullptr) &&
+                    prop.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
                     prop.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
                     prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                     prop.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
@@ -6818,6 +6832,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
                 // No suitable matmul mode found
                 GGML_LOG_DEBUG("ggml_vulkan: WARNING: No suitable matrix core mode found. Disabling matrix cores.\n");
                 device->coopmat_support = false;
+                device->coopmat_bf16_support = false;
             }
             if (getenv("GGML_VK_DISABLE_BFLOAT16")) {
                 device->coopmat_bf16_support = false;
@@ -6827,11 +6842,6 @@ static vk_device ggml_vk_get_device(size_t idx) {
         if (device->coopmat_support) {
             device_extensions.push_back("VK_KHR_cooperative_matrix");
         }
-#if defined(VK_KHR_shader_bfloat16)
-        if (device->coopmat_bf16_support) {
-            device_extensions.push_back("VK_KHR_shader_bfloat16");
-        }
-#endif
 #endif
         device->name = GGML_VK_NAME + std::to_string(idx);
 
@@ -22435,6 +22445,11 @@ static void ggml_backend_vk_test_get_sync_staging_stats(
     if (transfer_cmds) { *transfer_cmds = ctx->transfer_cmd_pool.cmd_buffers.size(); }
 }
 
+static void ggml_backend_vk_test_destroy_uninitialized_device() {
+    vk_device_struct dev;
+    dev.name = "VulkanTestNull";
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
@@ -22531,6 +22546,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_vk_test_get_sync_staging_stats") == 0) {
         return (void *) ggml_backend_vk_test_get_sync_staging_stats;
+    }
+    if (strcmp(name, "ggml_vk_test_destroy_uninitialized_device") == 0) {
+        return (void *) ggml_backend_vk_test_destroy_uninitialized_device;
     }
     return nullptr;
 }
