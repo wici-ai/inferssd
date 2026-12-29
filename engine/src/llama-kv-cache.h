@@ -202,6 +202,10 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
+    void memory_initial_breakdown(
+            bool dynamic_q8,
+            std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+            std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const override;
 
     enum class kv_tier : uint8_t {
         RESIDENT, // layer's original home growable buffer (VRAM / UMA / CPU)
@@ -660,6 +664,9 @@ private:
 
     // the cells allocated at a time; 0: all of them were allocated at once
     uint32_t n_grow = 0;
+
+    // initial growth step even when sizing under no_alloc (0 when fixed-size / non-growable)
+    uint32_t grow_step = 0;
 
     // how many times the cells allocated changed
     uint32_t generation = 0;

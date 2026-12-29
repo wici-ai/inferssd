@@ -163,6 +163,10 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+    void memory_initial_breakdown(
+            bool dynamic_q8,
+            std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+            std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const override;
 
     uint32_t max_context_cells() const override;
 

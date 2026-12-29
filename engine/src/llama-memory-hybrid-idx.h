@@ -74,6 +74,10 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const override;
+    void memory_initial_breakdown(
+            bool dynamic_q8,
+            std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+            std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const override;
 
     // the attention cache's cells, and the indexer's with them (idx_follow)
     void set_commit(const commit_cb & commit) override;

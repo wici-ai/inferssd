@@ -62,9 +62,11 @@ the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
 
 On a discrete GPU with growable host buffers, context fitting admits a larger logical
-window using available host RAM even when `kv.spill_directory` is empty: the cache starts
-resident in VRAM and spills only the overflow layers to host RAM as context grows, staging
-their attention inputs back to the layer's GPU and restoring them when context shrinks.
+window using available host RAM even when `kv.spill_directory` is empty: layers stay
+resident in VRAM when they fit, and any overflow layers—either at initial allocation when
+even the first growth step exceeds tight VRAM or as context grows—spill to host RAM,
+staging their attention inputs back to the layer's GPU and restoring them when context
+shrinks.
 
 For Qwen4-35B-A3B with F16 K and V, `LLAMA_KV_DYNAMIC_Q8=0` disables automatic KV
 compression. On a single sequence without MTP, CUDA can keep 4,096 selected rows per
@@ -79,11 +81,11 @@ SSD-backed layers use their existing paths.
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache — either a single sequence or a unified multi-sequence cache (`kv_unified`) —
 context fitting admits a larger logical window when the SSD has room for the cache and
-the original devices can stage the active layers. The cache starts resident. As it grows
-past what VRAM and host RAM hold, only the overflow layers move to private temporary
-storage while the remaining layers stay resident in memory, staging spilled attention
-inputs back to their existing devices. Multi-sequence unified caches use sparse
-on-demand SSD backing so disk space is consumed as cells are reserved and written rather
+the original devices can stage the active layers. Layers stay resident in VRAM and host
+RAM while they fit; any overflow layers—whether at initial allocation under tight memory
+or as context grows past what VRAM and host RAM hold—move to private temporary storage
+while the remaining layers stay resident in memory, staging spilled attention inputs back
+to their existing devices. Multi-sequence unified caches use sparse on-demand SSD backing so disk space is consumed as cells are reserved and written rather
 than upfront for the full logical window. Explicitly setting `kv.spill_directory` for a
 non-unified multi-sequence context is rejected; backends that cannot grow their cache
 keep their normal fitted context. (The separate single-sequence limit for SSD CPU

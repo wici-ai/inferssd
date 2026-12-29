@@ -190,6 +190,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     return mb;
 }
 
+void llama_kv_cache_iswa::memory_initial_breakdown(
+        bool dynamic_q8,
+        std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+        std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
+    kv_base->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
+    kv_swa->memory_initial_breakdown(dynamic_q8, growable_out, fixed_out);
+}
+
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     GGML_UNUSED(embd_all);
 

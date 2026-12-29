@@ -1542,7 +1542,10 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
         const llama_memory_params & params_mem, llama_cparams cparams, uint32_t n, bool * can_grow = nullptr,
         std::map<ggml_backend_dev_t, size_t> * staging = nullptr, bool * can_spill = nullptr,
         uint32_t * max_cells = nullptr,
-        std::map<ggml_backend_buffer_type_t, size_t> * sizes_q8 = nullptr) {
+        std::map<ggml_backend_buffer_type_t, size_t> * sizes_q8 = nullptr,
+        std::map<ggml_backend_buffer_type_t, size_t> * init_grow_f16 = nullptr,
+        std::map<ggml_backend_buffer_type_t, size_t> * init_grow_q8 = nullptr,
+        std::map<ggml_backend_buffer_type_t, size_t> * init_fixed = nullptr) {
     cparams.n_ctx = cparams.n_ctx_seq = n;
     cparams.n_batch = std::min(cparams.n_batch, n);
     cparams.n_ubatch = std::min(cparams.n_ubatch, n);
@@ -1558,6 +1561,17 @@ static std::map<ggml_backend_buffer_type_t, size_t> llama_memory_size(const llam
         }
         if (sizes_q8 && memory) {
             *sizes_q8 = memory->memory_breakdown_dynamic_q8();
+        }
+        if ((init_grow_f16 || init_fixed) && memory) {
+            std::map<ggml_backend_buffer_type_t, size_t> gf16, fix;
+            memory->memory_initial_breakdown(/*dynamic_q8=*/false, gf16, fix);
+            if (init_grow_f16) { *init_grow_f16 = std::move(gf16); }
+            if (init_fixed)    { *init_fixed    = std::move(fix); }
+        }
+        if (init_grow_q8 && memory) {
+            std::map<ggml_backend_buffer_type_t, size_t> gq8, fix_unused;
+            memory->memory_initial_breakdown(/*dynamic_q8=*/true, gq8, fix_unused);
+            *init_grow_q8 = std::move(gq8);
         }
         if (can_grow) {
             *can_grow = memory && memory->get_can_grow();
@@ -1672,12 +1686,14 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
         return 0;
     }
     std::map<ggml_backend_buffer_type_t, size_t> small, large, small_q8, large_q8;
+    std::map<ggml_backend_buffer_type_t, size_t> init_grow_f16, init_grow_q8, init_fixed;
     std::map<ggml_backend_dev_t, size_t> staging;
     bool can_grow = false, can_spill = false;
     uint32_t backend_limit = UINT32_MAX;
     try {
         small = llama_memory_size(model, params_mem, cparams, step, nullptr, nullptr, nullptr, nullptr, &small_q8);
-        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill, &backend_limit, &large_q8);
+        large = llama_memory_size(model, params_mem, cparams, n_train, &can_grow, &staging, &can_spill,
+                                  &backend_limit, &large_q8, &init_grow_f16, &init_grow_q8, &init_fixed);
     } catch (const std::exception & error) {
         LLAMA_LOG_WARN("%s: cannot size the KV cache: %s\n", __func__, error.what());
         return 0;
@@ -1938,22 +1954,41 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
             budget->host_buft       = can_host_spill ? host_buft : nullptr;
             budget->dynamic_q8      = has_dynamic_q8;
             budget->resident_cells  = logical > n ? n : 0;
-            const double host_fixed = std::max(0.0, host.fixed);
-            budget->host_limit           = host.room > host_fixed ? size_t(host.room - host_fixed) : 0;
-            budget->initial_pending_host = size_t(std::max(0.0, std::ceil(eff_host.cell * step)));
+            // Derive fixed non-growable storage and actual initial-step growable footprints directly
+            // from the sub-caches rather than linear interpolation between step and n_train, so
+            // capped growable caches (e.g. SWA with size_swa < n_train) are neither double-counted
+            // as fixed overhead nor under-reserved in initial_pending_dev.
+            std::map<ggml_backend_dev_t, size_t> dev_init_fixed, dev_init_min;
+            size_t host_init_fixed = 0, host_init_min = 0;
+            for (const auto & [buft, bytes] : init_fixed) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                const bool is_dev = dev && !ggml_backend_buft_is_host(buft);
+                const bool shared = is_dev && ssd::gpu::shares_host_memory(dev);
+                if (!is_dev || shared) { host_init_fixed += bytes; }
+                if (is_dev)            { dev_init_fixed[dev] += bytes; }
+            }
+            const auto & init_grow_eff = has_dynamic_q8 ? init_grow_q8 : init_grow_f16;
+            for (const auto & [buft, bytes] : init_grow_eff) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                const bool is_dev = dev && !ggml_backend_buft_is_host(buft);
+                const bool shared = is_dev && ssd::gpu::shares_host_memory(dev);
+                if (!is_dev || shared) { host_init_min += bytes; }
+                if (is_dev)            { dev_init_min[dev] += bytes; }
+            }
+            budget->host_limit           = host.room > double(host_init_fixed) ? size_t(host.room - double(host_init_fixed)) : 0;
+            budget->initial_pending_host = host_init_min;
             for (const auto & [dev, t] : devices) {
-                const double dev_fixed = std::max(0.0, t.fixed);
+                const size_t dev_fixed = dev_init_fixed.count(dev) ? dev_init_fixed.at(dev) : 0;
+                const size_t dev_min   = dev_init_min.count(dev)   ? dev_init_min.at(dev)   : 0;
                 budget->device_limit[dev] = std::isfinite(t.room)
-                    ? (t.room > dev_fixed ? size_t(t.room - dev_fixed) : 0)
+                    ? (t.room > double(dev_fixed) ? size_t(t.room - double(dev_fixed)) : 0)
                     : SIZE_MAX;
                 const bool is_shared = ssd::gpu::shares_host_memory(dev);
-                budget->device_shared[dev] = is_shared;
-                const auto eff_it = eff_devices.find(dev);
-                const term & eff_t = eff_it != eff_devices.end() ? eff_it->second : t;
-                budget->initial_pending_dev[dev] = size_t(std::max(0.0, std::ceil(eff_t.cell * step)));
-                const bool dev_overflows = std::isfinite(eff_t.room) && eff_t.fixed + eff_t.cell * step > eff_t.room;
+                budget->device_shared[dev]       = is_shared;
+                budget->initial_pending_dev[dev] = dev_min;
+                const bool dev_overflows = std::isfinite(t.room) && double(dev_fixed) + double(dev_min) > t.room;
                 const bool shared_host_overflows = is_shared && !spill_directory.empty() &&
-                    eff_host.fixed + eff_host.cell * step > eff_host.room;
+                    double(host_init_fixed) + double(host_init_min) > host.room;
                 if (dev_overflows || shared_host_overflows) {
                     budget->device_initial_spill[dev] = true;
                 }

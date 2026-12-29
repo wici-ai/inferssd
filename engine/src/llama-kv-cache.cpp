@@ -619,6 +619,7 @@ llama_kv_cache::llama_kv_cache(
 
     // a cache no larger than one step has nothing to grow
     can_grow = grows || (n_grow > 0 && kv_size <= n_grow);
+    grow_step = grows ? n_grow : 0;
     grows = grows && !hparams.no_alloc;
     this->n_grow = grows ? n_grow : 0;
     const uint32_t n_cells = grows ? n_grow : kv_size;
@@ -4749,7 +4750,7 @@ bool llama_kv_cache::alloc_initial_spilled_layers(uint32_t n_cells, bool & any_i
         // 1. Allocate RESIDENT when planned (with live OOM reconciliation to Q8_0 / HOST / SSD).
         if (target == kv_tier::RESIDENT) {
             bool over_host_after_refusal = false;
-            if (any_live_refusal && can_ssd_spill() && (layer.home_is_host || layer_is_shared(layer))) {
+            if (any_live_refusal && (layer.home_is_host || layer_is_shared(layer))) {
                 const size_t host_oh  = calc_host_overhead(/*include_mask=*/false,
                         layer_is_shared(layer) ? layer.home_dev : nullptr);
                 const size_t cap_host = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
@@ -4806,8 +4807,8 @@ bool llama_kv_cache::alloc_initial_spilled_layers(uint32_t n_cells, bool & any_i
                 const size_t host_oh  = calc_host_overhead(/*include_mask=*/true);
                 const size_t cap_host = spill_budget->host_limit > host_oh ? spill_budget->host_limit - host_oh : 0;
                 const size_t bytes    = layer_row * size_t(n_cells);
-                const bool host_fits  = !can_ssd_spill() ||
-                    (spill_budget->host_used <= cap_host && bytes <= cap_host - spill_budget->host_used);
+                const bool host_fits  =
+                    spill_budget->host_used <= cap_host && bytes <= cap_host - spill_budget->host_used;
                 if (host_fits) {
                     if (alloc_host_store(layer.k_store, layer, k_home_buft, k_type, k_ne0, k_name, n_cells, /*zero_init=*/true) &&
                             (!has_v || alloc_host_store(layer.v_store, layer, v_home_buft, v_type, v_ne0, v_name, n_cells, /*zero_init=*/true))) {
@@ -6890,6 +6891,34 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown_dy
         }
     }
     return ret;
+}
+
+void llama_kv_cache::memory_initial_breakdown(
+        bool dynamic_q8,
+        std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+        std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
+    if (kv_shared) {
+        return;
+    }
+    if (grow_step == 0) {
+        for (const auto & [buft, bytes] : memory_breakdown()) {
+            fixed_out[buft] += bytes;
+        }
+        return;
+    }
+    const bool use_q8 = dynamic_q8 && dynamic_q8_eligible;
+    for (const auto & layer : layers) {
+        if (layer.k_store.buft) {
+            const ggml_type kt = use_q8 ? GGML_TYPE_Q8_0 : orig_type_k;
+            growable_out[layer.k_store.buft] +=
+                ggml_row_size(kt, layer.k_store.ne0) * size_t(grow_step) * size_t(n_stream);
+        }
+        if (!layer.v_store.name.empty() && layer.v_store.buft) {
+            const ggml_type vt = use_q8 ? GGML_TYPE_Q8_0 : orig_type_v;
+            growable_out[layer.v_store.buft] +=
+                ggml_row_size(vt, layer.v_store.ne0) * size_t(grow_step) * size_t(n_stream);
+        }
+    }
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(

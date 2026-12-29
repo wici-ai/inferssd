@@ -484,6 +484,19 @@ struct llama_memory_i {
     // Returns an empty map when dynamic Q8 is not eligible.
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_dynamic_q8() const { return {}; }
 
+    // Initial-step breakdown separating growable sub-caches' actual first-step footprint (at
+    // Q8_0 when dynamic_q8 && eligible, else uncompressed) from fixed non-growable storage.
+    virtual void memory_initial_breakdown(
+            bool dynamic_q8,
+            std::map<ggml_backend_buffer_type_t, size_t> & growable_out,
+            std::map<ggml_backend_buffer_type_t, size_t> & fixed_out) const {
+        (void) dynamic_q8;
+        (void) growable_out;
+        for (const auto & [buft, bytes] : memory_breakdown()) {
+            fixed_out[buft] += bytes;
+        }
+    }
+
     //
     // cells allocated as they are used (llama_kv_cache)
     //
