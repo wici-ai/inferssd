@@ -417,8 +417,11 @@ std::vector<float> eval_prompt_logits(
             }
         }
     } else {
+        const auto initial_order = llama_get_rope_section_order(lctx.get());
         require(mtmd_helper_eval_chunks(mctx, lctx.get(), chunks.ptr.get(), 0, 0, 128, true, &n_past) == 0,
                 "mtmd_helper_eval_chunks failed");
+        require(llama_get_rope_section_order(lctx.get()) == initial_order,
+                "canvas decode did not restore the context's RoPE section order");
     }
 
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -507,6 +510,7 @@ int main() {
     const fs::path mmproj_o55_path    = tmp.path / "minicpmo5_5-16x.gguf";
     const fs::path mmproj_o55_4x_path = tmp.path / "minicpmo5_5-4x.gguf";
     const fs::path mmproj_v46_path    = tmp.path / "minicpmv4_6-16x.gguf";
+    const fs::path mmproj_v47_path    = tmp.path / "minicpmv4_7-16x.gguf";
     const fs::path mmproj_nosep_path  = tmp.path / "minicpmo5_5-missing-sep.gguf";
     const fs::path mmproj_bad_sf_path = tmp.path / "minicpmo5-bad-sf.gguf";
     const fs::path mmproj_bad_wa_path = tmp.path / "minicpmo5-bad-wa.gguf";
@@ -534,6 +538,10 @@ int main() {
     v46_spec.proj_type           = "minicpmv4_6";
     v46_spec.with_tok_embd_sep   = false;
     write_tiny_minicpm_mmproj_gguf(mmproj_v46_path, v46_spec);
+
+    minicpm_mmproj_spec v47_spec = o55_spec;
+    v47_spec.proj_type           = "minicpmv4_7";
+    write_tiny_minicpm_mmproj_gguf(mmproj_v47_path, v47_spec);
 
     minicpm_mmproj_spec nosep_spec = o55_spec;
     nosep_spec.with_tok_embd_sep   = false;
@@ -620,6 +628,11 @@ int main() {
         verify_canvas_positions_tiled_2x2(toks_o5);
         verify_canvas_positions_tiled_2x2(toks_o55);
         require(emb_o5 == emb_o55, "minicpmo5 and minicpmo5_5 tiled embeddings diverged");
+
+        mtmd::context_ptr mctx_v47(mtmd_init_from_file(mmproj_v47_path.string().c_str(), model_zyxt.get(), mp));
+        require(mctx_v47 != nullptr, "failed to load minicpmv4_7 projector");
+        require(encode_single_image(mctx_v47.get(), 64, 64) == emb_o55,
+                "minicpmv4_7 and minicpmo5_5 tiled embeddings diverged");
     }
 
     // 5. End-to-end decoder verification:
@@ -664,10 +677,16 @@ int main() {
         auto rgb = make_rgb_image(64, 64);
         mtmd::bitmap bmp(mtmd_bitmap_init(64, 64, rgb.data()));
         const mtmd_bitmap * bmp_ptr = bmp.ptr.get();
-        mtmd_input_text inp = { "hi <__media__> end", false, true };
+        mtmd_input_text inp = { "<__media__> end", false, true };
         mtmd::input_chunks chunks(mtmd_input_chunks_init());
         require(mtmd_tokenize(mctx_v46.get(), chunks.ptr.get(), &inp, &bmp_ptr, 1) == 0,
                 "minicpmv4_6 tokenize failed");
+        require(chunks.size() > 1, "missing minicpmv4_6 prompt chunks");
+        size_t n_prefix = 0;
+        const llama_token * prefix = mtmd_input_chunk_get_tokens_text(chunks[0], &n_prefix);
+        require(prefix && n_prefix >= 4 && prefix[0] == kTokImageIdStart &&
+                prefix[n_prefix - 2] == kTokImageIdEnd && prefix[n_prefix - 1] == kTokImageStart,
+                "expected <image_id>N</image_id><image> before the overview");
         size_t n_img_chunks = 0;
         for (size_t i = 0; i < chunks.size(); ++i) {
             if (mtmd_input_chunk_get_type(chunks[i]) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
