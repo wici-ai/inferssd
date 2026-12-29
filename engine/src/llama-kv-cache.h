@@ -105,6 +105,16 @@ public:
     // The cells a cache allocates at a time as it is used (n_grow); 0 allocates all of them at once.
     static constexpr uint32_t n_grow_default = 8192;
 
+    // Scopes an initial spill budget across llama_model::create_memory() so growable sub-caches
+    // share one budget and spill overflow layers at creation when a single growth step exceeds VRAM.
+    struct scoped_initial_spill_budget {
+        std::shared_ptr<llama_kv_spill_budget> prev;
+        explicit scoped_initial_spill_budget(std::shared_ptr<llama_kv_spill_budget> budget) noexcept;
+        ~scoped_initial_spill_budget();
+        scoped_initial_spill_budget(const scoped_initial_spill_budget &) = delete;
+        scoped_initial_spill_budget & operator=(const scoped_initial_spill_budget &) = delete;
+    };
+
     llama_kv_cache(
             const llama_model & model,
                     ggml_type   type_k,
@@ -695,6 +705,7 @@ private:
                         kv_tier new_tier, uint32_t new_cells);
     void rebind_layer_views(kv_layer & layer);
     void rebuild_store_ssd(kv_store & store, ggml_type new_type, void * addr, ggml_backend_buffer_ptr & ssd_buf) const;
+    bool init_ssd_offsets();
     bool ensure_ssd_backing(size_t initial_active_bytes = 0);
     void maybe_release_ssd_backing();
     void reset_ssd_prefaulted() const noexcept;

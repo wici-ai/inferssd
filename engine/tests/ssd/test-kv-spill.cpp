@@ -856,6 +856,8 @@ struct fake_fit_gpu {
     enum ggml_backend_dev_type type = GGML_BACKEND_DEVICE_TYPE_IGPU;
     size_t free_vram  = size_t(256) << 20;
     size_t total_vram = size_t(256) << 20;
+    bool   enforce_vram_limit = false;
+    size_t committed_vram     = 0;
 
     ggml_backend_buffer_type buft          = {};
     ggml_backend_buffer_type growable_buft = {};
@@ -918,6 +920,19 @@ struct fake_fit_gpu {
         return &from_dev(dev)->growable_buft;
     }
     static bool set_committed(ggml_backend_buffer_t buf, size_t bytes) {
+        auto * dev  = buf && buf->buft ? buf->buft->device : nullptr;
+        auto * self = dev ? from_dev(dev) : nullptr;
+        if (self && self->enforce_vram_limit) {
+            const size_t prev = s_cpu_get_committed ? s_cpu_get_committed(buf) : 0;
+            if (bytes > prev && bytes - prev > self->free_vram - self->committed_vram) {
+                return false;
+            }
+            if (!s_cpu_set_committed || !s_cpu_set_committed(buf, bytes)) {
+                return false;
+            }
+            self->committed_vram = self->committed_vram - prev + bytes;
+            return true;
+        }
         return s_cpu_set_committed ? s_cpu_set_committed(buf, bytes) : false;
     }
     static size_t get_committed(ggml_backend_buffer_t buf) {
@@ -9439,6 +9454,184 @@ static bool test_dense_prefill_refit(const std::filesystem::path & directory) {
     return ok;
 }
 
+// Test 9g: Initial KV cache creation applies spill budget when even one growth step (8192 cells)
+// exceeds tight discrete VRAM (including multi-cache iSWA sharing one budget and live OOM fallback).
+bool test_initial_kv_spill_under_tight_vram(ggml_backend_t cpu, const std::filesystem::path & directory) {
+    constexpr uint32_t n_train = 32768;
+    bool ok = true;
+
+    auto make_opts = [&](bool with_spill, bool force_zero_host) {
+        char err[256] = {};
+        std::string spill_json = "[\"" + directory.u8string() + "\"]";
+        std::vector<llama_ssd_override> ovs;
+        if (with_spill) {
+            ovs.push_back({ "kv.spill_directory", spill_json.c_str() });
+        }
+        if (force_zero_host) {
+            ovs.push_back({ "host.headroom_mib", "1048576" });
+        }
+        return std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)>(
+            llama_ssd_options_create(nullptr, ovs.empty() ? nullptr : ovs.data(), ovs.size(), nullptr, err, sizeof(err)),
+            llama_ssd_options_free);
+    };
+
+    auto base_cparams = [](const llama_ssd_options * opts) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_batch         = 512;
+        cp.n_ubatch        = 512;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_threads       = 1;
+        cp.n_threads_batch = 1;
+        cp.ssd_options     = opts;
+        return cp;
+    };
+
+    // 1. Tight discrete VRAM (24 MiB hard cap) vs 8 layers x 4 MiB = 32 MiB at 8192 cells:
+    //    must spill overflow layers to HOST RAM during create_memory() instead of failing OOM.
+    {
+        fake_fit_gpu dgpu("FakeStrictTightHostGPU", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(24) << 20, size_t(256) << 20);
+        dgpu.enforce_vram_limit = true;
+        auto model = make_real_tiny_llama(&dgpu.device, 8, n_train);
+        auto opts  = make_opts(/*with_spill=*/false, /*force_zero_host=*/false);
+        ok = require(model != nullptr && opts != nullptr, "init_spill 1: model and options created") && ok;
+        if (model && opts) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+            ok = require(ctx != nullptr, "init_spill 1: context created under strict tight VRAM via initial HOST spill") && ok;
+            if (ctx) {
+                ok = require(llama_n_ctx(ctx.get()) == n_train, "init_spill 1: admitted full trained context") && ok;
+                auto * kv = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
+                ok = require(kv != nullptr, "init_spill 1: memory is llama_kv_cache") && ok;
+                if (kv) {
+                    const uint32_t n_res  = kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT);
+                    const uint32_t n_host = kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST);
+                    ok = require(n_res > 0 && n_host > 0 && n_res + n_host == 8,
+                                 "init_spill 1: layers split across RESIDENT VRAM and HOST RAM at creation") && ok;
+                    ok = require(dgpu.committed_vram <= (size_t(20) << 20),
+                                 "init_spill 1: initial VRAM usage kept below limit minus staging reserve") && ok;
+                    ok = require(kv->grow_cells(16384) && kv->get_size() == 16384,
+                                 "init_spill 1: cache with initially host-spilled layers grows cleanly") && ok;
+                }
+            }
+        }
+    }
+
+    // 2. Tight discrete VRAM (24 MiB hard cap) + host_limit == 0 + kv.spill_directory:
+    //    must keep fitting layers RESIDENT and place overflow layers directly on SSD at creation.
+    {
+        fake_fit_gpu dgpu("FakeStrictTightSsdGPU", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(24) << 20, size_t(256) << 20);
+        dgpu.enforce_vram_limit = true;
+        auto model = make_real_tiny_llama(&dgpu.device, 8, n_train);
+        auto opts  = make_opts(/*with_spill=*/true, /*force_zero_host=*/true);
+        ok = require(model != nullptr && opts != nullptr, "init_spill 2: model and options created") && ok;
+        if (model && opts) {
+            std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+                llama_init_from_model(model.get(), base_cparams(opts.get())), llama_free);
+            ok = require(ctx != nullptr, "init_spill 2: context created under strict tight VRAM + zero host via SSD spill") && ok;
+            if (ctx) {
+                auto * kv = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
+                ok = require(kv != nullptr, "init_spill 2: memory is llama_kv_cache") && ok;
+                if (kv) {
+                    const uint32_t n_res = kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT);
+                    const uint32_t n_ssd = kv->get_n_layers_in_tier(llama_kv_cache::kv_tier::SSD);
+                    ok = require(kv->has_ssd_backing() && n_res > 0 && n_ssd > 0 && n_res + n_ssd == 8,
+                                 "init_spill 2: layers split across RESIDENT VRAM and SSD at creation") && ok;
+                    ok = require(kv->grow_cells(16384) && kv->get_size() == 16384,
+                                 "init_spill 2: cache with initially SSD-spilled layers grows cleanly") && ok;
+                }
+            }
+        }
+    }
+
+    // 3. Multi-cache shared initial budget (like iSWA base + SWA) with strict VRAM cap + idempotent set_kv_spill:
+    //    kv_base (2 layers = 8 MiB) fits in VRAM; kv_swa (6 layers = 24 MiB) keeps what fits after staging reserve
+    //    and spills overflow to HOST RAM; subsequent set_kv_spill() does not double-account.
+    {
+        fake_fit_gpu dgpu("FakeStrictIswaGPU", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(24) << 20, size_t(256) << 20);
+        dgpu.enforce_vram_limit = true;
+        auto model_base = make_model(2);
+        model_base->hparams.n_embd_head_k_full = 64;
+        model_base->hparams.n_embd_head_v_full = 64;
+        for (uint32_t il = 0; il < 2; ++il) { model_base->hparams.n_head_kv_arr[il] = 2; }
+
+        auto model_swa = make_model(6);
+        model_swa->hparams.n_embd_head_k_full = 64;
+        model_swa->hparams.n_embd_head_v_full = 64;
+        for (uint32_t il = 0; il < 6; ++il) { model_swa->hparams.n_head_kv_arr[il] = 2; }
+
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->host_spill                         = true;
+        budget->host_buft                          = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->host_limit                         = size_t(128) << 20;
+        budget->device_limit[&dgpu.device]         = size_t(24) << 20;
+        budget->device_shared[&dgpu.device]        = false;
+        budget->device_initial_spill[&dgpu.device] = true;
+        budget->stage_row_bytes[&dgpu.device]      = 512; // 4 MiB at 8192 cells
+
+        {
+            llama_kv_cache::scoped_initial_spill_budget guard(budget);
+            llama_kv_cache kv_base(*model_base, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true, n_train,
+                1, 1, 0, LLAMA_SWA_TYPE_NONE, {}, {}, "base_", 8192, &dgpu.device);
+            llama_kv_cache kv_swa(*model_swa, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true, n_train,
+                1, 1, 0, LLAMA_SWA_TYPE_NONE, {}, {}, "swa_", 8192, &dgpu.device);
+
+            const uint32_t base_res  = kv_base.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT);
+            const uint32_t swa_res   = kv_swa.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT);
+            const uint32_t swa_host  = kv_swa.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST);
+            const size_t   used_dev  = budget->device_used[&dgpu.device];
+            const size_t   used_host = budget->host_used;
+            const uint32_t tot_sp    = budget->total_spilled_layers;
+
+            ok = require(base_res == 2 && swa_res > 0 && swa_host > 0 && swa_res + swa_host == 6,
+                         "init_spill 3: shared iSWA budget keeps kv_base resident and spills kv_swa overflow to HOST") && ok;
+            ok = require(dgpu.committed_vram <= (size_t(20) << 20),
+                         "init_spill 3: combined VRAM across both sub-caches respects limit minus staging") && ok;
+            ok = require(tot_sp == swa_host,
+                         "init_spill 3: total_spilled_layers tracks initially spilled SWA layers") && ok;
+            ok = require(kv_base.set_kv_spill(budget) && kv_swa.set_kv_spill(budget),
+                         "init_spill 3: follow-up set_kv_spill succeeds") && ok;
+            ok = require(budget->device_used[&dgpu.device] == used_dev &&
+                         budget->host_used == used_host &&
+                         budget->total_spilled_layers == tot_sp,
+                         "init_spill 3: follow-up set_kv_spill is idempotent with no double-accounting") && ok;
+        }
+        ok = require(budget->device_used[&dgpu.device] == 0 &&
+                     budget->host_used == 0 &&
+                     budget->total_spilled_layers == 0,
+                     "init_spill 3: destroying sub-caches returns all initial spill accounting to zero") && ok;
+    }
+
+    // 4. Live OOM fallback when actual free VRAM dips below static device_limit during initial allocation.
+    {
+        fake_fit_gpu dgpu("FakeLiveOomGPU", GGML_BACKEND_DEVICE_TYPE_GPU, size_t(12) << 20, size_t(256) << 20);
+        dgpu.enforce_vram_limit = true;
+        auto model = make_model(6);
+        model->hparams.n_embd_head_k_full = 64;
+        model->hparams.n_embd_head_v_full = 64;
+        for (uint32_t il = 0; il < 6; ++il) { model->hparams.n_head_kv_arr[il] = 2; }
+
+        auto budget = std::make_shared<llama_kv_spill_budget>();
+        budget->host_spill                  = true;
+        budget->host_buft                   = llama_kv_growable_buft(ggml_backend_get_device(cpu));
+        budget->host_limit                  = size_t(128) << 20;
+        budget->device_limit[&dgpu.device]  = size_t(64) << 20; // stale overestimate vs 12 MiB live VRAM
+        budget->device_shared[&dgpu.device] = false;
+
+        llama_kv_cache::scoped_initial_spill_budget guard(budget);
+        llama_kv_cache kv(*model, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true, n_train,
+            1, 1, 0, LLAMA_SWA_TYPE_NONE, {}, {}, "oom_", 8192, &dgpu.device);
+        const uint32_t n_res  = kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::RESIDENT);
+        const uint32_t n_host = kv.get_n_layers_in_tier(llama_kv_cache::kv_tier::HOST);
+        ok = require(n_res == 3 && n_host == 3,
+                     "init_spill 4: live VRAM OOM mid-construction falls back to HOST for remaining layers") && ok;
+    }
+
+    return ok;
+}
+
 int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     if (!llama_kv_growable_buft(ggml_backend_get_device(cpu))) {
@@ -9465,6 +9658,7 @@ int main() {
         ok = test_shared_multi_cache_budget(cpu, gpu, directory) && ok;
         ok = test_hot_rows_growth(cpu, gpu) && ok;
         ok = test_fit_context_ssd_spill_under_system_pressure(directory) && ok;
+        ok = test_initial_kv_spill_under_tight_vram(cpu, directory) && ok;
         ok = test_multi_gpu_dense_homes_guard(directory) && ok;
         ok = test_dsv4_three_tier_spill(cpu, directory) && ok;
         ok = test_kv_backing_direct_io_and_coherency(directory, "tempdir") && ok;

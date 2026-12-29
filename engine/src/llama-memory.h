@@ -65,6 +65,9 @@ struct llama_kv_spill_budget {
     std::map<ggml_backend_dev_t, size_t> device_q8_limit;
     // Whether each GPU device shares host RAM (Apple Silicon, GB10, UMA).
     std::map<ggml_backend_dev_t, bool> device_shared;
+    // Whether each GPU device exceeds its limit even at the initial growth step (so early
+    // sub-caches sharing this budget reserve single-layer staging room during create_memory).
+    std::map<ggml_backend_dev_t, bool> device_initial_spill;
     // Max single-layer K+V staging bytes per logical cell on each GPU device.
     std::map<ggml_backend_dev_t, size_t> stage_row_bytes;
     // Current logical cell count of the active growable caches sharing this budget.
@@ -322,6 +325,9 @@ struct llama_memory_params {
 
     // use full-size SWA cache
     bool swa_full;
+
+    // optional spill budget used during initial growable KV cache allocation
+    std::shared_ptr<llama_kv_spill_budget> spill_budget = {};
 };
 
 enum llama_memory_status {

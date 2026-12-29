@@ -758,6 +758,31 @@ llama_context::llama_context(
             }
         }
 
+        if (spill_budget) {
+#if defined(_WIN32)
+            spill_budget->driver_host_headroom = [this](uint64_t & avail, uint64_t & reserve) -> bool {
+                if (!ssd_runtime || !ssd_runtime->host) {
+                    avail   = UINT64_MAX;
+                    reserve = 0;
+                    return true;
+                }
+                const auto nl = ssd_runtime->host->non_local_available();
+                const auto st = ssd_runtime->host->state();
+                if (!nl || !st) {
+                    return false;
+                }
+                avail   = nl.value;
+                reserve = st.value.reserve;
+                return true;
+            };
+#endif
+            spill_budget->should_enable_ssd_page_cache = [this](uint64_t ssd_active_bytes) -> bool {
+                llama_ssd_kv_page_cache_input in{};
+                return eval_ssd_kv_page_cache(ssd_active_bytes, ggml_time_us(), in).allow;
+            };
+            params_mem.spill_budget = spill_budget;
+        }
+
         memory.reset(model.create_memory(params_mem, cparams));
         const auto sync_memory_rebind = [this]() {
             if (sched) {
@@ -795,27 +820,6 @@ llama_context::llama_context(
                 kv_spilled_layers = uint32_t(int64_t(kv_spilled_layers) + spilled_delta);
                 cparams.pipeline_parallel = kv_spilled_layers == 0 && kv_default_pipeline;
             };
-#if defined(_WIN32)
-            spill_budget->driver_host_headroom = [this](uint64_t & avail, uint64_t & reserve) -> bool {
-                if (!ssd_runtime || !ssd_runtime->host) {
-                    avail   = UINT64_MAX;
-                    reserve = 0;
-                    return true;
-                }
-                const auto nl = ssd_runtime->host->non_local_available();
-                const auto st = ssd_runtime->host->state();
-                if (!nl || !st) {
-                    return false;
-                }
-                avail   = nl.value;
-                reserve = st.value.reserve;
-                return true;
-            };
-#endif
-            spill_budget->should_enable_ssd_page_cache = [this](uint64_t ssd_active_bytes) -> bool {
-                llama_ssd_kv_page_cache_input in{};
-                return eval_ssd_kv_page_cache(ssd_active_bytes, ggml_time_us(), in).allow;
-            };
             if (!memory || !memory->set_kv_spill(spill_budget)) {
                 if (!spill_directory.empty()) {
                     throw std::runtime_error("the chosen context does not support SSD-backed cache growth");
@@ -823,6 +827,8 @@ llama_context::llama_context(
                 LLAMA_LOG_WARN("%s: the chosen context does not support host-RAM KV spill; keeping resident cache\n", __func__);
             } else {
                 kv_spill_budget = spill_budget;
+                kv_spilled_layers = spill_budget->total_spilled_layers;
+                cparams.pipeline_parallel = kv_spilled_layers == 0 && kv_default_pipeline;
             }
         }
 
@@ -1938,6 +1944,9 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
                     ? (t.room > dev_fixed ? size_t(t.room - dev_fixed) : 0)
                     : SIZE_MAX;
                 budget->device_shared[dev] = ssd::gpu::shares_host_memory(dev);
+                if (std::isfinite(t.room) && t.fixed + t.cell * step > t.room) {
+                    budget->device_initial_spill[dev] = true;
+                }
             }
             for (const auto & [dev, bytes] : staging) {
                 budget->stage_row_bytes[dev] = (bytes + n_train - 1) / n_train;
