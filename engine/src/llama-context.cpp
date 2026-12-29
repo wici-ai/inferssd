@@ -1943,8 +1943,14 @@ uint32_t llama_context::fit_context(const llama_memory_params & params_mem, cons
                 budget->device_limit[dev] = std::isfinite(t.room)
                     ? (t.room > dev_fixed ? size_t(t.room - dev_fixed) : 0)
                     : SIZE_MAX;
-                budget->device_shared[dev] = ssd::gpu::shares_host_memory(dev);
-                if (std::isfinite(t.room) && t.fixed + t.cell * step > t.room) {
+                const bool is_shared = ssd::gpu::shares_host_memory(dev);
+                budget->device_shared[dev] = is_shared;
+                const auto eff_it = eff_devices.find(dev);
+                const term & eff_t = eff_it != eff_devices.end() ? eff_it->second : t;
+                const bool dev_overflows = std::isfinite(eff_t.room) && eff_t.fixed + eff_t.cell * step > eff_t.room;
+                const bool shared_host_overflows = is_shared && !spill_directory.empty() &&
+                    eff_host.fixed + eff_host.cell * step > eff_host.room;
+                if (dev_overflows || shared_host_overflows) {
                     budget->device_initial_spill[dev] = true;
                 }
             }

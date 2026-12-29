@@ -740,6 +740,13 @@ private:
     // allow_ssd_fallback is true and host allocation is refused).
     bool apply_layer_moves(const std::vector<layer_move> & moves, uint32_t n_old, uint32_t n_target,
                            bool restoring, bool allow_ssd_fallback);
+    struct spill_plan {
+        std::vector<kv_tier> tier;
+        std::vector<bool>    quantized;
+    };
+    // Shared tier/quantization planner used by both initial cache creation (n_committed == 0)
+    // and proactive growth before expanding to n cells.
+    spill_plan plan_spills(uint32_t n, bool is_initial = false) const;
     // Proactive tier adjustment before growing to n cells.
     void plan_and_apply_spills(uint32_t n_old, uint32_t n, bool restoring);
     // Reactive fallback when commit() refuses growth: demotes one layer to free room.
