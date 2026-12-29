@@ -152,7 +152,8 @@ struct native_ledger : ledger_terms {
         set_envelope(missing, spare, r);
         set_limits(lacking, r);
     }
-    room measure(uint64_t extra, bool full_boost = false) const {
+    room measure(uint64_t host, bool full_boost = false, uint64_t device = 0) const {
+        const uint64_t extra = add(host, device);
         room r;
         envelope_term(extra, r);
         uint64_t available = 0, headroom = 0, reclaimable = 0;

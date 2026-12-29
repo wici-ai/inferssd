@@ -87,6 +87,7 @@ struct tier {
     // publishes the same reserve to ggml, so an allocation there reclaims tier blocks first.
     bool unified=false;size_t host_floor=0,host_demand=0;
     uint64_t host_reclaims=0,host_reclaim_refusals=0,live_reclaim_refusals=0;
+    bool blocks_stay_charged=false; // a block given back left the envelope as it was (reclaim_host): the driver keeps its pages
     uint64_t phase_decode_tokens=0; // decode tokens begun since the last decode phase_complete
     // Decode jobs computed from host memory (ssd_vram_host_api): in place where the device reads host pages through
     // its page tables (ATS); on a discrete GPU after a copy from page-locked memory into device memory, the expert's
@@ -366,20 +367,26 @@ struct tier {
     // Free memory the tier may still take. On unified memory that is MemAvailable, as it reads at the kernel's full
     // watermark boost (ggml's device-memory query), less the ledger's floor and the RAM cache's demand: a boost the
     // kernel raises after the tier grew cannot take MemAvailable under the floor. The envelope bounds it too: the
-    // cgroup's room, in which the ledger counts the tier's storage (publish_storage), less the RAM cache's demand.
+    // cgroup's room, in which the ledger counts the tier's storage (publish_storage), less the RAM cache's demand, and
+    // the freed device pages the driver keeps for the next allocation (room::device_pool), which need none of that room.
     void mem_info(size_t * free_bytes,size_t * total){
-        const auto & q=ggml_memory_query::instance();
-        if(q.get)q.get(device,free_bytes,total);else cuda_check(cudaMemGetInfo(free_bytes,total));
-        const size_t keep=sat_add(host_floor,host_demand);
-        if(unified)*free_bytes=*free_bytes>keep?*free_bytes-keep:0;
+        system_free(free_bytes,total);
         if(unified && host_client){
             const auto r=host_client->measure(0);
             if(r && r.value.cgroup!=ssd::host::room_unreadable){
                 const uint64_t room=r.value.cgroup_shortage?0:r.value.cgroup_surplus;
-                *free_bytes=size_t(std::min<uint64_t>(*free_bytes,room>host_demand?room-host_demand:0));
+                *free_bytes=size_t(std::min<uint64_t>(*free_bytes,
+                    ssd::host::add(room>host_demand?room-host_demand:0,r.value.device_pool)));
             }
         }
         if(!unified)*free_bytes=*free_bytes>withheld?*free_bytes-withheld:0;
+    }
+    // The device's free memory, on unified memory less the floor and the demand, without the envelope.
+    void system_free(size_t * free_bytes,size_t * total){
+        const auto & q=ggml_memory_query::instance();
+        if(q.get)q.get(device,free_bytes,total);else cuda_check(cudaMemGetInfo(free_bytes,total));
+        const size_t keep=sat_add(host_floor,host_demand);
+        if(unified)*free_bytes=*free_bytes>keep?*free_bytes-keep:0;
     }
     // cudaMemGetInfo counts as free memory that no allocation gets: an RTX 5090 with driver 580 holds 257 MiB of it
     // back (filled with 287 MiB blocks it reads 467 MiB free, but one allocation gets at most 209 MiB, 2 MiB ones 210
@@ -421,35 +428,59 @@ struct tier {
         const auto & q=ggml_memory_query::instance();
         if(unified && device>=0 && q.set_reserve)q.set_reserve(device,published_reserve_bytes());
     }
+    // What `bytes` more lack beside the low watermark and the RAM cache's demand. `bytes` is what the free memory has to
+    // hold: the request, the open prefill's pages and the pending tickets (process_arbiter::impl::reclaim). The envelope
+    // already keeps those pages and tickets free, so the ledger is asked for the request alone, as device memory, which
+    // a block given back makes room for whether the driver returns its pages or keeps them. What the envelope lacks for
+    // host memory a block lowers only where the driver returns them; elsewhere it is the RAM cache's to give.
+    struct lacking { size_t system=0,envelope=0; size_t most() const{return std::max(system,envelope);} };
+    lacking lacks(size_t bytes){
+        lacking out;
+        const size_t low=watermark_low_mib<<20,need=std::max<size_t>(sat_add(bytes,low),1);
+        size_t free_bytes=0,total=0;system_free(&free_bytes,&total);
+        out.system=need>free_bytes?need-free_bytes:0;
+        if(!host_client)return out;
+        const auto state=host_client->state();
+        if(!state)return out;
+        const uint64_t kept=ssd::host::add(state.value.all_prefill_pages,state.value.pending_bytes);
+        const auto r=host_client->measure(host_demand,false,sat_add(bytes>kept?size_t(bytes-kept):0,low));
+        if(r && r.value.cgroup!=ssd::host::room_unreadable)
+            out.envelope=size_t(std::min<uint64_t>(blocks_stay_charged?r.value.device_shortage:r.value.cgroup_shortage,SIZE_MAX));
+        return out;
+    }
     // Room on unified memory for `bytes` of host memory about to be allocated outside the tier (the host-memory
     // ledger asks; 0 at a decode token boundary restores the tier's own margin after the floor or the demand grew).
-    // Gives the last blocks back while the free memory is below bytes plus the low watermark, keeping one block, and
-    // mem_info reads 0 at or under the floor, so a request of nothing still asks for a byte above it;
-    // deferred uploads do not stop it (reclaim_last_block). False when a layer is live or not enough could go.
+    // Gives the last blocks back while they lack room beside the low watermark, keeping one block, and the free memory
+    // reads 0 at or under the floor, so a request of nothing still asks for a byte above it;
+    // deferred uploads do not stop it (reclaim_last_block). Blocks that no longer lower what only the envelope lacks end
+    // it. False when a layer is live or not enough could go.
     bool reclaim_host(size_t bytes,const char * reason){
         if(!unified || !elastic_active || !table)return false;
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
         if(poisoned)return false;
-        const size_t low=watermark_low_mib<<20,need=bytes>SIZE_MAX-low?SIZE_MAX:std::max<size_t>(bytes+low,1);
-        size_t free_bytes=0,total=0;cuda_check(cudaSetDevice(device));mem_info(&free_bytes,&total);
-        if(free_bytes>=need)return true;
+        cuda_check(cudaSetDevice(device));
+        lacking short_by=lacks(bytes);
+        if(!short_by.most())return true;
+        size_t free_bytes=0,total=0;mem_info(&free_bytes,&total);
         if(busy()){
             ++host_reclaim_refusals;
             std::fprintf(stderr,"[ssd_vram_elastic] event=host_reclaim status=live reason=%s request_bytes=%zu free_bytes=%zu\n",reason,bytes,free_bytes);
             return false;
         }
         const size_t before=slot_locations.size(),free_before=free_bytes;
-        while(free_bytes<need && blocks.size()>1){
-            const size_t n=blocks_for_shortfall(need-free_bytes,blocks.size()-1);
+        while(short_by.most() && blocks.size()>1){
+            const size_t n=blocks_for_shortfall(short_by.most(),blocks.size()-1);
             if(!reclaim_last_blocks(n,reason,false))break;
-            mem_info(&free_bytes,&total);
+            const lacking was=short_by;short_by=lacks(bytes);
+            if(!short_by.system && short_by.envelope && short_by.envelope>=was.envelope){blocks_stay_charged=true;break;}
         }
         if(slot_locations.size()<before){
+            mem_info(&free_bytes,&total);
             ++host_reclaims;
             std::fprintf(stderr,"[ssd_vram_elastic] event=host_reclaim status=%s reason=%s request_bytes=%zu free_before=%zu free_after=%zu freed_slots=%zu slots=%zu floor=%zu demand=%zu\n",
-                free_bytes>=need?"pass":"short",reason,bytes,free_before,free_bytes,before-slot_locations.size(),slot_locations.size(),host_floor,host_demand);
+                short_by.most()?"short":"pass",reason,bytes,free_before,free_bytes,before-slot_locations.size(),slot_locations.size(),host_floor,host_demand);
         }
-        return free_bytes>=need;
+        return !short_by.most();
     }
     // Decode's replacements are priced by what a use of an expert saves when the tier serves it
     // (vram_slot_table::candidate_saving): a use outside the tier costs ram_us from the RAM cache and drive_us from

@@ -160,7 +160,8 @@ class context_client {
     [[nodiscard]] result<void> use_gpu(const char * pci_bus_id) noexcept;
     [[nodiscard]] result<void> clear_prefill_pages() noexcept { return set_prefill_pages(0); }
     [[nodiscard]] result<uint64_t> dram_bytes(uint64_t host, uint64_t device) const noexcept;
-    [[nodiscard]] result<room> measure(uint64_t extra, bool full_boost = false) const noexcept;
+    // `device`: device memory in this DRAM beside `host` (dram_bytes).
+    [[nodiscard]] result<room> measure(uint64_t host, bool full_boost = false, uint64_t device = 0) const noexcept;
     [[nodiscard]] result<room> project_decode_capacity(uint64_t extra = 0, bool full_boost = false) const noexcept;
     // Windows discrete GPUs: tightest remaining WDDM non-local (shared GPU memory) budget across the GPUs registered
     // via use_gpu(); returns UINT64_MAX when no discrete adapter matches or on non-Windows platforms.
@@ -186,7 +187,7 @@ class context_client {
     // caches: the reclaimer runs as take() runs it, and the room's limits
     // (room::within_limits) answer. It does not reserve a future allocation.
     // Production allocations must keep the returned take ticket.
-    [[nodiscard]] result<room> make_room(uint64_t extra) noexcept;
+    [[nodiscard]] result<room> make_room(uint64_t host, uint64_t device = 0) noexcept;
     [[nodiscard]] result<allocation_ticket> take(uint64_t host, uint64_t device = 0,
                            requester who = requester::outside, bool require_finite_cgroup = false,
                            allocation_class classification = allocation_class::external) noexcept;

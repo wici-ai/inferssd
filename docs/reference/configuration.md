@@ -239,7 +239,10 @@ portion of the CUDA expert tier's and homed layers' storage not already offset
 by this process's own leaf `memory.stat` unattributed `kernel` pages as used
 beside `memory.current`, so the GPU caches and the RAM cache share one envelope
 without double-counting on kernels and drivers that charge GPU allocations to
-the cgroup, and the tier also stays within MemAvailable less the floor. Every
+the cgroup, and the tier also stays within MemAvailable less the floor. A driver
+may keep the pages of freed GPU memory for its next allocation, still charged to
+the cgroup (they show in `/proc/meminfo` as `KReclaimable` beyond `SReclaimable`):
+the envelope counts them as room for GPU memory and as used for host memory. Every
 other allocation, such as a compute or work buffer, a scratch
 buffer or a server checkpoint, is one the run needs. When it does not fit both
 terms it first takes room back from the expert caches: on unified memory from

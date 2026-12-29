@@ -63,11 +63,12 @@ struct process_arbiter::impl {
     std::condition_variable changed;
     host_ledger budget;
     uint64_t next_client = 1, next_ticket = 1, pending = 0, margin_updates = 0;
+    uint64_t pending_device = 0; // the device memory in pending
     bool domain_set = false, domain_unified = false, domain_reclaimable = true;
     std::map<uint64_t, std::shared_ptr<detail::client_state>> clients;
     struct pending_ticket {
         std::shared_ptr<detail::client_state> client;
-        uint64_t bytes;
+        uint64_t bytes, device;
         allocation_class classification;
     };
     std::map<uint64_t, pending_ticket> tickets;
@@ -158,7 +159,7 @@ struct process_arbiter::impl {
         budget.machine_room = machine_room;
         budget.machine_used = std::move(machine_used);
     }
-    room measure(uint64_t extra, bool full_boost, uint64_t excluding = 0) const {
+    room measure(uint64_t host, uint64_t device, bool full_boost, uint64_t excluding = 0) const {
         // Copies share only the cached descriptor reader. Projection never
         // mutates published holds or the owner's learning state.
         auto view = budget;
@@ -166,7 +167,9 @@ struct process_arbiter::impl {
 #if defined(__linux__)
         view.device_held = held_device(); // the native ledgers' envelopes charge device memory to the process
 #endif
-        return view.measure(add(extra, pending), full_boost);
+        room r = view.measure(add(host, pending - pending_device), full_boost, add(device, pending_device));
+        r.device_pool -= std::min(r.device_pool, pending_device);
+        return r;
     }
     // Proactively trims the lowest-priority page-cache tier when a fitting admission's remaining
     // surplus dips below page_cache_held. Runs without the arbiter mutex.
@@ -201,9 +204,11 @@ struct process_arbiter::impl {
         (*done.page_cache_cb)(trim_bytes);
         return passed(true);
     }
-    // An admission of `extra` bytes that `observed` found short: the context's reclaimer gives back what `who` may
-    // ask of it, its steps run without the mutex. False when there is nothing to run.
-    result<bool> reclaim(uint64_t extra, room observed, const std::shared_ptr<detail::client_state> & state, requester who) {
+    // An admission of `host` and `device` bytes that `observed` found short: the context's reclaimer gives back what
+    // `who` may ask of it, its steps run without the mutex. False when there is nothing to run.
+    result<bool> reclaim(uint64_t host, uint64_t device, room observed,
+                         const std::shared_ptr<detail::client_state> & state, requester who) {
+        const uint64_t extra = add(host, device);
         using reclaimer_fn = std::function<bool(uint64_t)>;
         // clear_page_cache_reclaimer / clear_reclaimer / clear_homes_reclaimer wait for these counts;
         // the callbacks drop before the counts decrement.
@@ -260,7 +265,7 @@ struct process_arbiter::impl {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
-                observed = measure(extra, true);
+                observed = measure(host, device, true);
             }
             if (observed.fits()) { return passed(true); }
         }
@@ -277,14 +282,16 @@ struct process_arbiter::impl {
                 callbacks.reclaim_tier(need);
                 std::lock_guard<std::mutex> lock(mutex);
                 if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
-                observed = measure(extra, true);
+                observed = measure(host, device, true);
             }
             if (!observed.fits() && callbacks.reclaim_cache) {
-                callbacks.reclaim_cache(extra);
+                // Its slots are host memory: with room in the system term, what the driver's pool covers of the device
+                // memory needs none of them.
+                callbacks.reclaim_cache(observed.system_shortage ? extra : extra - std::min(device, observed.device_pool));
                 if (done.homes_cb) {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
-                    observed = measure(extra, true);
+                    observed = measure(host, device, true);
                 }
             }
         }
@@ -439,18 +446,18 @@ result<uint64_t> context_client::dram_bytes(uint64_t host, uint64_t device) cons
         return passed(add(host, state_->config.unified ? device : 0));
     });
 }
-result<room> context_client::measure(uint64_t extra, bool full_boost) const noexcept {
+result<room> context_client::measure(uint64_t host, bool full_boost, uint64_t device) const noexcept {
     return guarded<room>([&]() -> result<room> {
         auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
         if (operation.error) { return failed<room>(status::invalid, operation.error); }
-        std::lock_guard<std::mutex> lock(owner.mutex); return passed(owner.measure(extra, full_boost));
+        std::lock_guard<std::mutex> lock(owner.mutex); return passed(owner.measure(host, device, full_boost));
     });
 }
 result<room> context_client::project_decode_capacity(uint64_t extra, bool full_boost) const noexcept {
     return guarded<room>([&]() -> result<room> {
         auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
         if (operation.error) { return failed<room>(status::invalid, operation.error); }
-        std::lock_guard<std::mutex> lock(owner.mutex); return passed(owner.measure(extra, full_boost, state_->id));
+        std::lock_guard<std::mutex> lock(owner.mutex); return passed(owner.measure(extra, 0, full_boost, state_->id));
     });
 }
 result<uint64_t> context_client::non_local_available() const noexcept {
@@ -524,14 +531,14 @@ void context_client::clear_page_cache_reclaimer() noexcept {
     state_->page_cache_reclaimer.reset();
     owner.changed.wait(lock, [&] { return !state_->page_cache_reclaims; });
 }
-result<room> context_client::make_room(uint64_t extra) noexcept {
+result<room> context_client::make_room(uint64_t host, uint64_t device) noexcept {
     return guarded<room>([&]() -> result<room> {
         auto & owner = *owner_->impl_; process_arbiter::impl::operation operation(owner, state_);
         if (operation.error) { return failed<room>(status::invalid, operation.error); }
         const auto measured = [&]() -> result<room> {
             std::lock_guard<std::mutex> lock(owner.mutex);
             if (const auto * error = owner.invalid(*state_)) { return failed<room>(status::invalid, error); }
-            return passed(owner.measure(extra, true));
+            return passed(owner.measure(host, device, true));
         };
         auto observed = measured();
         if (!observed) { return observed; }
@@ -540,7 +547,7 @@ result<room> context_client::make_room(uint64_t extra) noexcept {
             if (!trimmed) { return failed<room>(trimmed.code, trimmed.error.c_str()); }
             return trimmed.value ? measured() : observed;
         }
-        const auto reclaimed = owner.reclaim(extra, observed.value, state_, requester::outside);
+        const auto reclaimed = owner.reclaim(host, device, observed.value, state_, requester::outside);
         if (!reclaimed) { return failed<room>(reclaimed.code, reclaimed.error.c_str()); }
         return reclaimed.value ? measured() : observed;
     });
@@ -561,7 +568,8 @@ result<allocation_ticket> context_client::take_impl(
         if (state_->config.unified && device > UINT64_MAX - host) {
             return failed<allocation_ticket>(status::resource, "host byte overflow");
         }
-        const uint64_t extra = add(host, state_->config.unified ? device : 0);
+        if (!state_->config.unified) { device = 0; }
+        const uint64_t extra = add(host, device);
         // The room measured under the mutex, and the ticket issued under the same lock when it fits: both terms for
         // the caches' growth; for a prompt pass's memory, the envelope (this process's own limits, with the reserve
         // and the open prefill's pages kept beside them) and the limits; for an allocation the run needs, only the
@@ -575,7 +583,7 @@ result<allocation_ticket> context_client::take_impl(
             // the cgroup's and /proc's memory files.
             room observed;
             if (extra) {
-                observed = owner.measure(extra, true);
+                observed = owner.measure(host, device, true);
                 const bool readable = by != admission::both ? observed.limits != room_unreadable :
                     (observed.system || observed.cgroup != room_unreadable) &&
                     !(observed.cgroup == room_unreadable && (finite || !owner.budget.unbounded()));
@@ -593,8 +601,8 @@ result<allocation_ticket> context_client::take_impl(
                 return failed<allocation_ticket>(status::resource, "host pending overflow");
             }
             const uint64_t id = owner.next_ticket++;
-            owner.tickets.emplace(id, process_arbiter::impl::pending_ticket{state_, extra, classification});
-            owner.pending += extra; state_->pending += extra;
+            owner.tickets.emplace(id, process_arbiter::impl::pending_ticket{state_, extra, device, classification});
+            owner.pending += extra; owner.pending_device += device; state_->pending += extra;
             if (classification == allocation_class::external) { state_->external_pending += extra; }
             ++state_->tickets; owner.invalidate_peers(state_->id);
             return passed(allocation_ticket(owner_, state_, id, observed));
@@ -618,7 +626,7 @@ result<allocation_ticket> context_client::take_impl(
         }
         if (!allow_reclaim) { return ticket; }
         if (ticket.code == status::resource) {
-            const auto reclaimed = owner.reclaim(extra, ticket.value.observation(), state_, who);
+            const auto reclaimed = owner.reclaim(host, device, ticket.value.observation(), state_, who);
             if (!reclaimed) { return failed<allocation_ticket>(reclaimed.code, reclaimed.error.c_str()); }
             if (needed) { return admit(admission::limits); }
             if (pass) { return admit(admission::envelope); }
@@ -732,7 +740,8 @@ void allocation_ticket::finish(bool materialized) noexcept {
         const auto found = bookkeeping.tickets.find(id);
         if (found == bookkeeping.tickets.end() || found->second.client != client) { std::terminate(); }
         const uint64_t bytes = found->second.bytes;
-        bookkeeping.pending -= bytes; client->pending -= bytes; --client->tickets;
+        bookkeeping.pending -= bytes; bookkeeping.pending_device -= found->second.device;
+        client->pending -= bytes; --client->tickets;
         if (found->second.classification == allocation_class::external) {
             client->external_pending -= bytes;
             if (materialized) { client->committed_grants = add(client->committed_grants, bytes); }

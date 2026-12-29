@@ -2197,6 +2197,66 @@ static void unified_cgroup_charged_gpu_memory() {
             "cgroup_charged_gpu: regrow from charged driver pool was double-counted");
     }
 
+    // 4b. The driver counts the pages it keeps as reclaimable kernel pages outside the slab. They are room for device
+    //     memory, which takes them without a new charge, and use for host memory, which the cgroup would have to end a
+    //     process for: its own reclaim does not take them back.
+    {
+        const std::string meminfo = fs["/proc/meminfo"];
+        const auto kept = [&](uint64_t bytes) {
+            fs["/proc/meminfo"] = meminfo + "KReclaimable:   " + std::to_string((bytes + 256 * MiB) / 1024) + " kB\n"
+                "SReclaimable:   " + std::to_string((256 * MiB) / 1024) + " kB\n";
+        };
+        auto owner = std::make_shared<process_arbiter>(reader);
+        auto c = checked(owner->make_client());
+        checked(c->configure(config(true)));
+        checked(c->set_device_held(4 * GiB)); // of 10 GiB charged: 6 GiB are kept, 5 GiB are left under the limit
+        kept(6 * GiB);
+        const auto r = checked(c->measure(0, true));
+        require(r.device_pool == 6 * GiB && r.cgroup_surplus == 16 * GiB - 11 * GiB - 512 * MiB && !r.device_shortage,
+            "driver_pool: the kept pages were not measured beside the envelope's room");
+        require(!c->take(6 * GiB, 0, requester::outside, true) && !c->take(5 * GiB, 0, requester::ram_cache, true),
+            "driver_pool: host memory was admitted into pages only the driver can use");
+        for (const auto who : { requester::outside, requester::pass, requester::gpu_tier }) {
+            auto device = c->take(0, 6 * GiB, who, true);
+            require(bool(device), "driver_pool: device memory the kept pages cover was refused");
+            // The pending ticket has them: what follows asks the envelope for all of it.
+            const auto left = checked(c->measure(0, true));
+            require(!left.device_pool && left.cgroup_surplus == r.cgroup_surplus && bool(c->take(0, 4 * GiB, who, true)) &&
+                    !c->take(0, 5 * GiB + 1, who, true), "driver_pool: the kept pages were given out twice");
+        }
+        auto more = c->measure(0, true, 12 * GiB); // 6 GiB past the kept pages, where 4.5 GiB are left
+        require(bool(more) && more.value.cgroup_shortage == 6 * GiB - r.cgroup_surplus &&
+                more.value.device_shortage == more.value.cgroup_shortage,
+            "driver_pool: device memory past the kept pages did not ask the envelope for the rest");
+        more = c->measure(5 * GiB, true, 6 * GiB);
+        require(bool(more) && more.value.cgroup_shortage == 512 * MiB && !more.value.device_shortage,
+            "driver_pool: a shortage of host memory was put on the device");
+        // The RAM cache is asked for the host memory alone, whose room its slots are.
+        uint64_t asked = 0;
+        actions reclaim;
+        reclaim.reclaim_tier = [](uint64_t) { return false; };
+        reclaim.reclaim_cache = [&](uint64_t bytes) { asked = bytes; return false; };
+        checked(c->set_reclaimer(reclaim));
+        require(bool(c->take(5 * GiB, 6 * GiB)) && asked == 5 * GiB,
+            "driver_pool: the RAM cache was asked for device memory the kept pages cover");
+        c->clear_reclaimer();
+        // No more than the driver keeps, and no more than this process's charge past what its caches hold.
+        kept(2 * GiB);
+        require(checked(c->measure(0, true)).device_pool == 2 * GiB, "driver_pool: pages in use counted as kept");
+        kept(50 * GiB);
+        require(checked(c->measure(0, true)).device_pool == 6 * GiB, "driver_pool: another cgroup's pages counted as this one's");
+        checked(c->set_device_held(12 * GiB));
+        const auto uncharged = checked(c->measure(4 * GiB, true));
+        require(!uncharged.device_pool && uncharged.cgroup_shortage == 12 * GiB + 5 * GiB + 512 * MiB - 16 * GiB &&
+                uncharged.device_shortage == uncharged.cgroup_shortage,
+            "driver_pool: storage the cgroup does not charge was not put on the device");
+        checked(c->set_device_held(4 * GiB));
+        fs["/proc/meminfo"] = meminfo + "KReclaimable:   " + std::to_string((6 * GiB) / 1024) + " kB\n";
+        require(!checked(c->measure(0, true)).device_pool && !c->take(0, 6 * GiB, requester::outside, true),
+            "driver_pool: slab pages were not told from the driver's");
+        fs["/proc/meminfo"] = meminfo;
+    }
+
     // 5. Non-reclaimable file mode (reclaimable_file=false, prefill_pages=0) still reads leaf
     //    memory.stat to deduplicate charged device_held, and fails closed if leaf memory.stat is unreadable.
     {
@@ -2266,6 +2326,6 @@ int main() {
         try_take_free_never_reclaims_decode_entry();
         returning_not_credited_to_admission();
         unified_cgroup_charged_gpu_memory();
-        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, cgroup-charged GPU accounting, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, tier_cache headroom, and pending-discard isolation passed\n";
+        std::cout << "host arbiter: serial equations, holds, atomic tickets, reclaim order, needed allocations, a prompt pass while others take memory, margin learning, interval, close, unified device gates, cgroup-charged GPU accounting, device pages the driver keeps, unmeasured takes of nothing, the cache's load step at the full boost, discrete CMA/boost OOM guard, the GPUs in use, envelope surplus, page-cache Step 0/proactive trim, PLE warmer, discrete margin/watermarks, reclaimable_file accounting, file_reserve cap/decay, tier_cache headroom, and pending-discard isolation passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }
 }

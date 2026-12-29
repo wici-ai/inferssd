@@ -33,6 +33,10 @@ struct room {
     // File-cache bytes currently counted inside `available` (macOS: max(0, file - filecache_min) * page_size;
     // Linux: Active(file) + Inactive(file) from /proc/meminfo; Windows: UINT64_MAX for standby list).
     uint64_t reclaimable_file = 0;
+    // Unified memory on Linux (ledger.h): freed device pages the GPU driver keeps, still charged to the envelope, that
+    // pending device allocations leave. The next device allocations take them without more room in the envelope, host
+    // memory cannot. device_shortage: what of cgroup_shortage freeing device memory lowers even while they are kept.
+    uint64_t device_pool = 0, device_shortage = 0;
     [[nodiscard]] bool fits() const noexcept { return !cgroup_shortage && !system_shortage; }
     [[nodiscard]] uint64_t shortage() const noexcept { return std::max(cgroup_shortage, system_shortage); }
     // What both readable terms leave; UINT64_MAX when neither binds.

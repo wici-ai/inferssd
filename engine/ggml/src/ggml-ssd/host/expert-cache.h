@@ -97,7 +97,7 @@ struct cache_client_view {
     bool end_interval(bool consecutive, uint64_t held, uint64_t & unknown) {
         return detail::cache_host_value(client->end_interval(consecutive, held, unknown));
     }
-    ssd::host::room make_room(uint64_t extra) { return detail::cache_host_value(client->make_room(extra)); }
+    ssd::host::room make_room(uint64_t host, uint64_t device) { return detail::cache_host_value(client->make_room(host, device)); }
     bool memory_available_at_full_boost(uint64_t & available, uint64_t & headroom) const {
         const auto r = measure(0, true); available = r.available; headroom = r.boost_headroom; return r.system;
     }

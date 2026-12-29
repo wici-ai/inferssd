@@ -9,6 +9,10 @@
 //    device_held charge. This estimate cannot distinguish individual allocations: charges for KV or retained
 //    driver pages can offset cache pages reused from another cgroup's pool. The system term still guards cache
 //    growth, but required allocations can retry against the hard limits alone after reclaim.
+//    A driver may keep the device pages it frees (NVIDIA's system memory pools): they stay charged to the cgroup, its
+//    next device allocations take them before new pages, and only the kernel's global reclaim takes them away, not the
+//    cgroup's at memory.max. So they are use for host memory and room for device memory: a device allocation asks the
+//    envelope only for what they do not cover. The driver counts them as KReclaimable, which MemAvailable includes.
 //  - system: MemAvailable less the floor. On a unified-memory GPU every live device allocation comes out of the
 //    same DRAM, so this term sees the GPU tier, the homed layers, the KV cache, the dense weights and pinned
 //    buffers.
@@ -200,7 +204,7 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         return UINT64_MAX;
     }
     // MemAvailable less CmaFree from /proc/meminfo.
-    bool memory_available(uint64_t & bytes, uint64_t * reclaimable = nullptr) const {
+    bool memory_available(uint64_t & bytes, uint64_t * reclaimable = nullptr, const std::string * meminfo = nullptr) const {
         std::string text;
         if (machine_room) {
             uint64_t used = 0;
@@ -208,18 +212,21 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
             bytes = machine_room > used ? machine_room - used : 0;
             return true;
         }
-        if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
+        if (meminfo) { text = *meminfo; } else if (!get("/proc/meminfo", text)) { return false; }
+        if (!usable_memory_available(text, bytes)) { return false; }
         if (reclaimable) { *reclaimable = meminfo_reclaimable_file(text); }
         return true;
     }
     // MemAvailable less CmaFree as it reads at every zone's largest watermark boost (including boosted min-watermark
     // excess above unboosted WMARK_HIGH), from the same /proc/meminfo, and what that keeps back (headroom). Applies
     // on both unified and discrete Linux hosts. An unreadable /proc/zoneinfo or boost factor keeps nothing extra back.
-    bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom, uint64_t * reclaimable = nullptr) const {
+    bool memory_available_at_full_boost(uint64_t & bytes, uint64_t & headroom, uint64_t * reclaimable = nullptr,
+                                        const std::string * meminfo = nullptr) const {
         std::string text, zones, factor;
         headroom = 0;
         if (machine_room) { return memory_available(bytes, reclaimable); }
-        if (!get("/proc/meminfo", text) || !usable_memory_available(text, bytes)) { return false; }
+        if (meminfo) { text = *meminfo; } else if (!get("/proc/meminfo", text)) { return false; }
+        if (!usable_memory_available(text, bytes)) { return false; }
         if (reclaimable) { *reclaimable = meminfo_reclaimable_file(text); }
         if (get("/proc/zoneinfo", zones) && get("/proc/sys/vm/watermark_boost_factor", factor)) {
             const uint64_t drop = ssd_memory_boost::headroom(text, zones, factor, page_size);
@@ -249,13 +256,24 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         return kernel > named ? kernel - named : 0;
     }
 
+    // Device pages the GPU driver keeps for its next allocations, over the whole machine: the kernel's reclaimable pages
+    // outside the slab (NR_KERNEL_MISC_RECLAIMABLE), KReclaimable less SReclaimable. 0 where either line is missing.
+    static uint64_t meminfo_device_pool(const std::string & text) {
+        uint64_t kernel = 0, slab = 0;
+        if (!field(text, "KReclaimable", kernel) || !field(text, "SReclaimable", slab)) { return 0; }
+        return kernel > slab ? kernel - slab : 0;
+    }
+
     // The envelope: every finite memory.max ancestor must keep the reserve and the open prefill's pages free after
-    // `extra`, with any portion of unified-memory device_held not already offset by this process's leaf unattributed
-    // kernel pages counted as used beside memory.current. Unreadable controller files below the root disable the term
-    // (and with it RAM cache admission) conservatively. The limits are the same memory.max ancestors holding `extra`
-    // alone, file pages counted as use unless the LRU counts as headroom; with none finite, nothing limits.
-    void cgroup_term(uint64_t extra, room & r) const {
+    // `host` and `device` more bytes, the device's less the pages the driver keeps for them, with any portion of
+    // unified-memory device_held not already offset by this process's leaf unattributed kernel pages counted as used
+    // beside memory.current. Unreadable controller files below the root disable the term (and with it RAM cache
+    // admission) conservatively. The limits are the same memory.max ancestors holding those bytes alone, file pages
+    // counted as use unless the LRU counts as headroom; with none finite, nothing limits.
+    // meminfo: /proc/meminfo, where this term had to read it, for the system term.
+    void cgroup_term(uint64_t host, uint64_t device, std::string & meminfo, room & r) const {
         if (machine_room) {
+            const uint64_t extra = ssd::host::add(host, device);
             uint64_t held = 0, short_by = 0, left = UINT64_MAX;
             if (!fixture_use(held)) { return; }
             held = ssd::host::add(held, device_held);
@@ -270,7 +288,7 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         bool bounded = false;
         bool own_kernel_read = false;
         uint64_t own_unattributed_kernel = 0;
-        uint64_t missing = 0, spare = UINT64_MAX, lacking = 0;
+        uint64_t missing = 0, spare = UINT64_MAX, lacking = 0, by_device = 0;
         while (path.size() >= root) {
             const std::string maximum = get(path + "/memory.max", text) ? first_token(text) : "";
             if (maximum.empty()) {
@@ -290,7 +308,7 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
                     uint64_t active = 0, inactive = 0;
                     if (!get(path + "/memory.stat", text) || !field(text, "active_file", active) ||
                             !field(text, "inactive_file", inactive)) { return; }
-                    if (device_held && !own_kernel_read && path == cgroup) {
+                    if (unified && !own_kernel_read && path == cgroup) {
                         own_unattributed_kernel = unattributed_kernel_bytes(text);
                         own_kernel_read = true;
                     }
@@ -298,13 +316,22 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
                     used -= std::min(used, reclaimable_file ? file : std::min(file, prefill_pages));
                     if (reclaimable_file) { charged = used; }
                 }
-                if (device_held && !own_kernel_read) {
+                if (unified && !own_kernel_read) {
                     if (get(cgroup + "/memory.stat", text)) {
                         own_unattributed_kernel = unattributed_kernel_bytes(text);
                     }
                     own_kernel_read = true;
                 }
                 const uint64_t uncharged_device = device_held - std::min(device_held, own_unattributed_kernel);
+                // Of the pages the driver keeps, as many as this process's charge past what its caches hold: the charge
+                // may be of pages in use elsewhere in it and the pages another cgroup's, but the driver hands them out
+                // without a new charge all the same.
+                const uint64_t idle = own_unattributed_kernel - std::min(own_unattributed_kernel, device_held);
+                if (idle && meminfo.empty()) { (void) get("/proc/meminfo", meminfo); }
+                const uint64_t pool = std::min(idle, meminfo_device_pool(meminfo));
+                const uint64_t uncovered = device - std::min(device, pool), extra = ssd::host::add(host, uncovered);
+                r.device_pool = pool;
+                by_device = ssd::host::add(uncovered, uncharged_device);
                 bound(limit, ssd::host::add(used, uncharged_device), ssd::host::add(ssd::host::add(reserve, prefill_pages), extra),
                     missing, spare);
                 lacking = std::max(lacking, lack(limit, ssd::host::add(charged, uncharged_device), extra));
@@ -314,6 +341,7 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
             path.resize(slash);
         }
         if (bounded) { set_envelope(missing, spare, r); }
+        r.device_shortage = std::min(r.cgroup_shortage, by_device);
         set_limits(lacking, r);
     }
     // full_boost: the system term counts MemAvailable at the full watermark boost, for memory about to be taken up
@@ -321,13 +349,15 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
     // it commits only the slots whose room the tier keeps free as the cache's demand, with the boost headroom beside
     // it. MemAvailable counts page cache as available, so the open prefill's pages are required beside the floor, as
     // in the envelope.
-    room measure(uint64_t extra, bool full_boost = false) const {
+    room measure(uint64_t host, bool full_boost = false, uint64_t device = 0) const {
         room r;
-        cgroup_term(extra, r);
+        std::string meminfo;
+        cgroup_term(host, device, meminfo, r);
+        const std::string * text = meminfo.empty() ? nullptr : &meminfo;
         uint64_t available = 0, headroom = 0, reclaimable = 0;
-        if (full_boost ? memory_available_at_full_boost(available, headroom, &reclaimable)
-                       : memory_available(available, &reclaimable)) {
-            system_term(available, headroom, extra, r);
+        if (full_boost ? memory_available_at_full_boost(available, headroom, &reclaimable, text)
+                       : memory_available(available, &reclaimable, text)) {
+            system_term(available, headroom, ssd::host::add(host, device), r);
             r.reclaimable_file = reclaimable;
         }
         return r;

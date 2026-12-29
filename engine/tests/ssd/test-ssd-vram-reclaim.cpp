@@ -5,7 +5,9 @@
 //  - an OOM reclaim while a layer is live is refused without poisoning the tier; with a deferred upload still
 //    copying it waits for the copy, gives the block back, and collect reports that upload as aborted;
 //  - reclaim_host gives blocks back for a host allocation until free memory covers it, keeping one block, and
-//    refuses while a layer is live;
+//    refuses while a layer is live; where the driver keeps a freed block's pages, charged to the cgroup, for its next
+//    allocation, a prompt's reclaims give back the blocks its request lacks and no more, what only host memory lacks is
+//    left to the RAM cache, and the tier grows back into those pages;
 //  - auto is refused without an elastic tier and gives back on demand only;
 //  - with ggml's memory query replaced by a model of a unified DRAM (so this runs on any CUDA device): the
 //    host-memory ledger's floor and the RAM cache's demand, published before the first prepare, bound the base and
@@ -85,6 +87,23 @@ struct envelope_files {
         else if (path == "/sys/fs/cgroup/fixture/memory.stat") { text = "active_file 0\ninactive_file 0\nfile 0\nworkingset_refault_file 0\n"; }
         else if (path == "/proc/meminfo") { text = "MemAvailable: " + std::to_string(available / 1024) + " kB\n"; }
         else { return false; }
+        return true;
+    }
+};
+// The same envelope with a driver that charges the tier's storage to the cgroup, as kernel pages; keeps: a freed block's
+// pages stay with the driver for its next allocation, still charged, and count as reclaimable.
+struct charging_files : envelope_files {
+    bool keeps = false;
+    mutable uint64_t charged = 0;
+    bool read(const std::string & path, std::string & text) const {
+        const uint64_t storage = modeled ? modeled->storage_bytes() : 0;
+        charged = keeps ? std::max(charged, storage) : storage;
+        if (!envelope_files::read(path, text)) { return false; }
+        if (path == "/sys/fs/cgroup/fixture/memory.current") { text = std::to_string(current + charged); }
+        else if (path == "/sys/fs/cgroup/fixture/memory.stat") { text += "kernel " + std::to_string(charged) + "\n"; }
+        else if (path == "/proc/meminfo") {
+            text += "KReclaimable: " + std::to_string((charged - storage) / 1024) + " kB\nSReclaimable: 0 kB\n";
+        }
         return true;
     }
 };
@@ -362,6 +381,59 @@ int main() {
         require(t.prefill_transient_arena && t.prefill_transient_bytes == t.prefill_transient_slots * t.stride,
                 "the prompt pass's scratch was refused as the tier's own growth is");
         modeled = nullptr;
+    }
+    // A prompt's reclaims on a driver that charges the tier's storage to the cgroup. Five blocks of 16 slots fill the
+    // DRAM to the growth's margin, and the envelope keeps 20 slots more than that free.
+    for (const bool keeps : { true, false }) {
+        inputs.set("tier.max_slots", "80");
+        charging_files files; files.keeps = keeps;
+        const uint64_t reserve = uint64_t(512) << 20, spare = safety + 20 * stride;
+        files.limit = files.current + reserve + 80 * stride + spare;
+        auto owner = std::make_shared<ssd::host::process_arbiter>(
+            [&files](const std::string & path, std::string & text) { return files.read(path, text); });
+        auto made = owner->make_client();
+        require(bool(made), "the host-memory client was not created");
+        auto client = std::move(made.value);
+        ssd::host::client_config config; config.unified = true;
+        require(bool(client->configure(config)), "the host-memory client was not configured");
+        tier t(tier::automatic_budget, inputs.tier_policy(), client.get());
+        modeled = &t; pool = floor + safety + 80 * stride + stride / 2; published = 0;
+        policy_set_host_floor(&t, floor);
+        const auto charged = [&] { require(bool(client->measure(0)), "the ledger was not measured"); return files.charged; };
+        const auto k = key(5, 1);
+        int slot = -1;
+        t.begin(64, 1, true); lifecycle_prepare(t, &k, 1, &slot); t.finish(out.data(), 256);
+        t.begin(64, 2, true);
+        require(t.slot_locations.size() == 80 && charged() == 80 * stride, "the tier did not fill the modeled DRAM");
+        // A pass's engine asks while the graph's memory is pending and the prompt's file pages are held: the DRAM lacks
+        // a block, and the envelope, which keeps those two free already, nothing.
+        require(bool(client->set_prefill_pages(8 * stride)), "the prefill's pages were not held");
+        auto graph = client->take(0, 8 * stride);
+        require(bool(graph) && t.reclaim_host((8 + 8 + 4) * stride, "test") && t.slot_locations.size() == 64,
+                "a pass's reclaim counted the pending graph and the prefill's pages twice");
+        graph.value.cancel();
+        require(bool(client->set_prefill_pages(0)), "the prefill's pages were not let go");
+        // More than the envelope has left: the blocks given back for it cover it, kept by the driver or returned.
+        require(t.reclaim_host(56 * stride, "test") && t.slot_locations.size() == 32 && model_free() >= floor + 56 * stride + low,
+                "a graph's reclaim did not see the memory of the blocks it gave back");
+        // The tier grows back into it at once.
+        t.decode_growth_done = false;
+        {std::lock_guard<std::mutex> lock(t.lifecycle_mutex); t.grow_decode_locked();}
+        require(t.slot_locations.size() == 80 && charged() == 80 * stride,
+                "the tier did not grow back into the memory of the blocks it gave back");
+        // Host memory the envelope lacks: a block makes room for it where the driver returns the pages. Where it keeps
+        // them the RAM cache has to, so the tier stops, and does not try again at the next boundary.
+        require(bool(client->set_prefill_pages(spare + 4 * stride)), "the prefill's pages were not held");
+        const bool made_room = t.reclaim_host(0, "test");
+        const size_t left = t.slot_locations.size();
+        require(keeps ? !made_room && left >= 48 : made_room && left == 64,
+                "a shortage of host memory took more of the tier than blocks can lower");
+        t.reclaim_host(0, "test");
+        t.make_room_for_prefill_transient(t.prefill_transient_slots);
+        require(t.slot_locations.size() == left, "a shortage of host memory kept taking blocks");
+        require(bool(client->set_prefill_pages(0)) && !t.poisoned, "the reclaims poisoned the tier");
+        modeled = nullptr;
+        inputs.set("tier.max_slots", "40");
     }
     // host_demand is published only while the unified elastic tier holds reclaimable blocks: deferred init,
     // reclaiming the last block, or poisoning drops the dynamic reserve back to host_floor, and destruction clears it.
