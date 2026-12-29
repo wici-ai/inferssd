@@ -1,6 +1,7 @@
 #include "explicit-fixture-inputs.h"
 // CUDA lifecycle test of deferred VRAM uploads (the tier's deferred_upload). A borrowed upload
-// outlives finish, keeps its slot out of every eviction, is published only by collect, and release waits for it.
+// outlives finish, keeps its slot out of every eviction, is published only by collect, and release waits for it. One
+// whose slot went with the storage comes back from collect as aborted, unless cancel took its source back.
 // A hook on the upload thread holds a copy in flight or makes it fail, independently of GPU/CPU speed.
 #include "gpu-services.h"
 #include "vram-tier.cpp"
@@ -32,6 +33,10 @@ ssd_vram_request key(int layer, int expert) {
     ssd_vram_request r = {}; r.layer = layer; r.expert = expert; r.weight = .5f;
     for (int i = 0; i < 3; ++i) { r.role[i] = {1, 2, 100000000, uint64_t(layer * 1000 + expert * 3 + i) * role, role, 3, 4, 5, 6}; }
     return r;
+}
+void cancel(tier & t) {
+    char error[256] = {};
+    if (api_cancel(&t, error, sizeof(error))) { throw std::runtime_error(error); }
 }
 }
 
@@ -99,24 +104,47 @@ int main() {
         require(!t.table && !t.arena, "refused collect did not release the tier");
     }
 
-    // release waits for an in-flight deferred upload before freeing the arena.
+    // cancel waits for an in-flight deferred upload before freeing the arena, and leaves collect nothing to return.
     const auto d = key(3, 5);
     hold();
     t.begin(31, 3, true);
     lifecycle_prepare(t,&d, 1,slots);
     t.admit_deferred(d, data, &queued);
-    require(queued == 1 && copy_started(), "deferred upload before release did not start");
+    require(queued == 1 && copy_started(), "deferred upload before cancel did not start");
     t.finish(out.data(), 256);
-    auto releaser = std::async(std::launch::async, [&] { t.release(); });
-    require(!done_within(releaser, 150), "release returned while a deferred upload was in flight");
+    auto canceller = std::async(std::launch::async, [&] { cancel(t); });
+    require(!done_within(canceller, 150), "cancel returned while a deferred upload was in flight");
     open_gate();
-    require(done_within(releaser, 5000), "release did not return after the upload completed");
-    releaser.get();
-    require(!t.arena && t.blocks.empty() && !t.table && t.deferred.empty(), "release left deferred work or the arena");
+    require(done_within(canceller, 5000), "cancel did not return after the upload completed");
+    canceller.get();
+    require(!t.arena && t.blocks.empty() && !t.table && t.deferred.empty(), "cancel left deferred work or the arena");
+
+    // A decode token whose epoch is not the arena's gives the arena back. The epoch the caller names has not changed,
+    // so it collected without waiting and still leases the source of the upload in flight: collect must return it.
+    hold();
+    t.begin(31, 3, true);
+    lifecycle_prepare(t,&d, 1,slots);
+    t.admit_deferred(d, data, &queued);
+    require(queued == 1 && copy_started(), "deferred upload before the arena's release did not start");
+    t.finish(out.data(), 256);
+    t.collect(SSD_VRAM_COLLECT_NONE, collected, aborted, 4, &count);
+    require(count == 0, "collect returned an upload still in flight");
+    t.arena_epoch = 0; // as storage made outside decode has it until a decode token adopts it
+    auto beginner = std::async(std::launch::async, [&] { t.begin(31, 4, true); });
+    require(!done_within(beginner, 150), "begin gave the arena back under an upload in flight");
+    open_gate();
+    require(done_within(beginner, 5000), "begin did not return after the upload completed");
+    beginner.get();
+    require(!t.arena && !t.table, "begin kept the arena of another epoch");
+    t.collect(SSD_VRAM_COLLECT_NONE, collected, aborted, 4, &count);
+    require(count == 1 && aborted[0] == 1 && vram_slot_table::same(collected[0], d),
+            "an upload in flight at the arena's release never came back from collect");
+    t.collect(SSD_VRAM_COLLECT_ALL, collected, aborted, 4, &count);
+    require(count == 0 && t.deferred.empty(), "collect returned an aborted upload twice");
 
     // A failing copy surfaces at the next collect, which releases the tier.
     hold(true);
-    t.begin(31, 4, true);
+    t.begin(31, 5, true);
     lifecycle_prepare(t,&d, 1,slots);
     t.admit_deferred(d, data, &queued);
     require(queued == 1 && copy_started(), "failing upload did not start");
@@ -133,7 +161,7 @@ int main() {
     t.deferred_capacity = 1;
     const ssd_vram_request ef[2] = {key(4, 6), key(4, 7)};
     hold();
-    t.begin(31, 5, true);
+    t.begin(31, 6, true);
     lifecycle_prepare(t,ef, 2,slots);
     t.admit_deferred(ef[0], data, &queued);
     require(queued == 1 && copy_started(), "first capacity upload did not start");
@@ -211,17 +239,37 @@ int main() {
         cuda_check(cudaMemcpy(vram_now.data(), td.slot_base(0), stride, cudaMemcpyDeviceToHost));
         require(!std::memcmp(vram_now.data(), promoted_bytes.data(), stride),
                 "promoted H2D bytes did not overwrite VRAM slot after async D2H");
-        // Verify release() rolls back an uncollected async demotion cleanly (end_ok unchanged).
+        // Verify cancel() rolls back an uncollected async demotion cleanly (end_ok unchanged).
         const auto r_key = key(5, 3);
         hold();
         td.begin(33, 3, true);
         lifecycle_prepare(td, &r_key, 1, slots);
         td.admit_deferred(r_key, v_data, &queued);
-        require(queued == 1 && st.begin_calls == 2 && copy_started(), "release-rollback async demote did not start");
+        require(queued == 1 && st.begin_calls == 2 && copy_started(), "cancel-rollback async demote did not start");
         td.finish(out.data(), 256);
         open_gate();
-        td.release();
-        require(st.end_calls == 2 && st.end_ok == 1, "release() did not roll back uncollected async demote token");
+        cancel(td);
+        require(st.end_calls == 2 && st.end_ok == 1, "cancel() did not roll back uncollected async demote token");
+        // An arena given back under an async demotion keeps the rescue: collect publishes it with the aborted upload.
+        td.begin(33, 4, true);
+        lifecycle_prepare(td, &v_key, 1, slots);
+        td.admit_deferred(v_key, v_data, &queued);
+        td.finish(out.data(), 256);
+        td.collect(-1, collected, aborted, 4, &count);
+        require(count == 1 && !aborted[0], "async-demote refill did not collect");
+        std::fill(rescued_bytes.begin(), rescued_bytes.end(), uint8_t(0));
+        td.begin(33, 5, true);
+        lifecycle_prepare(td, &p_key, 1, slots);
+        td.admit_deferred(p_key, p_data, &queued);
+        require(queued == 1 && st.begin_calls == 3, "async demote before the arena's release did not start");
+        td.finish(out.data(), 256);
+        td.arena_epoch = 0;
+        td.begin(33, 6, true);
+        require(!td.table && st.end_calls == 2, "the arena's release ended an async demotion before collect");
+        td.collect(-1, collected, aborted, 4, &count);
+        require(count == 1 && aborted[0] == 1 && st.end_calls == 3 && st.end_ok == 2 &&
+                !std::memcmp(rescued_bytes.data(), victim_bytes.data(), stride),
+                "collect did not publish the rescue of an aborted upload");
         std::printf("case=deferred_async_demote status=PASS\n");
     }
 

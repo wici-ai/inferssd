@@ -445,7 +445,7 @@ struct vk_tier {
         try {
             disarm_reclaimer();
             unregister_oom_reclaimer();
-            release();
+            cancel();
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 stopping = true;
@@ -3731,6 +3731,8 @@ struct vk_tier {
         }
     }
 
+    // Gives back the storage, the table and the phase. The caller leases the RAM source of each deferred upload until
+    // collect returns it, so the ones it has not collected stay for collect, their copies done, as aborted.
     void release() {
         drain();
         drain_deferred();
@@ -3738,7 +3740,11 @@ struct vk_tier {
         free_prefill_buffers();
         {
             std::lock_guard<std::mutex> lock(mutex);
-            deferred.clear();
+            for (auto & d : deferred) {
+                if (d.aborted) { continue; }
+                d.aborted = true;
+                ++deferred_aborted;
+            }
             seed_jobs.clear();
             prefill_launched = false;
             decode_launched = false;
@@ -3792,6 +3798,14 @@ struct vk_tier {
         prefill_job_stats = {};
         decode_input_rows.clear();
         decode_groups.clear();
+    }
+
+    // release for a caller that takes all its RAM sources back with the call (cancel, destroy, a failed collect):
+    // collect has nothing left to return.
+    void cancel() {
+        release();
+        std::lock_guard<std::mutex> lock(mutex);
+        deferred.clear();
     }
 
     void begin(uint64_t e, uint64_t t, bool decode) {
@@ -4573,10 +4587,10 @@ struct vk_tier {
 
 // ---- C ABI Thunks ----
 
-int fail_tier(vk_tier * t, char * error, size_t size, const std::exception & e) {
+int fail_tier(vk_tier * t, char * error, size_t size, const std::exception & e, bool cancel = false) {
     set_error(error, size, e.what());
     try {
-        t->release();
+        if (cancel) { t->cancel(); } else { t->release(); }
     } catch (const std::exception & drain_error) {
         GGML_LOG_ERROR("[ssd_vk_vram] cannot drain after %s: %s\n", e.what(), drain_error.what());
         std::abort();
@@ -4612,7 +4626,7 @@ int api_finish(void * p, float * output, size_t stride, char * e, size_t n) {
 }
 int api_cancel(void * p, char * e, size_t n) {
     auto * t = static_cast<vk_tier *>(p);
-    try { t->release(); return 0; }
+    try { t->cancel(); return 0; }
     catch (const std::exception & x) { set_error(e, n, x.what()); return 1; }
 }
 
@@ -4770,7 +4784,7 @@ int deferred_collect(void * p, int32_t wait_layer, ssd_vram_request * out, int32
                      int capacity, int * count, char * e, size_t n) {
     auto * t = static_cast<vk_tier *>(p);
     try { t->collect(wait_layer, out, aborted, capacity, count); return 0; }
-    catch (const std::exception & x) { return fail_tier(t, e, n, x); }
+    catch (const std::exception & x) { return fail_tier(t, e, n, x, true); }
 }
 int deferred_wait(void * p, char * e, size_t n) {
     auto * t = static_cast<vk_tier *>(p);

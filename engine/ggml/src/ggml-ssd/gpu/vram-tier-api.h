@@ -283,7 +283,9 @@ struct ssd_vram_prefill_api {
 // lease, except with SSD_VRAM_COLLECT_IF_IDLE. It waits for the in-flight uploads of wait_layer (>= 0) or as named
 // below, then publishes completed uploads and copies their keys into completed (at most capacity; call again while
 // count == capacity). aborted[i] is 1 when that upload's slot went with a block the tier gave back (an OOM or host
-// reclaim, which waits for the copy first): nothing was published, but its RAM source is free again like the others.
+// reclaim) or with all its storage (begin, at any token, or a failed call), which waits for the copy first: nothing
+// was published, but its RAM source is free again like the others. Every queued upload comes back so, except after
+// cancel, destroy or a failed collect, with which the caller takes all its sources back itself.
 // wait blocks, in any phase, until no upload is in flight, without publishing; call it before the RAM owner unmaps
 // a source. begin for prefill, release, cancel and destroy wait as well.
 enum {
@@ -442,7 +444,7 @@ struct ssd_vram_host_api {
 // set_ram_demote_async (version 9): optional non-blocking begin/end callbacks for a discrete tier's deferred-upload
 // worker. begin reserves a host RAM slot on the sink thread and returns its three destination role pointers and an
 // opaque token (> 0); the tier copies the victim D2H on its deferred stream before overwriting the VRAM slot with
-// the promoted expert's H2D copy; end runs on the sink thread (from collect or release) to publish (ok != 0) or
+// the promoted expert's H2D copy; end runs on the sink thread (from collect or cancel) to publish (ok != 0) or
 // roll back (ok == 0) the reserved RAM slot.
 typedef int (*ssd_vram_copy_d2h_fn)(void * copy_arg, void * up, void * gate, void * down);
 typedef int (*ssd_vram_ram_demote_fn)(void * arg, const struct ssd_vram_request * victim,

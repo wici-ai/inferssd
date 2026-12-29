@@ -266,7 +266,8 @@ struct tier {
     // Deferred uploads (on with every production tier): a borrowed upload runs on its own thread and
     // stream and may outlive finish; its slot stays reserved until collect publishes it (ssd_vram_deferred_api).
     bool deferred_upload=false;
-    // aborted: its slot went with a block an OOM or host reclaim gave back; collect reports it, nothing is published.
+    // aborted: its slot went with a block an OOM or host reclaim gave back, or with all the storage (release); collect
+    // reports it, nothing is published.
     // format: the expert's own; the copy may run while a layer of another format is prepared.
     // demote_*: optional victim D2H rescue chained on deferred_stream before H2D overwrites slot.
     struct deferred_job { uint64_t id; int slot; ssd_vram_request key; const void * data[3]; bool started, completed, aborted;
@@ -304,10 +305,10 @@ struct tier {
         try {
             disarm_reclaimer();unregister_oom_reclaimer();
             // A server can stop after the response while the last deferred
-            // upload is complete but has not been collected. release() first
+            // upload is complete but has not been collected. cancel() first
             // aborts those unpublished table reservations, then frees blocks;
             // freeing blocks directly would reject the still-uploading tail.
-            release();
+            cancel();
             if(unified && device>=0){
                 const auto & q=ggml_memory_query::instance();
                 if(q.set_reserve)q.set_reserve(device,0);
@@ -1574,18 +1575,17 @@ struct tier {
         std::unique_lock<std::mutex> lock(mutex);
         cv.wait(lock,[&]{return std::all_of(deferred.begin(),deferred.end(),[](const deferred_job & d){return d.completed;});});
     }
+    // Gives back the storage, the table and the phase. The caller leases the RAM source of each deferred upload until
+    // collect returns it, so the ones it has not collected stay for collect, their copies done, as aborted.
     void release(){
         memory_sample("before_release");
         const auto release_start=memory_trace?clock_type::now():clock_type::time_point{};
         drain();drain_deferred();release_group();
-        std::vector<uint64_t> leftover_demotes;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            for(const auto & d:deferred){if(d.demote_token)leftover_demotes.push_back(d.demote_token);}
-            deferred.clear();
+            for(auto & d:deferred)if(!d.aborted){d.aborted=true;++deferred_aborted;}
         }
         pending_demotes.clear();
-        if(ram_demote_end){for(uint64_t tok:leftover_demotes)ram_demote_end(ram_demote_async_arg,tok,0);}
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex);reclaimer_armed=false;
             cancel_seeds();seed_planned.clear();seed_plan_generation=UINT64_MAX;
@@ -1612,6 +1612,18 @@ struct tier {
         {std::lock_guard<std::mutex> lock(mutex);release_calls();layer_input_ready=false;}
         free_host_scratch();publish_storage();
         if(memory_trace)memory_sample("after_release",micros(release_start));
+    }
+    // release for a caller that takes all its RAM sources back with the call (cancel, destroy, a failed collect):
+    // collect has nothing left to return, and an async demotion's RAM slot is rolled back.
+    void cancel(){
+        release();
+        std::vector<uint64_t> leftover_demotes;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for(const auto & d:deferred){if(d.demote_token)leftover_demotes.push_back(d.demote_token);}
+            deferred.clear();
+        }
+        if(ram_demote_end){for(uint64_t tok:leftover_demotes)ram_demote_end(ram_demote_async_arg,tok,0);}
     }
     void begin(uint64_t e,uint64_t t,bool decode){
         prefill_transient_phase=!decode;
@@ -3210,9 +3222,9 @@ struct tier {
         for(int i=0;i<count;++i)out[i]=table && table->holds(layer,experts[i]);
     }
 };
-int fail(tier * t,char * error,size_t size,const std::exception & e){
+int fail(tier * t,char * error,size_t size,const std::exception & e,bool cancel=false){
     if(size)std::snprintf(error,size,"%s",e.what());
-    try{t->release();}catch(const std::exception & drain_error){std::fprintf(stderr,"[ssd_vram_tier] cannot drain after %s: %s\n",e.what(),drain_error.what());std::abort();}
+    try{if(cancel)t->cancel();else t->release();}catch(const std::exception & drain_error){std::fprintf(stderr,"[ssd_vram_tier] cannot drain after %s: %s\n",e.what(),drain_error.what());std::abort();}
     return 1;
 }
 // Retired C ABI slots use only a static message before draining. Allocation or
@@ -3236,11 +3248,11 @@ int api_declare(void * p,const ssd_expert_layout * layout,char * e,size_t n){
     auto * t=static_cast<tier *>(p);try{t->declare(ssd::store::checked_layout(layout));return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int api_admit(void * p,const ssd_vram_request * r,const void * up,const void * gate,const void * down,int borrow,char * e,size_t n){auto * t=static_cast<tier *>(p);try{const void * data[]={up,gate,down};t->admit(*r,data,borrow!=0);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int api_finish(void * p,float * output,size_t stride,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->finish(output,stride);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
-int api_cancel(void * p,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->release();return 0;}catch(const std::exception & x){if(n)std::snprintf(e,n,"%s",x.what());return 1;}}
+int api_cancel(void * p,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->cancel();return 0;}catch(const std::exception & x){if(n)std::snprintf(e,n,"%s",x.what());return 1;}}
 int deferred_admit(void * p,const ssd_vram_request * r,const void * up,const void * gate,const void * down,int * queued,char * e,size_t n){
     auto * t=static_cast<tier *>(p);try{if(!r)throw std::runtime_error("null deferred VRAM admission");const void * data[]={up,gate,down};t->admit_deferred(*r,data,queued);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int deferred_collect(void * p,int32_t wait_layer,ssd_vram_request * out,int32_t * aborted,int capacity,int * count,char * e,size_t n){
-    auto * t=static_cast<tier *>(p);try{t->collect(wait_layer,out,aborted,capacity,count);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
+    auto * t=static_cast<tier *>(p);try{t->collect(wait_layer,out,aborted,capacity,count);return 0;}catch(const std::exception & x){return fail(t,e,n,x,true);}}
 int deferred_wait(void * p,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->wait_deferred();return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_phase_complete(void * p,int decode,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->phase_complete(decode!=0);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}
 int elastic_reserve_accumulate(void * p,int tokens,char * e,size_t n){auto * t=static_cast<tier *>(p);try{t->reserve_prefill_engine(tokens);return 0;}catch(const std::exception & x){return fail(t,e,n,x);}}

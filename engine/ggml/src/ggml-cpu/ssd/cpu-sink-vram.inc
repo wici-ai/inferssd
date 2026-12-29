@@ -303,7 +303,8 @@ struct sink_vram {
         if (!decode) { pending_swap.active = false; }
         if (deferred_upload) {
             // Anything but a later decode step of this epoch (a token, or a draft's rows, at any position) may release
-            // the arena or the RAM cache.
+            // the arena or the RAM cache. The tier may give its storage back at such a step too: the uploads still in
+            // flight then come back as aborted, at the latest when their layers prepare.
             const bool next = decode && this->decode && have_token && epoch == this->epoch;
             collect_deferred(cache, next ? SSD_VRAM_COLLECT_NONE : SSD_VRAM_COLLECT_ALL);
         }

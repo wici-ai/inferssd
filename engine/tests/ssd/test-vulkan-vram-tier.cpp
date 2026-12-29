@@ -927,6 +927,36 @@ int main() {
         provider->api->destroy(mtier);
     }
 
+    // ---- Test 7b: Storage given back at begin returns the uncollected uploads as aborted; cancel returns none ----
+    for (const bool cancelled : { false, true }) {
+        void * dtier = provider->testing->create(64ull << 20, &opts, err, sizeof(err));
+        if (!dtier) { fail(err); }
+        if (provider->api->declare(dtier, &layout.c, err, sizeof(err))) { fail(err); }
+        if (provider->api->begin(dtier, 1, 1, 1, err, sizeof(err))) { fail(err); }
+        if (provider->format->prepare(dtier, dec_reqs, 2, slots, err, sizeof(err))) { fail(err); }
+        for (int i = 0; i < 2; ++i) {
+            int queued = 0;
+            if (provider->deferred->admit(dtier, &dec_reqs[i], role0(i, 0), role0(i, 1), role0(i, 2), &queued, err, sizeof(err))) {
+                fail(err);
+            }
+            if (!queued) { fail("deferred admit before the storage's release did not queue"); }
+        }
+        if (provider->api->finish(dtier, contrib.data(), size_t(latent), err, sizeof(err))) { fail(err); }
+        // The caller leases both sources until collect returns them, whether or not their copies are done.
+        if (cancelled ? provider->api->cancel(dtier, err, sizeof(err)) :
+                provider->api->begin(dtier, 2, 1, 1, err, sizeof(err))) { fail(err); }
+        provider->residency->held(dtier, 0, check_ids, 6, held_flags);
+        if (held_flags[0] || held_flags[1]) { fail("expected the storage to be given back"); }
+        if (provider->deferred->collect(dtier, SSD_VRAM_COLLECT_NONE, completed, aborted, 8, &collected, err, sizeof(err))) {
+            fail(err);
+        }
+        if (cancelled && collected != 0) { fail("collect returned an upload after cancel"); }
+        if (!cancelled && (collected != 2 || !aborted[0] || !aborted[1] || completed[0].expert != 0 || completed[1].expert != 1)) {
+            fail("uploads uncollected at the storage's release never came back from collect");
+        }
+        provider->api->destroy(dtier);
+    }
+
     // ---- Test 8: Constant high-residency decode calls keep costs2 anchored on fixed call overhead ----
     ssd_vram_host_costs const8_costs = {};
     {
