@@ -4,6 +4,10 @@
 #include "ggml-backend-impl.h"
 #ifdef GGML_SSD_CUDA_EXECUTOR
 #include "../ggml-ssd/gpu/provider.h"
+#if defined(_WIN32) && !defined(GGML_USE_HIP)
+#define GGML_CUDA_WDDM_BUDGET
+#include "../ggml-ssd/host/ledger-native.h"
+#endif
 extern "C" const ssd::gpu::provider_v1 * ggml_backend_cuda_ssd_api_v1();
 #endif
 
@@ -154,6 +158,7 @@ static bool ggml_cuda_memory_is_unified(int device);
 // allocations come out of system memory and cudaMemGetInfo reports MemFree, which leaves out the
 // reclaimable page cache, so the answer is MemAvailable there, as it reads at the kernel's full watermark
 // boost (ggml-ssd/host/budget-linux.h): a reserve kept on MemAvailable must survive the boost coming back.
+// Under WDDM it is the process's video memory budget less its usage (ggml_cuda_wddm_free).
 static cudaError_t ggml_cuda_memory_info(int device, size_t * free, size_t * total);
 
 // Memory that allocations must leave free, explicitly set by the typed tier
@@ -7369,6 +7374,27 @@ static bool ggml_cuda_memory_is_unified(int device) {
     return state == 2;
 }
 
+#if defined(GGML_CUDA_WDDM_BUDGET)
+// Under WDDM cudaMemGetInfo falls with the device addresses a process reserves, not only with the memory it holds. The
+// KV cache's reservations for a long context (ggml_cuda_growable_memory) take gigabytes off the figure with nothing
+// allocated: 23119 MiB reads 4216 MiB beside 64 GiB of reserved addresses (RTX 5090 Laptop, driver 591), while an
+// allocation past it succeeds in video memory. What is left to allocate is the process's video memory budget less its
+// usage, which the OS reports and cudaMemGetInfo equals without such reservations. Under TCC the device has no adapter
+// there and the driver's figure stays.
+static size_t ggml_cuda_wddm_free(int device, size_t driver_free) {
+    static std::array<std::atomic<uint32_t>, GGML_CUDA_MAX_DEVICES> cached = {}; // the PCI address + 1, 0 not read yet
+    uint32_t address = cached[device].load(std::memory_order_relaxed);
+    if (!address) {
+        cudaDeviceProp prop;
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+        address = (uint32_t(prop.pciBusID) << 16 | uint32_t(prop.pciDeviceID) << 8) + 1;
+        cached[device].store(address, std::memory_order_relaxed);
+    }
+    uint64_t left = 0;
+    return ssd::host::native::device_local_available(left, address - 1) ? std::max(driver_free, size_t(left)) : driver_free;
+}
+#endif
+
 static cudaError_t ggml_cuda_memory_info(int device, size_t * free, size_t * total) {
     // Device discovery may run before a context exists on an occupied card.
     int current;
@@ -7386,6 +7412,9 @@ static cudaError_t ggml_cuda_memory_info(int device, size_t * free, size_t * tot
         (void) cudaGetLastError();
         return status;
     }
+#if defined(GGML_CUDA_WDDM_BUDGET)
+    *free = ggml_cuda_wddm_free(device, *free);
+#endif
 #if defined(__linux__)
     if (ggml_cuda_memory_is_unified(device)) {
         long available_memory_kb = 0;

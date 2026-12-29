@@ -3,6 +3,8 @@
 #include "ggml-cuda/ssd/gpu-runtime.h"
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <vector>
 #if defined(__linux__)
 #include "../../ggml/src/ggml-ssd/host/budget-linux.h"
 #include <fstream>
@@ -139,6 +141,38 @@ static int unified_tests() {
 }
 #endif
 
+// A growable buffer reserves its whole address range and holds memory for a prefix of it, so reserving a long context's
+// KV cache leaves the free memory as it was, and an allocation that fits in it is admitted. Under WDDM the driver's
+// own figure falls with the addresses reserved (ggml_cuda_wddm_free). The ranges are those of 128 cache tensors of
+// 512 MiB, 64 GiB in all; nothing is committed to them.
+static void address_reservation_test(ggml_backend_buffer_type_t buft) {
+    auto * dev = ggml_backend_buft_get_device(buft);
+    using growable_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+    const auto growable = reinterpret_cast<growable_fn>(ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_buffer_type_growable"));
+    auto * growable_buft = growable ? growable(dev) : nullptr;
+    if (!growable_buft) {
+        std::puts("No growable buffers; skipping the address reservation test");
+        return;
+    }
+    size_t before = 0, after = 0, total = 0;
+    ggml_backend_cuda_get_device_memory(0, &before, &total);
+    std::vector<std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>> ranges;
+    for (int i = 0; i < 128; ++i) {
+        ranges.emplace_back(ggml_backend_buft_alloc_buffer(growable_buft, 512 * MIB), ggml_backend_buffer_free);
+        check(ranges.back() != nullptr, "address reservation failed");
+    }
+    ggml_backend_cuda_get_device_memory(0, &after, &total);
+    std::printf("free memory: %.0f MiB, with 64 GiB of addresses reserved %.0f MiB (cudaMemGetInfo %.0f MiB)\n",
+        before / double(MIB), after / double(MIB), free_memory() / double(MIB));
+    // the slack is the page tables a driver may set up for the ranges
+    check(after + 256 * MIB >= before, "reserving addresses lowered the free memory");
+    auto * buffer = ggml_backend_buft_alloc_buffer(buft, before / 2);
+    check(buffer != nullptr, "an allocation that fits in the free memory was refused beside reserved addresses");
+    ggml_backend_buffer_free(buffer);
+    std::puts("CUDA free memory beside reserved addresses: PASS");
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -160,6 +194,8 @@ int main() {
         std::puts("Insufficient free memory; skipping reserve test");
         return 77;
     }
+
+    address_reservation_test(buft);
 
     ggml_cuda_set_memory_reserve(0, RESERVE);
 

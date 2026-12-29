@@ -189,6 +189,18 @@ bool device_claimable(uint64_t & bytes, const gpu_set & gpus) {
     return discrete_memory(gpus, used, bytes);
 }
 
+bool device_local_available(uint64_t & bytes, uint32_t address) {
+    const discrete_adapters & adapters = discrete();
+    const auto found = std::find(adapters.addresses.begin(), adapters.addresses.end(), address);
+    if (address == discrete_adapters::unknown || found == adapters.addresses.end()) { return false; }
+    kmt_video_memory_info local{};
+    local.adapter = adapters.handles[size_t(found - adapters.addresses.begin())];
+    local.group = kmt_local;
+    if (adapters.query(&local) != 0) { return false; }
+    bytes = local.budget > local.current_usage ? local.budget - local.current_usage : 0;
+    return true;
+}
+
 bool device_non_local_available(uint64_t & bytes, const gpu_set & gpus) {
     const discrete_adapters & adapters = discrete();
     bytes = UINT64_MAX;

@@ -75,6 +75,10 @@ bool device_commit(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
 // The video memory the process may still allocate in the local segments of the discrete adapters it holds memory on
 // (each one's budget less its usage), which WDDM will charge to its commit when it does; 0 without one.
 bool device_claimable(uint64_t & bytes, const gpu_set & gpus = gpu_set::all());
+// The video memory the process may still allocate in the local segments of the discrete adapter at the PCI `address`
+// (gpu_set): its budget less its usage. False when no adapter is known there (a GPU under TCC has none) or the read
+// fails.
+bool device_local_available(uint64_t & bytes, uint32_t address);
 // Remaining WDDM non-local (shared GPU memory) budget across the discrete adapters in `gpus` (the tightest matching
 // adapter's budget less current_usage, or UINT64_MAX when no discrete adapter matches). Governs driver-owned pinned
 // host allocations (CUDA_Host / ROCm_Host / Vulkan_Host) without capping ordinary pageable host DRAM.

@@ -198,6 +198,8 @@ static void host_use_and_commit() {
     require(host <= commit && host + device + 16 * MiB >= commit && host + device <= commit + 16 * MiB,
             "host use is the commit less the device memory");
     require(device || !claimable, "video memory is claimable only on an adapter the process holds memory on");
+    uint64_t local = 0;
+    require(!native::device_local_available(local, UINT32_MAX), "no video memory is read for an unknown PCI address");
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     uint64_t room = 0;
