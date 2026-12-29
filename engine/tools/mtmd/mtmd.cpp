@@ -677,7 +677,7 @@ struct mtmd_context {
                 {
                     aud_beg = "<|audio_start|>";
                     aud_end = "<|audio_end|>";
-                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_minicpmo>(ctx_a);
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_minicpmo>(ctx_a, n_threads);
                 } break;
             default:
                 throw std::runtime_error(string_format("%s: unexpected audio projector type %d\n", __func__, proj));

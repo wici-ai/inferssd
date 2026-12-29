@@ -634,6 +634,7 @@ bool mtmd_audio_preprocessor_minicpmo::preprocess(const float *                 
     params.hann_window_size = hparams.audio_window_len;
     params.hop_length       = hparams.audio_hop_len;
     params.sample_rate      = hparams.audio_sample_rate;
+    params.no_padding       = true;
     params.center_padding   = false;
     params.preemph          = 0.0f;
     params.use_natural_log  = false;
@@ -644,39 +645,80 @@ bool mtmd_audio_preprocessor_minicpmo::preprocess(const float *                 
     GGML_ASSERT(!cache.cos_vals.empty());
     GGML_ASSERT(!cache.filters.data.empty());
 
+    const size_t hop               = (size_t) hparams.audio_hop_len;
+    const size_t frame_size        = (size_t) hparams.audio_n_fft;
+    const size_t pad               = frame_size / 2;
     const size_t max_chunk_samples = (size_t) hparams.audio_sample_rate * (size_t) hparams.audio_chunk_len;
-    const int    max_chunk_frames  = (int) (max_chunk_samples / (size_t) hparams.audio_hop_len);
-    const int    min_chunk_frames  = std::max(1, hparams.audio_pool_step * 2);
+    const int    max_chunk_frames  = (int) (max_chunk_samples / hop);
+    GGML_ASSERT(max_chunk_samples > pad);
 
     for (size_t off = 0; off < n_samples; off += max_chunk_samples) {
         const size_t cur_samples = std::min(max_chunk_samples, n_samples - off);
-        const int    raw_frames  = (int) (cur_samples / (size_t) hparams.audio_hop_len);
-        const int    n_frames    = std::clamp(raw_frames, min_chunk_frames, max_chunk_frames);
+        // Match OpenBMB MiniCPMOProcessor: count partial hops (ceil(len / hop)),
+        // followed by stride-2 conv ((n_frames + 1) / 2) and stride-step AvgPool1d.
+        // Omit any trailing chunk too short to form a complete pool; if no chunk
+        // pools at all (standalone too-short clip), return false below without
+        // inventing a token.
+        const int n_frames = std::min(max_chunk_frames, (int) ((cur_samples + hop - 1) / hop));
+        const int n_pos    = (n_frames + 1) / 2;
+        if (n_pos < hparams.audio_pool_step) {
+            continue;
+        }
 
-        // log_mel_spectrogram (Whisper mode) computes out.n_len = (n_samples_in - n_fft) / hop + 1
-        // and requires n_samples_in >= n_fft / 2 + 1 for left reflective padding, so zero-pad the tail.
-        const size_t needed_samples = std::max<size_t>(
-            cur_samples,
-            (size_t) n_frames * (size_t) hparams.audio_hop_len) + (size_t) hparams.audio_n_fft;
-        std::vector<float> padded(needed_samples, 0.0f);
-        std::memcpy(padded.data(), samples + off, cur_samples * sizeof(float));
+        // Match WhisperFeatureExtractor(padding="max_length") + torch.stft(..., center=True,
+        // pad_mode="reflect")[..., :-1]:
+        //   - right-pad chunk with zeros to max_chunk_samples (30s)
+        //   - reflect-pad by frame_size / 2 on both sides of the 30s chunk
+        //   - drop the terminal STFT frame (index max_chunk_frames) BEFORE dynamic max-8dB norm
+        // Frames beyond active_frames see only zeros (log10(mel_floor) = -10.0), so they
+        // never raise the chunk maximum and are sliced away when keeping [0, n_frames).
+        const int    active_frames = std::min(max_chunk_frames, (int) ((pad + cur_samples - 1) / hop) + 1);
+        const size_t stft_len      = (size_t) (active_frames - 1) * hop + frame_size;
 
-        mtmd_audio_mel out_full;
-        if (!log_mel_spectrogram(padded.data(), (int) padded.size(), 4, params, cache, out_full)) {
+        std::vector<float> stft_input(stft_len, 0.0f);
+        auto chunk_at = [&](size_t idx) -> float {
+            return idx < cur_samples ? samples[off + idx] : 0.0f;
+        };
+        for (size_t i = 0; i < pad; ++i) {
+            stft_input[i] = chunk_at(pad - i);
+        }
+        std::memcpy(stft_input.data() + pad, samples + off, cur_samples * sizeof(float));
+        const size_t body_end = pad + max_chunk_samples;
+        if (stft_len > body_end) {
+            const size_t right_pad = stft_len - body_end;
+            for (size_t i = 0; i < right_pad; ++i) {
+                stft_input[body_end + i] = chunk_at(max_chunk_samples - 2 - i);
+            }
+        }
+
+        mtmd_audio_mel out_raw;
+        if (!log_mel_spectrogram(stft_input.data(), (int) stft_input.size(), n_threads, params, cache, out_raw)) {
             return false;
         }
-        if (out_full.n_len < n_frames) {
+        if (out_raw.n_len != active_frames || out_raw.n_len < n_frames) {
             return false;
         }
+
+        double mmax = -1e20;
+        for (float v : out_raw.data) {
+            if (v > mmax) {
+                mmax = v;
+            }
+        }
+        const double threshold = mmax - 8.0;
 
         mtmd_audio_mel out_chunk;
         out_chunk.n_len     = n_frames;
-        out_chunk.n_mel     = out_full.n_mel;
+        out_chunk.n_mel     = out_raw.n_mel;
         out_chunk.n_len_org = n_frames;
-        out_chunk.data.reserve((size_t) out_chunk.n_mel * (size_t) n_frames);
-        for (int m = 0; m < out_full.n_mel; ++m) {
-            auto src = out_full.data.begin() + (size_t) m * (size_t) out_full.n_len;
-            out_chunk.data.insert(out_chunk.data.end(), src, src + n_frames);
+        out_chunk.data.resize((size_t) out_chunk.n_mel * (size_t) n_frames);
+        for (int m = 0; m < out_raw.n_mel; ++m) {
+            const float * src = out_raw.data.data() + (size_t) m * (size_t) out_raw.n_len;
+            float *       dst = out_chunk.data.data() + (size_t) m * (size_t) n_frames;
+            for (int t = 0; t < n_frames; ++t) {
+                const double v = std::max<double>(src[t], threshold);
+                dst[t] = static_cast<float>((v + 4.0) / 4.0);
+            }
         }
         output.push_back(std::move(out_chunk));
     }

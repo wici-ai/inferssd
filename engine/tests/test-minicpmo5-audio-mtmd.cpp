@@ -372,15 +372,33 @@ int main() {
         require(emb.size() == 10 * kProjDim, "expected 10 tokens for 1.0s audio (100 mel -> 50 conv -> 10 pooled)");
     }
 
-    // 4. Short (< 0.1s), medium (1.5s), odd-frame (1.01s), and multi-chunk (31.5s) duration coverage.
+    // 4. Duration coverage: too-short clips rejected, partial hops preserved, short tails omitted.
     {
         size_t n_chunks = 0;
         std::vector<size_t> toks;
 
-        // 0.05s (800 samples -> 5 frames clamped to min_chunk_frames=10 -> 5 post-conv -> 1 token)
-        auto emb_short = encode_audio_all_chunks(mctx.get(), make_sine_wave(800, 440.0f), &n_chunks, &toks);
-        require(n_chunks == 1 && toks.size() == 1 && toks[0] == 1, "expected 1 token for 0.05s audio");
-        require(emb_short.size() == 1 * kProjDim, "unexpected short audio embedding size");
+        // Standalone clips too short to produce a complete pool (800 -> 5 frames -> 3 pos < 5;
+        // 1280 -> 8 frames -> 4 pos < 5) must fail cleanly without inventing a token.
+        for (size_t too_short : { size_t(800), size_t(1280) }) {
+            auto pcm = make_sine_wave(too_short, 440.0f);
+            mtmd::bitmap bmp(mtmd_bitmap_init_from_audio(pcm.size(), pcm.data()));
+            require(bmp.ptr != nullptr, "mtmd_bitmap_init_from_audio failed");
+            const mtmd_bitmap * bmp_ptr = bmp.ptr.get();
+            mtmd_input_text inp = { "hi <__media__> end", false, true };
+            mtmd::input_chunks chunks(mtmd_input_chunks_init());
+            require(mtmd_tokenize(mctx.get(), chunks.ptr.get(), &inp, &bmp_ptr, 1) != 0,
+                    "standalone clip too short to pool must be rejected");
+        }
+
+        // Minimum poolable clip: 1281 samples -> ceil(1281/160)=9 frames -> 5 pos -> 1 token.
+        auto emb_min = encode_audio_all_chunks(mctx.get(), make_sine_wave(1281, 440.0f), &n_chunks, &toks);
+        require(n_chunks == 1 && toks.size() == 1 && toks[0] == 1, "expected 1 token for 1281 samples");
+        require(emb_min.size() == 1 * kProjDim, "unexpected min-length audio embedding size");
+
+        // Partial hop (OpenBMB reference): 17360 samples -> ceil(17360/160)=109 frames -> 55 pos -> 11 tokens.
+        auto emb_partial = encode_audio_all_chunks(mctx.get(), make_sine_wave(17360, 440.0f), &n_chunks, &toks);
+        require(n_chunks == 1 && toks.size() == 1 && toks[0] == 11, "expected 11 tokens for 17360 samples");
+        require(emb_partial.size() == 11 * kProjDim, "unexpected partial-hop audio embedding size");
 
         // 1.5s (24000 samples -> 150 frames -> 75 post-conv -> 15 tokens)
         auto emb_med = encode_audio_all_chunks(mctx.get(), make_sine_wave(24000, 440.0f), &n_chunks, &toks);
@@ -392,11 +410,85 @@ int main() {
         require(n_chunks == 1 && toks.size() == 1 && toks[0] == 10, "expected 10 tokens for 1.01s odd-frame audio");
         require(emb_odd.size() == 10 * kProjDim, "unexpected odd-frame audio embedding size");
 
+        // 30.05s (480800 samples -> chunk 0: 3000 frames -> 300 tokens; 800-sample tail omitted -> no 301st token)
+        auto emb_tail = encode_audio_all_chunks(mctx.get(), make_sine_wave(480800, 440.0f), &n_chunks, &toks);
+        require(n_chunks == 1 && toks.size() == 1 && toks[0] == 300,
+                "expected 300 tokens with short 800-sample tail omitted");
+        require(emb_tail.size() == 300 * kProjDim, "unexpected 480800-sample audio embedding size");
+
         // 31.5s (504000 samples -> chunk 0: 3000 frames -> 300 tokens, chunk 1: 150 frames -> 15 tokens)
         auto emb_long = encode_audio_all_chunks(mctx.get(), make_sine_wave(504000, 440.0f), &n_chunks, &toks);
         require(n_chunks == 2 && toks.size() == 2 && toks[0] == 300 && toks[1] == 15,
                 "expected 300 + 15 tokens across 2 chunks for 31.5s audio");
         require(emb_long.size() == 315 * kProjDim, "unexpected 31.5s audio embedding size");
+    }
+
+    // 4b. Mel-value regression: terminal STFT frame (index 3000) must be excluded before max-8dB
+    //     normalization. With silence plus a unit impulse at sample 479999 and Slaney mel filters,
+    //     normalized silent bins must stay at -1.5 (not shifted to ~-1.392 by the discarded frame),
+    //     while frame 2999 still captures the impulse.
+    {
+        struct mel_capture {
+            bool               captured = false;
+            int64_t            n_frames = 0;
+            int64_t            n_mel    = 0;
+            std::vector<float> values;
+        };
+        auto capture_cb = [](struct ggml_tensor * t, bool ask, void * user_data) -> bool {
+            auto * cap = static_cast<mel_capture *>(user_data);
+            if (cap->captured) {
+                return false;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (t->src[s] != nullptr && std::strcmp(t->src[s]->name, "inp_raw") == 0) {
+                    if (ask) {
+                        return true;
+                    }
+                    const ggml_tensor * inp = t->src[s];
+                    cap->n_frames = inp->ne[0];
+                    cap->n_mel    = inp->ne[1];
+                    cap->values.resize(static_cast<size_t>(ggml_nelements(inp)));
+                    std::memcpy(cap->values.data(), inp->data, ggml_nbytes(inp));
+                    cap->captured = true;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        mel_capture cap;
+        mtmd_context_params mp_mel = mp;
+        mp_mel.warmup              = false;
+        mp_mel.cb_eval             = capture_cb;
+        mp_mel.cb_eval_user_data   = &cap;
+
+        mtmd::context_ptr mctx_mel(mtmd_init_from_file(audio_nofilt.string().c_str(), model.get(), mp_mel));
+        require(mctx_mel != nullptr, "failed to load MiniCPM-o audio projector for mel regression");
+
+        std::vector<float> pcm_impulse(30 * kSampleRate, 0.0f);
+        pcm_impulse.back() = 1.0f; // sample 479999
+        auto emb_imp = encode_audio_all_chunks(mctx_mel.get(), pcm_impulse);
+        require(emb_imp.size() == 300 * kProjDim, "expected 300 tokens for 30s impulse clip");
+        require(cap.captured && cap.n_frames == 3000 && cap.n_mel == kNMels,
+                "failed to capture [3000, 80] inp_raw mel tensor");
+
+        float max_silent_err = 0.0f;
+        for (int m = 0; m < kNMels; ++m) {
+            for (int t = 0; t < 2990; ++t) {
+                const float v = cap.values[static_cast<size_t>(m) * 3000 + t];
+                max_silent_err = std::max(max_silent_err, std::fabs(v - (-1.5f)));
+            }
+        }
+        require(max_silent_err < 1e-5f,
+                "terminal STFT frame leaked into dynamic max-8dB norm (max_silent_err=" +
+                std::to_string(max_silent_err) + ")");
+
+        float max_last_frame = -10.0f;
+        for (int m = 0; m < kNMels; ++m) {
+            max_last_frame = std::max(max_last_frame, cap.values[static_cast<size_t>(m) * 3000 + 2999]);
+        }
+        require(max_last_frame > -1.4f,
+                "frame 2999 did not capture sample-479999 impulse (max=" + std::to_string(max_last_frame) + ")");
     }
 
     // 5. Verify 1-second (50-frame) causal chunk attention mask:

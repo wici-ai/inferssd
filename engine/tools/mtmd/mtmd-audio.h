@@ -70,11 +70,13 @@ struct mtmd_audio_preprocessor_whisper : mtmd_audio_preprocessor {
 };
 
 struct mtmd_audio_preprocessor_minicpmo : mtmd_audio_preprocessor {
-    mtmd_audio_preprocessor_minicpmo(const clip_ctx * ctx) : mtmd_audio_preprocessor(ctx) {}
+    mtmd_audio_preprocessor_minicpmo(const clip_ctx * ctx, int n_threads = 1)
+        : mtmd_audio_preprocessor(ctx), n_threads(n_threads > 0 ? n_threads : 1) {}
     void initialize() override;
     bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) override;
 
   private:
+    int n_threads;
     mtmd_audio_cache cache;
 };
 
