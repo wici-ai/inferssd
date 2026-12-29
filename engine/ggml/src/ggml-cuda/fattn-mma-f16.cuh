@@ -1816,7 +1816,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                     continue;
                 }
 
+#if defined(GGML_USE_HIP)
+// On AMDGPU, fully unrolling jc0_dst across 16-32 columns inflates large kernels past the
+// 32 KiB L0 I-cache (~50-110 KiB of epilogue code) and increases VGPR spills; keep it rolled.
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int jc0_dst = 0; jc0_dst < ncols; jc0_dst += (nwarps/np)*stride_jc) {
                     const int jc_dst = jc0_dst + (threadIdx.y/np)*stride_jc + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
 
