@@ -153,6 +153,18 @@ add_test(NAME qwen4_dspark COMMAND test-qwen4-dspark)
 set_property(TEST qwen4_dspark PROPERTY LABELS unit)
 inferssd_ci_test(test-qwen4-dspark qwen4_dspark)
 
+add_executable(test-deepseek41-dspark test-deepseek41-dspark.cpp)
+target_include_directories(test-deepseek41-dspark PRIVATE ../src)
+target_link_libraries(test-deepseek41-dspark PRIVATE llama llama-common ggml-base)
+if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN)
+    target_include_directories(test-deepseek41-dspark PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-deepseek41-dspark PRIVATE server-context)
+    target_compile_definitions(test-deepseek41-dspark PRIVATE INFERSD_TEST_WITH_SERVER)
+endif ()
+add_test(NAME deepseek41_dspark COMMAND test-deepseek41-dspark)
+set_property(TEST deepseek41_dspark PROPERTY LABELS unit)
+inferssd_ci_test(test-deepseek41-dspark deepseek41_dspark)
+
 # Not on Windows: exercises llama's internal graph-builder classes not exported by llama.dll.
 if (UNIX)
     add_executable(test-qwen4-qsa-graph test-qwen4-qsa-graph.cpp)

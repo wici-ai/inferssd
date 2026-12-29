@@ -43,8 +43,7 @@
 //
 // Differences from the upstream port:
 //  - no per-model classes in this tree, so the engram constants live on llama_model;
-//  - hyper-connection mixing always uses plain ggml ops (the fused DSV4 HC kernels are not ported);
-//  - no per-layer input embedding extraction and no MTP graph.
+//  - no MTP graph (paired DSpark drafters use per-layer input taps via embeddings_layer_inp).
 
 namespace {
 
@@ -1384,6 +1383,13 @@ llm_build_deepseek41::llm_build_deepseek41(const llama_model & model, const llm_
             cb(inpL, "engram_out", il);
         }
 
+        // DSpark target features: mean over the hc copies of the layer input
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = dsv41_hc_mean(ctx0, inpL);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         ggml_tensor * residual = inpL;
         ggml_tensor * attn_pre = nullptr;
         ggml_tensor * post     = nullptr;
@@ -1468,6 +1474,12 @@ llm_build_deepseek41::llm_build_deepseek41(const llama_model & model, const llm_
         inpL = build_hc_post(cur, residual, post, comb, il);
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_last", il);
+    }
+
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        res->t_layer_inp[n_layer] = dsv41_hc_mean(ctx0, inpL);
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
     }
 
     if (inp_out_ids) {

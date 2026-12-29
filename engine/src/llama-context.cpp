@@ -81,6 +81,7 @@ llama_context::llama_context(
     cparams.n_rs_seq = params.n_rs_seq;
     if (cparams.n_rs_seq > 0 && model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP &&
             model.arch != LLM_ARCH_NEMOCHONK &&
+            model.arch != LLM_ARCH_DEEPSEEK4 && model.arch != LLM_ARCH_DEEPSEEK41 &&
             !(model.arch == LLM_ARCH_HY_V4_FLASH && hparams.n_mtp > 0)) {
         LLAMA_LOG_INFO("%s: the recurrent state of %s does not roll back; n_rs_seq %u -> 0\n", __func__,
             llm_arch_name(model.arch), cparams.n_rs_seq);
@@ -8406,9 +8407,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_DFLASH) {
-        // DFlash2 convolutions/selector and DSpark unrolled Markov steps add shape/loop nodes per block position.
+        // DSV4/V4.1 mHC+MoE stages match upstream graph_nodes_per_tensor() == 32; DFlash2 convolutions/selector
+        // and DSpark unrolled Markov steps add shape/loop nodes per block position.
+        const uint32_t per_tensor = model.hparams.dsv4_hc_mult > 0 ? 32u : 16u;
         const uint32_t scale = std::max<uint32_t>(1u, model.hparams.dflash_block_size / 8u);
-        return std::max<uint32_t>(4096u, 16u * model.n_tensors() * scale);
+        return std::max<uint32_t>(4096u, per_tensor * model.n_tensors() * scale);
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
     for (const auto & lora : model.loras) {

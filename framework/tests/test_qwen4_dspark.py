@@ -140,9 +140,13 @@ def companion_recorded(path: str, **kwargs: object) -> dict[str, object]:
 
 
 def test_paired_draft_names_and_kinds():
-    assert PAIRED_DRAFT_ARCHITECTURES == frozenset({"qwen4exp", "muse-glimmer"})
+    assert PAIRED_DRAFT_ARCHITECTURES == frozenset(
+        {"deepseek4", "deepseek41", "qwen4exp", "muse-glimmer"}
+    )
     assert paired_draft_kind("dspark-Qwen4-35B-A3B-Q8_0.gguf") == "draft-dspark"
     assert paired_draft_kind("Qwen4-35B-A3B-DSpark-Q8_0.gguf") == "draft-dspark"
+    assert paired_draft_kind("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf") == "draft-dspark"
+    assert paired_draft_kind("dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf") == "draft-dspark"
     assert paired_draft_kind("dflash2-Qwen4-35B-A3B-Q8_0.gguf") == "draft-dflash2"
     assert paired_draft_kind("dflash-Qwen4-35B-A3B-Q8_0.gguf") == "draft-dflash"
     assert paired_draft_kind("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf") == "draft-dflash"
@@ -150,6 +154,14 @@ def test_paired_draft_names_and_kinds():
 
     assert paired_draft_model("dspark-Qwen4-35B-A3B-Q8_0.gguf") == "qwen4-35b-a3b"
     assert paired_draft_model("Qwen4-35B-A3B-DSpark-Q8_0.gguf") == "qwen4-35b-a3b"
+    assert (
+        paired_draft_model("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf")
+        == "deepseek-v4.1-flash-1214"
+    )
+    assert (
+        paired_draft_model("dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf")
+        == "deepseek-v4.1-flash-1214"
+    )
     assert paired_draft_model("dflash2-Qwen4-35B-A3B-Q8_0.gguf") == "qwen4-35b-a3b"
     assert paired_draft_model("dflash-Qwen4-35B-A3B-F16.gguf") == "qwen4-35b-a3b"
     assert (
@@ -175,6 +187,19 @@ def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
     uns_root = touch(tmp_path / "uns-muse" / "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 8)
     uns_sub = touch(tmp_path / "uns-muse" / "dflash" / "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", 12)
     assert paired_drafts(Files(), unsloth, os.path) == sorted([uns_root, uns_sub])
+
+    # DeepSeek-V4.1 Flash 1214: Unsloth publishes Q8_0 at repo root and BF16 in lowercase dspark/.
+    dsv41 = touch(
+        tmp_path
+        / "dsv41"
+        / "UD-Q4_K_XL"
+        / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00003.gguf"
+    )
+    dsv41_q8 = touch(tmp_path / "dsv41" / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 10)
+    dsv41_bf16 = touch(
+        tmp_path / "dsv41" / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 12
+    )
+    assert paired_drafts(Files(), dsv41, os.path) == sorted([dsv41_q8, dsv41_bf16])
 
     # Drafters belonging to another model are ignored.
     other = touch(tmp_path / "other" / QWEN4)
@@ -225,6 +250,124 @@ def test_companion_facts_exclude_lookup_tables_and_count_borrowed_weights_once(t
     assert combined.draft_layers == 0
     assert combined.draft_max_tokens == 8
     assert combined.draft_spec_type == "draft-dspark"
+
+
+def test_deepseek41_dspark_moe_companion_facts_and_launch(tmp_path):
+    # DeepSeek-V4.1 DSpark carries resident MoE experts (experts=None from --ssd-model-facts):
+    # placement counts the full 128-expert tensors in dense_bytes while active traffic prices
+    # top-k (3 / 128) slices through dense_weights().
+    dspark_path = str(tmp_path / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf")
+    exp_bytes = 128 * 1024
+    raw = {
+        "version": 1,
+        "architecture": "dflash",
+        "layers": 1,
+        "draft_layers": 0,
+        "files": [dspark_path],
+        "metadata": {
+            "general.architecture": "dflash",
+            "dflash.block_size": 5,
+            "dflash.sample_from_anchor": True,
+            "dflash.expert_count": 128,
+            "dflash.expert_used_count": 3,
+        },
+        "tensors": [
+            {
+                "name": "blk.0.attn_q_a.weight",
+                "type": "Q8_0",
+                "shape": [64, 32],
+                "file": 0,
+                "offset": 0,
+                "bytes": 2048,
+            },
+            {
+                "name": "blk.0.ffn_gate_exps.weight",
+                "type": "MXFP4",
+                "shape": [64, 32, 128],
+                "file": 0,
+                "offset": 2048,
+                "bytes": exp_bytes,
+            },
+            {
+                "name": "markov_w1.weight",
+                "type": "BF16",
+                "shape": [16, 128],
+                "file": 0,
+                "offset": 2048 + exp_bytes,
+                "bytes": 4096,
+            },
+            {
+                "name": "output_norm.weight",
+                "type": "F32",
+                "shape": [64],
+                "file": 0,
+                "offset": 2048 + exp_bytes + 4096,
+                "bytes": 256,
+            },
+        ],
+        "experts": None,
+    }
+    comp = facts_from_engine(raw)
+    w = dense_weights(raw)
+    assert comp.experts is None
+    assert comp.draft_spec_type == "draft-dspark"
+    assert comp.draft_max_tokens == 5
+    assert comp.dense_bytes == 2048 + exp_bytes + 4096 + 256
+    assert w.graph_store_bytes == exp_bytes
+    assert w.graph_active_bytes == 3 * 1024
+    assert w.active_bytes == 2048 + 3 * 1024 + 256
+    assert w.placement_bytes == 2048 + exp_bytes + 256
+
+    target = model_facts_from(
+        recorded_facts(
+            *moe_facts("deepseek41", layers=2, **FLASH_SHAPE),
+            path=str(tmp_path / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00003.gguf"),
+        )
+    )
+    comp_with_read = replace(comp, dense_read_bytes=w.active_bytes)
+    combined = combine_paired_facts(target, comp_with_read)
+    target_read = target.dense_bytes if target.dense_read_bytes is None else target.dense_read_bytes
+    assert combined.dense_bytes == target.dense_bytes + comp.dense_bytes
+    assert combined.dense_read_bytes == target_read + w.active_bytes
+    assert combined.draft_spec_type == "draft-dspark"
+    assert combined.draft_max_tokens == 5
+
+
+@linux_launch
+def test_deepseek41_auto_discovers_and_selects_dspark(tmp_path):
+    inputs, spec, host, adapter, out = strategic(tmp_path)
+    repo_dir = tmp_path / "models" / "DeepSeek-V4.1-Flash-1214-GGUF"
+    shard_dir = repo_dir / "UD-Q4_K_XL"
+    model = touch(shard_dir / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00003.gguf")
+    dspark_q8 = touch(repo_dir / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 16)
+    dspark_bf16 = touch(repo_dir / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 18)
+
+    host["model_facts"] = recorded_facts(
+        *moe_facts("deepseek41", layers=2, **FLASH_SHAPE), path=model
+    )
+    host["draft_model_facts"] = {
+        dspark_q8: companion_recorded(dspark_q8, kind="draft-dspark", block_size=5),
+        dspark_bf16: companion_recorded(dspark_bf16, kind="draft-dspark", block_size=5),
+    }
+    host["decode_probe"] = {
+        dspark_q8: probe([10.0, 10.2, 10.4, 10.6, 10.8, 11.0], draft=1.5),
+        dspark_bf16: probe([10.0, 10.5, 11.0, 11.5, 12.0, 12.5], draft=3.0),
+    }
+    template = tmp_path / "repo" / "engine/models/templates/muse-spark.jinja"
+    spec = replace(spec, model=model, template=str(template), settings_file=None)
+    result, line, _ = resolved(inputs, spec, adapter, out)
+    assert result.code == 0
+    argv = list(result.argv)
+    start = argv.index("--spec-type")
+    assert argv[start : start + 6] == [
+        "--spec-type",
+        "draft-dspark",
+        "--spec-draft-model",
+        dspark_q8,
+        "--spec-draft-n-max",
+        "5",
+    ]
+    assert any("draft head: loaded;" in note for note in line["strategy"]["notes"])
 
 
 def test_parallel_drafting_cost_model_charges_one_draft_pass_per_block():

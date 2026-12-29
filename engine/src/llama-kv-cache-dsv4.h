@@ -5,16 +5,12 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 // Port of the upstream DeepSeek-V4 / V4.1 KV cache (llama-kv-cache-dsv4.{h,cpp}).
-// Used by LLM_ARCH_DEEPSEEK41.
-//
-// Fork notes:
-//  - recurrent-state rollback (n_rs_seq > 0) is not supported: the fork's batch splitter cannot keep
-//    the trailing tokens of a sequence together. The rollback planes/plan fields are kept so the
-//    graph code ports unchanged, but n_rs_seq must be 0 (the constructor throws otherwise).
+// Used by LLM_ARCH_DEEPSEEK4 and LLM_ARCH_DEEPSEEK41.
 
 class llama_dsv4_comp_state {
 public:
@@ -112,11 +108,10 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_ubatch,
                      uint32_t   n_pad,
-                     uint32_t   n_rs_seq, // must be 0 in this fork
+                     uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse);
 
-    // fork: same as above with n_rs_seq = 0 (this fork has no cparams.n_rs_seq)
     llama_kv_cache_dsv4(
             const llama_model & model,
                     ggml_type   type_k,
@@ -204,9 +199,16 @@ public:
     llama_dsv4_comp_state * get_hca_state() const;
     llama_dsv4_comp_state * get_lid_state() const;
 
+    struct rs_state {
+        std::vector<uint32_t> idx;
+        std::vector<uint32_t> max;
+    };
+
     uint32_t get_n_rs_seq() const;
     const std::vector<uint32_t> & get_rs_idx() const;
-    void reset_rs_idx_for_ubatches(const std::vector<llama_ubatch> & ubatches);
+    void update_rs_for_ubatch(const llama_ubatch & ubatch);
+    rs_state save_rs_state() const;
+    void restore_rs_state(rs_state && saved) noexcept;
 
 private:
     llama_hparams hparams_raw;
@@ -222,6 +224,7 @@ private:
     uint32_t ratio_kv = 4;
 
     std::vector<uint32_t> rs_idx;
+    std::vector<uint32_t> rs_max;
 
     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
     std::unique_ptr<llama_kv_cache>      kv_csa;
@@ -357,14 +360,12 @@ public:
 
         // Device-side rollback restore copies snapshot planes back to the
         // current compressor-state plane before the graph reads it.
-        // (always empty in this fork: n_rs_seq == 0)
         std::vector<int32_t> state_restore_src_idxs;
         std::vector<int32_t> state_restore_dst_idxs;
 
         // Device-side rollback snapshots copy rows from the graph-local
         // [persistent_state | current_ubatch_scratch] tensor into rollback
         // planes after the graph has computed current-token compressor state.
-        // (always empty in this fork: n_rs_seq == 0)
         std::vector<int32_t> state_snapshot_src_idxs;
         std::vector<int32_t> state_snapshot_dst_idxs;
 
@@ -453,6 +454,9 @@ public:
 
 private:
     size_t i_next = 0;
+
+    llama_kv_cache_dsv4 * kv = nullptr;
+    std::optional<llama_kv_cache_dsv4::rs_state> precompute_rs;
 
     std::vector<llama_ubatch> ubatches;
 

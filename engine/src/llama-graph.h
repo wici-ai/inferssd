@@ -642,6 +642,7 @@ public:
     int64_t       self_n_kv_swa        = 0;
     uint32_t      self_generation      = 0;
     uint32_t      self_generation_swa  = 0;
+    bool          block_uniform_swa    = false;
 
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;

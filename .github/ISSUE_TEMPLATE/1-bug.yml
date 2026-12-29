@@ -47,6 +47,7 @@ body:
       label: Model
       options:
         - mrfakename/DeepSeek-V4.1-Flash-1017-GGUF (Q8_0)
+        - unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-Q4_K_XL)
         - unsloth/Muse-Spark-Open-816B-A42B-GGUF (UD-Q4_K_XL)
         - unsloth/Qwen3.6-35B-A3B-GGUF (UD-Q4_K_XL)
         - bartowski/Qwen3.8-Flash-Next-GGUF (IQ4_XS)

@@ -137,7 +137,8 @@ int server_decode_probe(server_context & ctx_server, common_params & params, std
     const int n_max = paired_draft
             ? common_speculative_n_max(spec, params.speculative)
             : (int) common_speculative_draft_bound(params.speculative);
-    int n_positions = N_PROMPT + N_DECODE_WARM_UP + (mtp ? N_WARM_UP + N_MEASURED : 0);
+    int n_positions = N_PROMPT + N_DECODE_WARM_UP + (mtp ? N_WARM_UP + N_MEASURED : 0) +
+            (paired_draft ? n_max + 1 : 0);
     for (int rows = 1; rows <= n_max + 1; ++rows) {
         n_positions += (N_WARM_UP + N_MEASURED) * rows;
     }
@@ -162,12 +163,12 @@ int server_decode_probe(server_context & ctx_server, common_params & params, std
     if (!server_moe_workspace_transition(ctx, "request_begin", -1, N_PROMPT, N_PROMPT)) {
         return fail("the prompt's prefill phase did not start");
     }
-    llama_tokens prompt_tokens;
-    prompt_tokens.reserve(N_PROMPT);
+    llama_tokens history;
+    history.reserve(n_positions);
     common_batch_clear(batch);
     for (int i = 0; i < N_PROMPT; ++i, ++pos) {
         const llama_token tok = token_at(pos);
-        prompt_tokens.push_back(tok);
+        history.push_back(tok);
         common_batch_add(batch, tok, pos, { 0 }, i + 1 == N_PROMPT);
     }
     if (llama_decode(ctx, batch) != 0) {
@@ -187,7 +188,9 @@ int server_decode_probe(server_context & ctx_server, common_params & params, std
     // GPU clocks, and expert/page caches settle before timing the 1-row baseline.
     for (int i = 0; i < N_DECODE_WARM_UP; ++i) {
         common_batch_clear(batch);
-        common_batch_add(batch, token_at(pos), pos, { 0 }, true);
+        const llama_token tok = token_at(pos);
+        history.push_back(tok);
+        common_batch_add(batch, tok, pos, { 0 }, true);
         ++pos;
         if (llama_decode(ctx, batch) != 0) {
             return fail("a decode warmup step failed");
@@ -213,7 +216,9 @@ int server_decode_probe(server_context & ctx_server, common_params & params, std
         const auto decode = [&]() {
             common_batch_clear(batch);
             for (int i = 0; i < n_rows; ++i, ++pos) {
-                common_batch_add(batch, token_at(pos), pos, { 0 }, true);
+                const llama_token tok = token_at(pos);
+                history.push_back(tok);
+                common_batch_add(batch, tok, pos, { 0 }, true);
             }
             if (llama_decode(ctx, batch) != 0) {
                 return false;
@@ -271,12 +276,12 @@ int server_decode_probe(server_context & ctx_server, common_params & params, std
         draft = json::object();
         add_medians(draft, steps);
     } else if (paired_draft) {
-        // Time a full parallel draft block (DFlash / DFlash2 / DSpark) against the prompt prefix
-        // already injected into the draft context; each draft call discards its provisional noise
-        // positions so the prefix stays ready across warmup and measured steps.
-        const llama_token anchor = token_at(N_PROMPT);
+        // Time a full parallel draft block (DFlash / DFlash2 / DSpark) at the live prefix tip
+        // so sliding-window drafters retain a full live window across warmup and measured steps;
+        // each draft call discards its provisional noise positions afterwards.
+        const llama_token anchor = token_at(pos);
         const auto draft_step = [&]() {
-            (void) common_speculative_draft(spec, params.speculative, prompt_tokens, anchor);
+            (void) common_speculative_draft(spec, params.speculative, history, anchor);
             common_speculative_synchronize(spec);
             return true;
         };

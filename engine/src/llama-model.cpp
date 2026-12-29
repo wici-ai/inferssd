@@ -4432,7 +4432,69 @@ void llama_model::load_hparams(llama_model_loader & ml) {
                     }
                 }
 
-                if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
+                // DeepSeek-V4 / V4.1 DSpark backbone (ported from upstream src/models/dspark.cpp)
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
+                if (hparams.dsv4_hc_mult > 0) {
+                    ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,                hparams.n_lora_q);
+                    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,             hparams.n_swa);
+                    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,    hparams.n_ff_exp_arr, hparams.n_block());
+                    hparams.n_ff_exp = hparams.n_ff_exp_arr[0];
+                    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,                  hparams.n_expert_shared);
+                    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,                 hparams.expert_weights_scale);
+                    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,                  hparams.expert_weights_norm);
+                    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                   hparams.expert_gating_func);
+                    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP,              hparams.swiglu_clamp_exp, hparams.n_block());
+                    if (!ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_SHEXP,       hparams.swiglu_clamp_shexp, hparams.n_block(), false)) {
+                        hparams.swiglu_clamp_shexp = hparams.swiglu_clamp_exp;
+                    }
+                    ml.get_key(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,         hparams.dsv4_o_group_count);
+                    ml.get_key(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,           hparams.dsv4_o_lora_rank);
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
+                    hparams.dsv4_compress_ratios.fill(0);
+                    ml.get_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS,            hparams.dsv4_compress_ratios, false);
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_SINGLE_PASS,         hparams.dsv4_hc_single_pass, false);
+
+                    if (hparams.dsv4_hc_mult != 4) {
+                        throw std::runtime_error("DSpark DSV4 draft requires hyper_connection.count == 4");
+                    }
+                    if (hparams.dsv4_o_group_count == 0 || hparams.n_head() % hparams.dsv4_o_group_count != 0 ||
+                            hparams.dsv4_o_lora_rank == 0) {
+                        throw std::runtime_error("DSpark DSV4 draft invalid attention output projection geometry");
+                    }
+                    if (hparams.n_expert == 0 || hparams.n_expert_used == 0 || hparams.n_expert_shared == 0) {
+                        throw std::runtime_error("DSpark DSV4 draft requires MoE and shared expert counts > 0");
+                    }
+                    if (hparams.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
+                        throw std::runtime_error("DSpark DSV4 draft expects sqrtsoftplus MoE scoring");
+                    }
+                    for (uint32_t il = 0; il < hparams.n_block(); ++il) {
+                        if (hparams.dsv4_compress_ratios[il] != 0) {
+                            throw std::runtime_error("DSpark DSV4 draft expects uncompressed attention on all stages");
+                        }
+                    }
+                    if (hparams.n_swa == 0) {
+                        throw std::runtime_error("DSpark DSV4 draft requires a positive sliding window");
+                    }
+                    if (hparams.n_rot() > hparams.n_embd_head_k()) {
+                        throw std::runtime_error("DSpark DSV4 draft rope.dimension_count exceeds attention.key_length");
+                    }
+                    if (hparams.dsv4_hc_single_pass) {
+                        // DeepSeek-V4.1 DSpark: block queries share the mask row of the first query (anchor),
+                        // so that row's SWA window must reach window_size positions before the anchor.
+                        hparams.n_swa += 1;
+                    }
+                    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                    hparams.set_swa_pattern(0);
+                    hparams.swa_layers.fill(true);
+                    hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+                    hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                    // Shared KV (V == K): llama_kv_cache uses hparams.is_mla() to allocate K-only storage.
+                    hparams.n_embd_head_k_mla_impl = hparams.n_embd_head_k();
+                    hparams.n_embd_head_v_mla_impl = hparams.n_embd_head_k();
+                    // DSpark packs [id, confidence] rows of width n_embd into t_h_nextn, not dsv4_hc_mult * n_embd.
+                    hparams.n_embd_inp_impl = hparams.n_embd;
+                } else if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
                     hparams.swa_layers.fill(true);
                     ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_block(), false);
                     if (hparams.is_swa_any()) {
@@ -12880,55 +12942,111 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         output_s    = create_tensor(tn(LLM_TENSOR_OUTPUT,          "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
                     }
 
-                    for (int i = 0; i < n_layer; ++i) {
-                        auto & layer = layers[i];
-                        const int64_t n_head_l   = hparams.n_head(i);
-                        const int64_t n_head_k_l = hparams.n_embd_head_k(i);
-                        const int64_t n_k_gqa_l  = hparams.n_embd_k_gqa(i);
-                        const int64_t n_v_gqa_l  = hparams.n_embd_v_gqa(i);
-                        const int64_t n_ff_l     = hparams.n_ff(i);
+                    if (hparams.dsv4_hc_mult > 0) {
+                        // DeepSeek-V4 / V4.1 DSpark stages (ported from upstream src/models/dspark.cpp)
+                        const int64_t q_lora_rank     = hparams.n_lora_q;
+                        const int64_t n_expert_shared = hparams.n_expert_shared;
+                        const int64_t n_embd_head     = hparams.n_embd_head_k();
+                        const int64_t o_groups        = hparams.dsv4_o_group_count;
+                        const int64_t o_lora_rank     = hparams.dsv4_o_lora_rank;
+                        const int64_t hc_mult         = hparams.dsv4_hc_mult;
+                        const int64_t hc_dim          = hc_mult * n_embd;
+                        const int64_t hc_mix_dim      = (2 + hc_mult) * hc_mult;
 
-                        if (hparams.dflash_conv_kernel_size > 0) {
-                            const int64_t kernel    = hparams.dflash_conv_kernel_size;
-                            const int64_t groups    = n_embd / hparams.dflash_conv_group_size;
-                            const int64_t projected = 2 * kernel * groups;
-                            layer.dflash_attn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
-                            layer.dflash_attn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
-                            layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE,  i), { n_embd, kernel, 2 }, 0);
-                            layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
-                            if (layer.dflash_attn_conv_base->type != GGML_TYPE_F32 || layer.dflash_ffn_conv_base->type != GGML_TYPE_F32) {
-                                throw std::runtime_error("DFlash2 convolution base must be F32");
-                            }
+                        // single-pass mHC (DeepSeek-V4.1): collapse with the last FFN pre-mix, no hc_head
+                        if (!hparams.dsv4_hc_single_pass) {
+                            hc_head_fn    = create_tensor(tn(LLM_TENSOR_OUTPUT_HC_FN,    "weight"), { hc_dim, hc_mult }, 0);
+                            hc_head_base  = create_tensor(tn(LLM_TENSOR_OUTPUT_HC_BASE,  "weight"), { hc_mult }, 0);
+                            hc_head_scale = create_tensor(tn(LLM_TENSOR_OUTPUT_HC_SCALE, "weight"), { 1 }, 0);
                         }
 
-                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
-                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_head_k_l * n_head_l }, 0);
-                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_k_gqa_l }, 0);
-                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_v_gqa_l }, TENSOR_NOT_REQUIRED);
-                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_head_k_l * n_head_l, n_embd }, 0);
+                        for (int i = 0; i < n_layer; ++i) {
+                            auto & layer = layers[i];
+                            const int64_t n_ff_exp_l = hparams.n_ff_exp_arr[i] ? hparams.n_ff_exp_arr[i] : hparams.n_ff_exp;
 
-                        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
-                        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
+                            layer.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), { n_embd }, 0);
+                            layer.attn_sinks    = create_tensor(tn(LLM_TENSOR_ATTN_SINKS,     "weight", i), { n_head }, 0);
+                            layer.wq_a          = create_tensor(tn(LLM_TENSOR_ATTN_Q_A,       "weight", i), { n_embd, q_lora_rank }, 0);
+                            layer.attn_q_a_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_A_NORM,  "weight", i), { q_lora_rank }, 0);
+                            layer.wq_b          = create_tensor(tn(LLM_TENSOR_ATTN_Q_B,       "weight", i), { q_lora_rank, n_head * n_embd_head }, 0);
+                            if (!hparams.dsv4_hc_single_pass) {
+                                layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head }, TENSOR_NOT_REQUIRED);
+                            }
+                            layer.wkv           = create_tensor(tn(LLM_TENSOR_ATTN_KV,        "weight", i), { n_embd, n_embd_head }, 0);
+                            layer.attn_kv_norm  = create_tensor(tn(LLM_TENSOR_ATTN_KV_A_NORM, "weight", i), { n_embd_head }, 0);
+                            layer.wo_a          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_A,     "weight", i), { n_head * n_embd_head / o_groups, o_lora_rank, o_groups }, TENSOR_ALLOW_RESHAPE);
+                            layer.wo_b          = create_tensor(tn(LLM_TENSOR_ATTN_OUT_B,     "weight", i), { o_groups * o_lora_rank, n_embd }, 0);
 
-                        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
-                        layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,   "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
-                        layer.out_scale      = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1 },      TENSOR_NOT_REQUIRED);
-                        layer.rope_freqs     = create_tensor(tn(LLM_TENSOR_ROPE_FREQS,      "weight", i), { n_head_k_l / 2 },
-                                TENSOR_NOT_REQUIRED | (i > 0 ? TENSOR_DUPLICATED : 0));
-                        layer.attn_sinks     = create_tensor(tn(LLM_TENSOR_ATTN_SINKS,      "weight", i), { n_head_l }, TENSOR_NOT_REQUIRED);
+                            layer.hc_attn_fn    = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN,    "weight", i), { hc_dim, hc_mix_dim }, 0);
+                            layer.hc_attn_base  = create_tensor(tn(LLM_TENSOR_HC_ATTN_BASE,  "weight", i), { hc_mix_dim }, 0);
+                            layer.hc_attn_scale = create_tensor(tn(LLM_TENSOR_HC_ATTN_SCALE, "weight", i), { 3 }, 0);
+                            layer.hc_ffn_fn     = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,     "weight", i), { hc_dim, hc_mix_dim }, 0);
+                            layer.hc_ffn_base   = create_tensor(tn(LLM_TENSOR_HC_FFN_BASE,   "weight", i), { hc_mix_dim }, 0);
+                            layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), { 3 }, 0);
 
-                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
-                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff_l }, 0);
-                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff_l, n_embd }, 0);
-                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff_l }, 0);
+                            layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), { n_embd, n_expert }, 0);
+                            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), { n_expert }, 0);
+                            layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), { n_embd }, 0);
 
-                        layer.dflash_ctx_mix = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_MIX, "weight", i),
-                                { (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED);
-                        if (layer.dflash_ctx_mix) {
-                            layer.dflash_ctx_norm        = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM,        "weight", i), { n_embd }, 0);
-                            layer.dflash_wk_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX,      "weight", i), { n_embd, n_k_gqa_l }, 0);
-                            layer.dflash_wv_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX,      "weight", i), { n_embd, n_v_gqa_l }, 0);
-                            layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
+                            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), { n_embd,     n_ff_exp_l, n_expert }, 0);
+                            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), { n_ff_exp_l, n_embd,     n_expert }, 0);
+                            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), { n_embd,     n_ff_exp_l, n_expert }, 0);
+
+                            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), { n_embd,                       n_ff_exp_l * n_expert_shared }, 0);
+                            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), { n_ff_exp_l * n_expert_shared, n_embd                       }, 0);
+                            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), { n_embd,                       n_ff_exp_l * n_expert_shared }, 0);
+                        }
+                    } else {
+                        for (int i = 0; i < n_layer; ++i) {
+                            auto & layer = layers[i];
+                            const int64_t n_head_l   = hparams.n_head(i);
+                            const int64_t n_head_k_l = hparams.n_embd_head_k(i);
+                            const int64_t n_k_gqa_l  = hparams.n_embd_k_gqa(i);
+                            const int64_t n_v_gqa_l  = hparams.n_embd_v_gqa(i);
+                            const int64_t n_ff_l     = hparams.n_ff(i);
+
+                            if (hparams.dflash_conv_kernel_size > 0) {
+                                const int64_t kernel    = hparams.dflash_conv_kernel_size;
+                                const int64_t groups    = n_embd / hparams.dflash_conv_group_size;
+                                const int64_t projected = 2 * kernel * groups;
+                                layer.dflash_attn_conv_base = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
+                                layer.dflash_attn_conv_proj = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_CONV_PROJ, "weight", i), { n_embd, projected }, 0);
+                                layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE,  i), { n_embd, kernel, 2 }, 0);
+                                layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
+                                if (layer.dflash_attn_conv_base->type != GGML_TYPE_F32 || layer.dflash_ffn_conv_base->type != GGML_TYPE_F32) {
+                                    throw std::runtime_error("DFlash2 convolution base must be F32");
+                                }
+                            }
+
+                            layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
+                            layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), { n_embd, n_head_k_l * n_head_l }, 0);
+                            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), { n_embd, n_k_gqa_l }, 0);
+                            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), { n_embd, n_v_gqa_l }, TENSOR_NOT_REQUIRED);
+                            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), { n_head_k_l * n_head_l, n_embd }, 0);
+
+                            layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
+                            layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
+
+                            layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM,  "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+                            layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,   "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
+                            layer.out_scale      = create_tensor(tn(LLM_TENSOR_LAYER_OUT_SCALE, "weight", i), { 1 },      TENSOR_NOT_REQUIRED);
+                            layer.rope_freqs     = create_tensor(tn(LLM_TENSOR_ROPE_FREQS,      "weight", i), { n_head_k_l / 2 },
+                                    TENSOR_NOT_REQUIRED | (i > 0 ? TENSOR_DUPLICATED : 0));
+                            layer.attn_sinks     = create_tensor(tn(LLM_TENSOR_ATTN_SINKS,      "weight", i), { n_head_l }, TENSOR_NOT_REQUIRED);
+
+                            layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), { n_embd }, 0);
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff_l }, 0);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff_l, n_embd }, 0);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff_l }, 0);
+
+                            layer.dflash_ctx_mix = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_MIX, "weight", i),
+                                    { (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED);
+                            if (layer.dflash_ctx_mix) {
+                                layer.dflash_ctx_norm        = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM,        "weight", i), { n_embd }, 0);
+                                layer.dflash_wk_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX,      "weight", i), { n_embd, n_k_gqa_l }, 0);
+                                layer.dflash_wv_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX,      "weight", i), { n_embd, n_v_gqa_l }, 0);
+                                layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_head_k_l }, TENSOR_NOT_REQUIRED);
+                            }
                         }
                     }
                 } break;
@@ -14313,6 +14431,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         cparams.n_seq_max,
                         cparams.n_ubatch,
                         1,
+                        cparams.n_rs_seq,
                         nullptr,
                         nullptr);
             } break;
@@ -14323,8 +14442,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     throw std::runtime_error("DeepSeek-V4.1 requires the same KV cache type for K and V");
                 }
 
-                // upstream also passes cparams.n_rs_seq (speculative rollback planes); this tree has
-                // no rollback, so the cache is built without them
                 res = new llama_kv_cache_dsv4(
                         *this,
                         params.type_k,
@@ -14337,8 +14454,50 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         cparams.n_seq_max,
                         cparams.n_ubatch,
                         1,
+                        cparams.n_rs_seq,
                         nullptr,
                         nullptr);
+            } break;
+        case LLM_ARCH_DFLASH:
+            {
+                if (hparams.dsv4_hc_mult > 0 && params.type_k != params.type_v) {
+                    throw std::runtime_error("DSpark DSV4/V4.1 draft requires the same KV cache type for K and V");
+                }
+                if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                    GGML_ASSERT(hparams.is_swa_any());
+
+                    res = new llama_kv_cache_iswa(
+                            *this,
+                            params.type_k,
+                            params.type_v,
+                            !cparams.flash_attn,
+                            cparams.offload_kqv,
+                            params.swa_full,
+                            cparams.kv_unified,
+                            cparams.n_ctx_seq,
+                            cparams.n_seq_max,
+                            cparams.n_ubatch,
+                            1,
+                            nullptr,
+                            nullptr);
+                } else {
+                    GGML_ASSERT(!hparams.is_swa_any());
+
+                    res = new llama_kv_cache(
+                            *this,
+                            params.type_k,
+                            params.type_v,
+                            !cparams.flash_attn,
+                            cparams.offload_kqv,
+                            cparams.kv_unified,
+                            cparams.n_ctx_seq,
+                            cparams.n_seq_max,
+                            1,
+                            hparams.n_swa,
+                            hparams.swa_type,
+                            nullptr,
+                            nullptr);
+                }
             } break;
         case LLM_ARCH_DEEPSEEK32:
             {
@@ -15691,6 +15850,9 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_DFLASH:
+            if (model->hparams.dsv4_hc_mult > 0) {
+                return LLAMA_ROPE_TYPE_NORM;
+            }
             if (const auto & s = model->hparams.rope_sections; s[0] || s[1] || s[2] || s[3]) {
                 return LLAMA_ROPE_TYPE_MROPE;
             }

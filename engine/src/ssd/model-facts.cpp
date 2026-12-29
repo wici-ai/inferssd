@@ -122,6 +122,12 @@ const char * const ROLE_NAMES[SSD_EXPERT_ROLES] = { "up", "gate", "down" };
 // laid out as the engine lays them out at load (ssd::store::expert_layout), over the source index of the model's own
 // files.
 void experts(std::string & out, llama_model_loader & ml, const llama_hparams & hparams) {
+    // Paired draft models run standalone without the SSD expert store: keep any resident
+    // routed experts in dense_bytes / cuda_layer_bytes for companion placement accounting.
+    if (ml.get_arch() == LLM_ARCH_DFLASH) {
+        out += "null";
+        return;
+    }
     // DeepSeek-V4 hash-routed layers bypass build_moe_ffn() via token-ID expert tables.
     if (ml.get_arch() == LLM_ARCH_DEEPSEEK4 && hparams.dsv4_hash_layer_count > 0) {
         out += "null";

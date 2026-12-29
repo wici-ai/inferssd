@@ -1607,9 +1607,10 @@ private:
 
             auto params_dft = params_base;
 
-            // Draft models are standalone dense models: never inherit the target's SSD runtime,
-            // sharded/MTP target files, KV overrides, LoRA adapters, or recursive speculative config.
+            // Draft models run standalone: never inherit the target's SSD runtime, deferred
+            // experts, sharded/MTP target files, KV overrides, LoRA adapters, or speculative config.
             params_dft.ssd_enabled = false;
+            params_dft.defer_experts = false;
             params_dft.ssd_options.reset();
             params_dft.ssd_overrides.clear();
             params_dft.ssd_settings_file.clear();

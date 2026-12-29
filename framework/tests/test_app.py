@@ -34,9 +34,14 @@ def test_catalog_tested_quantizations():
     assert hub.MODELS["meta-models/Muse-Glimmer-1.5-30B-GGUF"] == "INT4-Q4_K"
     assert hub.MODELS["AngelSlim/Hy4.1-flash-GGUF"] == "Q4_K_M"
     assert hub.MODELS["openbmb/MiniCPM-o-5_5-gguf"] == "Q4_K_M"
+    assert hub.MODELS["unsloth/DeepSeek-V4.1-Flash-1214-GGUF"] == "UD-Q4_K_XL"
     assert (
         hub.HEADS["meta-models/Muse-Glimmer-1.5-30B-GGUF"]
         == "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    )
+    assert (
+        hub.HEADS["unsloth/DeepSeek-V4.1-Flash-1214-GGUF"]
+        == "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
     )
     assert "AngelSlim/Hy4.1-flash-GGUF" not in hub.HEADS
     assert "openbmb/MiniCPM-o-5_5-gguf" not in hub.HEADS
@@ -57,6 +62,33 @@ def test_muse_glimmer_download_fetches_projector_and_dflash_head(tmp_path, fake_
     assert downloaded.projector is not None and downloaded.projector.name == mmproj
     assert snapshot.call_args.kwargs["allow_patterns"] == [model, mmproj, dflash]
     assert (tmp_path / repo.replace("/", "--") / dflash).is_file()
+
+
+def test_deepseek41_flash_1214_download_fetches_projector_and_dspark_head(tmp_path, fake_hub):
+    api, snapshot = fake_hub
+    repo = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
+    quant = hub.MODELS[repo]
+    shards = [
+        f"{quant}/DeepSeek-V4.1-Flash-1214-{quant}-{n:05}-of-00009.gguf" for n in range(1, 10)
+    ]
+    mmproj = "mmproj-BF16.gguf"
+    dspark = hub.HEADS[repo]
+    names = [
+        *shards,
+        mmproj,
+        "mmproj-F16.gguf",
+        dspark,
+        "dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+        "README.md",
+    ]
+    api.model_info.return_value.siblings = [SimpleNamespace(rfilename=n, size=4) for n in names]
+    hub.native_plan.return_value = (list(shards), [mmproj])
+    downloaded = hub.download(repo, "main", tmp_path, binary="engine")
+    hub.native_plan.assert_called_once_with("engine", names, quant, "", True, True)
+    assert downloaded.model.name == "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"
+    assert downloaded.projector is not None and downloaded.projector.name == mmproj
+    assert snapshot.call_args.kwargs["allow_patterns"] == [*shards, mmproj, dspark]
+    assert (tmp_path / repo.replace("/", "--") / dspark).is_file()
 
 
 @pytest.mark.parametrize("name", ["NUL.gguf", ".. /model.gguf", "shards /model.gguf"])

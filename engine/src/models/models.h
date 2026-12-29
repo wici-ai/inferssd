@@ -339,6 +339,7 @@ private:
             ggml_tensor * base,
             ggml_tensor * confidence_hidden = nullptr,
             ggml_tensor * recurrent_input = nullptr);
+    void          build_dsv4(const llama_model & model, const llm_graph_params & params);
 };
 
 struct llm_build_dots1 : public llm_graph_context {

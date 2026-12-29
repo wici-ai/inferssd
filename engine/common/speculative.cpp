@@ -785,7 +785,9 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         char target_arch[64] = {};
         llama_model_meta_val_str(target_model, "general.architecture", target_arch, sizeof(target_arch));
-        const bool has_final_tap = std::strcmp(target_arch, "qwen4exp") == 0;
+        const bool has_final_tap = std::strcmp(target_arch, "qwen4exp") == 0 ||
+                std::strcmp(target_arch, "deepseek4") == 0 ||
+                std::strcmp(target_arch, "deepseek41") == 0;
         const int32_t last_tap = llama_model_n_layer(target_model) - (has_final_tap ? 0 : 1);
         for (int32_t layer : taps) {
             if (layer < 0 || layer > last_tap) {
@@ -2574,7 +2576,10 @@ static common_speculative * common_speculative_init_impl(
     if (is_paired_model) {
         char target_arch[64] = {};
         llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
-        if (std::strcmp(target_arch, "qwen4exp") != 0 && std::strcmp(target_arch, "muse-glimmer") != 0) {
+        if (std::strcmp(target_arch, "qwen4exp") != 0 &&
+                std::strcmp(target_arch, "muse-glimmer") != 0 &&
+                std::strcmp(target_arch, "deepseek4") != 0 &&
+                std::strcmp(target_arch, "deepseek41") != 0) {
             LOG_ERR("%s: %s is not supported for target architecture '%s'\n",
                     __func__, common_speculative_type_to_str(paired_type).c_str(), target_arch);
             return nullptr;
