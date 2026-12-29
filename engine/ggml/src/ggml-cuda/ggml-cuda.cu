@@ -3363,10 +3363,37 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     return true;
 }
 
-static bool ggml_cuda_mul_mat_id_ids_supported(const ggml_tensor * ids) {
-    return ids && ids->type == GGML_TYPE_I32 &&
-           ids->nb[0] == sizeof(int32_t) &&
-           ids->nb[1] % sizeof(int32_t) == 0;
+// MMVQ cannot clear the tail of a compute-buffer view without overwriting its backing tensor.
+// During graph reserve the view can still be unbound. Check its backing buffer in that case.
+static bool ggml_cuda_bad_padding_clear(const ggml_tensor * src0) {
+    if (!src0->view_src) {
+        return false;
+    }
+    auto buffer = src0->buffer;
+    if (!buffer && src0->type == GGML_TYPE_IQ1_M) {
+        // A synthetic expert slice may itself point to an unbound view.
+        for (const ggml_tensor * base = src0->view_src; base && !buffer; base = base->view_src) {
+            buffer = base->buffer;
+        }
+        if (!buffer) {
+            // Graph-allocated weights will use the compute buffer.
+            return src0->ne[0] % MATRIX_ROW_PADDING != 0;
+        }
+    }
+    return buffer && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+           ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(buffer, src0);
+}
+
+static bool ggml_cuda_mul_mat_id_layout_supported(const ggml_tensor * dst) {
+    const ggml_tensor * ids = dst->src[2];
+    if (!ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) {
+        return false;
+    }
+
+    // IQ1_M MMVQ indexes experts in whole blocks. The sorted path addresses each expert in bytes.
+    const ggml_tensor * src0 = dst->src[0];
+    return src0->type != GGML_TYPE_IQ1_M || dst->ne[2] > MMVQ_MAX_BATCH_SIZE ||
+           ((src0->ne[2] == 1 || src0->nb[2] % sizeof(block_iq1_m) == 0) && !ggml_cuda_bad_padding_clear(src0));
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
@@ -3401,7 +3428,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && (dst->ne[2] != 1 || !ggml_cuda_mul_mat_id_ids_supported(tensor->src[2]))) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && (dst->ne[2] != 1 || !ggml_cuda_mul_mat_id_layout_supported(tensor))) {
         return false;
     }
 
@@ -3414,9 +3441,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-                                   ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
-                                   src0->view_src;
+    const bool bad_padding_clear = ggml_cuda_bad_padding_clear(src0);
 
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
@@ -3435,7 +3460,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && (dst->ne[2] != 1 || !ggml_cuda_mul_mat_id_ids_supported(tensor->src[2]))) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && (dst->ne[2] != 1 || !ggml_cuda_mul_mat_id_layout_supported(tensor))) {
         return false;
     }
 
@@ -3492,11 +3517,7 @@ static ggml_cuda_mul_mat_kernel ggml_cuda_mul_mat_select(
         const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const bool split = src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 
-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-    // Therefore, in such cases use cuBLAS.
-    const bool bad_padding_clear = src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    const bool bad_padding_clear = ggml_cuda_bad_padding_clear(src0);
 
     bool use_mul_mat_vec_f = (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
@@ -3786,7 +3807,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if (mmid_f32_io && ggml_cuda_mul_mat_id_ids_supported(ids)) {
+    if (mmid_f32_io && ggml_cuda_mul_mat_id_layout_supported(dst)) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
@@ -3949,7 +3970,7 @@ static size_t ggml_cuda_mul_mat_id_pool_size(const ggml_backend_cuda_context & c
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
-    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_cuda_mul_mat_id_ids_supported(ids)) {
+    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_cuda_mul_mat_id_layout_supported(dst)) {
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
                 if (ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -4820,7 +4841,7 @@ static bool ggml_cuda_graph_check_compability(const ggml_cgraph * cgraph, int de
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int mmvq_mmid_max = get_mmvq_mmid_max_batch(node->src[0]->type, cc);
             if (!ggml_is_quantized(node->src[0]->type) || node->ne[2] > mmvq_mmid_max ||
-                !ggml_cuda_mul_mat_id_ids_supported(node->src[2])) {
+                !ggml_cuda_mul_mat_id_layout_supported(node)) {
                 // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
                 // TODO: figure out a way to enable for larger batch sizes, without hurting performance
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
@@ -4962,10 +4983,7 @@ static bool ggml_cuda_match_mul_mat_id_reduce(
     if (ggml_cuda_buffer_is_split(src0->buffer) || ggml_cuda_buffer_is_split(src1->buffer)) {
         return false;
     }
-    if (src0->buffer &&
-        ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-        ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
-        src0->view_src != nullptr) {
+    if (ggml_cuda_bad_padding_clear(src0)) {
         return false;
     }
     const int mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);

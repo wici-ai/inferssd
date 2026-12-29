@@ -846,23 +846,31 @@ static void pool_growth_log_cb(enum ggml_log_level level, const char * text, voi
     }
 }
 
+enum class iq1m_mmid_layout { transposed_ids, padded_experts, compute_view };
+
 // F8: Verify graph_reserve covers every reachable per-expert dispatch (MMVQ, fused IQ1_M Split-K, BLAS)
 // in the sorted MUL_MAT_ID fallback with zero pool growth during execution.
 static bool test_iq1m_mmid_reserve_no_pool_growth(
-        ggml_backend_dev_t dev, ggml_backend_t cpu, int64_t M, int64_t K, int64_t E, int64_t U, int64_t N) {
+        ggml_backend_dev_t dev, ggml_backend_t cpu, int64_t M, int64_t K, int64_t E, int64_t U, int64_t N,
+        iq1m_mmid_layout layout = iq1m_mmid_layout::transposed_ids) {
     const ggml_type tp = GGML_TYPE_IQ1_M;
     const size_t row_bytes = ggml_row_size(tp, K);
     const size_t type_size = ggml_type_size(tp);
     const int64_t nblocks = K / ggml_blck_size(tp);
 
+    const bool transpose_ids = layout == iq1m_mmid_layout::transposed_ids;
+    const size_t expert_bytes = (size_t) M * row_bytes;
+    const size_t pitch = layout == iq1m_mmid_layout::padded_experts ? GGML_PAD(expert_bytes, 256) : expert_bytes;
+    const int64_t backing_rows = (int64_t) ((pitch * E + row_bytes - 1) / row_bytes);
+
     // Deterministic blocks: expert e uses scale d = 1.0 (0x3C00) for even experts, 0.5 (0x3800) for odd experts.
-    std::vector<uint8_t> w_q((size_t) (E * M) * row_bytes);
+    std::vector<uint8_t> w_q((size_t) backing_rows * row_bytes);
     uint8_t blk_even[56], blk_odd[56];
     fill_iq1m_const_block(blk_even, 0x3C00u);
     fill_iq1m_const_block(blk_odd,  0x3800u);
     for (int64_t e = 0; e < E; ++e) {
         const uint8_t * pat = (e & 1) ? blk_odd : blk_even;
-        uint8_t * base = w_q.data() + (size_t) (e * M) * row_bytes;
+        uint8_t * base = w_q.data() + (size_t) e * pitch;
         for (int64_t r = 0; r < M; ++r) {
             uint8_t * row = base + (size_t) r * row_bytes;
             for (int64_t b = 0; b < nblocks; ++b) {
@@ -874,11 +882,11 @@ static bool test_iq1m_mmid_reserve_no_pool_growth(
     std::vector<float> b_host((size_t) (N * K), 1.0f);
     // Balanced routing: every expert receives exactly (N * U) / E tokens.
     GGML_ASSERT(U <= E && (N * U) % E == 0);
-    std::vector<int32_t> ids_trans((size_t) (N * U));
+    std::vector<int32_t> ids_host((size_t) (N * U));
     for (int64_t t = 0; t < N; ++t) {
         for (int64_t u = 0; u < U; ++u) {
             const int32_t e = (int32_t) ((t * U + u) % E);
-            ids_trans[(size_t) u * N + t] = e;
+            ids_host[transpose_ids ? u * N + t : t * U + u] = e;
         }
     }
 
@@ -891,19 +899,24 @@ static bool test_iq1m_mmid_reserve_no_pool_growth(
 
     ggml_init_params ip = { 8 * 1024 * 1024, nullptr, true };
     ggml_context * ctx = ggml_init(ip);
-    ggml_tensor * a = ggml_new_tensor_3d(ctx, tp, K, M, E);
+    ggml_tensor * backing = transpose_ids ? ggml_new_tensor_3d(ctx, tp, K, M, E)
+                                          : ggml_new_tensor_2d(ctx, tp, K, backing_rows);
     ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, N);
-    ggml_tensor * ids_backing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, N, U);
+    ggml_tensor * ids_backing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, transpose_ids ? N : U, transpose_ids ? U : N);
 
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx, gpu_case);
     GGML_ASSERT(wbuf != nullptr);
-    ggml_backend_tensor_set(a, w_q.data(), 0, w_q.size());
+    if (layout == iq1m_mmid_layout::compute_view) {
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    }
+    ggml_backend_tensor_set(backing, w_q.data(), 0, w_q.size());
     ggml_backend_tensor_set(b, b_host.data(), 0, b_host.size() * sizeof(float));
-    ggml_backend_tensor_set(ids_backing, ids_trans.data(), 0, ids_trans.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(ids_backing, ids_host.data(), 0, ids_host.size() * sizeof(int32_t));
 
     ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
     ggml_context * gctx = ggml_init(gp);
-    ggml_tensor * ids_in = ggml_transpose(gctx, ids_backing);
+    ggml_tensor * a = transpose_ids ? backing : ggml_view_3d(gctx, backing, K, M, E, row_bytes, pitch, 0);
+    ggml_tensor * ids_in = transpose_ids ? ggml_transpose(gctx, ids_backing) : ids_backing;
     ggml_tensor * c = ggml_mul_mat_id(gctx, a, b, ids_in);
     ggml_set_output(c);
     ggml_cgraph * gf = ggml_new_graph(gctx);
@@ -955,7 +968,7 @@ static bool test_iq1m_mmid_reserve_no_pool_growth(
     // Check sampled rows across every (token, slot) against exact deterministic product.
     for (int64_t t = 0; t < N; ++t) {
         for (int64_t u = 0; u < U; ++u) {
-            const int32_t e = ids_trans[(size_t) u * N + t];
+            const int32_t e = ids_host[transpose_ids ? u * N + t : t * U + u];
             const float expected = ((e & 1) ? -0.4375f : -0.875f) * (float) K;
             const float tol = std::fabs(expected) * 5e-3f + 1e-2f;
             for (int64_t r : { int64_t(0), M / 2, M - 1 }) {
@@ -969,8 +982,8 @@ static bool test_iq1m_mmid_reserve_no_pool_growth(
         }
     }
 
-    std::printf("PASS [iq1m-mmid-reserve]: iq1_m M=%4lld K=%4lld E=%lld U=%lld N=%2lld (per-expert=%lld) pool_growth_warns=0\n",
-                (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, (long long) ((N * U) / E));
+    std::printf("PASS [iq1m-mmid-reserve]: iq1_m M=%4lld K=%4lld E=%lld U=%lld N=%2lld pitch=%zu (per-expert=%lld) pool_growth_warns=0\n",
+                (long long) M, (long long) K, (long long) E, (long long) U, (long long) N, pitch, (long long) ((N * U) / E));
     return true;
 }
 
@@ -1042,6 +1055,11 @@ int main() {
     ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu, 4032, 4096, 8, 2, 64); // 82-SM Split-K reproducer
     ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu, 2048, 4096, 8, 2, 64); // 64-CU RDNA4 Split-K reproducer
     ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu, 6144, 4096, 8, 2, 64); // 170-SM VMM-boundary Split-K reproducer
+
+    // At eight tokens, contiguous IDs alone cannot guarantee a valid direct MMVQ launch.
+    // 67 rows at 56 bytes each round up to a 3840-byte expert pitch, not a whole number of blocks.
+    ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu, 67, 256, 2, 2, 8, iq1m_mmid_layout::padded_experts);
+    ok &= test_iq1m_mmid_reserve_no_pool_growth(dev, cpu, 64, 256, 2, 2, 8, iq1m_mmid_layout::compute_view);
 
     ggml_backend_free(cpu);
     ggml_backend_free(gpu);
