@@ -49,7 +49,8 @@ server_image_gen_response server_image_gen::handle_generations(
 
     // The image server chooses its own defaults and capacity limits. Only forward image parameters.
     json payload = {{"prompt", request.at("prompt")}, {"response_format", "b64_json"}, {"output_format", "png"}};
-    for (const auto * key : {"model", "n", "size", "quality", "style"}) {
+    for (const auto * key : {"model", "n", "size", "quality", "style", "background", "negative_prompt",
+                             "seed", "steps", "cfg_scale", "sampler_name", "scheduler"}) {
         if (request.contains(key)) {
             payload[key] = request.at(key);
         }

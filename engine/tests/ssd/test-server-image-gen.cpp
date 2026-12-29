@@ -91,6 +91,10 @@ static void test_validation_and_external_http_serialization() {
     std::atomic<int> call_count{ 0 };
     std::atomic<int> blocked{ 0 };
     std::atomic<bool> release{ false };
+    const json controls = {
+        {"seed", 0}, {"steps", 4}, {"cfg_scale", 1.25}, {"sampler_name", "euler_a"}, {"scheduler", "simple"},
+        {"negative_prompt", "blurry"}, {"background", "transparent"},
+    };
 
     mock_srv.Post("/proxy/v1/images/generations", [&](const httplib::Request & req, httplib::Response & res) {
         const int cur = ++active;
@@ -114,8 +118,17 @@ static void test_validation_and_external_http_serialization() {
         if (body.at("prompt") == "first robot") {
             require(body.at("size") == "auto", "let the configured provider select the size");
             require(body.at("model") == "test-model" && !body.contains("url"), "only forward image fields");
+            for (const auto & field : controls.items()) {
+                require(body.contains(field.key()) && body.at(field.key()) == field.value(),
+                        "forward explicit image controls unchanged");
+            }
+        } else if (body.at("prompt") == "second robot") {
+            for (const auto & field : controls.items()) {
+                require(!body.contains(field.key()), "let the image service default omitted controls");
+            }
         }
         require(body.at("response_format") == "b64_json", "expected b64_json response_format");
+        require(body.at("output_format") == "png", "expected png output_format");
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
         --active;
 
@@ -148,7 +161,12 @@ static void test_validation_and_external_http_serialization() {
     server_image_gen_response r1;
     server_image_gen_response r2;
     std::thread t1([&]() {
-        r1 = gen.handle_generations(R"({"prompt":"first robot","size":"auto","model":"test-model","url":"http://example.org"})");
+        json request = {
+            {"prompt", "first robot"}, {"size", "auto"}, {"model", "test-model"}, {"url", "http://example.org"},
+            {"response_format", "url"}, {"output_format", "jpeg"},
+        };
+        request.update(controls);
+        r1 = gen.handle_generations(request.dump());
     });
     std::thread t2([&]() {
         r2 = gen.handle_generations(R"({"prompt":"second robot","size":"512x512"})");
