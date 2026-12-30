@@ -455,7 +455,7 @@ int main() {
                     "the host's copy of a pass was admitted into pages only the driver can use");
             uint64_t asked = 0;
             ssd::host::actions reclaim;
-            reclaim.reclaim_cache = [&](uint64_t bytes) { asked = bytes; files.current -= 2 * stride; return true; };
+            reclaim.reclaim_cache = [&](uint64_t bytes, uint64_t) { asked = bytes; files.current -= 2 * stride; return true; };
             require(bool(client->set_reclaimer(reclaim)), "the reclaimer was not set");
             t.reserve_group(rows);
             require(reserves == 1 && asked == rows * row, "the RAM cache did not give room for the host's copy of a pass alone");
@@ -466,7 +466,7 @@ int main() {
             pool += 200 * stride;
             uint64_t from_cache = 0;
             reclaim.reclaim_tier = [&](uint64_t bytes, uint64_t device) { return t.reclaim_host(bytes, "test", device); };
-            reclaim.reclaim_cache = [&](uint64_t bytes) { from_cache = bytes; return false; };
+            reclaim.reclaim_cache = [&](uint64_t bytes, uint64_t) { from_cache = bytes; return false; };
             require(bool(client->set_reclaimer(reclaim)), "the reclaimer was not set");
             const size_t before = t.slot_locations.size();
             (void) client->take(spare + 64 * stride, 0);

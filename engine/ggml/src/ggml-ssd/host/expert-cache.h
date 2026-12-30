@@ -84,7 +84,9 @@ struct cache_client_view {
         detail::cache_host_value(client->configure(config));
     }
     ssd::host::snapshot state() const { return detail::cache_host_value(client->state()); }
-    ssd::host::room measure(uint64_t extra, bool full = false) const { return detail::cache_host_value(client->measure(extra, full)); }
+    ssd::host::room measure(uint64_t host, bool full = false, uint64_t device = 0) const {
+        return detail::cache_host_value(client->measure(host, full, device));
+    }
     ssd::host::room project_decode_capacity(uint64_t extra, bool full = false) const {
         return detail::cache_host_value(client->project_decode_capacity(extra, full));
     }
@@ -604,11 +606,14 @@ struct expert_cache {
         }
     }
     // Room for the cache's own admission: both terms (room.h), and only under a readable finite envelope. full_boost:
-    // the system term at the kernel's full watermark boost, as the arbiter's take and make_room measure it.
-    room_state check_room(uint64_t extra, uint64_t * shortage, uint64_t * surplus = nullptr, bool full_boost = false) const {
+    // the system term at the kernel's full watermark boost, as the arbiter's take and make_room measure it. `device`:
+    // device memory in this DRAM beside `extra`.
+    room_state check_room(uint64_t extra, uint64_t * shortage, uint64_t * surplus = nullptr, bool full_boost = false,
+                          uint64_t device = 0) const {
         if (shortage) { *shortage = 0; }
         if (surplus) { *surplus = 0; }
-        const auto r = decode_projection ? ledger.project_decode_capacity(extra, full_boost) : ledger.measure(extra, full_boost);
+        const auto r = decode_projection ? ledger.project_decode_capacity(add(extra, device), full_boost)
+                                         : ledger.measure(extra, full_boost, device);
         last_room = r;
         if (r.cgroup == room_unreadable) { return room_unreadable; }
         if (shortage) { *shortage = r.shortage(); }
@@ -1047,9 +1052,9 @@ struct expert_cache {
     // the boost's headroom. When max_release_bytes < UINT64_MAX, total resident bytes given back (discarded, or going
     // once no mapping holds them) never exceed it.
     bool reclaim_for_guard(uint64_t extra, const char * reason, bool full_boost = false,
-                           uint64_t max_release_bytes = UINT64_MAX) {
-        stats.last_guard_extra_bytes = extra;
-        stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, extra);
+                           uint64_t max_release_bytes = UINT64_MAX, uint64_t device = 0) {
+        stats.last_guard_extra_bytes = add(extra, device);
+        stats.peak_guard_extra_bytes = std::max(stats.peak_guard_extra_bytes, stats.last_guard_extra_bytes);
         uint64_t shortage = 0;
         // The device's driver holds the pages of mappings it has just dropped a while longer (most of them up to 50 ms on
         // an M3 Ultra), and those given back are free only then: a shortage right after is one if it outlasts that.
@@ -1057,10 +1062,10 @@ struct expert_cache {
         // repeated pressure checks do not double-evict before the next settlement, without crediting those resident pages
         // to actual admission or hard limits.
         const auto measure = [&] {
-            room_state state = check_room(extra, &shortage, nullptr, full_boost);
+            room_state state = check_room(extra, &shortage, nullptr, full_boost, device);
             while (state == room_pressure && unmapped_at && ggml_time_us() - unmapped_at < 50000) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                state = check_room(extra, &shortage, nullptr, full_boost);
+                state = check_room(extra, &shortage, nullptr, full_boost, device);
             }
             if (state == room_pressure && returning_bytes > 0) {
                 if (shortage <= returning_bytes) {

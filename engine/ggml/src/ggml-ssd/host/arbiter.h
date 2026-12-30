@@ -41,8 +41,9 @@ struct actions {
     // prefill's pages and the pending tickets) and the envelope the request, `device` of it device memory (false when
     // it could not).
     std::function<bool(uint64_t bytes, uint64_t device)> reclaim_tier;
-    // The RAM cache gives slots back until room for `bytes` fits (false when it cannot).
-    std::function<bool(uint64_t bytes)> reclaim_cache;
+    // The RAM cache gives slots back until `host` bytes of host memory and `device` of device memory in this DRAM fit
+    // (false when it cannot).
+    std::function<bool(uint64_t host, uint64_t device)> reclaim_cache;
 };
 // Who an admission is for, which decides what the reclaimer gives back for it
 // and what refuses it. An allocation outside the caches (compute and work
@@ -70,6 +71,7 @@ struct snapshot {
     bool configured = false, unified = false, reclaimable_file = false;
     uint64_t client_id = 0, reserve = 0, margin = 0, explicit_reserve = 0, floor = 0;
     uint64_t prefill_pages = 0, all_prefill_pages = 0, pending_bytes = 0, device_held = 0, all_device_held = 0;
+    uint64_t homes_device_held = 0; // the homed layers' part of device_held; the GPU tier holds the rest
     uint64_t returning = 0;
     uint64_t page_cache_held = 0;
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;

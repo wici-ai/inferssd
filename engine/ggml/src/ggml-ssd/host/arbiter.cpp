@@ -285,9 +285,7 @@ struct process_arbiter::impl {
                 observed = measure(host, device, true);
             }
             if (!observed.fits() && callbacks.reclaim_cache) {
-                // Its slots are host memory: with room in the system term, what the driver's pool covers of the device
-                // memory needs none of them.
-                callbacks.reclaim_cache(observed.system_shortage ? extra : extra - std::min(device, observed.device_pool));
+                callbacks.reclaim_cache(host, device);
                 if (done.homes_cb) {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
@@ -372,6 +370,7 @@ result<snapshot> context_client::state() const noexcept {
         out.prefill_pages = state_->prefill_pages; out.all_prefill_pages = owner.pages(); out.pending_bytes = owner.pending;
         out.returning = state_->returning;
         out.device_held = add(state_->device_held, state_->homes_device_held); out.all_device_held = owner.held_device();
+        out.homes_device_held = state_->homes_device_held;
         out.page_cache_held = state_->page_cache_held;
         out.file_reserve = owner.budget.file_reserve; out.refaults = owner.budget.refaults;
         out.file_updates = owner.budget.file_updates; out.granted = add(state_->committed_grants, state_->external_pending);

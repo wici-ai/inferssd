@@ -397,7 +397,7 @@ int run() {
                     ++reclaim_calls;
                     return false;
                 };
-                reclaimer.reclaim_cache = [&](uint64_t) -> bool {
+                reclaimer.reclaim_cache = [&](uint64_t, uint64_t) -> bool {
                     ++reclaim_calls;
                     return false;
                 };

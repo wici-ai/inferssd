@@ -353,11 +353,13 @@ struct ssd_host_ledger : ssd::host::ledger_terms {
         room r;
         std::string meminfo;
         cgroup_term(host, device, meminfo, r);
+        if (unified && !machine_room && meminfo.empty()) { (void) get("/proc/meminfo", meminfo); }
         const std::string * text = meminfo.empty() ? nullptr : &meminfo;
         uint64_t available = 0, headroom = 0, reclaimable = 0;
         if (full_boost ? memory_available_at_full_boost(available, headroom, &reclaimable, text)
                        : memory_available(available, &reclaimable, text)) {
             system_term(available, headroom, ssd::host::add(host, device), r);
+            if (unified) { host_term(meminfo_device_pool(meminfo), host, r); }
             r.reclaimable_file = reclaimable;
         }
         return r;

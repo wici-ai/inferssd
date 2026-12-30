@@ -1050,8 +1050,8 @@ llama_context::llama_context(
             // so host-arbiter admissions reclaim pinned dense layer copies before failing or touching homes.
             if (!cpu_sink_runtime && model.dense_homes() && !model.dense_homes()->empty()) {
                 ssd::host::actions dense_actions;
-                dense_actions.reclaim_cache = [this](uint64_t bytes) {
-                    return unpin_dense_layers(size_t(std::min<uint64_t>(bytes, SIZE_MAX)));
+                dense_actions.reclaim_cache = [this](uint64_t host, uint64_t device) {
+                    return unpin_dense_layers(size_t(std::min<uint64_t>(ssd::host::add(host, device), SIZE_MAX)));
                 };
                 const auto creg = ssd_runtime->host->set_reclaimer(dense_actions);
                 if (creg) {
@@ -2923,11 +2923,7 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         const auto measured = ssd_runtime->host->measure(0, /*full_boost=*/true);
         host_avail = measured ? measured.value.surplus() : 0;
         reclaimable_cache = cpu_sink_runtime->cache_committed_bytes();
-        const auto state = ssd_runtime->host->state();
-        if (state) {
-            const uint64_t homes_held = homes->held_unified_bytes();
-            reclaimable_tier = state.value.device_held > homes_held ? state.value.device_held - homes_held : 0;
-        }
+        reclaimable_tier = unified_tier_held_bytes();
     }
     const auto sat_add = [](uint64_t a, uint64_t b) {
         return a > UINT64_MAX - b ? UINT64_MAX : a + b;
@@ -3440,9 +3436,21 @@ bool llama_context::prefill_refit_before_evict(bool prefill, uint32_t pass_token
         has_protected_state);
 }
 
-uint64_t llama_context::prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const {
-    if (!dev || !cpu_sink_runtime || !ssd_runtime || ssd::gpu::shares_host_memory(dev)) {
+// Unified memory: what the GPU tier holds of this DRAM, which it gives back to a prompt's graph.
+uint64_t llama_context::unified_tier_held_bytes() const {
+    if (!ssd_runtime || !ssd_runtime->host) {
         return 0;
+    }
+    const auto state = ssd_runtime->host->state();
+    return state ? state.value.device_held - state.value.homes_device_held : 0;
+}
+
+uint64_t llama_context::prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const {
+    if (!dev || !cpu_sink_runtime || !ssd_runtime) {
+        return 0;
+    }
+    if (ssd::gpu::shares_host_memory(dev)) {
+        return unified_tier_held_bytes();
     }
     const ssd::runtime_services * svc = ssd_runtime->bound_services_for(dev);
     if (!svc) {

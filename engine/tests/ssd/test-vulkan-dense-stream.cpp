@@ -715,7 +715,7 @@ void run_for_device(ggml_backend_dev_t vk_dev) {
             // never deadlocks or invalidates the plan under construction.
             int reclaim_calls = 0;
             ssd::host::actions reclaimer{};
-            reclaimer.reclaim_cache = [&](uint64_t) -> bool {
+            reclaimer.reclaim_cache = [&](uint64_t, uint64_t) -> bool {
                 ++reclaim_calls;
                 rt->stream.release_ring();
                 return true;
@@ -1053,7 +1053,7 @@ void run_for_device(ggml_backend_dev_t vk_dev) {
 
             int reclaim_calls = 0;
             ssd::host::actions reclaimer{};
-            reclaimer.reclaim_cache = [&](uint64_t) -> bool {
+            reclaimer.reclaim_cache = [&](uint64_t, uint64_t) -> bool {
                 ++reclaim_calls;
                 rt->stream.release_ring();
                 return true;

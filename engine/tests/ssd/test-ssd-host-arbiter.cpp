@@ -175,7 +175,7 @@ static void races_and_reclaim() {
     actions reclaim;
     reclaim.collect_deferred = [&] { (void)b->state(); order.push_back(1); };
     reclaim.reclaim_tier = [&](uint64_t, uint64_t) { (void)a->measure(0); order.push_back(2); f.available = GiB; return true; };
-    reclaim.reclaim_cache = [&](uint64_t) { (void)b->state(); order.push_back(3); f.current = 0; return true; };
+    reclaim.reclaim_cache = [&](uint64_t, uint64_t) { (void)b->state(); order.push_back(3); f.current = 0; return true; };
     a->set_reclaimer(reclaim);
     must_throw([&] { a->set_reclaimer(reclaim); }, "a second reclaimer replaced the context's");
     // A take that fits measures once and asks nothing.
@@ -269,7 +269,7 @@ static void close_waits_for_reclaimer() {
     // another thread.
     std::promise<void> slow_entered, resume; auto go = resume.get_future(); std::atomic<int> calls{0};
     actions slow;
-    slow.reclaim_cache = [&](uint64_t) { if (!calls++) { slow_entered.set_value(); go.wait(); } return false; };
+    slow.reclaim_cache = [&](uint64_t, uint64_t) { if (!calls++) { slow_entered.set_value(); go.wait(); } return false; };
     b->set_reclaimer(slow);
     std::atomic<bool> cleared{false};
     std::thread taker([&] { auto t = b->take(1); });
@@ -315,7 +315,7 @@ static void result_errors_and_tracked_allocations() {
     auto zero = a->take(0); require(bool(zero) && bool(zero.value), "zero-byte successful result lost ticket status");
     zero.value.cancel();
     f.current = f.limit.load(); f.available = 0;
-    actions reclaim; reclaim.reclaim_cache = [](uint64_t) -> bool { throw std::runtime_error("fixture callback"); };
+    actions reclaim; reclaim.reclaim_cache = [](uint64_t, uint64_t) -> bool { throw std::runtime_error("fixture callback"); };
     checked(a->set_reclaimer(reclaim));
     auto refused = a->take(1);
     require(!refused && refused.code == ssd::status::io && checked(a->state()).pending_bytes == 0,
@@ -354,7 +354,7 @@ static void unified_device_held() {
     std::vector<int> order;
     actions reclaim;
     reclaim.reclaim_tier = [&](uint64_t, uint64_t) { order.push_back(2); checked(a->raw->set_device_held(GiB)); return true; };
-    reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return false; };
+    reclaim.reclaim_cache = [&](uint64_t, uint64_t) { order.push_back(3); return false; };
     a->set_reclaimer(reclaim);
     auto outside = a->take(3*GiB);
     require(bool(outside) && order == std::vector<int>({2}), "the GPU tier did not give room in the envelope");
@@ -424,7 +424,7 @@ static void reclaim_order() {
         m.available += 512*MiB; // one block of the tier, outside the cgroup
         return true;
     };
-    reclaim.reclaim_cache = [&](uint64_t) {
+    reclaim.reclaim_cache = [&](uint64_t, uint64_t) {
         calls.push_back("cache");
         if (!m.current) { return false; }
         m.current -= 512*MiB; m.available += 512*MiB; // RAM cache slots are cgroup memory
@@ -557,7 +557,7 @@ static void pass_while_others_take_memory() {
     c->configure(conf);
     int gave = 0;
     actions reclaim;
-    reclaim.reclaim_cache = [&](uint64_t) {
+    reclaim.reclaim_cache = [&](uint64_t, uint64_t) {
         ++gave;
         m.current -= 64*MiB; m.available += 64*MiB; // the cache's slots
         m.available -= 96*MiB;                       // another process, at the same time
@@ -781,7 +781,7 @@ static void homes_device_held_and_reclaimer() {
     // homes_device_held sums independently with tier device_held on unified memory.
     checked(c->raw->set_device_held(2*GiB));
     checked(c->raw->set_homes_device_held(3*GiB));
-    require(c->state().device_held == 5*GiB && c->state().all_device_held == 5*GiB,
+    require(c->state().device_held == 5*GiB && c->state().homes_device_held == 3*GiB && c->state().all_device_held == 5*GiB,
         "homes: device_held did not sum tier + homes");
     checked(c->raw->set_device_held(0));
     require(c->state().device_held == 3*GiB, "homes: clearing tier clobbered homes_device_held");
@@ -818,7 +818,7 @@ static void homes_device_held_and_reclaimer() {
     m.available = 1*GiB;
     actions reclaim;
     reclaim.reclaim_tier = [&](uint64_t, uint64_t) { order.push_back(2); return true; };
-    reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return true; };
+    reclaim.reclaim_cache = [&](uint64_t, uint64_t) { order.push_back(3); return true; };
     c->set_reclaimer(reclaim);
     auto pass = c->take(2*GiB, 0, requester::pass, false, allocation_class::tracked);
     require(bool(pass) && order == std::vector<int>({2, 3, 4}),
@@ -831,7 +831,7 @@ static void homes_device_held_and_reclaimer() {
     m.available = 1*GiB;
     actions reclaim_for_homes;
     reclaim_for_homes.reclaim_tier = [&](uint64_t, uint64_t) { order.push_back(2); m.available += 1*GiB; return true; };
-    reclaim_for_homes.reclaim_cache = [&](uint64_t) { order.push_back(3); m.available += 2*GiB; return true; };
+    reclaim_for_homes.reclaim_cache = [&](uint64_t, uint64_t) { order.push_back(3); m.available += 2*GiB; return true; };
     c->raw->clear_reclaimer();
     c->set_reclaimer(reclaim_for_homes);
     auto hp = c->take(0, 2*GiB, requester::homes, false, allocation_class::tracked);
@@ -991,7 +991,7 @@ static void page_cache_reclaimer_step0_and_lifecycle() {
 
         actions reclaim;
         reclaim.reclaim_tier = [&](uint64_t, uint64_t) { order.push_back(2); return true; };
-        reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return true; };
+        reclaim.reclaim_cache = [&](uint64_t, uint64_t) { order.push_back(3); return true; };
         c->set_reclaimer(reclaim);
         checked(c->raw->set_homes_reclaimer([&](uint64_t) { order.push_back(4); return true; }));
 
@@ -1061,7 +1061,7 @@ static void page_cache_reclaimer_step0_and_lifecycle() {
             return true;
         }));
         actions reclaim;
-        reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return true; };
+        reclaim.reclaim_cache = [&](uint64_t, uint64_t) { order.push_back(3); return true; };
         d->set_reclaimer(reclaim);
         auto t = d->take(2 * GiB, 0, requester::ram_cache, false, allocation_class::tracked);
         require(!t && order == std::vector<int>({0, 3}),
@@ -1124,7 +1124,7 @@ static void page_cache_proactive_trim() {
     }));
     actions higher;
     higher.reclaim_tier = [&](uint64_t, uint64_t) { higher_reclaim_ran = true; return true; };
-    higher.reclaim_cache = [&](uint64_t) { higher_reclaim_ran = true; return true; };
+    higher.reclaim_cache = [&](uint64_t, uint64_t) { higher_reclaim_ran = true; return true; };
     c->set_reclaimer(higher);
 
     // Fitting take that leaves surplus >= page_cache_held (11.5 GiB >= 8 GiB): no trim!
@@ -1843,7 +1843,7 @@ static void try_take_free_never_reclaims_decode_entry() {
 
         int reclaim_calls = 0;
         actions act;
-        act.reclaim_cache = [&](uint64_t) { ++reclaim_calls; return true; };
+        act.reclaim_cache = [&](uint64_t, uint64_t) { ++reclaim_calls; return true; };
         act.reclaim_tier = [&](uint64_t, uint64_t) { ++reclaim_calls; return true; };
         checked(client->set_reclaimer(act));
         checked(client->set_homes_reclaimer([&](uint64_t) { ++reclaim_calls; return true; }));
@@ -1953,9 +1953,9 @@ static void try_take_free_never_reclaims_decode_entry() {
 
         int reclaim_calls = 0;
         actions act;
-        act.reclaim_cache = [&](uint64_t bytes) {
+        act.reclaim_cache = [&](uint64_t bytes, uint64_t device) {
             ++reclaim_calls;
-            return cache.arena ? cache.reclaim_for_guard(bytes, "host_room", true) : false;
+            return cache.arena ? cache.reclaim_for_guard(bytes, "host_room", true, UINT64_MAX, device) : false;
         };
         checked(client->set_reclaimer(act));
 
@@ -2232,13 +2232,13 @@ static void unified_cgroup_charged_gpu_memory() {
         require(bool(more) && more.value.cgroup_shortage == 512 * MiB && !more.value.device_shortage,
             "driver_pool: a shortage of host memory was put on the device");
         // The RAM cache is asked for the host memory alone, whose room its slots are.
-        uint64_t asked = 0, of_device = 0;
+        uint64_t asked = 0, asked_device = 0, of_device = 0;
         actions reclaim;
         reclaim.reclaim_tier = [&](uint64_t, uint64_t device) { of_device = device; return false; };
-        reclaim.reclaim_cache = [&](uint64_t bytes) { asked = bytes; return false; };
+        reclaim.reclaim_cache = [&](uint64_t host, uint64_t device) { asked = host; asked_device = device; return false; };
         checked(c->set_reclaimer(reclaim));
-        require(bool(c->take(5 * GiB, 6 * GiB)) && asked == 5 * GiB,
-            "driver_pool: the RAM cache was asked for device memory the kept pages cover");
+        require(bool(c->take(5 * GiB, 6 * GiB)) && asked == 5 * GiB && asked_device == 6 * GiB,
+            "driver_pool: the RAM cache was not told what of the request is device memory");
         require(of_device == 6 * GiB, "driver_pool: the tier was not told what of the request is device memory");
         c->clear_reclaimer();
         // No more than the driver keeps, and no more than this process's charge past what its caches hold.
@@ -2255,6 +2255,32 @@ static void unified_cgroup_charged_gpu_memory() {
         fs["/proc/meminfo"] = meminfo + "KReclaimable:   " + std::to_string((6 * GiB) / 1024) + " kB\n";
         require(!checked(c->measure(0, true)).device_pool && !c->take(0, 6 * GiB, requester::outside, true),
             "driver_pool: slab pages were not told from the driver's");
+        fs["/proc/meminfo"] = meminfo;
+    }
+
+    // 4c. MemAvailable counts the pages the driver keeps. Host memory and the file pages an open prefill reads ahead get
+    //     them only from the kernel's reclaim, which takes file pages too, so those two have to fit beside them. Device
+    //     memory takes them first.
+    {
+        const std::string meminfo = fs["/proc/meminfo"];
+        const auto machine = [&](uint64_t available, uint64_t kept) {
+            fs["/proc/meminfo"] = "MemAvailable:   " + std::to_string(available / 1024) + " kB\nKReclaimable:   " +
+                std::to_string(kept / 1024) + " kB\nSReclaimable:   0 kB\n";
+        };
+        auto owner = std::make_shared<process_arbiter>(reader);
+        auto c = checked(owner->make_client());
+        checked(c->configure(config(true)));
+        checked(c->set_device_held(4 * GiB));
+        checked(c->set_prefill_pages(GiB));
+        machine(12 * GiB, 9 * GiB); // 3 GiB beside the kept pages, one of them for the prefill's file pages
+        const auto short_of = [&](uint64_t host, uint64_t device) { return checked(c->measure(host, true, device)).system_shortage; };
+        require(!short_of(2 * GiB, 0) && short_of(3 * GiB, 0) == GiB && checked(c->measure(0, true)).system_surplus == 2 * GiB,
+            "driver_pool: host memory counted the kept pages as available");
+        require(!short_of(2 * GiB, 8 * GiB) && short_of(2 * GiB, 0) == short_of(2 * GiB, 8 * GiB),
+            "driver_pool: device memory the kept pages cover took the host's room");
+        machine(12 * GiB, 0);
+        require(!short_of(8 * GiB, 0), "driver_pool: a driver that keeps nothing changed the system term");
+        checked(c->clear_prefill_pages());
         fs["/proc/meminfo"] = meminfo;
     }
 

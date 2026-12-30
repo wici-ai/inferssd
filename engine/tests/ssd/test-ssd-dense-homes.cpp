@@ -540,7 +540,7 @@ void test_arbiter_reclaims_pinned_and_uma_dense_homes() {
 
         std::atomic<int> unpin_calls{0};
         ssd::host::actions act;
-        act.reclaim_cache = [&](uint64_t bytes) {
+        act.reclaim_cache = [&](uint64_t bytes, uint64_t) {
             ++unpin_calls;
             const size_t freed = homes.unpin(size_t(std::min<uint64_t>(bytes, SIZE_MAX)));
             if (freed > 0) {

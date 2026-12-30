@@ -154,6 +154,15 @@ struct ledger_terms {
         r.system_shortage = need > available ? need - available : 0;
         r.system_surplus = available > need ? available - need : 0;
     }
+    // Unified memory: `kept` of the memory available is with the GPU driver, for its next allocations (ledger.h). The
+    // kernel takes it from there only as it reclaims, and takes file pages with it: the open prefill's go before the
+    // layers that read them have run. So those pages and `host` more bytes of host memory need the rest.
+    void host_term(uint64_t kept, uint64_t host, room & r) const noexcept {
+        if (!kept || !r.system) { return; }
+        const uint64_t rest = r.available > kept ? r.available - kept : 0, need = add(prefill_pages, host);
+        r.system_shortage = std::max(r.system_shortage, need > rest ? need - rest : 0);
+        r.system_surplus = r.system_shortage ? 0 : std::min(r.system_surplus, rest - need);
+    }
 };
 
 }} // namespace ssd::host

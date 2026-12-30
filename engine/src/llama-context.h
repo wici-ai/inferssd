@@ -555,6 +555,7 @@ private:
     bool give_expert_layers(ggml_backend_dev_t dev, size_t bytes, bool unified_only = false);
     bool prefill_refit_before_evict(bool prefill, uint32_t pass_tokens) const;
     uint64_t prefill_reclaimable_tier_bytes(ggml_backend_dev_t dev) const;
+    uint64_t unified_tier_held_bytes() const;
     uint32_t prefill_target_ubatch_for(uint32_t prefill_tokens) const;
     bool fit_prefill_cells(uint32_t rows);
     bool fit_prefill_pass(uint32_t rows);

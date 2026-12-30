@@ -1316,11 +1316,11 @@ struct ssd_cpu_sink {
         ssd::host::actions out;
         out.collect_deferred = [this] { quiescent([this] { vram.collect_deferred(cache, SSD_VRAM_COLLECT_IF_IDLE); return true; }); };
         out.reclaim_tier = [this](uint64_t bytes, uint64_t device) { return quiescent([&] { return vram.reclaim_host(bytes, device); }); };
-        out.reclaim_cache = [this](uint64_t bytes) {
+        out.reclaim_cache = [this](uint64_t bytes, uint64_t device) {
             const bool nested = run_mutex.held();
             return quiescent([&] {
-                bool released_staging = lookahead_staging_discard_idle(bytes, true);
-                if (released_staging && cache.check_room(bytes, nullptr, nullptr, true) == sink_cache::room_ok) {
+                bool released_staging = lookahead_staging_discard_idle(bytes, true, device);
+                if (released_staging && cache.check_room(bytes, nullptr, nullptr, true, device) == sink_cache::room_ok) {
                     return true;
                 }
                 if (!nested && lookahead_staging_has_resident()) {
@@ -1332,13 +1332,13 @@ struct ssd_cpu_sink {
                     lookahead.landed_entries.clear();
                     lookahead.landed_staging.clear();
                     lookahead_staging_release_unused(-1);
-                    if (lookahead_staging_discard_idle(bytes, true)) { released_staging = true; }
-                    if (released_staging && cache.check_room(bytes, nullptr, nullptr, true) == sink_cache::room_ok) {
+                    if (lookahead_staging_discard_idle(bytes, true, device)) { released_staging = true; }
+                    if (released_staging && cache.check_room(bytes, nullptr, nullptr, true, device) == sink_cache::room_ok) {
                         return true;
                     }
                 }
                 if (!cache.arena) { return released_staging; }
-                const bool ok = cache.reclaim_for_guard(bytes, "host_room", true);
+                const bool ok = cache.reclaim_for_guard(bytes, "host_room", true, UINT64_MAX, device);
                 vram.set_host_demand(host_demand());
                 return ok;
             });
@@ -4425,11 +4425,11 @@ struct ssd_cpu_sink {
     // Discard idle staging slots from the tail so active front ping-pong slots remain resident. When `until_room_ok`
     // is set, stop as soon as host-ledger headroom covers `bytes` instead of wiping the entire staging pool on a
     // small transient pressure blip.
-    bool lookahead_staging_discard_idle(uint64_t bytes = 0, bool until_room_ok = false) {
+    bool lookahead_staging_discard_idle(uint64_t bytes = 0, bool until_room_ok = false, uint64_t device = 0) {
         if (!lookahead.staging_arena) { return false; }
         bool discarded = false;
         for (size_t i = lookahead.staging.size(); i-- > 0; ) {
-            if (until_room_ok && cache.check_room(bytes, nullptr, nullptr, true) == sink_cache::room_ok) {
+            if (until_room_ok && cache.check_room(bytes, nullptr, nullptr, true, device) == sink_cache::room_ok) {
                 break;
             }
             auto & s = lookahead.staging[i];
