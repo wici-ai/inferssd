@@ -609,6 +609,11 @@ private:
     llama_context * init_reclaim_ctx = nullptr;
 
     llama_context * reclaim_partner_ctx() const noexcept {
+        // During device-tap ingestion the draft borrows tensors from the target graph.
+        // Reclaim can drop that graph before set_input() copies the tensors.
+        if (!dflash_device_taps_src.empty()) {
+            return nullptr;
+        }
         llama_context * other = init_reclaim_ctx ? init_reclaim_ctx : cparams.ctx_other;
         return (other != nullptr && other != this) ? other : nullptr;
     }

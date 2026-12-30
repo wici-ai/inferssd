@@ -757,8 +757,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
             llama_context * target,
             std::unique_ptr<llama_context, decltype(&llama_free)> draft_context,
             int32_t selector_top_k,
-            common_speculative_type type,
-            const common_params_speculative_draft & draft_params) :
+            common_speculative_type type) :
             common_speculative_state(type),
             target(target),
             draft_context(std::move(draft_context)),
@@ -767,42 +766,17 @@ struct common_speculative_state_dflash : public common_speculative_state {
         auto * draft = this->draft_context.get();
         const auto * target_model = llama_get_model(target);
         const auto * draft_model  = llama_get_model(draft);
-        const auto * target_vocab = llama_model_get_vocab(target_model);
         const auto * draft_vocab  = llama_model_get_vocab(draft_model);
 
         hidden = llama_model_n_embd(target_model);
         n_pos_per_embd_tgt = common_model_n_pos_per_embd(target_model);
         n_pos_per_embd_dft = common_model_n_pos_per_embd(draft_model);
 
+        // common_speculative_init_impl validates the pair before allocating the draft context.
         const auto count = llama_model_target_layer_ids_n(draft_model);
         const auto * ids = llama_model_target_layer_ids(draft_model);
-        if (llama_model_n_embd(draft_model) != hidden || !ids || !count ||
-                llama_vocab_n_tokens(target_vocab) != llama_vocab_n_tokens(draft_vocab) ||
-                !common_speculative_are_compatible(target_model, draft_model)) {
-            throw std::runtime_error("DFlash draft geometry or vocabulary does not match the target");
-        }
         taps.assign(ids, ids + count);
-
-        char target_arch[64] = {};
-        llama_model_meta_val_str(target_model, "general.architecture", target_arch, sizeof(target_arch));
-        const bool has_final_tap = std::strcmp(target_arch, "qwen4exp") == 0 ||
-                std::strcmp(target_arch, "deepseek4") == 0 ||
-                std::strcmp(target_arch, "deepseek41") == 0;
-        const int32_t last_tap = llama_model_n_layer(target_model) - (has_final_tap ? 0 : 1);
-        for (int32_t layer : taps) {
-            if (layer < 0 || layer > last_tap) {
-                throw std::runtime_error("DFlash target layer is outside the target model's captured inputs");
-            }
-        }
-
-        if (dspark && llama_model_dspark_has_markov_context(draft_model)) {
-            throw std::runtime_error("DSpark models with markov context (has_markov_context) are not yet supported");
-        }
-
         mask = llama_vocab_mask(draft_vocab);
-        if (mask < 0 || mask >= llama_vocab_n_tokens(draft_vocab)) {
-            throw std::runtime_error("DFlash draft requires the matching mask token");
-        }
 
         capacity = (int32_t) llama_n_ubatch(draft);
         const int32_t block_size = (int32_t) llama_model_dflash_block_size(draft_model);
@@ -813,9 +787,6 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
 
         dspark_has_confidence = dspark && llama_model_dspark_has_confidence(draft_model);
-        if (dspark && !dspark_has_confidence && draft_params.p_min_explicit && draft_params.p_min > 0.0f) {
-            throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
-        }
 
         if (selector_top_k || dspark) {
             llama_set_embeddings_nextn(draft, true, false);
@@ -2815,7 +2786,7 @@ static common_speculative * common_speculative_init_impl(
                 const int32_t selector_top_k = (int32_t) llama_model_dflash_selector_top_k(params.draft.model);
                 try {
                     impls.push_back(std::make_shared<common_speculative_state_dflash>(
-                            ctx_tgt, std::move(ctx_dft), selector_top_k, config.type, params.draft));
+                            ctx_tgt, std::move(ctx_dft), selector_top_k, config.type));
                     LOG_INF("%s: initialized native %s (block_limit=%d)\n",
                             __func__,
                             common_speculative_type_to_str(config.type).c_str(),
