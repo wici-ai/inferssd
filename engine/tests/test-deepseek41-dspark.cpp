@@ -528,7 +528,9 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
     }
 
     // Case 3: copying a rolled-back sequence before its next decode must copy the selected
-    // rollback snapshot plane (not plane 0 with rejected token state).
+    // rollback snapshot plane (not plane 0 with rejected token state). Decode pos 6 in the
+    // same 1-token batch in both contexts so kept-prefix math is identical across CPU kernels,
+    // then decode 4 rejected tokens (crossing ratio=2 and ratio=4 boundaries) and roll back.
     llama_context * ctx_2seq   = make_ctx(/*n_rs_seq=*/5, /*n_ubatch=*/32, /*n_seq_max=*/2);
     llama_context * ctx_clean2 = make_ctx(/*n_rs_seq=*/0, /*n_ubatch=*/32, /*n_seq_max=*/1);
     if (!ctx_2seq || !ctx_clean2) {
@@ -537,10 +539,12 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
         return false;
     }
 
-    const std::vector<llama_token> cont = { 22, 23, 24 };
+    const std::vector<llama_token> rejected = { 8, 9, 10, 11 }; // pos 7..10 (crosses pos 7 ratio=4 & pos 9 ratio=2)
+    const std::vector<llama_token> cont     = { 22, 23, 24 };
     auto * mem_2seq = llama_get_memory(ctx_2seq);
     ok = decode_tokens(ctx_2seq, prompt, 0, false, /*seq_id=*/0) &&
-         decode_tokens(ctx_2seq, spec, 6, true, /*seq_id=*/0) &&
+         decode_tokens(ctx_2seq, { 7 }, 6, false, /*seq_id=*/0) &&
+         decode_tokens(ctx_2seq, rejected, 7, true, /*seq_id=*/0) &&
          llama_memory_seq_rm(mem_2seq, 0, 7, -1);
     if (!ok) {
         std::fprintf(stderr, "[rollback-%s] 2-seq setup/rollback failed\n", tag);
