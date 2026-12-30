@@ -116,6 +116,52 @@ namespace ssd { namespace gpu {
         : uncredited_bytes - static_cast<size_t>(retire);
 }
 
+// Waits for driver VK_EXT_memory_budget telemetry to reflect recently freed primary-heap VRAM
+// before issuing vkAllocateMemory. Drivers such as Linux AMDGPU/RADV finish freeing reclaimed
+// DEVICE_LOCAL allocations asynchronously (VM page-table unmap + TTM delayed delete, typically
+// ~5-15 ms); allocating immediately while raw free is still below need + headroom causes the
+// kernel to silently spill the new DEVICE_LOCAL buffer into host GTT over PCIe.
+// Polls up to `max_polls` steps until either raw free covers `need_bytes + headroom_bytes` or
+// all `uncredited_bytes` have been reconciled into live telemetry.
+// Returns the remaining uncredited bytes after settling.
+template <typename QueryBudgetFn, typename SleepStepFn>
+[[nodiscard]] inline size_t vk_settle_uncredited_reclaim(
+        uint64_t &       budget_bytes,
+        uint64_t &       usage_bytes,
+        size_t           need_bytes,
+        size_t           headroom_bytes,
+        size_t           uncredited_bytes,
+        size_t           max_polls,
+        QueryBudgetFn && query_budget_fn,
+        SleepStepFn &&   sleep_step_fn,
+        size_t *         out_polls = nullptr) {
+    if (out_polls) {
+        *out_polls = 0;
+    }
+    size_t remaining = uncredited_bytes;
+    for (size_t step = 0; step < max_polls && remaining > 0; ++step) {
+        if (vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes) == 0) {
+            break;
+        }
+        sleep_step_fn();
+        if (out_polls) {
+            ++(*out_polls);
+        }
+        const uint64_t prev_budget = budget_bytes;
+        const uint64_t prev_usage  = usage_bytes;
+        uint64_t next_budget = 0;
+        uint64_t next_usage  = 0;
+        if (!query_budget_fn(next_budget, next_usage)) {
+            break;
+        }
+        budget_bytes = next_budget;
+        usage_bytes  = next_usage;
+        remaining = vk_heap_reconcile_uncredited_bytes(
+            prev_budget, prev_usage, budget_bytes, usage_bytes, remaining);
+    }
+    return remaining;
+}
+
 // Request size passed to the Vulkan OOM reclaimer callback.
 // The callback deducts live free bytes (clamped at 0) and adds its low watermark:
 // - when usage <= budget, pass need_bytes directly so live free space is not subtracted twice;

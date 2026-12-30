@@ -3302,73 +3302,133 @@ static bool ggml_vk_admit_device_local_alloc(
     size_t reclaim_deficit  = is_primary_heap
         ? ssd::gpu::vk_heap_reclaim_deficit(eff_budget, usage_bytes, need_bytes, headroom_bytes)
         : 0;
-    if (reclaim_deficit == 0 && strict_deficit == 0) {
+    if (reclaim_deficit == 0 && strict_deficit == 0 &&
+            (!is_primary_heap || effective_credit == 0 ||
+             ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes) == 0)) {
         return true;
     }
 
-    while (reclaim_deficit > 0) {
-        const uint64_t prev_budget = budget_bytes;
-        const uint64_t prev_usage  = usage_bytes;
-        size_t freed = 0;
-        const size_t reclaim_req = ssd::gpu::vk_reclaim_request_bytes(eff_budget, usage_bytes, need_bytes);
-        if (device_lock) {
-            device_lock->unlock();
-        }
-        const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, reclaim_req, &freed);
-        if (device_lock) {
-            device_lock->lock();
-        }
-        if (reclaimed <= 0 || freed == 0) {
-            break;
-        }
-        GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (deficit was %.2f MiB, headroom %.2f MiB)\n",
-                      device->idx, freed / 1048576.0, need_bytes / 1048576.0,
-                      reclaim_deficit / 1048576.0, headroom_bytes / 1048576.0);
-        if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
-            return true;
-        }
-        // Guard against drivers whose VK_EXT_memory_budget lags vkFreeMemory (either frozen
-        // counters or budget-coupled BO caches like RADV where heapBudget and heapUsage drop
-        // together while effective free space stays flat): credit uncredited freed bytes so
-        // repeated iterations do not drain the tier for the same deficit, while still letting
-        // genuine concurrent pressure raise usage or drop budget further.
-        const size_t step_uncredited = ssd::gpu::vk_heap_uncredited_freed_bytes(
-            prev_budget, prev_usage, budget_bytes, usage_bytes, freed);
-        if (step_uncredited > 0) {
-            local_uncredited = local_uncredited > SIZE_MAX - step_uncredited
-                ? SIZE_MAX
-                : local_uncredited + step_uncredited;
-        } else if (local_uncredited > 0) {
-            const uint64_t prev_raw_free = prev_budget > prev_usage ? prev_budget - prev_usage : 0;
-            const uint64_t cur_raw_free  = budget_bytes > usage_bytes ? budget_bytes - usage_bytes : 0;
-            if (cur_raw_free > prev_raw_free) {
-                const uint64_t gain = cur_raw_free - prev_raw_free;
-                if (gain > freed) {
-                    const uint64_t catchup = gain - freed;
-                    local_uncredited = catchup >= local_uncredited
-                        ? 0
-                        : local_uncredited - static_cast<size_t>(catchup);
-                }
-            }
-        }
-        // Refresh armed headroom and tier uncredited release credit on each iteration so soft
-        // reclamation stops once the tier reaches its final block (headroom returns 0), while
-        // hard raw shortfalls (strict_deficit > 0) can still reclaim the last block.
-        if (is_primary_heap) {
+    constexpr auto settle_timeout = std::chrono::milliseconds(50);
+    constexpr auto settle_step    = std::chrono::milliseconds(1);
+    const auto settle_deadline    = std::chrono::steady_clock::now() + settle_timeout;
+    bool reclaimer_exhausted      = false;
+
+    for (;;) {
+        while (reclaim_deficit > 0) {
+            const uint64_t prev_budget = budget_bytes;
+            const uint64_t prev_usage  = usage_bytes;
+            size_t freed = 0;
+            const size_t reclaim_req = ssd::gpu::vk_reclaim_request_bytes(eff_budget, usage_bytes, need_bytes);
             if (device_lock) {
                 device_lock->unlock();
             }
-            headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx, &tier_credit);
+            const int reclaimed = ggml_vk_oom_reclaimer_invoke(device->idx, reclaim_req, &freed);
             if (device_lock) {
                 device_lock->lock();
             }
+            if (reclaimed <= 0 || freed == 0) {
+                reclaimer_exhausted = true;
+                break;
+            }
+            GGML_LOG_INFO("ggml_vulkan: device %zu proactively reclaimed %.2f MiB for %.2f MiB allocation (deficit was %.2f MiB, headroom %.2f MiB)\n",
+                          device->idx, freed / 1048576.0, need_bytes / 1048576.0,
+                          reclaim_deficit / 1048576.0, headroom_bytes / 1048576.0);
+            if (!ggml_vk_device_local_heap_budget(device, heap_idx, &budget_bytes, &usage_bytes)) {
+                return true;
+            }
+            // Guard against drivers whose VK_EXT_memory_budget lags vkFreeMemory (either frozen
+            // counters or budget-coupled BO caches like RADV where heapBudget and heapUsage drop
+            // together while effective free space stays flat): credit uncredited freed bytes so
+            // repeated iterations do not drain the tier for the same deficit, while still letting
+            // genuine concurrent pressure raise usage or drop budget further.
+            const size_t step_uncredited = ssd::gpu::vk_heap_uncredited_freed_bytes(
+                prev_budget, prev_usage, budget_bytes, usage_bytes, freed);
+            if (step_uncredited > 0) {
+                local_uncredited = local_uncredited > SIZE_MAX - step_uncredited
+                    ? SIZE_MAX
+                    : local_uncredited + step_uncredited;
+            } else if (local_uncredited > 0) {
+                const uint64_t prev_raw_free = prev_budget > prev_usage ? prev_budget - prev_usage : 0;
+                const uint64_t cur_raw_free  = budget_bytes > usage_bytes ? budget_bytes - usage_bytes : 0;
+                if (cur_raw_free > prev_raw_free) {
+                    const uint64_t gain = cur_raw_free - prev_raw_free;
+                    if (gain > freed) {
+                        const uint64_t catchup = gain - freed;
+                        local_uncredited = catchup >= local_uncredited
+                            ? 0
+                            : local_uncredited - static_cast<size_t>(catchup);
+                    }
+                }
+            }
+            // Refresh armed headroom and tier uncredited release credit on each iteration so soft
+            // reclamation stops once the tier reaches its final block (headroom returns 0), while
+            // hard raw shortfalls (strict_deficit > 0) can still reclaim the last block.
+            if (is_primary_heap) {
+                if (device_lock) {
+                    device_lock->unlock();
+                }
+                headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx, &tier_credit);
+                if (device_lock) {
+                    device_lock->lock();
+                }
+            }
+            effective_credit = is_primary_heap ? std::max(local_uncredited, tier_credit) : 0;
+            eff_budget       = ssd::gpu::vk_heap_effective_budget(budget_bytes, effective_credit);
+            strict_deficit   = ssd::gpu::vk_heap_budget_deficit(eff_budget, usage_bytes, need_bytes);
+            reclaim_deficit  = is_primary_heap
+                ? ssd::gpu::vk_heap_reclaim_deficit(eff_budget, usage_bytes, need_bytes, headroom_bytes)
+                : 0;
         }
-        effective_credit = is_primary_heap ? std::max(local_uncredited, tier_credit) : 0;
-        eff_budget       = ssd::gpu::vk_heap_effective_budget(budget_bytes, effective_credit);
-        strict_deficit   = ssd::gpu::vk_heap_budget_deficit(eff_budget, usage_bytes, need_bytes);
-        reclaim_deficit  = is_primary_heap
-            ? ssd::gpu::vk_heap_reclaim_deficit(eff_budget, usage_bytes, need_bytes, headroom_bytes)
-            : 0;
+
+        // Wait briefly for asynchronous driver/kernel BO unmaps (e.g. Linux AMDGPU/RADV TTM
+        // delayed delete after vkFreeMemory) before calling vkAllocateMemory against credited
+        // headroom, otherwise the kernel can silently spill the DEVICE_LOCAL allocation into GTT.
+        if (strict_deficit == 0 && is_primary_heap && effective_credit > 0 &&
+                ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes) > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < settle_deadline) {
+                const size_t max_polls = std::min<size_t>(
+                    50,
+                    static_cast<size_t>(std::chrono::duration_cast<std::chrono::milliseconds>(settle_deadline - now).count()) + 1);
+                const size_t credit_before = effective_credit;
+                size_t polls_used = 0;
+                if (device_lock) {
+                    device_lock->unlock();
+                }
+                const size_t remaining = ssd::gpu::vk_settle_uncredited_reclaim(
+                    budget_bytes, usage_bytes, need_bytes, headroom_bytes,
+                    effective_credit, max_polls,
+                    [&](uint64_t & next_b, uint64_t & next_u) {
+                        return ggml_vk_device_local_heap_budget(device, heap_idx, &next_b, &next_u);
+                    },
+                    [&]() {
+                        std::this_thread::sleep_for(settle_step);
+                    },
+                    &polls_used);
+                headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx, &tier_credit);
+                if (device_lock) {
+                    device_lock->lock();
+                }
+                if (polls_used > 0) {
+                    const double waited_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - now).count();
+                    const uint64_t raw_free = budget_bytes > usage_bytes ? budget_bytes - usage_bytes : 0;
+                    GGML_LOG_INFO("ggml_vulkan: device %zu waited %.1f ms for %.2f MiB reclaimed VRAM to settle "
+                                  "(raw free %.2f MiB, remaining uncredited %.2f MiB)\n",
+                                  device->idx, waited_ms, credit_before / 1048576.0,
+                                  raw_free / 1048576.0, remaining / 1048576.0);
+                }
+                local_uncredited = std::min(local_uncredited, remaining);
+                effective_credit = std::max(local_uncredited, tier_credit);
+                eff_budget       = ssd::gpu::vk_heap_effective_budget(budget_bytes, effective_credit);
+                strict_deficit   = ssd::gpu::vk_heap_budget_deficit(eff_budget, usage_bytes, need_bytes);
+                reclaim_deficit  = ssd::gpu::vk_heap_reclaim_deficit(eff_budget, usage_bytes, need_bytes, headroom_bytes);
+                if (reclaim_deficit > 0 && !reclaimer_exhausted) {
+                    continue;
+                }
+            }
+        }
+        break;
     }
 
     if (strict_deficit == 0) {

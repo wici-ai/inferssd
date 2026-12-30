@@ -5325,6 +5325,86 @@ bool test_vulkan_admission_and_vmm_rounding(
                      rec_both == 300 * MiB &&
                      rec_kernel == 500 * MiB,
                      "10k-reclaim: vk_heap_reconcile_uncredited_bytes tracks BO-cache reuse and catch-up accurately") && ok;
+
+        // 2e. Settling asynchronous driver/kernel BO unmaps (e.g. AMDGPU/RADV delayed delete):
+        //     - Fast path (0 uncredited or raw free already covers need + headroom): 0 sleeps/queries.
+        //     - Delayed release: polls until raw free rises to cover need + headroom and retires credit.
+        //     - Concurrent external allocation (10 MiB): stops as soon as raw free covers need + headroom
+        //       instead of burning remaining polls waiting on unrelated external usage.
+        //     - Frozen telemetry: caps at max_polls and preserves uncredited bytes.
+        //     - Full credit retired while raw free still short (external pressure): stops immediately
+        //       once remaining credit hits 0 so caller can reclaim again.
+        {
+            uint64_t b = 32566 * MiB, u = 31800 * MiB; // raw free = 766 MiB >= 248 + 256
+            size_t polls = 99, sleeps = 0, queries = 0;
+            const size_t rem_fast = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
+                [&](uint64_t &, uint64_t &) { ++queries; return true; },
+                [&]() { ++sleeps; },
+                &polls);
+            ok = require(rem_fast == 490 * MiB && polls == 0 && sleeps == 0 && queries == 0,
+                         "10k-reclaim: vk_settle_uncredited_reclaim skips polling when raw free already covers need+headroom") && ok;
+        }
+        {
+            // Simulated RADV two-block delayed unmap: coupled for 3 polls, block 1 frees on poll 4,
+            // block 2 frees on poll 5 -> settles on poll 4 once raw free (518 MiB) >= 248 + 256 MiB.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB; // raw free = 273 MiB < 504 MiB
+            size_t polls = 0, sleeps = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
+                [&](uint64_t & nb, uint64_t & nu) {
+                    if (sleeps < 4) { nb = 32076 * MiB; nu = 31803 * MiB; }
+                    else if (sleeps == 4) { nb = 32321 * MiB; nu = 31803 * MiB; } // +245 MiB -> 518 MiB free
+                    else { nb = 32566 * MiB; nu = 31803 * MiB; }
+                    return true;
+                },
+                [&]() { ++sleeps; },
+                &polls);
+            ok = require(polls == 4 && sleeps == 4 && b == 32321 * MiB && u == 31803 * MiB && rem == 245 * MiB,
+                         "10k-reclaim: vk_settle_uncredited_reclaim stops as soon as delayed release restores need+headroom") && ok;
+        }
+        {
+            // External process takes 10 MiB while 490 MiB frees -> raw free jumps to 753 MiB (>= 504 MiB)
+            // with 10 MiB residual uncredited; stops immediately without burning remaining polls.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB;
+            size_t polls = 0, sleeps = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
+                [&](uint64_t & nb, uint64_t & nu) {
+                    if (sleeps == 1) { nb = 32556 * MiB; nu = 31803 * MiB; }
+                    else { nb = 32076 * MiB; nu = 31803 * MiB; }
+                    return true;
+                },
+                [&]() { ++sleeps; },
+                &polls);
+            ok = require(polls == 1 && sleeps == 1 && rem == 10 * MiB && (b - u) == 753 * MiB,
+                         "10k-reclaim: vk_settle_uncredited_reclaim does not spin on residual external budget drop") && ok;
+        }
+        {
+            // Permanently frozen telemetry caps at max_polls and preserves uncredited credit.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB;
+            size_t polls = 0, sleeps = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 5,
+                [&](uint64_t & nb, uint64_t & nu) { nb = 32076 * MiB; nu = 31803 * MiB; return true; },
+                [&]() { ++sleeps; },
+                &polls);
+            ok = require(polls == 5 && sleeps == 5 && rem == 490 * MiB,
+                         "10k-reclaim: vk_settle_uncredited_reclaim bounds permanently frozen telemetry at max_polls") && ok;
+        }
+        {
+            // All 245 MiB freed BOs settle via coupled allocation by another thread/process (usage +245,
+            // budget +245, raw free flat at 273 < 504): remaining drops to 0 on poll 1 and stops immediately.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB;
+            size_t polls = 0, sleeps = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 245 * MiB, 50,
+                [&](uint64_t & nb, uint64_t & nu) { nb = 32321 * MiB; nu = 32048 * MiB; return true; },
+                [&]() { ++sleeps; },
+                &polls);
+            ok = require(polls == 1 && sleeps == 1 && rem == 0 && (b - u) == 273 * MiB,
+                         "10k-reclaim: vk_settle_uncredited_reclaim exits immediately once credit fully reconciles") && ok;
+        }
     }
 
     // 3. F8: Exact production allocation sequence boundary (1024 tokens, width 4096, 256-byte alignment):
