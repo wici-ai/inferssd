@@ -473,6 +473,196 @@ static void test_stream_abort_logging() {
             "stream abort test: expected abnormal stream termination warning in server log");
 }
 
+// Verifies two SSE liveness/diagnostic invariants over real HTTP:
+// 1. Consecutive empty-SSE partial chunks arriving faster than sse_ping_interval must NOT starve
+//    periodic SSE pings, and must emit a privacy-safe [srv_stream_silent] warning + recovery line.
+// 2. Complete silence (zero results arriving past sse_ping_interval) must emit an SSE ping and
+//    a privacy-safe [srv_stream_stall] diagnostic line reporting numeric loop-phase state only.
+static void test_empty_chunk_ping_and_stall_logging(const fs::path & model) {
+    const auto log_path = fs::temp_directory_path() / ("inferssd-stream-ping-stall-" +
+        std::to_string(std::random_device{}()) + ".log");
+    struct log_guard {
+        const fs::path & path;
+        ~log_guard() {
+            common_log_flush(common_log_main());
+            common_log_set_file(common_log_main(), nullptr);
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } lguard{log_path};
+
+    common_log_set_file(common_log_main(), log_path.string().c_str());
+    common_log_set_verbosity_thold(LOG_LEVEL_INFO);
+
+    common_params params;
+    params.model.path = model.string();
+    params.devices = { nullptr };
+    params.n_gpu_layers = 0;
+    params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+    params.n_ctx = 128;
+    params.n_parallel = 1;
+    params.fit_params = params.warmup = false;
+    params.hostname = "127.0.0.1";
+    params.port = 0;
+    params.sse_ping_interval = 1;
+
+    server_context context;
+    require(context.load_model(params), "ping/stall test: could not load fixture model");
+    auto channel = context.get_response_reader();
+
+    std::atomic<int> mode{0}; // 0 = empty chunks every 80ms; 1 = stalled silence for 1.3s
+    std::atomic<bool> stop_sender{false};
+    std::thread sender;
+    channel.queue_tasks.on_new_task([&](server_task && task) {
+        if (task.type != SERVER_TASK_TYPE_COMPLETION) {
+            return;
+        }
+        if (sender.joinable()) {
+            sender.join();
+        }
+        const int cur_mode = mode.load();
+        const int tid = task.id;
+        const size_t idx = task.index;
+        sender = std::thread([&, cur_mode, tid, idx] {
+            auto begin = std::make_unique<server_task_result_cmpl_partial>();
+            begin->id = tid;
+            begin->index = idx;
+            begin->is_begin = true;
+            begin->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+            channel.queue_results.send(std::move(begin));
+
+            if (cur_mode == 0) {
+                // Stream 20 empty chunks every 80ms (~1.6s total > 1s sse_ping_interval).
+                // Each result arrives well within the 1s interval, so resetting the ping timer per
+                // result would emit zero pings; preserving last_emit_ms emits a ping at ~1s.
+                for (int k = 1; k <= 20 && !stop_sender.load(); ++k) {
+                    std::this_thread::sleep_for(80ms);
+                    auto empty_chunk = std::make_unique<server_task_result_cmpl_partial>();
+                    empty_chunk->id = tid;
+                    empty_chunk->index = idx;
+                    empty_chunk->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+                    empty_chunk->content = "";
+                    empty_chunk->n_decoded = k;
+                    empty_chunk->oaicompat_model = "test-model";
+                    empty_chunk->oaicompat_cmpl_id = "ping-test";
+                    channel.queue_results.send(std::move(empty_chunk));
+                }
+            } else {
+                std::this_thread::sleep_for(1300ms);
+            }
+
+            auto text = std::make_unique<server_task_result_cmpl_partial>();
+            text->id = tid;
+            text->index = idx;
+            text->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+            text->content = "OK_PAYLOAD";
+            text->n_decoded = 21;
+            text->oaicompat_model = "test-model";
+            text->oaicompat_cmpl_id = "ping-test";
+            channel.queue_results.send(std::move(text));
+
+            auto fin = std::make_unique<server_task_result_cmpl_final>();
+            fin->id = tid;
+            fin->index = idx;
+            fin->stream = true;
+            fin->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+            fin->stop = STOP_TYPE_EOS;
+            fin->n_decoded = 21;
+            fin->oaicompat_model = "test-model";
+            fin->oaicompat_cmpl_id = "ping-test";
+            channel.queue_results.send(std::move(fin));
+        });
+    });
+    channel.queue_tasks.on_update_slots([] {});
+
+    server_routes routes(params, context);
+    routes.init_routes();
+    routes.update_meta(context);
+    server_http_context http;
+    require(http.init(params), "ping/stall test: could not init HTTP server");
+    http.post("/v1/chat/completions", routes.post_chat_completions);
+    http.is_ready.store(true);
+    require(http.start(), "ping/stall test: could not start HTTP server");
+
+    std::thread worker([&] { context.start_loop(); });
+    {
+        struct cleanup {
+            server_context & context;
+            server_http_context & http;
+            std::thread & worker;
+            std::thread & sender;
+            std::atomic<bool> & stop_sender;
+            ~cleanup() {
+                stop_sender.store(true);
+                http.stop();
+                http.thread.join();
+                context.terminate();
+                worker.join();
+                if (sender.joinable()) {
+                    sender.join();
+                }
+            }
+        } stop{context, http, worker, sender, stop_sender};
+
+        httplib::Client client("127.0.0.1", http.port);
+        client.set_read_timeout(8s);
+
+        const std::string canary = "PRIVATE_CANARY_PROMPT_948271";
+        const std::string body =
+            std::string("{\"model\":\"test-model\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"") +
+            canary + "\"}]}";
+
+        // 1. Empty-chunk stream must still emit SSE keepalive ping and complete normally.
+        mode.store(0);
+        std::string wire_empty;
+        auto res0 = client.Post("/v1/chat/completions", httplib::Headers{}, body, "application/json",
+            [&](const char * data, size_t len) {
+                wire_empty.append(data, len);
+                return true;
+            });
+        require(res0 && res0->status == 200, "ping/stall test: empty-chunk request failed");
+        require(wire_empty.find(":\n\n") != std::string::npos,
+                "ping/stall test: empty chunks starved SSE keepalive ping");
+        require(wire_empty.find("OK_PAYLOAD") != std::string::npos &&
+                wire_empty.find("[DONE]") != std::string::npos,
+                "ping/stall test: empty-chunk stream did not deliver final payload");
+
+        // 2. Stalled stream must emit SSE keepalive ping and log [srv_stream_stall].
+        mode.store(1);
+        std::string wire_stall;
+        auto res1 = client.Post("/v1/chat/completions", httplib::Headers{}, body, "application/json",
+            [&](const char * data, size_t len) {
+                wire_stall.append(data, len);
+                return true;
+            });
+        require(res1 && res1->status == 200, "ping/stall test: stall request failed");
+        require(wire_stall.find(":\n\n") != std::string::npos,
+                "ping/stall test: stalled stream did not emit SSE keepalive ping");
+        require(wire_stall.find("OK_PAYLOAD") != std::string::npos,
+                "ping/stall test: stalled stream did not deliver final payload");
+    }
+
+    common_log_flush(common_log_main());
+    std::ifstream in(log_path);
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const std::string logs = buf.str();
+
+    require(logs.find("[srv_stream_silent]") != std::string::npos &&
+            logs.find("empty_chunks=") != std::string::npos &&
+            logs.find("silent_ms=") != std::string::npos &&
+            logs.find("[srv_stream_silent] recovered") != std::string::npos,
+            "ping/stall test: missing [srv_stream_silent] warning or recovery log");
+    require(logs.find("[srv_stream_stall]") != std::string::npos &&
+            logs.find("stall_timeouts=1") != std::string::npos &&
+            logs.find("loop_phase=") != std::string::npos &&
+            logs.find("decode_calls=") != std::string::npos,
+            "ping/stall test: missing [srv_stream_stall] diagnostic log");
+    require(logs.find("PRIVATE_CANARY_PROMPT_948271") == std::string::npos &&
+            logs.find("OK_PAYLOAD") == std::string::npos,
+            "ping/stall test: diagnostic log leaked prompt or completion text");
+}
+
 int main() {
     const auto model = fs::temp_directory_path() / ("inferssd-anthropic-stream-" +
         std::to_string(std::random_device{}()) + ".gguf");
@@ -486,6 +676,7 @@ int main() {
         check_slot_start_preserves_first_delta();
         write_model(model);
         test_wire(model);
+        test_empty_chunk_ping_and_stall_logging(model);
         test_stream_abort_logging();
         return 0;
     } catch (const std::exception & error) {
