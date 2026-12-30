@@ -7,6 +7,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <set>
 
@@ -49,6 +50,19 @@ struct server_context_meta {
     int32_t model_n_embd_inp;
     uint64_t model_n_params;
     uint64_t model_size;
+};
+
+struct server_loop_diag_snapshot {
+    int32_t  phase             = 0;
+    int64_t  phase_since_ms    = 0;
+    int32_t  active_task_id    = -1;
+    int32_t  active_slot_id    = -1;
+    int32_t  active_slot_state = 0;
+    int32_t  batch_n_tokens    = 0;
+    int32_t  n_decoded         = 0;
+    int32_t  n_prompt_tokens   = 0;
+    uint64_t decode_calls      = 0;
+    int64_t  last_decode_ms    = 0;
 };
 
 struct server_context {
@@ -96,6 +110,9 @@ struct server_context {
     // register a callback to be called when sleeping state changes
     // must be set before load_model() is called
     void on_sleeping_changed(std::function<void(bool)> callback);
+
+    // read-only atomic snapshot of main-loop progress diagnostics (thread-safe)
+    server_loop_diag_snapshot get_loop_diag_snapshot() const;
 };
 
 

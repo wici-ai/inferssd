@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -663,6 +664,205 @@ static void test_empty_chunk_ping_and_stall_logging(const fs::path & model) {
             "ping/stall test: diagnostic log leaked prompt or completion text");
 }
 
+// Exercises real server_context::update_slots() (not a scripted no-op) to verify:
+// 1. A reused slot running a multi-batch prompt reports n_decoded=0 during prefill rather than
+//    leaking the previous request's decoded token count into loop_diag and [srv_stream_stall].
+// 2. loop_diag.decode_calls increments 1-to-1 with actual llama_decode() invocations, reports
+//    phase=decode inside llama_decode(), and returns to phase=idle once slots drain.
+static void test_loop_diag_real_update_slots(const fs::path & model) {
+    const auto log_path = fs::temp_directory_path() / ("inferssd-loop-diag-real-" +
+        std::to_string(std::random_device{}()) + ".log");
+    struct log_guard {
+        const fs::path & path;
+        ~log_guard() {
+            common_log_flush(common_log_main());
+            common_log_set_file(common_log_main(), nullptr);
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } lguard{log_path};
+
+    common_log_set_file(common_log_main(), log_path.string().c_str());
+    common_log_set_verbosity_thold(LOG_LEVEL_INFO);
+
+    struct eval_probe {
+        server_context * ctx = nullptr;
+        std::mutex mu;
+        std::vector<server_loop_diag_snapshot> snaps;
+        uint64_t eval_decodes = 0;
+        std::atomic<bool> stall_next_prefill{false};
+        bool stalled_once = false;
+    } probe;
+
+    common_params params;
+    params.model.path = model.string();
+    params.devices = { nullptr };
+    params.n_gpu_layers = 0;
+    params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+    params.n_ctx = 128;
+    params.n_batch = 4;
+    params.n_ubatch = 4;
+    params.n_parallel = 1;
+    params.fit_params = params.warmup = false;
+    params.hostname = "127.0.0.1";
+    params.port = 0;
+    params.sse_ping_interval = 1;
+    params.cb_eval = [](ggml_tensor * t, bool ask, void * user_data) -> bool {
+        if (!t || !user_data) {
+            return true;
+        }
+        const bool is_target = std::strcmp(t->name, "attn_norm-0") == 0;
+        if (ask) {
+            return is_target;
+        }
+        if (!is_target) {
+            return true;
+        }
+        auto * p = static_cast<eval_probe *>(user_data);
+        const auto snap = p->ctx->get_loop_diag_snapshot();
+        bool do_sleep = false;
+        {
+            std::lock_guard<std::mutex> lock(p->mu);
+            ++p->eval_decodes;
+            p->snaps.push_back(snap);
+            // SLOT_STATE_PROCESSING_PROMPT == 3
+            if (p->stall_next_prefill.load() && !p->stalled_once && snap.active_slot_state == 3) {
+                p->stalled_once = true;
+                do_sleep = true;
+            }
+        }
+        if (do_sleep) {
+            // Hold inside real llama_decode() past sse_ping_interval so the HTTP stream
+            // emits an SSE ping and logs [srv_stream_stall] from live loop_diag state.
+            std::this_thread::sleep_for(1250ms);
+        }
+        return true;
+    };
+    params.cb_eval_user_data = &probe;
+
+    server_context context;
+    probe.ctx = &context;
+    require(context.load_model(params), "real loop_diag test: could not load fixture model");
+    {
+        std::lock_guard<std::mutex> lock(probe.mu);
+        probe.eval_decodes = 0;
+        probe.snaps.clear();
+    }
+
+    server_routes routes(params, context);
+    routes.init_routes();
+    routes.update_meta(context);
+    server_http_context http;
+    require(http.init(params), "real loop_diag test: could not init HTTP server");
+    http.post("/v1/chat/completions", routes.post_chat_completions);
+    http.is_ready.store(true);
+    require(http.start(), "real loop_diag test: could not start HTTP server");
+
+    std::thread worker([&] { context.start_loop(); });
+    {
+        struct cleanup {
+            server_context & context;
+            server_http_context & http;
+            std::thread & worker;
+            ~cleanup() {
+                http.stop();
+                http.thread.join();
+                context.terminate();
+                worker.join();
+            }
+        } stop{context, http, worker};
+
+        auto wait_idle = [&]() {
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (context.get_loop_diag_snapshot().phase == 0) {
+                    return true;
+                }
+                std::this_thread::sleep_for(5ms);
+            }
+            return false;
+        };
+
+        // 1. First request on slot 0 decodes 3 tokens so slot.n_decoded == 3 before release.
+        {
+            auto reader = context.get_response_reader();
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = reader.get_new_id();
+            task.tokens = server_tokens(llama_tokens(4, 42), false);
+            task.params.n_predict = 3;
+            task.params.sampling.ignore_eos = true;
+            reader.post_task(std::move(task));
+            auto res = reader.next([] { return false; });
+            auto * fin = dynamic_cast<server_task_result_cmpl_final *>(res.get());
+            require(fin != nullptr && fin->n_decoded == 3,
+                    "real loop_diag test: first request did not decode 3 tokens");
+            require(wait_idle(), "real loop_diag test: loop did not return to idle after request 1");
+
+            const auto snap = context.get_loop_diag_snapshot();
+            std::lock_guard<std::mutex> lock(probe.mu);
+            require(snap.decode_calls == probe.eval_decodes && snap.decode_calls == 3,
+                    "real loop_diag test: decode_calls did not match actual llama_decode count on request 1");
+            require(snap.last_decode_ms > 0, "real loop_diag test: last_decode_ms was not recorded");
+            bool saw_gen_progress = false;
+            for (const auto & s : probe.snaps) {
+                require(s.phase == 2, "real loop_diag test: phase was not decode inside llama_decode");
+                // SLOT_STATE_GENERATING == 5
+                if (s.active_slot_state == 5 && s.n_decoded >= 1) {
+                    saw_gen_progress = true;
+                }
+            }
+            require(saw_gen_progress, "real loop_diag test: did not observe generation n_decoded progress");
+            probe.snaps.clear();
+        }
+
+        // 2. Second request reuses slot 0 over real HTTP SSE with a long prompt (> n_batch=4) so
+        //    slot.state == SLOT_STATE_PROCESSING_PROMPT (1) while llama_decode() stalls > 1s.
+        probe.stall_next_prefill.store(true);
+        httplib::Client client("127.0.0.1", http.port);
+        client.set_read_timeout(10s);
+        std::string wire;
+        const std::string req_body =
+            R"({"model":"test-model","stream":true,"max_tokens":1,"messages":[{"role":"user","content":"0123456789abcdefghijklmnopqrstuvwxyz"}]})";
+        auto http_res = client.Post("/v1/chat/completions", httplib::Headers{}, req_body, "application/json",
+            [&](const char * data, size_t len) {
+                wire.append(data, len);
+                return true;
+            });
+        require(http_res && http_res->status == 200, "real loop_diag test: HTTP request 2 failed");
+        require(wire.find(":\n\n") != std::string::npos && wire.find("[DONE]") != std::string::npos,
+                "real loop_diag test: HTTP request 2 did not emit SSE ping and complete");
+        require(wait_idle(), "real loop_diag test: loop did not return to idle after request 2");
+
+        const auto snap2 = context.get_loop_diag_snapshot();
+        std::lock_guard<std::mutex> lock(probe.mu);
+        require(probe.stalled_once, "real loop_diag test: did not stall inside multi-batch prompt prefill");
+        require(snap2.decode_calls == probe.eval_decodes && snap2.decode_calls > 3,
+                "real loop_diag test: decode_calls diverged from actual llama_decode count on request 2");
+        int prefill_batches = 0;
+        for (const auto & s : probe.snaps) {
+            require(s.phase == 2, "real loop_diag test: phase was not decode during request 2");
+            // SLOT_STATE_PROCESSING_PROMPT == 3
+            if (s.active_slot_state == 3) {
+                ++prefill_batches;
+                require(s.n_decoded == 0,
+                        "real loop_diag test: reused slot leaked previous request n_decoded during prefill");
+            }
+        }
+        require(prefill_batches >= 2, "real loop_diag test: expected multi-batch prefill on reused slot");
+    }
+
+    common_log_flush(common_log_main());
+    std::ifstream in(log_path);
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const std::string logs = buf.str();
+    require(logs.find("[srv_stream_stall]") != std::string::npos &&
+            logs.find("loop_phase=decode") != std::string::npos &&
+            logs.find("slot_state=3") != std::string::npos &&
+            logs.find("n_decoded=0") != std::string::npos,
+            "real loop_diag test: [srv_stream_stall] did not report live decode phase with n_decoded=0 during prefill");
+}
+
 int main() {
     const auto model = fs::temp_directory_path() / ("inferssd-anthropic-stream-" +
         std::to_string(std::random_device{}()) + ".gguf");
@@ -677,6 +877,7 @@ int main() {
         write_model(model);
         test_wire(model);
         test_empty_chunk_ping_and_stall_logging(model);
+        test_loop_diag_real_update_slots(model);
         test_stream_abort_logging();
         return 0;
     } catch (const std::exception & error) {

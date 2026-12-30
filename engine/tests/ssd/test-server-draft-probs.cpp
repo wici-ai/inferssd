@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <stdexcept>
@@ -484,11 +485,75 @@ static void test_batch_budget_full_and_concurrent(const fs::path & work, const f
         require(got.drafted == 0 && got.tokens == ref0.tokens,
                 "single FULL-mode request exceeding n_batch must skip drafting and match greedy baseline");
     }
-    // Same server with n_min = n_max = 2 (needs 3 rows <= n_batch = 4): must draft and match greedy baseline.
+    // Same server with n_min = n_max = 2 (needs 3 rows <= n_batch = 4): must draft, match greedy baseline,
+    // and track every sequential checkpoint replay llama_decode() inside recompute_speculative_prefix()
+    // with loop_phase=decode and accurate decode_calls.
     {
-        const auto got = run_concurrent(mtp_single, { prompt0 }, /*n_min=*/2, /*n_max=*/2, 12, /*check_zero_rs=*/true)[0];
-        require(got.drafted > 0 && got.tokens == ref0.tokens,
+        struct replay_diag_probe {
+            server_context * ctx = nullptr;
+            bool saw_non_decode_phase = false;
+            bool saw_single_row_replay = false;
+        } rprobe;
+        common_params mtp_tracked = mtp_single;
+        mtp_tracked.cb_eval = [](ggml_tensor * t, bool ask, void * user_data) -> bool {
+            if (!t || !user_data) {
+                return true;
+            }
+            const bool is_target = std::strcmp(t->name, "attn_norm-0") == 0;
+            if (ask) {
+                return is_target;
+            }
+            if (!is_target) {
+                return true;
+            }
+            auto * p = static_cast<replay_diag_probe *>(user_data);
+            if (!p->ctx) {
+                return true;
+            }
+            const auto snap = p->ctx->get_loop_diag_snapshot();
+            if (snap.phase != 2) {
+                p->saw_non_decode_phase = true;
+            }
+            // SLOT_STATE_GENERATING == 5
+            if (snap.active_slot_state == 5 && snap.batch_n_tokens == 1) {
+                p->saw_single_row_replay = true;
+            }
+            return true;
+        };
+        mtp_tracked.cb_eval_user_data = &rprobe;
+
+        server_run run(mtp_tracked);
+        rprobe.ctx = &run.server;
+        require(llama_n_rs_seq(run.server.get_llama_context()) == 0,
+                "n_ubatch=1 must clamp llama_n_rs_seq to 0 (FULL checkpoint mode)");
+        auto reader = run.server.get_response_reader();
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = reader.get_new_id();
+        task.tokens = server_tokens(prompt0, false);
+        task.params.n_predict = 12;
+        task.params.stream = false;
+        task.params.return_tokens = true;
+        task.params.sampling.temp = 0;
+        task.params.speculative = mtp_tracked.speculative;
+        task.params.speculative.draft.n_min = 2;
+        task.params.speculative.draft.n_max = 2;
+        task.params.speculative.draft.p_min = 0.0f;
+        reader.post_task(std::move(task));
+
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const auto result = reader.next([&] { return std::chrono::steady_clock::now() >= deadline; });
+        require(result && !result->is_error(), "FULL-mode tracked speculative completion failed");
+        const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(result.get());
+        require(done != nullptr && done->timings.draft_n > 0 && done->tokens == ref0.tokens,
                 "single FULL-mode request fitting n_batch must draft and match greedy baseline");
+        const auto snap = run.server.get_loop_diag_snapshot();
+        require(!rprobe.saw_non_decode_phase,
+                "FULL-mode speculative replay llama_decode() ran outside SERVER_LOOP_PHASE_DECODE");
+        require(rprobe.saw_single_row_replay,
+                "expected single-row sequential replay decode inside recompute_speculative_prefix()");
+        // 1 prompt decode + >=1 speculative verifier block + 12 single-row replay decodes > 12 total calls.
+        require(snap.decode_calls > 12,
+                "loop_diag.decode_calls must count sequential recompute_speculative_prefix() decodes");
     }
 
     // 2. Concurrent two-slot FULL checkpoint mode (-np 2 -b 4 -ub 1) with two proposals each (3 + 3 = 6 > 4):

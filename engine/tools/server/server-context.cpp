@@ -1143,9 +1143,64 @@ public:
             phase.store(int32_t(p), std::memory_order_relaxed);
             phase_since_ms.store(now_ms, std::memory_order_relaxed);
         }
+
+        // Mirrors server_slot::collect_usage(): a reused slot keeps the previous task's
+        // n_decoded until its current prompt finishes, so report 0 during prompt prefill.
+        void snapshot_slot(const server_slot * primary, int32_t n_batch_tokens) noexcept {
+            const bool decoding = primary &&
+                (primary->state == SLOT_STATE_DONE_PROMPT || primary->state == SLOT_STATE_GENERATING);
+            active_task_id.store(primary && primary->task ? primary->task->id : -1, std::memory_order_relaxed);
+            active_slot_id.store(primary ? primary->id : -1, std::memory_order_relaxed);
+            active_slot_state.store(primary ? int32_t(primary->state) : 0, std::memory_order_relaxed);
+            batch_n_tokens.store(n_batch_tokens, std::memory_order_relaxed);
+            n_decoded.store(decoding ? primary->n_decoded : 0, std::memory_order_relaxed);
+            n_prompt_tokens.store(primary ? primary->n_prompt_tokens_processed : 0, std::memory_order_relaxed);
+        }
+
+        server_loop_diag_snapshot read_snapshot() const noexcept {
+            server_loop_diag_snapshot out;
+            out.phase             = phase.load(std::memory_order_relaxed);
+            out.phase_since_ms    = phase_since_ms.load(std::memory_order_relaxed);
+            out.active_task_id    = active_task_id.load(std::memory_order_relaxed);
+            out.active_slot_id    = active_slot_id.load(std::memory_order_relaxed);
+            out.active_slot_state = active_slot_state.load(std::memory_order_relaxed);
+            out.batch_n_tokens    = batch_n_tokens.load(std::memory_order_relaxed);
+            out.n_decoded         = n_decoded.load(std::memory_order_relaxed);
+            out.n_prompt_tokens   = n_prompt_tokens.load(std::memory_order_relaxed);
+            out.decode_calls      = decode_calls.load(std::memory_order_relaxed);
+            out.last_decode_ms    = last_decode_ms.load(std::memory_order_relaxed);
+            return out;
+        }
+    };
+
+    struct scoped_loop_phase {
+        server_loop_diag & diag;
+        server_loop_phase  restore;
+        scoped_loop_phase(server_loop_diag & d, server_loop_phase next, server_loop_phase back) noexcept
+            : diag(d), restore(back) {
+            diag.set_phase(next, ggml_time_ms());
+        }
+        ~scoped_loop_phase() {
+            diag.set_phase(restore, ggml_time_ms());
+        }
     };
 
     server_loop_diag loop_diag;
+
+    int run_tracked_decode(llama_context * decode_ctx, const llama_batch & bv, const server_slot * primary) {
+        loop_diag.snapshot_slot(primary, bv.n_tokens);
+        loop_diag.decode_calls.fetch_add(1, std::memory_order_relaxed);
+        loop_diag.set_phase(SERVER_LOOP_PHASE_DECODE, ggml_time_ms());
+        struct scoped_decode_done {
+            server_loop_diag & diag;
+            ~scoped_decode_done() {
+                const int64_t done_ms = ggml_time_ms();
+                diag.last_decode_ms.store(done_ms, std::memory_order_relaxed);
+                diag.set_phase(SERVER_LOOP_PHASE_UPDATE_SLOTS, done_ms);
+            }
+        } done_guard{ loop_diag };
+        return llama_decode(decode_ctx, bv);
+    }
 
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
@@ -3503,7 +3558,7 @@ private:
             common_batch_add(
                 replay_batch, replay[i], pos0 + (llama_pos) i, { slot.id }, false);
 
-            const int ret = llama_decode(slot.ctx, replay_batch);
+            const int ret = run_tracked_decode(slot.ctx, replay_batch, &slot);
             metrics.on_decoded(slots);
             if (ret != 0) {
                 SLT_ERR(slot,
@@ -5470,23 +5525,10 @@ private:
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
             const uint64_t captures_before = track_graph_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
             const uint32_t previous_ubatch = llama_n_ubatch(ctx);
-            {
-                const server_slot * primary = !decode_cancel.batch_slots.empty() ? decode_cancel.batch_slots.front() : nullptr;
-                loop_diag.active_task_id.store(primary && primary->task ? primary->task->id : -1, std::memory_order_relaxed);
-                loop_diag.active_slot_id.store(primary ? primary->id : -1, std::memory_order_relaxed);
-                loop_diag.active_slot_state.store(primary ? int32_t(primary->state) : 0, std::memory_order_relaxed);
-                loop_diag.batch_n_tokens.store(batch_view.n_tokens, std::memory_order_relaxed);
-                loop_diag.n_decoded.store(primary ? primary->n_decoded : 0, std::memory_order_relaxed);
-                loop_diag.n_prompt_tokens.store(primary ? primary->n_prompt_tokens_processed : 0, std::memory_order_relaxed);
-                loop_diag.decode_calls.fetch_add(1, std::memory_order_relaxed);
-                loop_diag.set_phase(SERVER_LOOP_PHASE_DECODE, ggml_time_ms());
-            }
-            const int ret = decode_cancel.check() ? 2 : llama_decode(ctx, batch_view);
-            {
-                const int64_t done_ms = ggml_time_ms();
-                loop_diag.last_decode_ms.store(done_ms, std::memory_order_relaxed);
-                loop_diag.set_phase(SERVER_LOOP_PHASE_SAMPLE, done_ms);
-            }
+            const server_slot * primary = !decode_cancel.batch_slots.empty() ? decode_cancel.batch_slots.front() : nullptr;
+            const int ret = decode_cancel.check()
+                ? 2
+                : run_tracked_decode(ctx, batch_view, primary);
             decode_cancel.end();
             if (eval_guard.active) {
                 llama_set_eval_callback(ctx, eval_guard.prev_cb, eval_guard.prev_data);
@@ -5793,17 +5835,21 @@ private:
                 const int tok_idx = slot.i_batch - i;
 
                 llama_token id = LLAMA_TOKEN_NULL;
-                try {
-                    id = common_sampler_sample(slot.smpl.get(), slot.ctx, tok_idx);
-                } catch (const std::exception & e) {
-                    SLT_ERR(slot, "sampling failed: %s\n", e.what());
-                    send_error(slot, e.what(), ERROR_TYPE_SERVER);
-                    slot.release();
+                {
+                    loop_diag.snapshot_slot(&slot, batch_view.n_tokens);
+                    scoped_loop_phase sample_guard(loop_diag, SERVER_LOOP_PHASE_SAMPLE, SERVER_LOOP_PHASE_UPDATE_SLOTS);
+                    try {
+                        id = common_sampler_sample(slot.smpl.get(), slot.ctx, tok_idx);
+                    } catch (const std::exception & e) {
+                        SLT_ERR(slot, "sampling failed: %s\n", e.what());
+                        send_error(slot, e.what(), ERROR_TYPE_SERVER);
+                        slot.release();
+                        slot.i_batch = -1;
+                        continue;
+                    }
                     slot.i_batch = -1;
-                    continue;
+                    common_sampler_accept(slot.smpl.get(), id, true);
                 }
-                slot.i_batch = -1;
-                common_sampler_accept(slot.smpl.get(), id, true);
                 if (!llama_vocab_is_eog(vocab, id)) {
                     if (const auto * prev = slot.prompt.tokens.get_tokens_if_text_only()) {
                         llama_ssd_prefetch_next_tokens(slot.ctx, prev->data(), prev->size(), &id, 1);
@@ -5900,37 +5946,41 @@ private:
                     v.spec_probs.reserve(slot.spec_i_batch.size());
                 }
 
-                for (size_t i = 0; i < slot.spec_i_batch.size(); ++i) {
-                    const int32_t i_batch = slot.spec_i_batch[i];
-                    const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, i_batch);
-                    common_sampler_accept(slot.smpl.get(), id, true);
-                    v.accepted.push_back(id);
-                    if (v.spec_audit) {
-                        if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
-                            int32_t best = 0;
-                            float best_v = logits[0];
-                            for (int32_t tok = 1; tok < n_vocab; ++tok) {
-                                if (logits[tok] > best_v) {
-                                    best_v = logits[tok];
-                                    best = tok;
+                {
+                    loop_diag.snapshot_slot(&slot, batch_view.n_tokens);
+                    scoped_loop_phase sample_guard(loop_diag, SERVER_LOOP_PHASE_SAMPLE, SERVER_LOOP_PHASE_UPDATE_SLOTS);
+                    for (size_t i = 0; i < slot.spec_i_batch.size(); ++i) {
+                        const int32_t i_batch = slot.spec_i_batch[i];
+                        const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx, i_batch);
+                        common_sampler_accept(slot.smpl.get(), id, true);
+                        v.accepted.push_back(id);
+                        if (v.spec_audit) {
+                            if (const float * logits = llama_get_logits_ith(slot.ctx, i_batch)) {
+                                int32_t best = 0;
+                                float best_v = logits[0];
+                                for (int32_t tok = 1; tok < n_vocab; ++tok) {
+                                    if (logits[tok] > best_v) {
+                                        best_v = logits[tok];
+                                        best = tok;
+                                    }
                                 }
+                                verifier_argmax.push_back((llama_token) best);
+                            } else {
+                                verifier_argmax.push_back(LLAMA_TOKEN_NULL);
                             }
-                            verifier_argmax.push_back((llama_token) best);
-                        } else {
-                            verifier_argmax.push_back(LLAMA_TOKEN_NULL);
                         }
-                    }
-                    if (spec_with_probs) {
-                        completion_token_output row;
-                        row.tok = id;
-                        row.prob = 1.0f;
-                        populate_token_probs(slot, row, slot.task->params.post_sampling_probs, params_base.special,
-                                i_batch);
-                        v.spec_probs.push_back(std::move(row));
-                    }
-                    const bool stop_eog = !slot.task->params.sampling.ignore_eos && vocab != nullptr;
-                    if ((stop_eog && llama_vocab_is_eog(vocab, id)) || i == v.n_draft || slot.spec_draft[i] != id) {
-                        break;
+                        if (spec_with_probs) {
+                            completion_token_output row;
+                            row.tok = id;
+                            row.prob = 1.0f;
+                            populate_token_probs(slot, row, slot.task->params.post_sampling_probs, params_base.special,
+                                    i_batch);
+                            v.spec_probs.push_back(std::move(row));
+                        }
+                        const bool stop_eog = !slot.task->params.sampling.ignore_eos && vocab != nullptr;
+                        if ((stop_eog && llama_vocab_is_eog(vocab, id)) || i == v.n_draft || slot.spec_draft[i] != id) {
+                            break;
+                        }
                     }
                 }
                 slot.spec_i_batch.clear();
@@ -6215,6 +6265,10 @@ server_context_meta server_context::get_meta() const {
 }
 
 
+
+server_loop_diag_snapshot server_context::get_loop_diag_snapshot() const {
+    return impl->loop_diag.read_snapshot();
+}
 
 // generator-like API for HTTP response generation
 // may have bypass_sleep = true if the task does not use ctx_server
