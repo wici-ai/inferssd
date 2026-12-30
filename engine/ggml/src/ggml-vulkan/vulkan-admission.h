@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace ssd { namespace gpu {
 
@@ -183,14 +184,15 @@ struct vk_prefill_input_requirement {
         const ggml_backend_alloc_failure_info & alloc_fail,
         bool   have_alloc_fail,
         bool   remaining_possible,
-        size_t remaining_mandatory_bytes) noexcept {
+        size_t remaining_mandatory_bytes,
+        bool   remaining_exact = true) noexcept {
     if (!have_alloc_fail) {
         return { SSD_RESERVE_FAIL_RESOURCE, false, 0, false };
     }
     if (!alloc_fail.is_memory_pressure || !remaining_possible) {
         return { SSD_RESERVE_FAIL_OTHER, false, 0, alloc_fail.host_pool };
     }
-    if (!alloc_fail.host_pool && alloc_fail.has_deficit && alloc_fail.deficit_bytes > 0) {
+    if (!alloc_fail.host_pool && remaining_exact && alloc_fail.has_deficit && alloc_fail.deficit_bytes > 0) {
         const size_t full = alloc_fail.deficit_bytes > SIZE_MAX - remaining_mandatory_bytes
             ? SIZE_MAX
             : alloc_fail.deficit_bytes + remaining_mandatory_bytes;
@@ -200,15 +202,18 @@ struct vk_prefill_input_requirement {
 }
 
 struct vk_prefill_mandatory_spec {
-    bool   gpu_gather_ok = false;
-    int    ntokens       = 0;
-    int    x_rows        = 0;
-    size_t work_need     = 0;
-    size_t out_need      = 0;
-    size_t x_need        = 0;
-    size_t idx_need      = 0;
-    size_t in_need       = 0;
-    size_t buft_max_size = 0;
+    bool   gpu_gather_ok    = false;
+    int    ntokens          = 0;
+    int    x_rows           = 0;
+    size_t work_need        = 0;
+    size_t out_need         = 0;
+    size_t x_need           = 0;
+    size_t idx_need         = 0;
+    size_t in_need          = 0;
+    size_t buft_max_size    = 0;
+    size_t scratch_need     = 0;
+    bool   scratch_possible = true;
+    bool   scratch_exact    = true;
 };
 
 template <typename BufT>
@@ -220,24 +225,34 @@ struct vk_prefill_mandatory_allocs {
     BufT in   = {};
 };
 
-// Allocate all mandatory Vulkan prefill pass buffers (`work`, `out`, and the complete input path
-// `x + idx` or `in`) BEFORE any best-effort metadata buffers (`w`, `norm`, `acc`, `transient`).
-// If GPU gather (`x + idx`) partially allocates `x` and then fails on `idx`, `x` is immediately
-// freed before trying the CPU-gathered `in` buffer, guaranteeing the exact byte minimum reported
-// by `vk_prefill_min_input_requirement` is attainable.
-template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn>
+// Allocate all mandatory Vulkan prefill pass buffers (`work`, `out`, optional backend graph
+// `scratch`, and the complete input path `x + idx` or `in`) BEFORE any best-effort metadata
+// buffers (`w`, `norm`, `acc`, `transient`).
+// Reserving backend graph scratch before the input path guarantees that an optional GPU-gather
+// attempt (`x + idx`) can never crowd out mandatory backend scratch when the CPU-gathered `in`
+// buffer is smaller, and releasing `x` before falling back to `in` keeps the exact minimum
+// `work + out + scratch + min(x + idx, in)` attainable to the byte.
+template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn,
+          typename ReserveScratchFn, typename ReleaseScratchFn, typename LastScratchFailFn>
 [[nodiscard]] inline bool vk_reserve_prefill_mandatory_buffers(
         const vk_prefill_mandatory_spec &   spec,
         AllocFn &&                          alloc_fn,
         FreeFn &&                           free_fn,
         LastFailFn &&                       last_fail_fn,
+        ReserveScratchFn &&                 reserve_scratch_fn,
+        ReleaseScratchFn &&                 release_scratch_fn,
+        LastScratchFailFn &&                last_scratch_fail_fn,
         vk_prefill_mandatory_allocs<BufT> & out_bufs,
         ssd_reserve_failure &               out_fail,
-        bool *                              out_failed_input = nullptr) {
+        bool *                              out_failed_input = nullptr,
+        bool *                              out_failed_scratch = nullptr) {
     out_bufs = {};
     out_fail = {};
     if (out_failed_input) {
         *out_failed_input = false;
+    }
+    if (out_failed_scratch) {
+        *out_failed_scratch = false;
     }
 
     const auto input_req = vk_prefill_min_input_requirement(
@@ -245,16 +260,34 @@ template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn>
         spec.x_need, spec.idx_need, spec.in_need, spec.buft_max_size);
     const bool out_possible = (spec.buft_max_size == 0 || spec.out_need <= spec.buft_max_size);
 
-    auto capture_fail = [&](bool remaining_possible, size_t remaining_mandatory_bytes) -> ssd_reserve_failure {
+    auto capture_fail_with_scratch = [&](bool remaining_possible, size_t remaining_mandatory_bytes) -> ssd_reserve_failure {
         ggml_backend_alloc_failure_info info = {};
         const bool have_info = last_fail_fn(&info);
-        return vk_prefill_pass_failure(info, have_info, remaining_possible, remaining_mandatory_bytes);
+        const size_t total_rem = remaining_mandatory_bytes > SIZE_MAX - spec.scratch_need
+            ? SIZE_MAX
+            : remaining_mandatory_bytes + spec.scratch_need;
+        return vk_prefill_pass_failure(
+            info, have_info,
+            remaining_possible && spec.scratch_possible,
+            total_rem,
+            spec.scratch_exact);
     };
 
+    auto capture_fail_post_scratch = [&](bool remaining_possible, size_t remaining_mandatory_bytes) -> ssd_reserve_failure {
+        ggml_backend_alloc_failure_info info = {};
+        const bool have_info = last_fail_fn(&info);
+        return vk_prefill_pass_failure(info, have_info, remaining_possible, remaining_mandatory_bytes, true);
+    };
+
+    bool scratch_reserved = false;
     auto rollback_all = [&]() {
         if (out_bufs.in)   { free_fn(out_bufs.in);   out_bufs.in   = {}; }
         if (out_bufs.idx)  { free_fn(out_bufs.idx);  out_bufs.idx  = {}; }
         if (out_bufs.x)    { free_fn(out_bufs.x);    out_bufs.x    = {}; }
+        if (scratch_reserved) {
+            release_scratch_fn();
+            scratch_reserved = false;
+        }
         if (out_bufs.out)  { free_fn(out_bufs.out);  out_bufs.out  = {}; }
         if (out_bufs.work) { free_fn(out_bufs.work); out_bufs.work = {}; }
     };
@@ -264,17 +297,29 @@ template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn>
         const size_t rem = spec.out_need > SIZE_MAX - input_req.min_bytes
             ? SIZE_MAX
             : spec.out_need + input_req.min_bytes;
-        out_fail = capture_fail(out_possible && input_req.possible, rem);
+        out_fail = capture_fail_with_scratch(out_possible && input_req.possible, rem);
         rollback_all();
         return false;
     }
 
     out_bufs.out = alloc_fn(spec.out_need);
     if (!out_bufs.out) {
-        out_fail = capture_fail(input_req.possible, input_req.min_bytes);
+        out_fail = capture_fail_with_scratch(input_req.possible, input_req.min_bytes);
         rollback_all();
         return false;
     }
+
+    if (!reserve_scratch_fn()) {
+        ggml_backend_alloc_failure_info res_info = {};
+        const bool have_res_info = last_scratch_fail_fn(&res_info);
+        out_fail = vk_prefill_pass_failure(res_info, have_res_info, input_req.possible, input_req.min_bytes, true);
+        if (out_failed_scratch) {
+            *out_failed_scratch = true;
+        }
+        rollback_all();
+        return false;
+    }
+    scratch_reserved = true;
 
     const bool can_gather_only = spec.gpu_gather_ok && spec.ntokens <= spec.x_rows &&
         (spec.buft_max_size == 0 || (spec.x_need <= spec.buft_max_size && spec.idx_need <= spec.buft_max_size));
@@ -288,13 +333,13 @@ template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn>
             if (out_bufs.idx) {
                 return true;
             }
-            gather_fail = capture_fail(true, 0);
+            gather_fail = capture_fail_post_scratch(true, 0);
             has_gather_fail = true;
             // Release x before falling back to in_buf so gather never steals space from CPU input.
             free_fn(out_bufs.x);
             out_bufs.x = {};
         } else {
-            gather_fail = capture_fail(true, spec.idx_need);
+            gather_fail = capture_fail_post_scratch(true, spec.idx_need);
             has_gather_fail = true;
         }
     }
@@ -305,7 +350,7 @@ template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn>
     }
 
     const bool in_possible = (spec.buft_max_size == 0 || spec.in_need <= spec.buft_max_size);
-    const ssd_reserve_failure in_fail = capture_fail(in_possible, 0);
+    const ssd_reserve_failure in_fail = capture_fail_post_scratch(in_possible, 0);
     const auto is_measured_dev = [](const ssd_reserve_failure & f) {
         return f.cause == SSD_RESERVE_FAIL_RESOURCE && !f.host_pool && f.has_deficit && f.deficit_bytes > 0;
     };
@@ -323,6 +368,28 @@ template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn>
     }
     rollback_all();
     return false;
+}
+
+template <typename BufT, typename AllocFn, typename FreeFn, typename LastFailFn>
+[[nodiscard]] inline bool vk_reserve_prefill_mandatory_buffers(
+        const vk_prefill_mandatory_spec &   spec,
+        AllocFn &&                          alloc_fn,
+        FreeFn &&                           free_fn,
+        LastFailFn &&                       last_fail_fn,
+        vk_prefill_mandatory_allocs<BufT> & out_bufs,
+        ssd_reserve_failure &               out_fail,
+        bool *                              out_failed_input = nullptr) {
+    return vk_reserve_prefill_mandatory_buffers(
+        spec,
+        std::forward<AllocFn>(alloc_fn),
+        std::forward<FreeFn>(free_fn),
+        std::forward<LastFailFn>(last_fail_fn),
+        []() { return true; },
+        []() {},
+        [](ggml_backend_alloc_failure_info *) { return false; },
+        out_bufs,
+        out_fail,
+        out_failed_input);
 }
 
 // Bounded synchronous staging buffer cap (16 MiB, matching the engine's bounded staging chunk size

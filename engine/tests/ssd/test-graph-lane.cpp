@@ -24,6 +24,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <set>
 #include <thread>
 #include <vector>
 #include "declared-layout.h"
@@ -140,6 +141,7 @@ struct fake_uma_device {
     bool                     pool_hold           = false;
     int                      pool_hold_true_calls  = 0;
     int                      pool_hold_false_calls = 0;
+    std::set<int>            reserved_mul_mat_rows;
     size_t                   total_mem           = size_t(4) << 30;
     size_t                   allocated_mem       = 0;
 };
@@ -380,6 +382,13 @@ bool fake_uma_backend_graph_reserve(ggml_backend_t backend, ggml_cgraph * const 
     }
     for (int g = 0; g < n_graphs; ++g) {
         if (!graphs || !graphs[g]) { return false; }
+        const int n_nodes = ggml_graph_n_nodes(graphs[g]);
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graphs[g], i);
+            if (node && node->op == GGML_OP_MUL_MAT && node->src[1]) {
+                ctx->dev->reserved_mul_mat_rows.insert(int(node->src[1]->ne[1]));
+            }
+        }
     }
     ++ctx->dev->graph_reserve_calls;
     return !ctx->dev->fail_graph_reserve;
@@ -2724,6 +2733,18 @@ void graph_reserve_suite(const ssd::gpu::provider_v1 * provider) {
     }
     if (dev.graph_launches != launches_before) {
         fail("graph_reserve_suite: decode invoked graph_compute after graph_reserve failed");
+    }
+
+    // 5. Large-pass reserve sweeps reachable intermediate row counts (multiples of 32 and 255),
+    //    not just {1, 8, max_rows}, so smaller routed groups with larger split-K scratch are covered.
+    dev.fail_graph_reserve = false;
+    dev.reserved_mul_mat_rows.clear();
+    if (provider->elastic->reserve_pass(lane, 1024, error, sizeof(error))) { fail(error); }
+    for (int want_rows : { 1, 8, 32, 64, 96, 128, 255, 256, 512, 1024 }) {
+        if (dev.reserved_mul_mat_rows.find(want_rows) == dev.reserved_mul_mat_rows.end()) {
+            std::fprintf(stderr, "graph_reserve_suite: missing probed row count %d for max_rows=1024\n", want_rows);
+            std::exit(1);
+        }
     }
 
     provider->api->destroy(lane);

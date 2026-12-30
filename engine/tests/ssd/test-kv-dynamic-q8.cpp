@@ -5405,6 +5405,114 @@ bool test_vulkan_admission_and_vmm_rounding(
         ok = require(!ok_short && f_short.cause == SSD_RESERVE_FAIL_RESOURCE &&
                      f_short.has_deficit && f_short.deficit_bytes == 1,
                      "10k-seq: 1 byte below minimum fails cleanly with deficit=1") && ok;
+
+        // 10k-seq-scratch: mandatory backend scratch requirement must be included in every early
+        // refusal (work, out, scratch, input), exact boundary is attainable without gather crowding
+        // out scratch, and unmeasured/impossible scratch suppresses exact deficit.
+        auto run_seq_scratch = [&](size_t avail_bytes, size_t scratch_need, bool scratch_possible, bool scratch_exact,
+                                   ssd_reserve_failure & out_fail) -> bool {
+            size_t cur_free = avail_bytes;
+            size_t scratch_held = 0;
+            ggml_backend_alloc_failure_info lf = {};
+            bool have_lf = false;
+            auto alloc = [&](size_t sz) -> size_t {
+                have_lf = false;
+                lf = {};
+                if (sz > cur_free) {
+                    have_lf = true;
+                    lf = { true, false, true, sz - cur_free };
+                    return 0;
+                }
+                cur_free -= sz;
+                return sz;
+            };
+            auto release = [&](size_t sz) { cur_free += sz; };
+            auto last_fail = [&](ggml_backend_alloc_failure_info * out) -> bool {
+                if (!have_lf) { return false; }
+                *out = lf;
+                return true;
+            };
+            auto reserve_scratch = [&]() -> bool {
+                have_lf = false;
+                lf = {};
+                if (!scratch_possible) {
+                    have_lf = true;
+                    lf = { false, false, false, 0 };
+                    return false;
+                }
+                if (scratch_need == 0) {
+                    return true;
+                }
+                if (scratch_need > cur_free) {
+                    have_lf = true;
+                    lf = { true, false, scratch_exact, scratch_exact ? (scratch_need - cur_free) : 0 };
+                    return false;
+                }
+                cur_free -= scratch_need;
+                scratch_held = scratch_need;
+                return true;
+            };
+            auto release_scratch = [&]() {
+                cur_free += scratch_held;
+                scratch_held = 0;
+            };
+            const ssd::gpu::vk_prefill_mandatory_spec spec = {
+                /*gpu_gather_ok=*/true, 1024, 1024,
+                /*work=*/4 * MiB, /*out=*/4 * MiB,
+                /*x=*/16 * MiB, /*idx=*/8 * KiB, /*in=*/16 * MiB + 4 * KiB, /*max=*/256 * MiB,
+                /*scratch_need=*/scratch_need, /*scratch_possible=*/scratch_possible, /*scratch_exact=*/scratch_exact,
+            };
+            ssd::gpu::vk_prefill_mandatory_allocs<size_t> bufs = {};
+            const bool res = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                spec, alloc, release, last_fail, reserve_scratch, release_scratch, last_fail, bufs, out_fail);
+            if (!res) {
+                ok = require(cur_free == avail_bytes && scratch_held == 0,
+                             "10k-seq-scratch: failed sequence rolls back all buffers and scratch") && ok;
+                return false;
+            }
+            return true;
+        };
+
+        const size_t scratch_req = 2 * MiB;
+        const size_t min_with_scratch = min_total + scratch_req;
+        ssd_reserve_failure fs_work = {}, fs_out = {}, fs_scratch = {}, fs_in = {}, fs_exact = {}, fs_short = {};
+        ssd_reserve_failure fs_unmeas = {}, fs_imposs = {};
+        // Work refusal: 2 MiB available (work needs 4 MiB) -> deficit = min_with_scratch - 2 MiB.
+        ok = require(!run_seq_scratch(2 * MiB, scratch_req, true, true, fs_work) &&
+                     fs_work.cause == SSD_RESERVE_FAIL_RESOURCE && fs_work.has_deficit &&
+                     fs_work.deficit_bytes == min_with_scratch - 2 * MiB,
+                     "10k-seq-scratch: work refusal includes mandatory scratch_need in exact deficit") && ok;
+        // Output refusal: 6 MiB available (work=4 MiB succeeds, out=4 MiB short by 2 MiB) -> includes in + scratch.
+        ok = require(!run_seq_scratch(6 * MiB, scratch_req, true, true, fs_out) &&
+                     fs_out.cause == SSD_RESERVE_FAIL_RESOURCE && fs_out.has_deficit &&
+                     fs_out.deficit_bytes == min_with_scratch - 6 * MiB,
+                     "10k-seq-scratch: output refusal includes mandatory scratch_need in exact deficit") && ok;
+        // Scratch refusal: 9 MiB available (work+out=8 MiB succeed, scratch=2 MiB short by 1 MiB) -> includes in.
+        ok = require(!run_seq_scratch(9 * MiB, scratch_req, true, true, fs_scratch) &&
+                     fs_scratch.cause == SSD_RESERVE_FAIL_RESOURCE && fs_scratch.has_deficit &&
+                     fs_scratch.deficit_bytes == min_with_scratch - 9 * MiB,
+                     "10k-seq-scratch: scratch refusal includes remaining input path in exact deficit") && ok;
+        // Input refusal: 12 MiB available (work+out+scratch=10 MiB succeed, in=16 MiB+4 KiB fails).
+        ok = require(!run_seq_scratch(12 * MiB, scratch_req, true, true, fs_in) &&
+                     fs_in.cause == SSD_RESERVE_FAIL_RESOURCE && fs_in.has_deficit &&
+                     fs_in.deficit_bytes == min_with_scratch - 12 * MiB,
+                     "10k-seq-scratch: input refusal reports exact remaining deficit after scratch succeeds") && ok;
+        // Exact boundary with scratch succeeds (gather rolls back x so in_buf fits after scratch); 1 byte below fails with deficit = 1.
+        ok = require(run_seq_scratch(min_with_scratch, scratch_req, true, true, fs_exact),
+                     "10k-seq-scratch: exact boundary including scratch succeeds") && ok;
+        ok = require(!run_seq_scratch(min_with_scratch - 1, scratch_req, true, true, fs_short) &&
+                     fs_short.cause == SSD_RESERVE_FAIL_RESOURCE && fs_short.has_deficit &&
+                     fs_short.deficit_bytes == 1,
+                     "10k-seq-scratch: 1 byte below scratch-inclusive minimum fails with deficit=1") && ok;
+        // Unmeasured scratch suppresses exact deficit (ineligible for KV conversion).
+        ok = require(!run_seq_scratch(6 * MiB, scratch_req, true, false, fs_unmeas) &&
+                     fs_unmeas.cause == SSD_RESERVE_FAIL_RESOURCE && !fs_unmeas.has_deficit &&
+                     fs_unmeas.deficit_bytes == 0,
+                     "10k-seq-scratch: unmeasured scratch clears has_deficit on early refusal") && ok;
+        // Impossible scratch classifies pass failure as non-resource OTHER.
+        ok = require(!run_seq_scratch(6 * MiB, 0, false, false, fs_imposs) &&
+                     fs_imposs.cause == SSD_RESERVE_FAIL_OTHER && !fs_imposs.has_deficit,
+                     "10k-seq-scratch: impossible scratch marks early refusal SSD_RESERVE_FAIL_OTHER") && ok;
     }
 
     auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {

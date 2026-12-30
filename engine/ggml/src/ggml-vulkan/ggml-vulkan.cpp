@@ -18729,6 +18729,160 @@ static void ggml_backend_vk_event_wait_guarded(ggml_backend_t backend, ggml_back
     ggml_vk_guard("event_wait", [&] { ggml_backend_vk_event_wait(backend, event); });
 }
 
+struct vk_pending_scratch_alloc {
+    vk_buffer *            slot;
+    size_t *               size_field;
+    size_t                 size;
+    vk::MemoryRequirements mem_req;
+};
+
+static void ggml_vk_graph_reserve_size_need(
+        ggml_backend_vk_context * ctx,
+        ggml_cgraph * const *     graphs,
+        int                       n_graphs,
+        vk_prealloc_need &        need,
+        bool &                    has_splits) {
+    has_splits = false;
+    need       = {};
+    struct sizing_guard {
+        ggml_backend_vk_context * c;
+        int prev_fused;
+        sizing_guard(ggml_backend_vk_context * c, vk_prealloc_need * n)
+            : c(c), prev_fused(c->num_additional_fused_ops) {
+            c->prealloc_sizing = n;
+            c->num_additional_fused_ops = 0;
+        }
+        ~sizing_guard() {
+            c->prealloc_sizing = nullptr;
+            c->num_additional_fused_ops = prev_fused;
+        }
+    } guard(ctx, &need);
+
+    vk_context no_subctx {};
+    for (int g = 0; g < n_graphs; ++g) {
+        ggml_cgraph * cgraph = graphs[g];
+        if (!cgraph) {
+            continue;
+        }
+        has_splits = true;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * node = cgraph->nodes[i];
+            if (!node || ggml_is_empty(node) || ggml_op_is_empty(node->op) ||
+                (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                continue;
+            }
+            ctx->num_additional_fused_ops = 0;
+            switch (node->op) {
+            case GGML_OP_MUL_MAT:
+                if (!ctx->device->disable_fusion) {
+                    if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
+                        ctx->num_additional_fused_ops = 2;
+                    } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+                        ctx->num_additional_fused_ops = 1;
+                    }
+                }
+                ggml_vk_mul_mat(ctx, no_subctx, cgraph, i);
+                break;
+            case GGML_OP_MUL_MAT_ID:
+                ggml_vk_mul_mat_id(ctx, no_subctx, cgraph, i);
+                break;
+            case GGML_OP_FLASH_ATTN_EXT:
+                ggml_vk_flash_attn(ctx, no_subctx, node->src[0], node->src[1], node->src[2], node->src[3], node->src[4], node);
+                break;
+            case GGML_OP_SOFT_MAX:
+                ggml_vk_soft_max(ctx, no_subctx, node->src[0], node->src[1], node->src[2], node);
+                break;
+            case GGML_OP_ARGSORT:
+                ggml_vk_argsort(ctx, no_subctx, node->src[0], node);
+                break;
+            case GGML_OP_LIGHTNING_INDEXER_SELECT:
+                ggml_vk_lightning_indexer_select(ctx, no_subctx, node);
+                break;
+            case GGML_OP_TOP_K:
+                ggml_vk_topk(ctx, no_subctx, node->src[0], node);
+                break;
+            case GGML_OP_CUMSUM:
+                ggml_vk_cumsum(ctx, no_subctx, node->src[0], node);
+                break;
+            case GGML_OP_ARGMAX:
+                ggml_vk_argmax(ctx, no_subctx, node->src[0], node);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+}
+
+static ssd::gpu::vk_batch_admit_plan ggml_vk_plan_scratch_admission(
+        ggml_backend_vk_context *                    ctx,
+        const std::vector<vk_pending_scratch_alloc> & pending,
+        size_t                                       test_budget,
+        bool                                         assume_primary_full = false) {
+    if (test_budget > 0) {
+        ssd::gpu::vk_scratch_alloc_req reqs[ssd::gpu::kVkMaxScratchBatch] = {};
+        for (size_t i = 0; i < pending.size(); ++i) {
+            reqs[i].alloc_bytes       = static_cast<size_t>(pending[i].mem_req.size);
+            reqs[i].device_heap_mask  = 1u;
+            reqs[i].has_host_fallback = false;
+        }
+        ssd::gpu::vk_heap_budget_snapshot heap_snap {};
+        heap_snap.measured         = true;
+        heap_snap.is_primary       = true;
+        heap_snap.eff_budget_bytes = test_budget;
+        heap_snap.usage_bytes      = assume_primary_full ? test_budget : 0;
+        return ssd::gpu::vk_plan_scratch_batch_admission(reqs, pending.size(), &heap_snap, 1u);
+    }
+
+    const auto req_flags_list = ggml_vk_device_memory_flags(ctx->device);
+    const vk::PhysicalDeviceMemoryProperties mem_props = ctx->device->physical_device.getMemoryProperties();
+    ssd::gpu::vk_scratch_alloc_req reqs[ssd::gpu::kVkMaxScratchBatch] = {};
+    uint32_t all_dev_heaps = 0;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        reqs[i].alloc_bytes = static_cast<size_t>(pending[i].mem_req.size);
+        vk::MemoryRequirements mr = pending[i].mem_req;
+        for (const auto & req_flags : req_flags_list) {
+            const auto mtypes = ggml_vk_find_memory_properties(&mem_props, &mr, req_flags);
+            if (mtypes.empty()) {
+                continue;
+            }
+            if (req_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) {
+                for (uint32_t mt : mtypes) {
+                    const uint32_t h = mem_props.memoryTypes[mt].heapIndex;
+                    if (h < 32) {
+                        reqs[i].device_heap_mask |= (uint32_t(1) << h);
+                    }
+                }
+            } else {
+                reqs[i].has_host_fallback = true;
+            }
+        }
+        all_dev_heaps |= reqs[i].device_heap_mask;
+    }
+
+    const uint32_t n_heaps = std::min<uint32_t>(mem_props.memoryHeapCount, 32u);
+    ssd::gpu::vk_heap_budget_snapshot heap_snaps[32] = {};
+    for (uint32_t h = 0; h < n_heaps; ++h) {
+        if ((all_dev_heaps & (uint32_t(1) << h)) == 0) {
+            continue;
+        }
+        uint64_t budget_b = 0, usage_b = 0;
+        bool is_primary = false;
+        if (ggml_vk_device_local_heap_budget(ctx->device, h, &budget_b, &usage_b, &is_primary)) {
+            size_t tier_credit = 0;
+            if (is_primary) {
+                (void) ggml_vk_oom_reclaimer_headroom(ctx->device->idx, &tier_credit);
+            }
+            heap_snaps[h].measured         = true;
+            heap_snaps[h].is_primary       = is_primary;
+            const uint64_t eff_b = ssd::gpu::vk_heap_effective_budget(budget_b, tier_credit);
+            heap_snaps[h].eff_budget_bytes = eff_b;
+            heap_snaps[h].usage_bytes      = (assume_primary_full && is_primary) ? std::max(usage_b, eff_b) : usage_b;
+        }
+    }
+    return ssd::gpu::vk_plan_scratch_batch_admission(reqs, pending.size(), heap_snaps, n_heaps);
+}
+
 // Reserves Vulkan's preallocated scratch buffers (prealloc_x, prealloc_y, prealloc_split_k,
 // prealloc_add_rms_partials) before graph execution by querying the same op dispatchers used
 // during graph_compute, so VRAM shortfalls report a structured reserve failure to the scheduler
@@ -18740,76 +18894,7 @@ static bool ggml_backend_vk_graph_reserve(ggml_backend_t backend, ggml_cgraph * 
 
     bool has_splits = false;
     vk_prealloc_need need {};
-    {
-        struct sizing_guard {
-            ggml_backend_vk_context * c;
-            int prev_fused;
-            sizing_guard(ggml_backend_vk_context * c, vk_prealloc_need * n)
-                : c(c), prev_fused(c->num_additional_fused_ops) {
-                c->prealloc_sizing = n;
-                c->num_additional_fused_ops = 0;
-            }
-            ~sizing_guard() {
-                c->prealloc_sizing = nullptr;
-                c->num_additional_fused_ops = prev_fused;
-            }
-        } guard(ctx, &need);
-
-        vk_context no_subctx {};
-        for (int g = 0; g < n_graphs; ++g) {
-            ggml_cgraph * cgraph = graphs[g];
-            if (!cgraph) {
-                continue;
-            }
-            has_splits = true;
-            for (int i = 0; i < cgraph->n_nodes; ++i) {
-                ggml_tensor * node = cgraph->nodes[i];
-                if (!node || ggml_is_empty(node) || ggml_op_is_empty(node->op) ||
-                    (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                    continue;
-                }
-                ctx->num_additional_fused_ops = 0;
-                switch (node->op) {
-                case GGML_OP_MUL_MAT:
-                    if (!ctx->device->disable_fusion) {
-                        if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
-                            ctx->num_additional_fused_ops = 2;
-                        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
-                            ctx->num_additional_fused_ops = 1;
-                        }
-                    }
-                    ggml_vk_mul_mat(ctx, no_subctx, cgraph, i);
-                    break;
-                case GGML_OP_MUL_MAT_ID:
-                    ggml_vk_mul_mat_id(ctx, no_subctx, cgraph, i);
-                    break;
-                case GGML_OP_FLASH_ATTN_EXT:
-                    ggml_vk_flash_attn(ctx, no_subctx, node->src[0], node->src[1], node->src[2], node->src[3], node->src[4], node);
-                    break;
-                case GGML_OP_SOFT_MAX:
-                    ggml_vk_soft_max(ctx, no_subctx, node->src[0], node->src[1], node->src[2], node);
-                    break;
-                case GGML_OP_ARGSORT:
-                    ggml_vk_argsort(ctx, no_subctx, node->src[0], node);
-                    break;
-                case GGML_OP_LIGHTNING_INDEXER_SELECT:
-                    ggml_vk_lightning_indexer_select(ctx, no_subctx, node);
-                    break;
-                case GGML_OP_TOP_K:
-                    ggml_vk_topk(ctx, no_subctx, node->src[0], node);
-                    break;
-                case GGML_OP_CUMSUM:
-                    ggml_vk_cumsum(ctx, no_subctx, node->src[0], node);
-                    break;
-                case GGML_OP_ARGMAX:
-                    ggml_vk_argmax(ctx, no_subctx, node->src[0], node);
-                    break;
-                default:
-                    break;
-                }
-            }
-        }
-    }
+    ggml_vk_graph_reserve_size_need(ctx, graphs, n_graphs, need, has_splits);
 
     const size_t need_rms = has_splits ? ctx->prealloc_size_add_rms_partials : 0;
     const uint64_t max_buf_alloc = std::min<uint64_t>(
@@ -18867,13 +18952,7 @@ static bool ggml_backend_vk_graph_reserve(ggml_backend_t backend, ggml_cgraph * 
         ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
     }
 
-    struct pending_scratch {
-        vk_buffer * slot;
-        size_t *    size_field;
-        size_t      size;
-        vk::MemoryRequirements mem_req;
-    };
-    std::vector<pending_scratch> pending;
+    std::vector<vk_pending_scratch_alloc> pending;
     pending.reserve(ssd::gpu::kVkMaxScratchBatch);
     if (change_x   && target_x   > 0) { pending.push_back({ &ctx->prealloc_x, &ctx->prealloc_size_x, target_x, {} }); }
     if (change_y   && target_y   > 0) { pending.push_back({ &ctx->prealloc_y, &ctx->prealloc_size_y, target_y, {} }); }
@@ -18914,22 +18993,11 @@ static bool ggml_backend_vk_graph_reserve(ggml_backend_t backend, ggml_cgraph * 
     // proactive reclamation and reported shortfall reflect the full batch (including driver
     // allocation granularity), never a single buffer's partial deficit.
     const size_t test_budget = g_vk_prealloc_test_limit.load(std::memory_order_relaxed);
+    const auto plan = ggml_vk_plan_scratch_admission(ctx, pending, test_budget);
     if (test_budget > 0) {
-        ssd::gpu::vk_scratch_alloc_req reqs[ssd::gpu::kVkMaxScratchBatch] = {};
-        for (size_t i = 0; i < pending.size(); ++i) {
-            reqs[i].alloc_bytes       = static_cast<size_t>(pending[i].mem_req.size);
-            reqs[i].device_heap_mask  = 1u;
-            reqs[i].has_host_fallback = false;
-        }
-        ssd::gpu::vk_heap_budget_snapshot heap_snap {};
-        heap_snap.measured         = true;
-        heap_snap.is_primary       = true;
-        heap_snap.eff_budget_bytes = test_budget;
-        heap_snap.usage_bytes      = 0;
-        const auto plan = ssd::gpu::vk_plan_scratch_batch_admission(reqs, pending.size(), &heap_snap, 1u);
         if (plan.action == ssd::gpu::vk_batch_admit_action::reclaim_and_check) {
             const size_t deficit = ssd::gpu::vk_heap_budget_deficit(
-                heap_snap.eff_budget_bytes, heap_snap.usage_bytes, plan.primary_need_bytes);
+                test_budget, 0, plan.primary_need_bytes);
             if (deficit > 0) {
                 const bool has_def = plan.deficit_exact;
                 ctx->has_last_reserve_failure = true;
@@ -18940,53 +19008,6 @@ static bool ggml_backend_vk_graph_reserve(ggml_backend_t backend, ggml_cgraph * 
             }
         }
     } else {
-        const auto req_flags_list = ggml_vk_device_memory_flags(ctx->device);
-        const vk::PhysicalDeviceMemoryProperties mem_props = ctx->device->physical_device.getMemoryProperties();
-        ssd::gpu::vk_scratch_alloc_req reqs[ssd::gpu::kVkMaxScratchBatch] = {};
-        uint32_t all_dev_heaps = 0;
-        for (size_t i = 0; i < pending.size(); ++i) {
-            reqs[i].alloc_bytes = static_cast<size_t>(pending[i].mem_req.size);
-            vk::MemoryRequirements mr = pending[i].mem_req;
-            for (const auto & req_flags : req_flags_list) {
-                const auto mtypes = ggml_vk_find_memory_properties(&mem_props, &mr, req_flags);
-                if (mtypes.empty()) {
-                    continue;
-                }
-                if (req_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) {
-                    for (uint32_t mt : mtypes) {
-                        const uint32_t h = mem_props.memoryTypes[mt].heapIndex;
-                        if (h < 32) {
-                            reqs[i].device_heap_mask |= (uint32_t(1) << h);
-                        }
-                    }
-                } else {
-                    reqs[i].has_host_fallback = true;
-                }
-            }
-            all_dev_heaps |= reqs[i].device_heap_mask;
-        }
-
-        const uint32_t n_heaps = std::min<uint32_t>(mem_props.memoryHeapCount, 32u);
-        ssd::gpu::vk_heap_budget_snapshot heap_snaps[32] = {};
-        for (uint32_t h = 0; h < n_heaps; ++h) {
-            if ((all_dev_heaps & (uint32_t(1) << h)) == 0) {
-                continue;
-            }
-            uint64_t budget_b = 0, usage_b = 0;
-            bool is_primary = false;
-            if (ggml_vk_device_local_heap_budget(ctx->device, h, &budget_b, &usage_b, &is_primary)) {
-                size_t tier_credit = 0;
-                if (is_primary) {
-                    (void) ggml_vk_oom_reclaimer_headroom(ctx->device->idx, &tier_credit);
-                }
-                heap_snaps[h].measured         = true;
-                heap_snaps[h].is_primary       = is_primary;
-                heap_snaps[h].eff_budget_bytes = ssd::gpu::vk_heap_effective_budget(budget_b, tier_credit);
-                heap_snaps[h].usage_bytes      = usage_b;
-            }
-        }
-
-        const auto plan = ssd::gpu::vk_plan_scratch_batch_admission(reqs, pending.size(), heap_snaps, n_heaps);
         if (plan.action == ssd::gpu::vk_batch_admit_action::reject_no_mem_type) {
             ctx->has_last_reserve_failure = true;
             ctx->last_reserve_failure     = { false, false, false, 0 };
@@ -19081,6 +19102,117 @@ static void ggml_backend_vk_pool_hold(ggml_backend_t backend, bool hold) {
     if (ctx) {
         ctx->pool_hold = hold;
     }
+}
+
+// Read-only query of the primary DEVICE_LOCAL scratch bytes required by ggml_backend_vk_graph_reserve
+// (including driver VkMemoryRequirements::size granularity), without mutating backend buffers or
+// invoking OOM reclaimers. Returns false if scratch exceeds device buffer/allocation limits or has
+// no matching memory type (non-pressure impossibility). Otherwise returns true and sets
+// *out_device_bytes and *out_exact (true only when *out_device_bytes is an exact full primary-heap
+// requirement).
+static bool ggml_backend_vk_graph_reserve_bytes(
+        ggml_backend_t        backend,
+        ggml_cgraph * const * graphs,
+        int                   n_graphs,
+        size_t *              out_device_bytes,
+        bool *                out_exact) {
+    if (out_device_bytes) { *out_device_bytes = 0; }
+    if (out_exact)        { *out_exact        = false; }
+    if (!backend || backend->iface.graph_reserve != ggml_backend_vk_graph_reserve) {
+        return true;
+    }
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    if (!ctx || !ctx->device) {
+        return true;
+    }
+
+    bool has_splits = false;
+    vk_prealloc_need need {};
+    ggml_vk_graph_reserve_size_need(ctx, graphs, n_graphs, need, has_splits);
+
+    const size_t need_rms = has_splits ? ctx->prealloc_size_add_rms_partials : 0;
+    const uint64_t max_buf_alloc = std::min<uint64_t>(
+        ctx->device->max_buffer_size, ctx->device->max_memory_allocation_size);
+    if (need.overflow ||
+        need.x > max_buf_alloc || need.y > max_buf_alloc ||
+        need.split_k > max_buf_alloc || need_rms > max_buf_alloc) {
+        return false;
+    }
+
+    const size_t cur_x   = ctx->prealloc_x ? ctx->prealloc_x->size : 0;
+    const size_t cur_y   = ctx->prealloc_y ? ctx->prealloc_y->size : 0;
+    const size_t cur_sk  = ctx->prealloc_split_k ? ctx->prealloc_split_k->size : 0;
+    const size_t cur_rms = ctx->prealloc_add_rms_partials ? ctx->prealloc_add_rms_partials->size : 0;
+
+    const size_t target_x   = ctx->pool_hold ? std::max(cur_x, need.x)        : need.x;
+    const size_t target_y   = ctx->pool_hold ? std::max(cur_y, need.y)        : need.y;
+    const size_t target_sk  = ctx->pool_hold ? std::max(cur_sk, need.split_k) : need.split_k;
+    const size_t target_rms = ctx->pool_hold ? std::max(cur_rms, need_rms)    : need_rms;
+
+    const bool change_x   = cur_x != target_x;
+    const bool change_y   = cur_y != target_y;
+    const bool change_sk  = cur_sk != target_sk;
+    const bool change_rms = cur_rms != target_rms;
+    const bool any_existing_replaced =
+        (change_x && cur_x > 0) || (change_y && cur_y > 0) ||
+        (change_sk && cur_sk > 0) || (change_rms && cur_rms > 0);
+
+    std::vector<vk_pending_scratch_alloc> pending;
+    pending.reserve(ssd::gpu::kVkMaxScratchBatch);
+    if (change_x   && target_x   > 0) { pending.push_back({ &ctx->prealloc_x, &ctx->prealloc_size_x, target_x, {} }); }
+    if (change_y   && target_y   > 0) { pending.push_back({ &ctx->prealloc_y, &ctx->prealloc_size_y, target_y, {} }); }
+    if (change_sk  && target_sk  > 0) { pending.push_back({ &ctx->prealloc_split_k, &ctx->prealloc_size_split_k, target_sk, {} }); }
+    if (change_rms && target_rms > 0) { pending.push_back({ &ctx->prealloc_add_rms_partials, nullptr, target_rms, {} }); }
+
+    if (pending.empty()) {
+        if (out_exact) { *out_exact = !any_existing_replaced; }
+        return true;
+    }
+
+    size_t total_aligned = 0;
+    try {
+        for (auto & p : pending) {
+            p.mem_req = ggml_vk_query_buffer_memory_requirements(ctx->device, p.size);
+            if (p.mem_req.size > ctx->device->max_memory_allocation_size) {
+                return false;
+            }
+            const size_t req_sz = static_cast<size_t>(p.mem_req.size);
+            total_aligned = total_aligned > SIZE_MAX - req_sz ? SIZE_MAX : total_aligned + req_sz;
+        }
+    } catch (const vk::SystemError & e) {
+        const int code = e.code().value();
+        if (code == int(vk::Result::eErrorOutOfHostMemory) || code == int(vk::Result::eErrorOutOfDeviceMemory)) {
+            return true; // memory pressure, unmeasured (*out_exact remains false)
+        }
+        return false;
+    }
+
+    const size_t test_budget = g_vk_prealloc_test_limit.load(std::memory_order_relaxed);
+    // Evaluate admission assuming the primary DEVICE_LOCAL heap is full (the condition under which
+    // an earlier mandatory pass buffer failed) so secondary-heap / host-fallback ambiguity is
+    // accurately reflected in *out_exact while *out_device_bytes always reports the aligned scratch size.
+    const auto plan = ggml_vk_plan_scratch_admission(ctx, pending, test_budget, /*assume_primary_full=*/true);
+    if (plan.action == ssd::gpu::vk_batch_admit_action::reject_no_mem_type) {
+        return false;
+    }
+    if (plan.action == ssd::gpu::vk_batch_admit_action::reclaim_and_check && plan.deficit_exact) {
+        if (out_device_bytes) { *out_device_bytes = plan.primary_need_bytes; }
+        if (out_exact)        { *out_exact        = !any_existing_replaced; }
+        return true;
+    }
+    // Host-fallback, unmeasured heap, or secondary-heap-absorbable batch: return aligned bytes for
+    // proactive headroom reclamation, but keep *out_exact = false so early refusals never report a
+    // partial or ambiguous exact deficit to KV compression.
+    if (out_device_bytes) { *out_device_bytes = total_aligned; }
+    return true;
+}
+
+static uint64_t ggml_backend_vk_max_flops_per_submit(ggml_backend_t backend) {
+    if (!backend || backend->iface.graph_reserve != ggml_backend_vk_graph_reserve) {
+        return 0;
+    }
+    const ggml_backend_vk_context * ctx = (const ggml_backend_vk_context *) backend->context;
+    return ctx && ctx->device ? ctx->device->max_flops_per_submit : 0;
 }
 
 // TODO: enable async and synchronize
@@ -22655,6 +22787,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_pool_hold") == 0) {
         return (void *) ggml_backend_vk_pool_hold;
+    }
+    if (strcmp(name, "ggml_backend_vk_graph_reserve_bytes") == 0) {
+        return (void *) ggml_backend_vk_graph_reserve_bytes;
+    }
+    if (strcmp(name, "ggml_backend_vk_max_flops_per_submit") == 0) {
+        return (void *) ggml_backend_vk_max_flops_per_submit;
     }
     if (strcmp(name, "ggml_vk_test_set_sync_staging_limit") == 0) {
         return (void *) ggml_backend_vk_test_set_sync_staging_limit;

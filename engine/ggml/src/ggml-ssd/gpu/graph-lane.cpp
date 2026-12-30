@@ -982,7 +982,8 @@ struct lane {
         if (pool_hold) { pool_hold(backend, true); }
     }
     // Pre-reserve the backend's internal scratch buffers (e.g. Vulkan prealloc_x/y/split_k/add_rms_partials)
-    // across all usable declared formats for both small-row (mul_mat_vec) and full-pass (mul_mm) dispatches
+    // across all usable declared formats and reachable routed row counts in [1, max_rows] (small-row matvec,
+    // mul_mm workgroup-N tile boundaries where split-K can peak strictly below max_rows, and unsliced cutoffs)
     // so scratch OOM falls back cleanly to the CPU instead of aborting inside graph_compute.
     bool reserve_backend_formats(int max_rows) {
         if (!backend || !backend->iface.graph_reserve || max_rows <= 0) { return true; }
@@ -991,16 +992,43 @@ struct lane {
             if (fmt.usable) { ++usable_count; }
         }
         if (usable_count == 0) { return true; }
-        int row_counts[3] = { 1, 0, 0 };
-        size_t n_row_counts = 1;
+        std::vector<int> row_counts;
+        row_counts.reserve(64);
+        row_counts.push_back(1);
         if (max_rows > 1) {
-            const int mid = std::min(max_rows, 8);
-            row_counts[n_row_counts++] = mid;
-            if (max_rows > mid) {
-                row_counts[n_row_counts++] = max_rows;
+            row_counts.push_back(std::min(max_rows, 8));
+        }
+        const int dense_cap = std::min(max_rows, 4096);
+        for (int r = 32; r <= dense_cap; r += 32) {
+            row_counts.push_back(r);
+        }
+        if (max_rows >= 255) {
+            row_counts.push_back(255);
+        }
+        for (int r = 4096 + 128; r < max_rows; r += 128) {
+            row_counts.push_back(r);
+        }
+        if (ggml_backend_reg_t reg = device ? ggml_backend_dev_backend_reg(device) : nullptr) {
+            using max_flops_fn = uint64_t (*)(ggml_backend_t);
+            if (auto get_flops = reinterpret_cast<max_flops_fn>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_max_flops_per_submit"))) {
+                const uint64_t max_flops = get_flops(backend);
+                auto add_slice_cutoff = [&](uint64_t k, uint64_t m) {
+                    if (max_flops == 0 || k == 0 || m == 0) { return; }
+                    const uint64_t cut = max_flops / (k * m);
+                    if (cut >= 256 && cut < uint64_t(max_rows)) {
+                        row_counts.push_back(int(cut));
+                    }
+                };
+                add_slice_cutoff(uint64_t(latent), uint64_t(hidden));
+                add_slice_cutoff(uint64_t(hidden), uint64_t(latent));
             }
         }
-        const size_t combos = usable_count * n_row_counts;
+        row_counts.push_back(max_rows);
+        std::sort(row_counts.begin(), row_counts.end());
+        row_counts.erase(std::unique(row_counts.begin(), row_counts.end()), row_counts.end());
+
+        const size_t combos = usable_count * row_counts.size();
         const size_t nodes = combos * 12 + 16;
         const size_t mem_bytes = ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false);
         ggml_init_params params{ mem_bytes, nullptr, true };
@@ -1011,8 +1039,7 @@ struct lane {
         for (const auto & fmt : formats) {
             if (!fmt.usable) { continue; }
             const bool gated = fmt.gate != GGML_TYPE_COUNT;
-            for (size_t ri = 0; ri < n_row_counts; ++ri) {
-                const int rows = row_counts[ri];
+            for (int rows : row_counts) {
                 ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, rows);
                 ggml_tensor * up = ggml_new_tensor_2d(ctx, fmt.up, latent, hidden);
                 ggml_tensor * u = ggml_mul_mat(ctx, up, x);
