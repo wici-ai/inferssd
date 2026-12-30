@@ -790,6 +790,7 @@ static void test_loop_diag_real_update_slots(const fs::path & model) {
             task.id = reader.get_new_id();
             task.tokens = server_tokens(llama_tokens(4, 42), false);
             task.params.n_predict = 3;
+            task.params.sampling.temp = 0;
             task.params.sampling.ignore_eos = true;
             reader.post_task(std::move(task));
             auto res = reader.next([] { return false; });
