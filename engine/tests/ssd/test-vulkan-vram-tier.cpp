@@ -2444,9 +2444,9 @@ int main() {
                 return g;
             };
 
-            // Match the production row-sweep schedule (1, 8, multiples of 32 up to max_rows,
+            // Match the production row-sweep schedule (1, 8, 255, multiples of 32 up to max_rows,
             // plus max_flops_per_submit slice cutoff if inside [256, max_rows)).
-            std::vector<int> swept = { 1, 8 };
+            std::vector<int> swept = { 1, 8, 255 };
             for (int r = 32; r <= 1024; r += 32) { swept.push_back(r); }
             if (get_max_flops) {
                 const uint64_t max_flops = get_max_flops(vk_be);
@@ -2496,7 +2496,7 @@ int main() {
                 cguard sub_cg{ sub_ctx };
                 size_t extra_bytes = 1;
                 bool extra_exact = false;
-                if (!get_reserve_bytes(vk_be, &g_sub, 1, &extra_bytes, &extra_exact) || extra_bytes != 0) {
+                if (!get_reserve_bytes(vk_be, &g_sub, 1, &extra_bytes, &extra_exact) || extra_bytes != 0 || !extra_exact) {
                     std::fprintf(stderr, "15b: sub-group range [%d..%d] required %zu extra scratch bytes after swept 1024 reserve\n",
                                  lo, chunk_rows.back(), extra_bytes);
                     fail("15b: swept 1024 reserve did not cover every row count in [1, 1024]");

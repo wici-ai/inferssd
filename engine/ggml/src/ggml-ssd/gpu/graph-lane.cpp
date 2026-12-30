@@ -2494,6 +2494,9 @@ struct lane {
                 } catch (const std::exception & e) {
                     failure = e.what();
                     free_prefill_ctx(b);
+                    // An earlier chunk may still read this same SSD slot. Let the caller
+                    // synchronize before returning credits or draining further reads.
+                    if (!allow_blocking) { return b; }
                     release_prefill_credits(b.items);
                     b.items.clear();
                     b.has_ssd = false;
@@ -2567,7 +2570,7 @@ struct lane {
                     staged = {};
                     next_slot = double_buf ? (1 - inflight.slot_idx) : 0;
                 }
-            } else if (staged.ready) {
+            } else if (!staged.items.empty()) {
                 release_prefill_credits(staged.items);
                 free_prefill_ctx(staged);
             }

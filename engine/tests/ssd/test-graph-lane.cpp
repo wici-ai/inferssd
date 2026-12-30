@@ -134,6 +134,8 @@ struct fake_uma_device {
     bool                     virtual_time        = false;
     int                      buft_allocs         = 0;
     int                      graph_launches      = 0;
+    bool                     graph_pending       = false;
+    bounded_ring_state *     fail_staging_ring   = nullptr;
     int                      in_place_weights    = 0;
     bool                     fail_graph_reserve  = false;
     int                      graph_reserve_calls = 0;
@@ -220,7 +222,10 @@ ggml_backend_buffer_t fake_uma_import_no_res(ggml_backend_dev_t dev, void * ptr,
     static const ggml_backend_buffer_i iface = {
         /* .free_buffer   = */ fake_uma_buf_free_borrowed,
         /* .get_base      = */ fake_uma_buf_get_base,
-        /* .init_tensor   = */ nullptr,
+        /* .init_tensor   = */ [](ggml_backend_buffer_t buf, ggml_tensor *) {
+            auto * state = static_cast<fake_uma_device *>(buf->buft->context);
+            return state->fail_staging_ring && state->graph_pending ? GGML_STATUS_ALLOC_FAILED : GGML_STATUS_SUCCESS;
+        },
         /* .memset_tensor = */ fake_uma_buf_memset,
         /* .set_tensor    = */ fake_uma_buf_set,
         /* .get_tensor    = */ fake_uma_buf_get,
@@ -318,9 +323,13 @@ void fake_uma_backend_free(ggml_backend_t backend) {
 }
 void fake_uma_backend_sync(ggml_backend_t backend) {
     auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
+    if (ctx->dev->graph_pending && ctx->dev->fail_staging_ring && !ctx->dev->fail_staging_ring->active) {
+        fail("failed staging returned the SSD credit before the previous chunk synchronized");
+    }
     auto work = std::move(ctx->queued);
     ctx->queued.clear();
     for (auto & fn : work) { fn(); }
+    ctx->dev->graph_pending = false;
 }
 // A clock that only the synthetic device moves. A case that asserts on fitted costs gives it to its lane
 // (runtime_services::clock_us) and sets virtual_time on its device: the lane then times each batch at exactly the
@@ -332,6 +341,7 @@ double virtual_clock_us() { return double(virtual_us.load(std::memory_order_rela
 enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
     ++ctx->dev->graph_launches;
+    ctx->dev->graph_pending = true;
     const int delay_us = ctx->dev->extra_row_delay_us;
     const int copied_delay_us = ctx->dev->copied_weight_delay_us;
     // Defer graph execution until synchronize() so ping-pong double-buffering truly prepares the next batch
@@ -2478,6 +2488,25 @@ void weight_before_ffn_suite(const ssd::gpu::provider_v1 & provider, const ssd::
             fail("weight_before_ffn 65-row SSD chunked prefill miscounted logical experts or routes");
         }
         fake_dev->fail_reserve_if_rows_exceed_admitted = false;
+
+        // Force more chunks than fit in one work slot, then fail tensor placement
+        // in the alternate slot while the first graph still owns the SSD credit.
+        bounded_ring_state failed_ring(1, 1);
+        ssd_tr[0].stage_context = &failed_ring;
+        constexpr int copies = 9;
+        std::vector<int32_t> repeated(big_rows * copies, 0);
+        std::vector<float> repeated_w(big_rows * copies, 1.0f / copies);
+        fake_dev->fail_staging_ring = &failed_ring;
+        if (provider.prefill->prepare(lane, requests.data(), 1, plan, error, sizeof(error)) ||
+                provider.prefill->launch(lane, big_input.data(), size_t(width) * sizeof(float),
+                    repeated.data(), repeated_w.data(), copies, big_rows, ssd_tr.data(), 1, &options, error, sizeof(error))) {
+            fail(error);
+        }
+        if (!provider.prefill->finish(lane, act65.data(), width, &st65, error, sizeof(error)) ||
+                failed_ring.active != 0 || failed_ring.released != 1) {
+            fail("failed chunk preparation did not return exactly one SSD credit");
+        }
+        fake_dev->fail_staging_ring = nullptr;
     }
 
     std::printf("GRAPH_LANE_WEIGHT_BEFORE_FFN_PASS label=%s prefill_rel_l2=%.7g decode_rel_l2=%.7g rows_decode_rel_l2=%.7g\n",
