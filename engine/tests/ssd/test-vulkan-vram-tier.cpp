@@ -2410,6 +2410,7 @@ int main() {
         using reserve_bytes_fn = bool (*)(ggml_backend_t, ggml_cgraph * const *, int, size_t *, bool *);
         using get_prealloc_fn  = void (*)(ggml_backend_t, size_t *, size_t *, size_t *, size_t *);
         using pool_hold_fn     = void (*)(ggml_backend_t, bool);
+        using max_flops_fn     = uint64_t (*)(ggml_backend_t);
         auto get_reserve_bytes = vk_reg
             ? reinterpret_cast<reserve_bytes_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_graph_reserve_bytes"))
             : nullptr;
@@ -2418,6 +2419,9 @@ int main() {
             : nullptr;
         auto set_pool_hold = vk_reg
             ? reinterpret_cast<pool_hold_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_pool_hold"))
+            : nullptr;
+        auto get_max_flops = vk_reg
+            ? reinterpret_cast<max_flops_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_backend_vk_max_flops_per_submit"))
             : nullptr;
         if (get_reserve_bytes && get_prealloc) {
             ggml_backend_t vk_be = ggml_backend_dev_init(device, nullptr);
@@ -2440,9 +2444,19 @@ int main() {
                 return g;
             };
 
+            // Match the production row-sweep schedule (1, 8, multiples of 32 up to max_rows,
+            // plus max_flops_per_submit slice cutoff if inside [256, max_rows)).
             std::vector<int> swept = { 1, 8 };
             for (int r = 32; r <= 1024; r += 32) { swept.push_back(r); }
-            swept.push_back(255);
+            if (get_max_flops) {
+                const uint64_t max_flops = get_max_flops(vk_be);
+                const uint64_t cut = max_flops / (uint64_t(2048) * uint64_t(2048));
+                if (cut >= 256 && cut < 1024) {
+                    swept.push_back(int(cut));
+                }
+            }
+            std::sort(swept.begin(), swept.end());
+            swept.erase(std::unique(swept.begin(), swept.end()), swept.end());
             ggml_context * gctx = nullptr;
             ggml_cgraph * g_swept = build_f16_graph(swept, gctx);
             if (!g_swept) { fail("15b: failed to build swept graph"); }
@@ -2471,23 +2485,26 @@ int main() {
                 post_bytes != 0 || !post_exact) {
                 fail("15b: already-reserved graph should report 0 additional bytes with exact=true");
             }
-            // Smaller routed groups must NEVER grow prealloc_x/y/split_k beyond the swept reservation.
-            for (int sub_rows : { 1, 8, 32, 64, 96, 128, 192, 255, 256, 320, 512, 1024 }) {
+            // Verify EVERY row count in [1, 1024] requires 0 additional scratch bytes after the
+            // swept 1024 reservation (covering all non-multiples of 32 and split-K/slice cutoffs).
+            for (int lo = 1; lo <= 1024; lo += 64) {
+                std::vector<int> chunk_rows;
+                for (int r = lo; r < lo + 64 && r <= 1024; ++r) { chunk_rows.push_back(r); }
                 ggml_context * sub_ctx = nullptr;
-                ggml_cgraph * g_sub = build_f16_graph({ sub_rows }, sub_ctx);
+                ggml_cgraph * g_sub = build_f16_graph(chunk_rows, sub_ctx);
                 if (!g_sub) { fail("15b: failed to build sub-group graph"); }
                 cguard sub_cg{ sub_ctx };
                 size_t extra_bytes = 1;
                 bool extra_exact = false;
                 if (!get_reserve_bytes(vk_be, &g_sub, 1, &extra_bytes, &extra_exact) || extra_bytes != 0) {
-                    std::fprintf(stderr, "15b: sub-group rows=%d required %zu extra scratch bytes after swept 1024 reserve\n",
-                                 sub_rows, extra_bytes);
-                    fail("15b: swept 1024 reserve did not cover smaller routed group");
+                    std::fprintf(stderr, "15b: sub-group range [%d..%d] required %zu extra scratch bytes after swept 1024 reserve\n",
+                                 lo, chunk_rows.back(), extra_bytes);
+                    fail("15b: swept 1024 reserve did not cover every row count in [1, 1024]");
                 }
             }
 
             // Exercise the real Vulkan VRAM tier on a 1024-token pass with F16 2048x2048 experts where
-            // expert 0 receives 64 routed rows and expert 1 receives 128 routed rows.
+            // expert 0 receives 37 rows (non-multiple of 32) and expert 1 receives 128 routed rows.
             constexpr int big_dim = 2048;
             const size_t f16_mat_bytes = ggml_row_size(GGML_TYPE_F16, big_dim) * size_t(big_dim);
             const declared_layout big_layout(big_dim, big_dim, 2, { { GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16 } });
@@ -2510,7 +2527,7 @@ int main() {
             std::vector<float> big_out(size_t(1024) * big_dim, 0.0f);
             std::vector<int32_t> big_routes(1024, -1);
             std::vector<float> big_rw(1024, 1.0f);
-            for (int t = 0; t < 64; ++t) { big_routes[size_t(t)] = 0; }
+            for (int t = 0; t < 37; ++t) { big_routes[size_t(t)] = 0; }
             for (int t = 64; t < 192; ++t) { big_routes[size_t(t)] = 1; }
             ssd_vram_request big_reqs[2] = {
                 make_request(0, 0, 1.0f, f16_mat_bytes, f16_mat_bytes, f16_mat_bytes),

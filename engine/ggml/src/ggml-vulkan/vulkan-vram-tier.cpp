@@ -1871,6 +1871,16 @@ struct vk_tier {
             ? reinterpret_cast<ggml_backend_get_last_reserve_failure_fn>(
                   ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME))
             : nullptr;
+        using buf_on_primary_fn_t = bool (*)(ggml_backend_buffer_t);
+        using scratch_on_primary_fn_t = bool (*)(ggml_backend_t);
+        auto get_buf_on_primary = reg
+            ? reinterpret_cast<buf_on_primary_fn_t>(
+                  ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_on_primary_heap"))
+            : nullptr;
+        auto get_scratch_on_primary = reg
+            ? reinterpret_cast<scratch_on_primary_fn_t>(
+                  ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_scratch_on_primary_heap"))
+            : nullptr;
 
         const ssd::gpu::vk_prefill_mandatory_spec spec = {
             gpu_prefill_gather_ok, ntokens, x_rows,
@@ -1899,6 +1909,12 @@ struct vk_tier {
             },
             [&](ggml_backend_alloc_failure_info * info) -> bool {
                 return get_res_fail != nullptr && get_res_fail(backend, info);
+            },
+            [&](ggml_backend_buffer_t buf) -> bool {
+                return !get_buf_on_primary || get_buf_on_primary(buf);
+            },
+            [&]() -> bool {
+                return !get_scratch_on_primary || get_scratch_on_primary(backend);
             },
             mandatory,
             last_pass_fail,

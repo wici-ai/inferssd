@@ -1258,6 +1258,7 @@ struct vk_buffer_struct {
     bool sparse = false;
     bool sparse_host_backed = false;
     bool concurrent_transfer = false;
+    bool on_primary_heap = true;
     uint32_t sparse_memory_type = 0;
     uint32_t sparse_memory_heap = 0;
     size_t sparse_block = 0;
@@ -3495,13 +3496,12 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             [](const vk::MemoryPropertyFlags & flags) {
                 return bool(flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
             });
+        const uint32_t primary_heap = ggml_vk_select_primary_device_local_heap(device, mem_props);
         for (;;) {
             bool done = false;
             std::exception_ptr last_err;
             uint32_t rejected_heap_mask = 0;
-            bool all_failed_measured = true;
-            bool any_measured_budget = false;
-            size_t min_budget_deficit = SIZE_MAX;
+            ssd::gpu::vk_single_alloc_deficit_tracker deficit_tracker{ primary_heap };
             for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
                 const auto & req_flags = *it;
 
@@ -3513,8 +3513,8 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                 buf->memory_property_flags = req_flags;
 
                 for (auto mtype_it = memory_type_indices.begin(); mtype_it != memory_type_indices.end(); mtype_it++) {
+                    const uint32_t heap_idx = mem_props.memoryTypes[*mtype_it].heapIndex;
                     if (req_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) {
-                        const uint32_t heap_idx = mem_props.memoryTypes[*mtype_it].heapIndex;
                         if (heap_idx < 32 && (rejected_heap_mask & (1u << heap_idx))) {
                             last_err = std::make_exception_ptr(vk::OutOfDeviceMemoryError("Insufficient device-local memory budget"));
                             continue;
@@ -3524,22 +3524,18 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                             if (heap_idx < 32) {
                                 rejected_heap_mask |= (1u << heap_idx);
                             }
-                            if (admit_deficit > 0) {
-                                any_measured_budget = true;
-                                min_budget_deficit = std::min(min_budget_deficit, admit_deficit);
-                            } else {
-                                all_failed_measured = false;
-                            }
+                            deficit_tracker.note_device_local_budget_reject(heap_idx, admit_deficit);
                             last_err = std::make_exception_ptr(vk::OutOfDeviceMemoryError("Insufficient device-local memory budget"));
                             continue;
                         }
                     }
                     try {
                         buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
+                        buf->on_primary_heap = device->uma || (primary_heap != UINT32_MAX && heap_idx == primary_heap);
                         done = true;
                         break;
                     } catch (const vk::SystemError& e) {
-                        all_failed_measured = false;
+                        deficit_tracker.note_unmeasured_failure();
                         last_err = std::current_exception();
                     }
                 }
@@ -3561,9 +3557,8 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                                   device->idx, mem_req.size / 1048576.0, freed / 1048576.0);
                     continue;
                 }
-                g_vk_admit_has_deficit   = (any_measured_budget && all_failed_measured &&
-                                            min_budget_deficit > 0 && min_budget_deficit != SIZE_MAX);
-                g_vk_admit_deficit_bytes = g_vk_admit_has_deficit ? min_budget_deficit : 0;
+                g_vk_admit_has_deficit   = deficit_tracker.has_exact_primary_deficit();
+                g_vk_admit_deficit_bytes = deficit_tracker.exact_primary_deficit_bytes();
                 device->device.destroyBuffer(buf->buffer);
                 std::rethrow_exception(last_err);
             }
@@ -19207,6 +19202,25 @@ static bool ggml_backend_vk_graph_reserve_bytes(
     return true;
 }
 
+static bool ggml_backend_vk_buffer_on_primary_heap(ggml_backend_buffer_t buffer) {
+    if (!buffer || buffer->iface.get_base != ggml_backend_vk_buffer_get_base || !buffer->context) {
+        return true;
+    }
+    const auto * bufctx = static_cast<const ggml_backend_vk_buffer_context *>(buffer->context);
+    return !bufctx->dev_buffer || bufctx->dev_buffer->on_primary_heap;
+}
+
+static bool ggml_backend_vk_scratch_on_primary_heap(ggml_backend_t backend) {
+    if (!backend || backend->iface.graph_reserve != ggml_backend_vk_graph_reserve || !backend->context) {
+        return true;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    return (!ctx->prealloc_x || ctx->prealloc_x->on_primary_heap) &&
+           (!ctx->prealloc_y || ctx->prealloc_y->on_primary_heap) &&
+           (!ctx->prealloc_split_k || ctx->prealloc_split_k->on_primary_heap) &&
+           (!ctx->prealloc_add_rms_partials || ctx->prealloc_add_rms_partials->on_primary_heap);
+}
+
 static uint64_t ggml_backend_vk_max_flops_per_submit(ggml_backend_t backend) {
     if (!backend || backend->iface.graph_reserve != ggml_backend_vk_graph_reserve) {
         return 0;
@@ -22790,6 +22804,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_graph_reserve_bytes") == 0) {
         return (void *) ggml_backend_vk_graph_reserve_bytes;
+    }
+    if (strcmp(name, "ggml_backend_vk_buffer_on_primary_heap") == 0) {
+        return (void *) ggml_backend_vk_buffer_on_primary_heap;
+    }
+    if (strcmp(name, "ggml_backend_vk_scratch_on_primary_heap") == 0) {
+        return (void *) ggml_backend_vk_scratch_on_primary_heap;
     }
     if (strcmp(name, "ggml_backend_vk_max_flops_per_submit") == 0) {
         return (void *) ggml_backend_vk_max_flops_per_submit;

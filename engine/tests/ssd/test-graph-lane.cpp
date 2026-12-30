@@ -142,6 +142,9 @@ struct fake_uma_device {
     int                      pool_hold_true_calls  = 0;
     int                      pool_hold_false_calls = 0;
     std::set<int>            reserved_mul_mat_rows;
+    int                      max_dispatched_mul_mat_rows = 0;
+    bool                     fail_reserve_if_rows_exceed_admitted = false;
+    int                      admitted_max_mul_mat_rows = 0;
     size_t                   total_mem           = size_t(4) << 30;
     size_t                   allocated_mem       = 0;
 };
@@ -333,6 +336,13 @@ enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgr
     const int copied_delay_us = ctx->dev->copied_weight_delay_us;
     // Defer graph execution until synchronize() so ping-pong double-buffering truly prepares the next batch
     // in slot 1 while this batch's inputs/weights still reside unread in slot 0.
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const ggml_tensor * n = ggml_graph_node(graph, i);
+        if (n && n->op == GGML_OP_MUL_MAT && n->src[1]) {
+            ctx->dev->max_dispatched_mul_mat_rows =
+                std::max(ctx->dev->max_dispatched_mul_mat_rows, int(n->src[1]->ne[1]));
+        }
+    }
     ctx->queued.push_back([ctx, graph, delay_us, copied_delay_us] {
         int64_t copied_weights = 0;
         if (ctx->dev->track_range_lo && ctx->dev->track_range_hi) {
@@ -378,6 +388,7 @@ bool fake_uma_backend_graph_reserve(ggml_backend_t backend, ggml_cgraph * const 
     auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
     if (n_graphs <= 0) {
         ++ctx->dev->graph_reserve_empty_calls;
+        ctx->dev->admitted_max_mul_mat_rows = 0;
         return true;
     }
     for (int g = 0; g < n_graphs; ++g) {
@@ -386,7 +397,12 @@ bool fake_uma_backend_graph_reserve(ggml_backend_t backend, ggml_cgraph * const 
         for (int i = 0; i < n_nodes; ++i) {
             const ggml_tensor * node = ggml_graph_node(graphs[g], i);
             if (node && node->op == GGML_OP_MUL_MAT && node->src[1]) {
-                ctx->dev->reserved_mul_mat_rows.insert(int(node->src[1]->ne[1]));
+                const int rows = int(node->src[1]->ne[1]);
+                if (ctx->dev->fail_reserve_if_rows_exceed_admitted &&
+                        rows > ctx->dev->admitted_max_mul_mat_rows) {
+                    return false;
+                }
+                ctx->dev->reserved_mul_mat_rows.insert(rows);
             }
         }
     }
@@ -2195,7 +2211,7 @@ void biased_swiglu_oai_suite(const ssd::gpu::provider_v1 & provider, const ssd::
 }
 
 void weight_before_ffn_suite(const ssd::gpu::provider_v1 & provider, const ssd::runtime_services & services,
-        const char * label) {
+        const char * label, fake_uma_device * fake_dev = nullptr) {
     constexpr int width = 64, expanded = 96, all_experts = 4, rows = 3, slots = 2;
     const std::array<int32_t, 2> ids = { 3, 1 };
     const auto input = normal(size_t(rows) * width, 8101);
@@ -2357,6 +2373,113 @@ void weight_before_ffn_suite(const ssd::gpu::provider_v1 & provider, const ssd::
             m_req.data(), m_row.data(), m_w.data(), 4, &bad_bias.activation, error, sizeof(error))) {
         fail("graph lane multi-row decode accepted weight_before_ffn with expert bias");
     }
+
+    // Duplicate-route prefill crossing the admitted pass token boundary (31 tokens, expert 0
+    // receives 32 RAM routes and 65 SSD-staged routes): oversized weight_before_ffn groups must
+    // be chunked to <= pass_tokens so execution never grows backend scratch past reserve_pass(31),
+    // while preserving distinct per-route weights and exact SSD ring credit release.
+    if (fake_dev) {
+        constexpr int big_rows = 31;
+        const auto big_input = normal(size_t(big_rows) * width, 8201);
+        fake_dev->reserved_mul_mat_rows.clear();
+        fake_dev->max_dispatched_mul_mat_rows = 0;
+        fake_dev->fail_reserve_if_rows_exceed_admitted = false;
+        if (provider.elastic->reserve_pass(lane, big_rows, error, sizeof(error))) { fail(error); }
+        if (fake_dev->reserved_mul_mat_rows.empty() || *fake_dev->reserved_mul_mat_rows.rbegin() != big_rows) {
+            fail("weight_before_ffn 31-token reserve_pass did not cap admitted rows at 31");
+        }
+        fake_dev->admitted_max_mul_mat_rows = big_rows;
+        fake_dev->fail_reserve_if_rows_exceed_admitted = true;
+
+        // 1) RAM transient: token 0 -> [0, 0] with distinct weights, tokens 1..30 -> [0, 1] (expert 0 = 32 rows > 31).
+        std::vector<int32_t> r32(size_t(big_rows) * 2);
+        std::vector<float>   w32(size_t(big_rows) * 2);
+        r32[0] = 0; w32[0] = 0.25f;
+        r32[1] = 0; w32[1] = 0.75f;
+        for (int t = 1; t < big_rows; ++t) {
+            r32[size_t(t) * 2 + 0] = 0; w32[size_t(t) * 2 + 0] = 0.30f + 0.01f * float(t);
+            r32[size_t(t) * 2 + 1] = 1; w32[size_t(t) * 2 + 1] = 0.70f - 0.01f * float(t);
+        }
+        std::vector<float> act32(size_t(big_rows) * width, 0.0f);
+        ssd_vram_prefill_stats st32 = {};
+        if (provider.prefill->prepare(lane, requests.data(), 2, plan, error, sizeof(error)) ||
+                !provider.prefill->transient_available(lane) ||
+                provider.prefill->launch(lane, big_input.data(), size_t(width) * sizeof(float),
+                    r32.data(), w32.data(), 2, big_rows, transients.data(), 2, &options, error, sizeof(error)) ||
+                provider.prefill->finish(lane, act32.data(), width, &st32, error, sizeof(error))) {
+            fail(error[0] ? error : "weight_before_ffn 32-row duplicate-route prefill failed");
+        }
+        std::vector<float> exp32(size_t(big_rows) * width, 0.0f);
+        for (int t = 0; t < big_rows; ++t) {
+            for (int s = 0; s < 2; ++s) {
+                const size_t idx = size_t(t) * 2 + size_t(s);
+                const auto dp = eval_pre(size_t(r32[idx]), big_input.data() + size_t(t) * width, w32[idx]);
+                for (int c = 0; c < width; ++c) { exp32[size_t(t) * width + c] += dp[size_t(c)]; }
+            }
+        }
+        const double rel32 = rel_err(act32, exp32);
+        if (!(rel32 < 2e-5)) {
+            std::fprintf(stderr, "test-graph-lane: %s weight_before_ffn 32-row chunked prefill rel_l2=%.7g\n", label, rel32);
+            fail("weight_before_ffn 32-row chunked prefill parity");
+        }
+        if (fake_dev->max_dispatched_mul_mat_rows > big_rows ||
+                *fake_dev->reserved_mul_mat_rows.rbegin() > big_rows) {
+            fail("weight_before_ffn 32-row prefill dispatched matmul exceeding admitted pass_tokens=31");
+        }
+        if (st32.ssd_transient_experts != 2 || st32.ssd_transient_routes != uint64_t(big_rows) * 2) {
+            fail("weight_before_ffn 32-row chunked prefill miscounted logical experts or routes");
+        }
+
+        // 2) SSD-staged transient with bounded depth=1 ring: expert 0 gets 65 rows (3 chunks: 31+31+3).
+        bounded_ring_state ring(2, /*d=*/1);
+        std::array<ssd_vram_prefill_transient, 2> ssd_tr = transients;
+        for (size_t e = 0; e < 2; ++e) {
+            ssd_tr[e].source = SSD_VRAM_PREFILL_TRANSIENT_SSD;
+            ssd_tr[e].stage = bounded_ring_state::call;
+            ssd_tr[e].stage_context = &ring;
+        }
+        std::vector<int32_t> r65(size_t(big_rows) * 3);
+        std::vector<float>   w65(size_t(big_rows) * 3);
+        for (int t = 0; t < big_rows; ++t) {
+            r65[size_t(t) * 3 + 0] = 0; w65[size_t(t) * 3 + 0] = 0.20f;
+            r65[size_t(t) * 3 + 1] = 0; w65[size_t(t) * 3 + 1] = 0.50f;
+            r65[size_t(t) * 3 + 2] = (t < 3) ? 0 : 1; w65[size_t(t) * 3 + 2] = 0.30f;
+        }
+        fake_dev->max_dispatched_mul_mat_rows = 0;
+        std::vector<float> act65(size_t(big_rows) * width, 0.0f);
+        ssd_vram_prefill_stats st65 = {};
+        if (provider.prefill->prepare(lane, requests.data(), 2, plan, error, sizeof(error)) ||
+                provider.prefill->launch(lane, big_input.data(), size_t(width) * sizeof(float),
+                    r65.data(), w65.data(), 3, big_rows, ssd_tr.data(), 2, &options, error, sizeof(error)) ||
+                provider.prefill->finish(lane, act65.data(), width, &st65, error, sizeof(error))) {
+            fail(error[0] ? error : "weight_before_ffn 65-row SSD chunked prefill failed");
+        }
+        std::vector<float> exp65(size_t(big_rows) * width, 0.0f);
+        for (int t = 0; t < big_rows; ++t) {
+            for (int s = 0; s < 3; ++s) {
+                const size_t idx = size_t(t) * 3 + size_t(s);
+                const auto dp = eval_pre(size_t(r65[idx]), big_input.data() + size_t(t) * width, w65[idx]);
+                for (int c = 0; c < width; ++c) { exp65[size_t(t) * width + c] += dp[size_t(c)]; }
+            }
+        }
+        const double rel65 = rel_err(act65, exp65);
+        if (!(rel65 < 2e-5)) {
+            std::fprintf(stderr, "test-graph-lane: %s weight_before_ffn 65-row SSD chunked prefill rel_l2=%.7g\n", label, rel65);
+            fail("weight_before_ffn 65-row SSD chunked prefill parity");
+        }
+        if (fake_dev->max_dispatched_mul_mat_rows > big_rows ||
+                *fake_dev->reserved_mul_mat_rows.rbegin() > big_rows) {
+            fail("weight_before_ffn 65-row SSD prefill dispatched matmul exceeding admitted pass_tokens=31");
+        }
+        if (ring.active != 0 || ring.released != 2 || ring.max_active > 1) {
+            fail("weight_before_ffn 65-row SSD chunked prefill violated bounded ring credit lifecycle");
+        }
+        if (st65.ssd_transient_experts != 2 || st65.ssd_transient_routes != uint64_t(big_rows) * 3) {
+            fail("weight_before_ffn 65-row SSD chunked prefill miscounted logical experts or routes");
+        }
+        fake_dev->fail_reserve_if_rows_exceed_admitted = false;
+    }
+
     std::printf("GRAPH_LANE_WEIGHT_BEFORE_FFN_PASS label=%s prefill_rel_l2=%.7g decode_rel_l2=%.7g rows_decode_rel_l2=%.7g\n",
         label, pre_rel, dec_rel, mdec_rel);
     provider.api->destroy(lane);
@@ -2800,7 +2923,7 @@ int main() {
         bias_services.gpu = synthetic_provider;
         bias_services.gpu_device = bias_ord;
         biased_swiglu_oai_suite(*synthetic_provider, bias_services, "synthetic");
-        weight_before_ffn_suite(*synthetic_provider, bias_services, "synthetic");
+        weight_before_ffn_suite(*synthetic_provider, bias_services, "synthetic", &bias_dev);
         nvfp4_situ_scaled_suite(*synthetic_provider, bias_services, &bias_dev.device, "synthetic");
     }
     if (!provider) {

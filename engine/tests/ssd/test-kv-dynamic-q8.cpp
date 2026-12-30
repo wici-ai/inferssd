@@ -5513,6 +5513,157 @@ bool test_vulkan_admission_and_vmm_rounding(
         ok = require(!run_seq_scratch(6 * MiB, 0, false, false, fs_imposs) &&
                      fs_imposs.cause == SSD_RESERVE_FAIL_OTHER && !fs_imposs.has_deficit,
                      "10k-seq-scratch: impossible scratch marks early refusal SSD_RESERVE_FAIL_OTHER") && ok;
+
+        // 10k-seq-two-heap: two eligible DEVICE_LOCAL heaps where primary is 4 MiB over budget and
+        // secondary BAR is full (0 free). A 16 MiB work allocation sees 20 MiB deficit on primary and
+        // 16 MiB on secondary: the tracker must preserve the primary heap's 20 MiB deficit (never
+        // taking the smaller secondary deficit), so adding out + in + exact scratch yields the true
+        // primary shortfall (never understating by 4 MiB to KV compression).
+        {
+            const uint64_t pri_budget = 64 * MiB;
+            const uint64_t pri_usage  = 68 * MiB; // 4 MiB over budget
+            const uint64_t sec_budget = 32 * MiB;
+            const uint64_t sec_usage  = 32 * MiB; // exactly full after reclaim
+
+            const size_t work_sz = 16 * MiB;
+            const size_t out_sz  = 4 * MiB;
+            const size_t x_sz    = 16 * MiB;
+            const size_t idx_sz  = 8 * KiB;
+            const size_t in_sz   = 16 * MiB + 4 * KiB;
+            const size_t scr_sz  = 2 * MiB;
+
+            // 1) Scratch planner marks scratch as primary and exact (secondary BAR cannot absorb it).
+            const ssd::gpu::vk_scratch_alloc_req scr_reqs[1] = { { scr_sz, 0b11u, false } };
+            const ssd::gpu::vk_heap_budget_snapshot heaps[2] = {
+                { true, true,  pri_budget, pri_usage },
+                { true, false, sec_budget, sec_usage },
+            };
+            const auto scr_plan = ssd::gpu::vk_plan_scratch_batch_admission(scr_reqs, 1, heaps, 2);
+            ok = require(scr_plan.action == ssd::gpu::vk_batch_admit_action::reclaim_and_check &&
+                         scr_plan.primary_heap_idx == 0 && scr_plan.primary_need_bytes == scr_sz &&
+                         scr_plan.deficit_exact,
+                         "10k-seq-two-heap: full secondary BAR marks scratch primary and exact") && ok;
+
+            // 2) Single-buffer tracker preserves primary 20 MiB deficit over secondary 16 MiB deficit.
+            auto run_two_heap_alloc = [&](uint64_t cur_pri_usage, uint64_t cur_sec_usage, size_t sz,
+                                          bool allow_primary, bool unmeasured_secondary,
+                                          ggml_backend_alloc_failure_info & out_lf,
+                                          bool & out_on_primary) -> bool {
+                out_lf = {};
+                out_on_primary = true;
+                ssd::gpu::vk_single_alloc_deficit_tracker tracker{ 0 };
+                if (allow_primary) {
+                    const size_t d0 = ssd::gpu::vk_heap_budget_deficit(pri_budget, cur_pri_usage, sz);
+                    if (d0 == 0) {
+                        out_on_primary = true;
+                        return true;
+                    }
+                    tracker.note_device_local_budget_reject(0, d0);
+                }
+                if (unmeasured_secondary) {
+                    tracker.note_unmeasured_failure();
+                } else {
+                    const size_t d1 = ssd::gpu::vk_heap_budget_deficit(sec_budget, cur_sec_usage, sz);
+                    if (d1 == 0) {
+                        out_on_primary = false;
+                        return true;
+                    }
+                    tracker.note_device_local_budget_reject(1, d1);
+                }
+                out_lf = { true, false, tracker.has_exact_primary_deficit(), tracker.exact_primary_deficit_bytes() };
+                return false;
+            };
+
+            ggml_backend_alloc_failure_info lf = {};
+            bool have_lf = false;
+            struct two_heap_buf { size_t sz = 0; bool on_primary = true; explicit operator bool() const { return sz > 0; } };
+            uint64_t live_pri = pri_usage;
+            uint64_t live_sec = sec_usage;
+            const ssd::gpu::vk_prefill_mandatory_spec spec2 = {
+                /*gpu_gather_ok=*/true, 1024, 1024,
+                work_sz, out_sz, x_sz, idx_sz, in_sz, /*max=*/256 * MiB,
+                scr_plan.primary_need_bytes, /*scratch_possible=*/true, scr_plan.deficit_exact,
+            };
+            ssd::gpu::vk_prefill_mandatory_allocs<two_heap_buf> bufs2 = {};
+            ssd_reserve_failure fail2 = {};
+            const bool ok2 = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                spec2,
+                [&](size_t sz) -> two_heap_buf {
+                    have_lf = false;
+                    bool on_pri = true;
+                    if (!run_two_heap_alloc(live_pri, live_sec, sz, true, false, lf, on_pri)) {
+                        have_lf = true;
+                        return {};
+                    }
+                    if (on_pri) { live_pri += sz; } else { live_sec += sz; }
+                    return { sz, on_pri };
+                },
+                [&](two_heap_buf b) {
+                    if (b.on_primary) { live_pri -= b.sz; } else { live_sec -= b.sz; }
+                },
+                [&](ggml_backend_alloc_failure_info * out) -> bool {
+                    if (!have_lf) { return false; }
+                    *out = lf;
+                    return true;
+                },
+                []() { return false; },
+                []() {},
+                [](ggml_backend_alloc_failure_info *) { return false; },
+                [](const two_heap_buf & b) { return b.on_primary; },
+                []() { return true; },
+                bufs2, fail2);
+            const size_t expected_primary_shortfall =
+                (pri_usage - pri_budget) + work_sz + out_sz + std::min(x_sz + idx_sz, in_sz) + scr_sz;
+            ok = require(!ok2 && fail2.cause == SSD_RESERVE_FAIL_RESOURCE && fail2.has_deficit &&
+                         fail2.deficit_bytes == expected_primary_shortfall,
+                         "10k-seq-two-heap: primary 4 MiB overage + full secondary BAR reports exact primary shortfall (not secondary's)") && ok;
+
+            // 3) Secondary-only rejection (primary ineligible) and unmeasured failure both clear has_deficit.
+            ggml_backend_alloc_failure_info lf_sec_only = {}, lf_unmeas = {};
+            bool dummy_pri = true;
+            ok = require(!run_two_heap_alloc(pri_usage, sec_usage, work_sz, /*allow_primary=*/false, false, lf_sec_only, dummy_pri) &&
+                         !lf_sec_only.has_deficit && lf_sec_only.deficit_bytes == 0,
+                         "10k-seq-two-heap: secondary-only refusal never reports primary deficit") && ok;
+            ok = require(!run_two_heap_alloc(pri_usage, sec_usage, work_sz, /*allow_primary=*/true, /*unmeasured=*/true, lf_unmeas, dummy_pri) &&
+                         !lf_unmeas.has_deficit && lf_unmeas.deficit_bytes == 0,
+                         "10k-seq-two-heap: unmeasured failure alongside primary rejection clears exact deficit") && ok;
+
+            // 4) If an earlier mandatory buffer (work) landed on secondary BAR and a later buffer (out)
+            // fails on primary, rollback frees secondary rather than primary so exact deficit must be cleared.
+            live_pri = pri_usage;
+            live_sec = sec_budget - work_sz; // secondary has room for work (16 MiB), then becomes full
+            ssd_reserve_failure fail_spill = {};
+            const bool ok_spill = ssd::gpu::vk_reserve_prefill_mandatory_buffers(
+                spec2,
+                [&](size_t sz) -> two_heap_buf {
+                    have_lf = false;
+                    bool on_pri = true;
+                    if (!run_two_heap_alloc(live_pri, live_sec, sz, true, false, lf, on_pri)) {
+                        have_lf = true;
+                        return {};
+                    }
+                    if (on_pri) { live_pri += sz; } else { live_sec += sz; }
+                    return { sz, on_pri };
+                },
+                [&](two_heap_buf b) {
+                    if (b.on_primary) { live_pri -= b.sz; } else { live_sec -= b.sz; }
+                },
+                [&](ggml_backend_alloc_failure_info * out) -> bool {
+                    if (!have_lf) { return false; }
+                    *out = lf;
+                    return true;
+                },
+                []() { return false; },
+                []() {},
+                [](ggml_backend_alloc_failure_info *) { return false; },
+                [](const two_heap_buf & b) { return b.on_primary; },
+                []() { return true; },
+                bufs2, fail_spill);
+            ok = require(!ok_spill && fail_spill.cause == SSD_RESERVE_FAIL_RESOURCE &&
+                         !fail_spill.has_deficit && fail_spill.deficit_bytes == 0 &&
+                         live_pri == pri_usage && live_sec == sec_budget - work_sz,
+                         "10k-seq-two-heap: prior work on secondary BAR clears has_deficit when out fails on primary") && ok;
+        }
     }
 
     auto get_kv = [](llama_context * ctx) -> llama_kv_cache * {
