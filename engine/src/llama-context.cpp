@@ -2939,6 +2939,13 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         dev_avail_full_fit[dev] = (shared && total == 0)
             ? SIZE_MAX
             : (free > keep_full_fit ? free - keep_full_fit : 0);
+        const size_t ceiling = homes->alloc_ceiling_on(dev);
+        if (ceiling != SIZE_MAX) {
+            const size_t held_dev = homes->held_bytes_on(dev);
+            const size_t cap_avail = ceiling > held_dev ? ceiling - held_dev : 0;
+            dev_avail[dev] = std::min(dev_avail[dev], cap_avail);
+            dev_avail_full_fit[dev] = std::min(dev_avail_full_fit[dev], cap_avail);
+        }
         const size_t tier_keep = ssd_runtime->services.gpu_reserve_bytes +
             std::min<size_t>(safety, driver_margin_bytes) + kv_keep;
         dev_tier_budget[dev] = (shared && total == 0)

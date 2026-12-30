@@ -86,6 +86,10 @@ public:
     int order_layer_id(size_t order_idx) const;
     std::vector<ggml_backend_dev_t> devices() const { return devices_; }
 
+    // Safe byte ceiling recorded on `dev` after a device allocation failure (SIZE_MAX if uncapped).
+    size_t alloc_ceiling_on(ggml_backend_dev_t dev) const;
+    bool is_alloc_capped(ggml_backend_dev_t dev) const { return alloc_ceiling_on(dev) != SIZE_MAX; }
+
     // Monotonic counter incremented whenever the set of held layers changes.
     uint64_t generation() const { return generation_; }
 
@@ -142,6 +146,7 @@ private:
     size_t largest_layer_bytes_ = 0;
     size_t n_held_ = 0;             // held prefix length into order_
     uint64_t generation_ = 0;
+    std::map<ggml_backend_dev_t, size_t> alloc_ceiling_bytes_;
     std::function<void(const void *, size_t)> drop_pages_;
     std::vector<std::string> files_;
 
