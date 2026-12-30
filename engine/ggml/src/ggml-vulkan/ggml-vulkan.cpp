@@ -3387,9 +3387,7 @@ static bool ggml_vk_admit_device_local_alloc(
                 ssd::gpu::vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes) > 0) {
             const auto now = std::chrono::steady_clock::now();
             if (now < settle_deadline) {
-                const size_t max_polls = std::min<size_t>(
-                    50,
-                    static_cast<size_t>(std::chrono::duration_cast<std::chrono::milliseconds>(settle_deadline - now).count()) + 1);
+                constexpr size_t max_polls = settle_timeout / settle_step;
                 const size_t credit_before = effective_credit;
                 size_t polls_used = 0;
                 if (device_lock) {
@@ -3402,7 +3400,11 @@ static bool ggml_vk_admit_device_local_alloc(
                         return ggml_vk_device_local_heap_budget(device, heap_idx, &next_b, &next_u);
                     },
                     [&]() {
-                        std::this_thread::sleep_for(settle_step);
+                        // Timer granularity and budget queries can cost more than one step.
+                        const auto start = std::chrono::steady_clock::now();
+                        if (start >= settle_deadline) { return false; }
+                        std::this_thread::sleep_until(std::min(settle_deadline, start + settle_step));
+                        return true;
                     },
                     &polls_used);
                 headroom_bytes = ggml_vk_oom_reclaimer_headroom(device->idx, &tier_credit);

@@ -5340,10 +5340,18 @@ bool test_vulkan_admission_and_vmm_rounding(
             const size_t rem_fast = ssd::gpu::vk_settle_uncredited_reclaim(
                 b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
                 [&](uint64_t &, uint64_t &) { ++queries; return true; },
-                [&]() { ++sleeps; },
+                [&]() { ++sleeps; return true; },
                 &polls);
             ok = require(rem_fast == 490 * MiB && polls == 0 && sleeps == 0 && queries == 0,
                          "10k-reclaim: vk_settle_uncredited_reclaim skips polling when raw free already covers need+headroom") && ok;
+            b = u;
+            const size_t rem_empty = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 0, 50,
+                [&](uint64_t &, uint64_t &) { ++queries; return true; },
+                [&]() { ++sleeps; return true; },
+                &polls);
+            ok = require(rem_empty == 0 && polls == 0 && sleeps == 0 && queries == 0,
+                         "10k-reclaim: no polling without outstanding credit") && ok;
         }
         {
             // Simulated RADV two-block delayed unmap: coupled for 3 polls, block 1 frees on poll 4,
@@ -5358,7 +5366,7 @@ bool test_vulkan_admission_and_vmm_rounding(
                     else { nb = 32566 * MiB; nu = 31803 * MiB; }
                     return true;
                 },
-                [&]() { ++sleeps; },
+                [&]() { ++sleeps; return true; },
                 &polls);
             ok = require(polls == 4 && sleeps == 4 && b == 32321 * MiB && u == 31803 * MiB && rem == 245 * MiB,
                          "10k-reclaim: vk_settle_uncredited_reclaim stops as soon as delayed release restores need+headroom") && ok;
@@ -5375,7 +5383,7 @@ bool test_vulkan_admission_and_vmm_rounding(
                     else { nb = 32076 * MiB; nu = 31803 * MiB; }
                     return true;
                 },
-                [&]() { ++sleeps; },
+                [&]() { ++sleeps; return true; },
                 &polls);
             ok = require(polls == 1 && sleeps == 1 && rem == 10 * MiB && (b - u) == 753 * MiB,
                          "10k-reclaim: vk_settle_uncredited_reclaim does not spin on residual external budget drop") && ok;
@@ -5387,10 +5395,22 @@ bool test_vulkan_admission_and_vmm_rounding(
             const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
                 b, u, 248 * MiB, 256 * MiB, 490 * MiB, 5,
                 [&](uint64_t & nb, uint64_t & nu) { nb = 32076 * MiB; nu = 31803 * MiB; return true; },
-                [&]() { ++sleeps; },
+                [&]() { ++sleeps; return true; },
                 &polls);
             ok = require(polls == 5 && sleeps == 5 && rem == 490 * MiB,
                          "10k-reclaim: vk_settle_uncredited_reclaim bounds permanently frozen telemetry at max_polls") && ok;
+        }
+        {
+            // A slow wake can consume the whole deadline before the poll count is exhausted.
+            uint64_t b = 32076 * MiB, u = 31803 * MiB;
+            size_t polls = 0, queries = 0;
+            const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
+                b, u, 248 * MiB, 256 * MiB, 490 * MiB, 50,
+                [&](uint64_t & nb, uint64_t & nu) { ++queries; nb = b; nu = u; return true; },
+                [&]() { return queries == 0; },
+                &polls);
+            ok = require(polls == 1 && queries == 1 && rem == 490 * MiB,
+                         "10k-reclaim: no further polls after the settle deadline") && ok;
         }
         {
             // All 245 MiB freed BOs settle via coupled allocation by another thread/process (usage +245,
@@ -5400,7 +5420,7 @@ bool test_vulkan_admission_and_vmm_rounding(
             const size_t rem = ssd::gpu::vk_settle_uncredited_reclaim(
                 b, u, 248 * MiB, 256 * MiB, 245 * MiB, 50,
                 [&](uint64_t & nb, uint64_t & nu) { nb = 32321 * MiB; nu = 32048 * MiB; return true; },
-                [&]() { ++sleeps; },
+                [&]() { ++sleeps; return true; },
                 &polls);
             ok = require(polls == 1 && sleeps == 1 && rem == 0 && (b - u) == 273 * MiB,
                          "10k-reclaim: vk_settle_uncredited_reclaim exits immediately once credit fully reconciles") && ok;

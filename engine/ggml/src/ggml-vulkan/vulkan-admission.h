@@ -123,6 +123,7 @@ namespace ssd { namespace gpu {
 // kernel to silently spill the new DEVICE_LOCAL buffer into host GTT over PCIe.
 // Polls up to `max_polls` steps until either raw free covers `need_bytes + headroom_bytes` or
 // all `uncredited_bytes` have been reconciled into live telemetry.
+// The sleep callback returns false when the allocation's deadline has expired.
 // Returns the remaining uncredited bytes after settling.
 template <typename QueryBudgetFn, typename SleepStepFn>
 [[nodiscard]] inline size_t vk_settle_uncredited_reclaim(
@@ -143,7 +144,9 @@ template <typename QueryBudgetFn, typename SleepStepFn>
         if (vk_heap_reclaim_deficit(budget_bytes, usage_bytes, need_bytes, headroom_bytes) == 0) {
             break;
         }
-        sleep_step_fn();
+        if (!sleep_step_fn()) {
+            break;
+        }
         if (out_polls) {
             ++(*out_polls);
         }
