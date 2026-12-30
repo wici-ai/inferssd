@@ -7,6 +7,7 @@ import ntpath
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import Optional
 
 import pytest
 from test_draft_head import FLASH_SHAPE, NEVER, PAYS, Files, linux_launch, probe, touch
@@ -767,7 +768,7 @@ def test_deepseek41_dspark_vram_displacement_rejects_auto_launch_on_24gb_gpu(tmp
         vram_gib: float,
         probe_data: dict[str, object],
         extra_sets: tuple[tuple[str, str], ...] = (),
-        draft_model: str | None = None,
+        draft_model: Optional[str] = None,
     ):
         case_dir = tmp_path / case_name
         inputs, spec, host, adapter, out = strategic(case_dir)
