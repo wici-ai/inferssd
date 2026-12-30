@@ -119,6 +119,15 @@ llama_context::llama_context(
     const bool needs_target_ctx = paired_draft || is_gemma4_assistant ||
             (is_eagle3 && (model.tok_embd == nullptr || model.output == nullptr));
     cparams.ctx_other = needs_target_ctx ? params.ctx_other : nullptr;
+    struct scoped_init_reclaim_ctx {
+        llama_context *& slot;
+        scoped_init_reclaim_ctx(llama_context *& s, llama_context * ctx) : slot(s) {
+            slot = ctx;
+        }
+        ~scoped_init_reclaim_ctx() {
+            slot = nullptr;
+        }
+    } init_reclaim_guard{ init_reclaim_ctx, params.ctx_other != this ? params.ctx_other : nullptr };
     if (is_gemma4_assistant) {
         if (cparams.ctx_other == nullptr) {
             throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
@@ -643,8 +652,13 @@ llama_context::llama_context(
 
         // graph outputs buffer
         {
-            if (output_reserve(params.n_seq_max, params.n_seq_max) < params.n_seq_max) {
-                throw std::runtime_error("failed to reserve initial output buffer");
+            constexpr size_t k_partner_reclaim_step = 256ULL << 20;
+            while (output_reserve(params.n_seq_max, params.n_seq_max) < params.n_seq_max) {
+                llama_context * partner = reclaim_partner_ctx();
+                if (!partner || !partner->reclaim_device_homes(k_partner_reclaim_step)) {
+                    throw std::runtime_error("failed to reserve initial output buffer");
+                }
+                LLAMA_LOG_WARN("%s: retrying initial output buffer reserve after reclaiming target device memory\n", __func__);
             }
 
             LLAMA_LOG_INFO("%s: %10s  output buffer size = %8.2f MiB\n", __func__,
@@ -781,7 +795,19 @@ llama_context::llama_context(
             params_mem.spill_budget = spill_budget;
         }
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        constexpr size_t k_partner_reclaim_step = 256ULL << 20;
+        for (;;) {
+            try {
+                memory.reset(model.create_memory(params_mem, cparams));
+                break;
+            } catch (const llama_memory_alloc_error &) {
+                llama_context * partner = reclaim_partner_ctx();
+                if (!partner || !partner->reclaim_device_homes(k_partner_reclaim_step)) {
+                    throw;
+                }
+                LLAMA_LOG_WARN("%s: retrying context memory allocation after reclaiming target device memory\n", __func__);
+            }
+        }
         const auto sync_memory_rebind = [this]() {
             if (sched) {
                 ggml_backend_sched_synchronize(sched.get());
@@ -3842,6 +3868,19 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
                 continue;
             }
+            if (!split_only && last_reserve_failure.kind == reserve_failure_kind::memory) {
+                llama_context * partner = reclaim_partner_ctx();
+                const size_t step = last_reserve_failure.has_shortfall && last_reserve_failure.shortfall_bytes > 0
+                    ? size_t(std::min<uint64_t>(
+                        std::max<uint64_t>(256ULL << 20, last_reserve_failure.shortfall_bytes), SIZE_MAX))
+                    : (256ULL << 20);
+                if (partner && partner->reclaim_device_homes(step)) {
+                    LLAMA_LOG_WARN("%s: retrying compute buffer reserve after reclaiming target device memory\n", __func__);
+                    ggml_backend_sched_reset(sched.get());
+                    gf = graph_reserve(nt, ns, no, mctx.get(), false, nullptr, dflash_ingest);
+                    continue;
+                }
+            }
             break;
         }
         return gf;
@@ -5872,8 +5911,12 @@ bool llama_context::prepare_speculative(uint32_t min_outputs) {
         }
     }
     if (want_outputs > cparams.n_seq_max) {
-        if (output_reserve((int32_t) want_outputs, want_outputs) < want_outputs) {
-            return false;
+        constexpr size_t k_partner_reclaim_step = 256ULL << 20;
+        while (output_reserve((int32_t) want_outputs, want_outputs) < want_outputs) {
+            llama_context * partner = reclaim_partner_ctx();
+            if (!partner || !partner->reclaim_device_homes(k_partner_reclaim_step)) {
+                return false;
+            }
         }
     }
     if (!embeddings_layer_inp_lazy && has_any_layer_inp_enabled() && max_tokens > 0) {

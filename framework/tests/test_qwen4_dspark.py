@@ -294,16 +294,25 @@ def test_companion_facts_exclude_lookup_tables_and_count_borrowed_weights_once(t
     assert dense_weights(raw_dflash2).active_bytes == 4096 + 256 + 1024
 
     # Combining with target adds only companion tensors; borrowed target weights stay counted once.
+    # When target omits dense_read_bytes (recorded/catalog facts), combining preserves None instead
+    # of substituting dense_bytes (which may include CPU lookup tables) as read traffic.
     target = model_facts_from(
         recorded_facts(*moe_facts("qwen4exp", layers=2, **FLASH_SHAPE), path=str(tmp_path / QWEN4))
     )
-    target_read = target.dense_bytes if target.dense_read_bytes is None else target.dense_read_bytes
+    assert target.dense_read_bytes is None
     combined = combine_paired_facts(target, comp_facts)
     assert combined.dense_bytes == target.dense_bytes + comp_facts.dense_bytes
-    assert combined.dense_read_bytes == target_read + (4096 + 256)
+    assert combined.dense_read_bytes is None
+    assert sum(combined.cuda_layer_bytes) == sum(target.cuda_layer_bytes) + sum(
+        comp_facts.cuda_layer_bytes
+    )
     assert combined.draft_layers == 0
     assert combined.draft_max_tokens == 8
     assert combined.draft_spec_type == "draft-dspark"
+
+    target_with_read = replace(target, dense_read_bytes=12345)
+    combined_with_read = combine_paired_facts(target_with_read, comp_facts)
+    assert combined_with_read.dense_read_bytes == 12345 + (4096 + 256)
 
 
 def test_deepseek41_dspark_moe_companion_facts_and_launch(tmp_path):
@@ -379,12 +388,19 @@ def test_deepseek41_dspark_moe_companion_facts_and_launch(tmp_path):
         )
     )
     comp_with_read = replace(comp, dense_read_bytes=w.active_bytes)
-    combined = combine_paired_facts(target, comp_with_read)
-    target_read = target.dense_bytes if target.dense_read_bytes is None else target.dense_read_bytes
-    assert combined.dense_bytes == target.dense_bytes + comp.dense_bytes
-    assert combined.dense_read_bytes == target_read + w.active_bytes
-    assert combined.draft_spec_type == "draft-dspark"
-    assert combined.draft_max_tokens == 5
+    combined_no_read = combine_paired_facts(target, comp_with_read)
+    assert combined_no_read.dense_bytes == target.dense_bytes + comp.dense_bytes
+    assert combined_no_read.dense_read_bytes is None
+    assert sum(combined_no_read.cuda_layer_bytes) == sum(target.cuda_layer_bytes) + sum(
+        comp.cuda_layer_bytes
+    )
+    assert combined_no_read.draft_spec_type == "draft-dspark"
+    assert combined_no_read.draft_max_tokens == 5
+
+    combined_with_read = combine_paired_facts(
+        replace(target, dense_read_bytes=98765), comp_with_read
+    )
+    assert combined_with_read.dense_read_bytes == 98765 + w.active_bytes
 
 
 @linux_launch
@@ -1261,4 +1277,150 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
     assert any(
         f"draft head: {dspark_q8} left out; resident weights" in n and "exceed available VRAM" in n
         for n in line_d["strategy"]["notes"]
+    )
+
+
+@linux_launch
+def test_deepseek41_catalog_replay_identical_with_and_without_dense_read_bytes(tmp_path):
+    # Regression for recorded/catalog target facts that omit optional dense_read_bytes (such as
+    # DeepSeek-V4.1-Flash-1214 with ~203 GiB dense_bytes including CPU Engram/embedding tables,
+    # ~7.88 GiB cuda_layer_bytes, and dense_read_bytes=None): pre-probe admission and selection
+    # must behave identically whether dense_read_bytes is omitted or supplied.
+    import copy
+    from functools import partial
+
+    from inferssd.app.catalog import MODELS
+    from inferssd.launch.prepare import prepare
+    from inferssd.launch.typed import resolve_typed
+    from inferssd.machine.characteristics import dumps as dump_characteristics
+    from inferssd.machine.store import load as load_characteristics
+    from inferssd.strategy.inputs import model_facts_json
+
+    gib = 1 << 30
+    mib = 1 << 20
+    entry = next(m for m in MODELS if m.repo == "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
+    assert entry.facts.dense_read_bytes is None
+    assert sum(entry.facts.cuda_layer_bytes) < 9 * gib
+    assert entry.facts.dense_bytes > 200 * gib
+
+    gb10 = load_characteristics(Path(__file__).parent / "fixtures/machine/linux-arm-gb10.json")
+    repo_dir = tmp_path / "models" / "DeepSeek-V4.1-Flash-1214-GGUF"
+    shard_dir = repo_dir / "UD-Q4_K_XL"
+    model = touch(shard_dir / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf")
+    dspark_q8 = touch(repo_dir / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 16)
+    dspark_bf16 = touch(repo_dir / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 18)
+
+    q8_facts = companion_recorded(
+        dspark_q8, kind="draft-dspark", block_size=5, dense_bytes=7602 * mib, lookup_bytes=0
+    )
+    q8_facts["dense_read_bytes"] = 1300 * mib
+    q8_facts["cuda_layer_bytes"] = [7602 * mib, 0]
+
+    bf16_facts = companion_recorded(
+        dspark_bf16, kind="draft-dspark", block_size=5, dense_bytes=8107 * mib, lookup_bytes=0
+    )
+    bf16_facts["dense_read_bytes"] = 1400 * mib
+    bf16_facts["cuda_layer_bytes"] = [8107 * mib, 0]
+
+    fast_probe = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": d + 8.0 * (i + 1), "sink_ms": 8.0 * (i + 1), "dense_ms": d}
+            for i, d in enumerate((80.0, 82.0, 84.0, 86.0, 88.0, 90.0))
+        ],
+        "draft": {"ms": 4.0, "sink_ms": 0.0, "dense_ms": 4.0},
+        "homes": {"held": 0, "target": 40, "total": 40, "plain_target_fits": False},
+    }
+    slow_probe = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": d + 8.0 * (i + 1), "sink_ms": 8.0 * (i + 1), "dense_ms": d}
+            for i, d in enumerate((80.0, 85.0, 90.0, 95.0, 100.0, 105.0))
+        ],
+        "draft": {"ms": 8.0, "sink_ms": 0.0, "dense_ms": 8.0},
+        "homes": {"held": 0, "target": 40, "total": 40, "plain_target_fits": False},
+    }
+
+    def _run_catalog(case_name: str, *, include_read: bool, available_gib: float):
+        inputs, spec, host, adapter, out = strategic(tmp_path / case_name)
+        machine = copy.deepcopy(gb10)
+        machine["memory"]["total_bytes"] = max(int(available_gib * gib), 128 * gib)
+        machine["gpus"][0]["vram_total_bytes"] = machine["memory"]["total_bytes"]
+
+        catalog_facts = model_facts_json(entry.facts)
+        catalog_facts["paths"] = [model]
+        if include_read:
+            catalog_facts["dense_read_bytes"] = entry.dense_read_bytes
+        else:
+            catalog_facts.pop("dense_read_bytes", None)
+
+        host["model_facts"] = catalog_facts
+        host["draft_model_facts"] = {
+            dspark_q8: copy.deepcopy(q8_facts),
+            dspark_bf16: copy.deepcopy(bf16_facts),
+        }
+        host["machine_characteristics"] = dump_characteristics(machine)
+        host["model_drive_key"] = machine["storage"][0]["drive_key"]
+        host["runtime_facts"] = {
+            "cpus": [row["id"] for row in machine["cpu"]["logical"]],
+            "gpus": [{"uuid": machine["gpus"][0]["uuid"], "free_bytes": None, "processes": 0}],
+            "available_bytes": int(available_gib * gib),
+        }
+        host["decode_probe"] = {dspark_q8: fast_probe, dspark_bf16: slow_probe}
+
+        probed: list[str] = []
+
+        def observe(fact):
+            if fact.name == "decode_probe":
+                probed.append(fact.arguments[2])
+            return adapter(fact)
+
+        outputs = []
+        result = prepare(
+            replace(inputs, profile=""),
+            resolver=partial(
+                resolve_typed,
+                spec=replace(spec, model=model, settings_file=None, strategy=True),
+                platform="linux",
+                directory=str(out),
+                memory=int(available_gib * gib),
+            ),
+            observe=observe,
+            emit=outputs.append,
+        )
+        line = [json.loads(o.text) for o in outputs if o.channel == "stdout"][-1]
+        return result, line, probed
+
+    # 120 GiB unified memory (116 GiB usable): both catalog replays probe both companions and
+    # select Q8_0 identically whether dense_read_bytes is omitted or supplied.
+    res_omitted, line_omitted, probed_omitted = _run_catalog(
+        "catalog-120g-omitted", include_read=False, available_gib=120.0
+    )
+    res_supplied, line_supplied, probed_supplied = _run_catalog(
+        "catalog-120g-supplied", include_read=True, available_gib=120.0
+    )
+    assert res_omitted.code == 0 and res_supplied.code == 0
+    assert sorted(probed_omitted) == sorted([dspark_q8, dspark_bf16])
+    assert sorted(probed_supplied) == sorted([dspark_q8, dspark_bf16])
+    assert "--spec-type" in res_omitted.argv and dspark_q8 in res_omitted.argv
+    assert "--spec-type" in res_supplied.argv and dspark_q8 in res_supplied.argv
+    assert line_omitted["strategy"]["chosen"] == line_supplied["strategy"]["chosen"]
+    assert line_omitted["strategy"]["notes"] == line_supplied["strategy"]["notes"]
+
+    # 18 GiB constrained unified memory (14 GiB usable): both skip pre-probe using the ~15.3 GiB
+    # GPU placement footprint rather than the ~204 GiB total dense_bytes including CPU Engram.
+    res_tight_o, line_tight_o, probed_tight_o = _run_catalog(
+        "catalog-18g-omitted", include_read=False, available_gib=18.0
+    )
+    res_tight_s, line_tight_s, probed_tight_s = _run_catalog(
+        "catalog-18g-supplied", include_read=True, available_gib=18.0
+    )
+    assert res_tight_o.code == 0 and res_tight_s.code == 0
+    assert probed_tight_o == [] and probed_tight_s == []
+    assert line_tight_o["strategy"]["notes"] == line_tight_s["strategy"]["notes"]
+    assert any(
+        f"draft head: {dspark_q8} left out; resident weights (15.31 GiB)" in n
+        for n in line_tight_o["strategy"]["notes"]
     )

@@ -335,9 +335,13 @@ def combine_paired_facts(target: ModelFacts, companion: ModelFacts) -> ModelFact
         raise ValueError(
             f"companion draft model has architecture {companion.architecture!r}, expected 'dflash'"
         )
-    target_read = target.dense_bytes if target.dense_read_bytes is None else target.dense_read_bytes
-    companion_read = (
-        companion.dense_bytes if companion.dense_read_bytes is None else companion.dense_read_bytes
+    # Preserve the distinction between total dense bytes (which may include CPU-pinned lookup
+    # tables such as token_embd / Engram) and active per-token read traffic: only sum
+    # dense_read_bytes when both models report it.
+    dense_read_bytes = (
+        None
+        if target.dense_read_bytes is None or companion.dense_read_bytes is None
+        else target.dense_read_bytes + companion.dense_read_bytes
     )
     cuda_layers = target.cuda_layer_bytes
     if cuda_layers:
@@ -354,7 +358,7 @@ def combine_paired_facts(target: ModelFacts, companion: ModelFacts) -> ModelFact
         cuda_layer_bytes=cuda_layers,
         draft_layers=0,
         embedded_draft_layers=target.embedded_draft_layers,
-        dense_read_bytes=target_read + companion_read,
+        dense_read_bytes=dense_read_bytes,
         draft_max_tokens=companion.draft_max_tokens,
         draft_spec_type=companion.draft_spec_type,
     )

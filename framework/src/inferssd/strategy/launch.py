@@ -289,8 +289,10 @@ def plan(
         vram_budget_bytes: Optional[int],
         vram_reserve_mib: Optional[int],
     ) -> Estimate:
-        # Facts recorded without what a token reads whole keep every dense byte resident.
-        read = priced.dense_bytes if priced.dense_read_bytes is None else priced.dense_read_bytes
+        # When dense_read_bytes is absent (recorded/catalog facts), fall back to the GPU
+        # placement footprint (excluding CPU-pinned lookup tables) rather than raw dense_bytes.
+        placement = _resident_placement_bytes(priced)
+        read = placement if priced.dense_read_bytes is None else priced.dense_read_bytes
         return decode_estimate(
             characteristics,
             priced,
@@ -298,7 +300,7 @@ def plan(
             runtime,
             platform,
             key,
-            dense_placement_bytes=_resident_placement_bytes(priced),
+            dense_placement_bytes=placement,
             vram_budget_bytes=vram_budget_bytes,
             vram_reserve_mib=vram_reserve_mib,
             allow_gpu_bandwidth_fallback=True,

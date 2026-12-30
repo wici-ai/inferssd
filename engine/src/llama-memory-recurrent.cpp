@@ -214,7 +214,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         ggml_backend_buffer_t buf = hparams.no_alloc ? ggml_backend_buft_alloc_buffer(buft, 0) :
             ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
         if (!buf) {
-            throw std::runtime_error("failed to allocate buffer for rs cache");
+            throw llama_memory_alloc_error("failed to allocate buffer for rs cache");
         }
         if (hparams.no_alloc) {
             for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {

@@ -762,7 +762,7 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
         if (!buf) {
-            throw std::runtime_error("failed to allocate buffer for DSV4 compressor state");
+            throw llama_memory_alloc_error("failed to allocate buffer for DSV4 compressor state");
         }
 
         ggml_backend_buffer_clear(buf, 0);

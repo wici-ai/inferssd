@@ -29,6 +29,11 @@ struct llama_state_capacity_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Backend buffer allocation failed while constructing context memory (KV / recurrent cache).
+struct llama_memory_alloc_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // Shared memory budgets and live accounting across all growable KV caches of one context
 // (e.g. attention + indexer caches in hybrid-idx models, or base + SWA caches in iSWA models).
 // Layers start resident on their home device and spill layer-by-layer only as needed:

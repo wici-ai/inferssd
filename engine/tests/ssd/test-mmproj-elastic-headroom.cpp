@@ -21,6 +21,7 @@
 #include "llama.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
+#include "speculative.h"
 
 #include <algorithm>
 #include <atomic>
@@ -628,6 +629,170 @@ int main() {
         mctx.reset();
     }
     require(mock.used_bytes.load() == 0, "case 6: all mock device bytes should be released after teardown");
+
+    // 7. Speculative draft initialization distinguishes permanent errors from allocation pressure:
+    //    - Permanent incompatibility or invalid context parameters fail once without reclaiming
+    //      any target device memory.
+    //    - Recoverable draft KV / compute allocation failure reclaims target elastic device memory
+    //      via llama_ssd_reclaim_device_homes() and succeeds; unrecoverable OOM stops cleanly
+    //      once target reclaim makes no further progress.
+    {
+        mock.budget_bytes.store(16ULL << 20);
+        mock.failed_allocs.store(0);
+
+        common_params params;
+        params.model.path   = text_path.string();
+        params.devices      = { &mock.device, nullptr };
+        params.n_gpu_layers = 99;
+        params.n_ctx        = 128;
+        params.n_batch      = 128;
+        params.n_ubatch     = 128;
+        params.warmup       = false;
+        params.fit_params   = false;
+
+        llama_model_ptr draft_model;
+        auto llama_init = common_init_from_params(params, [&](llama_model *) {
+            llama_model_params dmp = llama_model_default_params();
+            dmp.devices            = params.devices.data();
+            dmp.n_gpu_layers       = 99;
+            draft_model.reset(llama_model_load_from_file(text_path.string().c_str(), dmp));
+            return draft_model != nullptr;
+        });
+        require(llama_init->model() != nullptr && llama_init->context() != nullptr,
+                "case 7: target model and GPU context should initialize");
+        require(draft_model != nullptr, "case 7: draft model should load on MockClip0 in before_context");
+
+        llama_batch batch = llama_batch_init(4, 0, 1);
+        for (int i = 0; i < 4; ++i) {
+            common_batch_add(batch, 1, i, { 0 }, i == 3);
+        }
+        require(llama_decode(llama_init->context(), batch) == 0, "case 7: initial target decode must succeed");
+        llama_batch_free(batch);
+
+        const size_t used_before = mock.used_bytes.load();
+        require(used_before > 0, "case 7: target and draft must hold device memory on MockClip0");
+
+        // 7a. Permanent variant mismatch (pre-allocation) must fail once with zero target reclaim.
+        {
+            mock.failed_allocs.store(0);
+            common_params_speculative spec_params;
+            spec_params.type                = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            spec_params.draft.model         = draft_model.get();
+            spec_params.draft.cparams       = llama_context_default_params();
+            spec_params.draft.cparams.n_ctx = 32;
+            common_speculative * spec = common_speculative_init(spec_params, llama_init->context());
+            require(spec == nullptr, "case 7a: incompatible draft variant must fail");
+            require(mock.used_bytes.load() == used_before,
+                    "case 7a: permanent variant mismatch must not reclaim target device memory");
+            require(mock.failed_allocs.load() == 0,
+                    "case 7a: permanent variant mismatch must not attempt device allocations");
+        }
+
+        // 7b. Permanent llama_init_from_model / llama_context ctor errors must fail once with zero reclaim.
+        {
+            mock.failed_allocs.store(0);
+            common_params_speculative spec_params;
+            spec_params.type                             = COMMON_SPECULATIVE_TYPE_DRAFT;
+            spec_params.draft.model                      = draft_model.get();
+            spec_params.draft.cparams                    = llama_context_default_params();
+            spec_params.draft.cparams.n_ctx              = 32;
+            spec_params.draft.cparams.type_v             = GGML_TYPE_Q8_0;
+            spec_params.draft.cparams.flash_attn_type    = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            common_speculative * spec = common_speculative_init(spec_params, llama_init->context());
+            require(spec == nullptr, "case 7b: invalid draft KV params must fail");
+            require(mock.used_bytes.load() == used_before,
+                    "case 7b: invalid draft KV params must not reclaim target device memory");
+
+            spec_params.draft.cparams                    = llama_context_default_params();
+            spec_params.draft.cparams.n_ctx              = 32;
+            spec_params.draft.cparams.n_seq_max          = 1024; // exceeds LLAMA_MAX_SEQ inside llama_context ctor
+            spec = common_speculative_init(spec_params, llama_init->context());
+            require(spec == nullptr, "case 7b: invalid n_seq_max inside llama_context ctor must fail");
+            require(mock.used_bytes.load() == used_before,
+                    "case 7b: permanent llama_context ctor error must not reclaim target device memory");
+            require(mock.failed_allocs.load() == 0,
+                    "case 7b: permanent errors must not hit mock alloc refusals");
+        }
+
+        // 7c. Recoverable KV-cache allocation OOM during draft context init reclaims target active
+        //     compute buffers via the progress-based reclaim contract and succeeds cleanly.
+        {
+            mock.budget_bytes.store(used_before);
+            mock.failed_allocs.store(0);
+            common_params_speculative spec_params;
+            spec_params.type                   = COMMON_SPECULATIVE_TYPE_DRAFT;
+            spec_params.draft.model            = draft_model.get();
+            spec_params.draft.cparams          = llama_context_default_params();
+            spec_params.draft.cparams.n_ctx    = 32;
+            spec_params.draft.cparams.n_batch  = 8;
+            spec_params.draft.cparams.n_ubatch = 8;
+            common_speculative * spec = common_speculative_init(spec_params, llama_init->context());
+            require(spec != nullptr,
+                    "case 7c: recoverable draft KV allocation OOM must succeed after reclaiming target memory");
+            require(mock.failed_allocs.load() > 0,
+                    "case 7c: draft KV allocation must have exercised mock alloc refusal before reclaiming");
+            common_speculative_free(spec);
+        }
+
+        // 7d. Recoverable compute-buffer (sched_reserve) OOM during draft context init reclaims
+        //     target active compute buffers after KV allocation already succeeded.
+        {
+            mock.budget_bytes.store(16ULL << 20);
+            llama_batch next_batch = llama_batch_init(1, 0, 1);
+            common_batch_add(next_batch, 1, 4, { 0 }, true);
+            require(llama_decode(llama_init->context(), next_batch) == 0,
+                    "case 7d: follow-up target decode after KV reclaim must succeed");
+            llama_batch_free(next_batch);
+
+            // Leave just enough headroom for the 32 KiB draft KV cache, forcing sched_reserve()
+            // to hit compute-buffer OOM and trigger reserve_with_recovery partner reclaim.
+            const size_t used_redecoded = mock.used_bytes.load();
+            mock.budget_bytes.store(used_redecoded + (36ULL << 10));
+            mock.failed_allocs.store(0);
+            common_params_speculative spec_params;
+            spec_params.type                   = COMMON_SPECULATIVE_TYPE_DRAFT;
+            spec_params.draft.model            = draft_model.get();
+            spec_params.draft.cparams          = llama_context_default_params();
+            spec_params.draft.cparams.n_ctx    = 32;
+            spec_params.draft.cparams.n_batch  = 16;
+            spec_params.draft.cparams.n_ubatch = 16;
+            common_speculative * spec = common_speculative_init(spec_params, llama_init->context());
+            require(spec != nullptr,
+                    "case 7d: recoverable draft compute-buffer OOM must succeed after reclaiming target memory");
+            require(mock.failed_allocs.load() > 0,
+                    "case 7d: draft sched_reserve must have exercised mock alloc refusal before reclaiming");
+            common_speculative_free(spec);
+        }
+
+        // 7e. Unrecoverable draft OOM stops cleanly once target reclaim makes no further progress.
+        {
+            mock.budget_bytes.store(16ULL << 20);
+            llama_batch next_batch = llama_batch_init(1, 0, 1);
+            common_batch_add(next_batch, 1, 5, { 0 }, true);
+            require(llama_decode(llama_init->context(), next_batch) == 0,
+                    "case 7e: follow-up target decode after compute reclaim must succeed");
+            llama_batch_free(next_batch);
+
+            const size_t used_redecoded = mock.used_bytes.load();
+            mock.budget_bytes.store(used_redecoded);
+            mock.failed_allocs.store(0);
+            common_params_speculative spec_params;
+            spec_params.type                   = COMMON_SPECULATIVE_TYPE_DRAFT;
+            spec_params.draft.model            = draft_model.get();
+            spec_params.draft.cparams          = llama_context_default_params();
+            spec_params.draft.cparams.n_ctx    = 256;
+            spec_params.draft.cparams.n_batch  = 256;
+            spec_params.draft.cparams.n_ubatch = 256;
+            common_speculative * spec = common_speculative_init(spec_params, llama_init->context());
+            require(spec == nullptr, "case 7e: unrecoverable draft OOM must return null");
+            require(mock.failed_allocs.load() > 0, "case 7e: unrecoverable OOM must hit mock alloc refusal");
+            require(!llama_ssd_reclaim_device_homes(llama_init->context(), 1),
+                    "case 7e: progress-based reclaim must exhaust target reclaimable buffers before failing");
+        }
+
+        draft_model.reset();
+    }
+    require(mock.used_bytes.load() == 0, "case 7: all mock device bytes should be released after teardown");
 
     set_env_var("MTMD_BACKEND_DEVICE", nullptr);
     llama_backend_free();

@@ -1800,33 +1800,15 @@ private:
             if (standalone_suffix_full_ckpt) {
                 SRV_WRN("%s", "standalone suffix speculative decoding disabled: target requires full checkpoint rollback\n");
             } else if (ctx_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
-                auto init_spec_with_reclaim = [&](auto && init_fn) -> common_speculative * {
-                    constexpr size_t k_reclaim_step = 256ULL << 20;
-                    const int max_attempts = params_base.speculative.has_dft() ? 4 : 1;
-                    for (int attempt = 0; attempt < max_attempts; ++attempt) {
-                        if (auto * spec = init_fn()) {
-                            return spec;
-                        }
-                        if (attempt + 1 >= max_attempts || slot.ctx == nullptr ||
-                                !llama_ssd_reclaim_device_homes(slot.ctx, k_reclaim_step)) {
-                            break;
-                        }
-                    }
-                    return nullptr;
-                };
                 const bool share_paired = require_paired && params_base.n_parallel > 1 &&
                         common_speculative_paired_type(params_base.speculative.draft.model) != COMMON_SPECULATIVE_TYPE_NONE;
                 if (share_paired) {
                     if (!shared_paired_owner) {
-                        slot.spec.reset(init_spec_with_reclaim([&]() {
-                            return common_speculative_init(params_base.speculative, slot.ctx);
-                        }));
+                        slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
                         shared_paired_owner = slot.spec.get();
                     } else {
-                        slot.spec.reset(init_spec_with_reclaim([&]() {
-                            return common_speculative_init_shared_paired(
-                                    params_base.speculative, slot.ctx, shared_paired_owner);
-                        }));
+                        slot.spec.reset(common_speculative_init_shared_paired(
+                                params_base.speculative, slot.ctx, shared_paired_owner));
                     }
                     slot.spec_shared_paired = (slot.spec != nullptr);
                     if (slot.spec) {
@@ -1837,9 +1819,7 @@ private:
                         return false;
                     }
                 } else {
-                    slot.spec.reset(init_spec_with_reclaim([&]() {
-                        return common_speculative_init(params_base.speculative, slot.ctx);
-                    }));
+                    slot.spec.reset(common_speculative_init(params_base.speculative, slot.ctx));
 
                     if (slot.spec) {
                         SLT_INF(slot, "%s", "speculative decoding context initialized\n");

@@ -782,7 +782,7 @@ llama_kv_cache::llama_kv_cache(
         init_rollback.arm(this, layers.size());
 
         if (!alloc_initial_spilled_layers(n_cells, any_init_q8, &init_rollback.accounted)) {
-            throw std::runtime_error("failed to allocate buffer for kv cache");
+            throw llama_memory_alloc_error("failed to allocate buffer for kv cache");
         }
     } else {
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -794,14 +794,14 @@ llama_kv_cache::llama_kv_cache(
                 }
                 if (use_realloc) {
                     if (!alloc_tensor(*store, nullptr, n_cells)) {
-                        throw std::runtime_error("failed to allocate buffer for kv cache");
+                        throw llama_memory_alloc_error("failed to allocate buffer for kv cache");
                     }
                     store->realloc_backed = true;
                     // zeroed, which avoids NaNs in the cells graphs read before they are written
                     ggml_backend_buffer_clear(store->buf.get(), 0);
                 } else {
                     if (!alloc_tensor(*store) || (grows && !commit_cells(*store, 0, n_cells))) {
-                        throw std::runtime_error("failed to allocate buffer for kv cache");
+                        throw llama_memory_alloc_error("failed to allocate buffer for kv cache");
                     }
                     if (!grows && !hparams.no_alloc) {
                         // zeroed, which avoids NaNs in the cells graphs read before they are written
@@ -978,12 +978,12 @@ void llama_kv_cache::ensure_attn_rot(bool want_k, bool want_v) {
             attn_rot = alloc_rot_store(ggml_backend_cpu_buffer_type());
         }
         if (!attn_rot.buf) {
-            throw std::runtime_error("failed to allocate buffer for attention rotation");
+            throw llama_memory_alloc_error("failed to allocate buffer for attention rotation");
         }
     } else {
         attn_rot = alloc_rot_store(ggml_backend_cpu_buffer_type());
         if (!attn_rot.buf) {
-            throw std::runtime_error("failed to allocate buffer for attention rotation");
+            throw llama_memory_alloc_error("failed to allocate buffer for attention rotation");
         }
         for (ggml_backend_buffer_type_t buft : unique_bufts) {
             if (buft == ggml_backend_cpu_buffer_type()) {

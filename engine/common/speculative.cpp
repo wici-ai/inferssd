@@ -2575,13 +2575,57 @@ static common_speculative * common_speculative_init_impl(
 
     if (is_paired_model) {
         char target_arch[64] = {};
-        llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", target_arch, sizeof(target_arch));
+        if (model_tgt) {
+            llama_model_meta_val_str(model_tgt, "general.architecture", target_arch, sizeof(target_arch));
+        }
         if (std::strcmp(target_arch, "qwen4exp") != 0 &&
                 std::strcmp(target_arch, "muse-glimmer") != 0 &&
                 std::strcmp(target_arch, "deepseek4") != 0 &&
                 std::strcmp(target_arch, "deepseek41") != 0) {
             LOG_ERR("%s: %s is not supported for target architecture '%s'\n",
                     __func__, common_speculative_type_to_str(paired_type).c_str(), target_arch);
+            return nullptr;
+        }
+        // Validate paired draft geometry, tap layers, vocabulary, and variant prerequisites
+        // before creating a draft context so incompatible drafts fail once without touching
+        // target device memory.
+        const auto * draft_model  = params.draft.model;
+        const auto * target_vocab = model_tgt ? llama_model_get_vocab(model_tgt) : nullptr;
+        const auto * draft_vocab  = draft_model ? llama_model_get_vocab(draft_model) : nullptr;
+        const uint32_t tap_count  = draft_model ? llama_model_target_layer_ids_n(draft_model) : 0;
+        const int32_t * tap_ids   = draft_model ? llama_model_target_layer_ids(draft_model) : nullptr;
+        if (!model_tgt || !draft_model || !target_vocab || !draft_vocab ||
+                llama_model_n_embd(draft_model) != llama_model_n_embd(model_tgt) ||
+                !tap_ids || tap_count == 0 ||
+                llama_vocab_n_tokens(target_vocab) != llama_vocab_n_tokens(draft_vocab) ||
+                !common_speculative_are_compatible(model_tgt, draft_model)) {
+            LOG_ERR("%s: DFlash draft geometry or vocabulary does not match the target\n", __func__);
+            return nullptr;
+        }
+        const bool has_final_tap = std::strcmp(target_arch, "qwen4exp") == 0 ||
+                std::strcmp(target_arch, "deepseek4") == 0 ||
+                std::strcmp(target_arch, "deepseek41") == 0;
+        const int32_t last_tap = llama_model_n_layer(model_tgt) - (has_final_tap ? 0 : 1);
+        for (uint32_t i = 0; i < tap_count; ++i) {
+            if (tap_ids[i] < 0 || tap_ids[i] > last_tap) {
+                LOG_ERR("%s: DFlash target layer is outside the target model's captured inputs\n", __func__);
+                return nullptr;
+            }
+        }
+        if (paired_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK &&
+                llama_model_dspark_has_markov_context(draft_model)) {
+            LOG_ERR("%s: DSpark models with markov context (has_markov_context) are not yet supported\n", __func__);
+            return nullptr;
+        }
+        if (paired_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK &&
+                !llama_model_dspark_has_confidence(draft_model) &&
+                params.draft.p_min_explicit && params.draft.p_min > 0.0f) {
+            LOG_ERR("%s: DSpark draft has no confidence head: please set --spec-draft-p-min 0\n", __func__);
+            return nullptr;
+        }
+        const llama_token mask = llama_vocab_mask(draft_vocab);
+        if (mask < 0 || mask >= llama_vocab_n_tokens(draft_vocab)) {
+            LOG_ERR("%s: DFlash draft requires the matching mask token\n", __func__);
             return nullptr;
         }
     }

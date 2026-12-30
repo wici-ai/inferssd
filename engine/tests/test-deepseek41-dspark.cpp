@@ -951,6 +951,34 @@ int main() {
                 ngl > 0 ? "spec_auto_gpu" : "spec_auto_cpu",
                 tgt, dft, COMMON_SPECULATIVE_TYPE_NONE, ngl) && ok;
 
+        // Variant mismatch (--spec-type draft-dflash2 with a DSpark GGUF) must fail cleanly
+        // without creating a draft context or reclaiming target memory.
+        {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx     = 64;
+            cp.n_batch   = 32;
+            cp.n_ubatch  = 32;
+            cp.n_seq_max = 1;
+            cp.n_rs_seq  = 1;
+            llama_context * tgt_ctx = llama_init_from_model(tgt, cp);
+            if (!tgt_ctx) {
+                std::fprintf(stderr, "[%s] failed to create target context for mismatch test\n", tag);
+                ok = false;
+            } else {
+                common_params_speculative sp;
+                sp.type          = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+                sp.draft.model   = dft;
+                sp.draft.cparams = llama_context_default_params();
+                common_speculative * bad = common_speculative_init(sp, tgt_ctx);
+                if (bad != nullptr) {
+                    std::fprintf(stderr, "[%s] expected draft-dflash2 + DSpark GGUF to fail\n", tag);
+                    common_speculative_free(bad);
+                    ok = false;
+                }
+                llama_free(tgt_ctx);
+            }
+        }
+
         // Verify llama_ssd_options_set_draft_model handles loaded draft weights and NULL reset safely.
         {
             char err[256] = {};
