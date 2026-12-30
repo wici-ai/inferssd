@@ -23,6 +23,10 @@ LLAMA_API void llama_ssd_options_set_layer_events(struct llama_ssd_options * opt
 // Probe mode (--ssd-decode-probe): disables the dynamic per-expert VRAM tier while still
 // allowing whole-layer native GPU homing when all routed layers fit on the GPU (unless vram.budget is 0).
 LLAMA_API void llama_ssd_options_set_probe(struct llama_ssd_options * options, bool enabled);
+// Record a standalone draft model loaded before context creation so elastic GPU homing
+// accounts for its device weight footprint when reporting plain_target_fits (NULL clears).
+LLAMA_API void llama_ssd_options_set_draft_model(
+    struct llama_ssd_options * options, const struct llama_model * draft_model);
 LLAMA_API void llama_ssd_options_free(struct llama_ssd_options * options);
 // Whether the launch will construct a routed expert executor (also accepts NULL).
 LLAMA_API bool llama_ssd_options_has_experts(const struct llama_ssd_options * options);

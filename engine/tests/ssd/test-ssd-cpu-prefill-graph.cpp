@@ -6,8 +6,11 @@
 #include "ggml-cpu.h"
 #include "../../src/ssd/cpu-runtime.h"
 #include "../../src/ssd/model-source.h"
+#include "ggml-ssd/host/arbiter.h"
+#include "test-resources.h"
 
 #include <cstdio>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -586,6 +589,106 @@ static void multi_chunk_prefill_rearm_and_tier_avail_cases() {
             attach_mock(runtime.primary(), st);
             require(runtime.reclaimable_tier_device_bytes_for(&services) == 0, c.label);
         }
+    }
+
+    // Production CPU sink with services.probe_mode = true and vram.budget = auto must suppress
+    // dynamic VRAM tier creation (never calling gpu->api->create or gpu->settings->create).
+    {
+        static int vram_create_calls = 0;
+        vram_create_calls = 0;
+        static const ssd_vram_tier_api probe_api = {
+            3, sizeof(ssd_vram_tier_api),
+            [](uint64_t, char *, size_t) -> void * {
+                ++vram_create_calls;
+                return nullptr;
+            },
+            [](void *) {},
+            [](void *, const ssd_expert_layout *, char *, size_t) -> int { return 0; },
+            [](void *, uint64_t, uint64_t, int, char *, size_t) -> int { return 0; },
+            [](void *, const ssd_vram_request *, const void *, const void *, const void *, int, char *, size_t) -> int { return 0; },
+            [](void *, float *, size_t, char *, size_t) -> int { return 0; },
+            [](void *, char *, size_t) -> int { return 0; },
+        };
+        static ssd_vram_prefill_api probe_prefill = {};
+        probe_prefill.version = 12;
+        probe_prefill.size = sizeof(probe_prefill);
+        static const ssd::gpu::settings_api probe_settings = {
+            3, sizeof(ssd::gpu::settings_api), sizeof(ssd::runtime_services),
+            [](const ssd::settings::snapshot *, const ssd::runtime_services *, char *, size_t) noexcept -> void * {
+                ++vram_create_calls;
+                return nullptr;
+            },
+        };
+
+        ssd::gpu::provider_v1 uma_probe_provider = make_provider(/*residency=*/true, /*elastic=*/true, /*unified=*/true);
+        uma_probe_provider.api = &probe_api;
+        uma_probe_provider.prefill = &probe_prefill;
+        uma_probe_provider.settings = &probe_settings;
+        uma_probe_provider.stream = [](ggml_backend_t) -> void * { return nullptr; };
+        uma_probe_provider.device_ordinal = [](ggml_backend_t) { return 0; };
+        uma_probe_provider.attach_services = [](ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept {
+            return true;
+        };
+
+        const std::string probe_path = test_resources::temp_file("ssd-probe-mode");
+        const size_t role_bytes = std::max<size_t>(
+            ggml_nbytes(up) / size_t(experts),
+            std::max<size_t>(ggml_nbytes(gate) / size_t(experts), ggml_nbytes(down) / size_t(experts)));
+        const size_t file_bytes = (role_bytes + 4095) / 4096 * 4096;
+        {
+            std::vector<char> zeros(file_bytes, 0);
+            std::ofstream out(probe_path, std::ios::binary | std::ios::trunc);
+            out.write(zeros.data(), std::streamsize(zeros.size()));
+            require(bool(out), "probe_mode direct temp file write failed");
+        }
+        const int direct_fd = test_resources::open_direct(probe_path);
+        struct direct_guard {
+            int fd;
+            std::string path;
+            ~direct_guard() {
+                if (fd >= 0) { test_resources::fd_close(fd); }
+                test_resources::remove_file(path);
+            }
+        } probe_file_guard { direct_fd, probe_path };
+        require(direct_fd >= 0, "probe_mode direct temp file open failed");
+
+        ssd::store::source_view direct_source;
+        direct_source.userdata = const_cast<int *>(&direct_fd);
+        direct_source.resolve = [](void * ud, const char *, int, size_t bytes, int64_t, int * fd, uint64_t * offset,
+                size_t * logical) noexcept {
+            *fd = *static_cast<const int *>(ud);
+            *offset = 0;
+            *logical = bytes;
+            return true;
+        };
+
+        auto arbiter = std::make_shared<ssd::host::process_arbiter>();
+        auto client = arbiter->make_client();
+        require(bool(client), "probe_mode host client creation failed");
+
+        ssd::runtime_services services;
+        services.host = client.value.get();
+        services.source = &direct_source;
+        services.gpu = &uma_probe_provider;
+        services.gpu_device = 0;
+        services.device_shares_host_memory = true;
+        services.probe_mode = true;
+
+        auto layout = ssd::store::expert_layout::build(routed, direct_source);
+        auto * reg = ggml_backend_reg_by_name("CPU");
+        require(reg != nullptr, "CPU backend registry missing");
+        const auto get_api = reinterpret_cast<ssd::cpu::get_api_v2>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_ssd_api_v2"));
+        const auto * api = get_api ? get_api() : nullptr;
+        require(ssd::cpu::valid(api), "CPU SSD executor API missing");
+
+        char err[512] = {};
+        ssd_cpu_sink * sink = api->create(&configured.value, &services, layout.abi(), err, sizeof(err));
+        if (sink == nullptr) {
+            throw std::runtime_error(std::string("probe_mode production sink creation failed: ") + err);
+        }
+        require(vram_create_calls == 0, "probe_mode must suppress dynamic VRAM tier creation in production sink");
+        api->destroy(sink);
     }
 
     std::printf("case=multi_chunk_prefill_rearm_and_tier_avail status=PASS\n");

@@ -115,7 +115,7 @@ struct sink_vram {
         if (configuration.production) {
             const auto * budget = configuration.settings.vram_budget();
             if (!budget) { throw std::runtime_error("missing typed vram.budget"); }
-            bytes = budget->tier_bytes(configuration.has_gpu);
+            bytes = configuration.probe_mode ? 0 : budget->tier_bytes(configuration.has_gpu);
             async_upload = deferred_upload = prefill_enabled = bytes != 0;
         }
         {

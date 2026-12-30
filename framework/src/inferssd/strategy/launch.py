@@ -100,10 +100,14 @@ def _resident_placement_bytes(priced: ModelFacts) -> int:
 
     Active per-token traffic (`dense_read_bytes`) counts only top-k slices of ordinary-graph
     packed MoE weights (such as a MoE paired drafter), whereas all slices stay resident in VRAM
-    (`cuda_layer_bytes`).
+    (`cuda_layer_bytes`). When `dense_read_bytes` is absent (for example in catalog or recorded
+    facts), `cuda_layer_bytes` excludes CPU-only lookup tables (token_embd / Engram) that do not
+    occupy GPU memory.
     """
-    read = priced.dense_bytes if priced.dense_read_bytes is None else priced.dense_read_bytes
-    return max(read, sum(priced.cuda_layer_bytes))
+    cuda_bytes = sum(priced.cuda_layer_bytes)
+    if priced.dense_read_bytes is not None:
+        return max(priced.dense_read_bytes, cuda_bytes)
+    return cuda_bytes if priced.cuda_layer_bytes else priced.dense_bytes
 
 
 def _vram_budget_bytes(value: object) -> Optional[int]:
@@ -364,6 +368,56 @@ def plan(
             notes=drafted.notes + (f"draft head: {label}, drafts of up to {max_tokens} tokens",),
         )
         drafted_plan = planned(drafted, head=head, draft_is_expert_source=expert_source)
+        # Skip automatic candidates whose resident GPU weights already exceed the launch's
+        # effective memory room before loading the target model for a decode probe.
+        eff_reserve = drafted_plan.settings.at("vram.reserve_mib")
+        eff_headroom = drafted_plan.settings.at("host.headroom_mib")
+        eff_budget = drafted_plan.settings.at("host.budget_mib")
+        pool, gpu_room = dense_gpu_residency_room(
+            characteristics,
+            runtime,
+            platform,
+            vram_reserve_mib=cast(int, eff_reserve.value)
+            if eff_reserve.origin != "default"
+            else None,
+            host_headroom_mib=cast(int, eff_headroom.value)
+            if eff_headroom.origin != "default"
+            else None,
+            host_budget_mib=cast(int, eff_budget.value) if eff_budget.origin != "default" else None,
+        )
+        if pool is not None:
+            if is_dense:
+                plain_bytes = (
+                    sum(model.cuda_layer_bytes) if model.cuda_layer_bytes else model.dense_bytes
+                )
+                loaded_bytes = (
+                    sum(facts.cuda_layer_bytes) if facts.cuda_layer_bytes else facts.dense_bytes
+                )
+                companion_bytes = max(0, loaded_bytes - plain_bytes)
+                if plain_bytes <= gpu_room < loaded_bytes:
+                    rejections.append(
+                        f"draft head: {label} left out; loading it breaks full GPU residency "
+                        f"of the dense target model ({plain_bytes / (1 << 30):.2f} GiB plain "
+                        f"vs {loaded_bytes / (1 << 30):.2f} GiB loaded for "
+                        f"{gpu_room / (1 << 30):.2f} GiB {pool})"
+                    )
+                    continue
+                if candidate.parallel and companion_bytes > gpu_room:
+                    rejections.append(
+                        f"draft head: {label} left out; companion resident weights "
+                        f"({companion_bytes / (1 << 30):.2f} GiB) exceed available {pool} "
+                        f"({gpu_room / (1 << 30):.2f} GiB)"
+                    )
+                    continue
+            else:
+                loaded_bytes = _resident_placement_bytes(facts)
+                if loaded_bytes > gpu_room:
+                    rejections.append(
+                        f"draft head: {label} left out; resident weights "
+                        f"({loaded_bytes / (1 << 30):.2f} GiB) exceed available {pool} "
+                        f"({gpu_room / (1 << 30):.2f} GiB)"
+                    )
+                    continue
         measured = draft_head.measure(drafted_plan)
         if isinstance(measured, str):
             rejections.append(f"draft head: {label} left out; its decode probe failed: {measured}")
@@ -463,47 +517,12 @@ def plan(
         )
         if is_dense:
             homes = measured.get("homes")
-            if homes is not None:
-                if homes["held"] < homes["target"] and homes["plain_target_fits"]:
-                    rejections.append(
-                        f"draft head: {label} left out; loading it breaks full GPU residency of "
-                        f"the dense target model ({homes['held']}/{homes['target']} held); "
-                        + numbers
-                    )
-                    continue
-            else:
-                eff_reserve = drafted_plan.settings.at("vram.reserve_mib")
-                eff_headroom = drafted_plan.settings.at("host.headroom_mib")
-                eff_budget = drafted_plan.settings.at("host.budget_mib")
-                pool, gpu_room = dense_gpu_residency_room(
-                    characteristics,
-                    runtime,
-                    platform,
-                    vram_reserve_mib=cast(int, eff_reserve.value)
-                    if eff_reserve.origin != "default"
-                    else None,
-                    host_headroom_mib=cast(int, eff_headroom.value)
-                    if eff_headroom.origin != "default"
-                    else None,
-                    host_budget_mib=cast(int, eff_budget.value)
-                    if eff_budget.origin != "default"
-                    else None,
+            if homes is not None and homes["held"] < homes["target"] and homes["plain_target_fits"]:
+                rejections.append(
+                    f"draft head: {label} left out; loading it breaks full GPU residency of "
+                    f"the dense target model ({homes['held']}/{homes['target']} held); " + numbers
                 )
-                if pool is not None:
-                    plain_bytes = (
-                        sum(model.cuda_layer_bytes) if model.cuda_layer_bytes else model.dense_bytes
-                    )
-                    loaded_bytes = (
-                        sum(facts.cuda_layer_bytes) if facts.cuda_layer_bytes else facts.dense_bytes
-                    )
-                    if plain_bytes <= gpu_room < loaded_bytes:
-                        rejections.append(
-                            f"draft head: {label} left out; loading it breaks full GPU residency "
-                            f"of the dense target model ({plain_bytes / (1 << 30):.2f} GiB plain "
-                            f"vs {loaded_bytes / (1 << 30):.2f} GiB loaded for "
-                            f"{gpu_room / (1 << 30):.2f} GiB {pool}); " + numbers
-                        )
-                        continue
+                continue
         elif not target_gpu_homed:
             homes = measured.get("homes")
             if homes is not None:

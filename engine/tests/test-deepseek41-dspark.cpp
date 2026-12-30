@@ -951,6 +951,21 @@ int main() {
                 ngl > 0 ? "spec_auto_gpu" : "spec_auto_cpu",
                 tgt, dft, COMMON_SPECULATIVE_TYPE_NONE, ngl) && ok;
 
+        // Verify llama_ssd_options_set_draft_model handles loaded draft weights and NULL reset safely.
+        {
+            char err[256] = {};
+            llama_ssd_options * opts = llama_ssd_options_create(nullptr, nullptr, 0, nullptr, err, sizeof(err));
+            if (opts == nullptr) {
+                std::fprintf(stderr, "[%s] llama_ssd_options_create failed: %s\n", tag, err);
+                ok = false;
+            } else {
+                llama_ssd_options_set_draft_model(opts, dft);
+                llama_ssd_options_set_draft_model(opts, nullptr);
+                llama_ssd_options_set_draft_model(nullptr, dft);
+                llama_ssd_options_free(opts);
+            }
+        }
+
         llama_model_free(dft);
         llama_model_free(tgt);
 

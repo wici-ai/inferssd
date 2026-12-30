@@ -1,4 +1,5 @@
 #include "options.h"
+#include "llama-model.h"
 #include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/gpu/shared-memory.h"
 #include "ggml-ssd/gpu/transport.h"
@@ -106,6 +107,24 @@ void llama_ssd_options_set_probe(llama_ssd_options * options, bool enabled) {
     if (options) { options->probe_mode = enabled; }
 }
 
+void llama_ssd_options_set_draft_model(llama_ssd_options * options, const llama_model * draft_model) {
+    if (!options) { return; }
+    options->draft_device_bytes.clear();
+    if (!draft_model) { return; }
+    for (const auto & entry : draft_model->tensors_by_name) {
+        const ggml_tensor * t = entry.second;
+        if (!t || t->view_src != nullptr || !t->buffer || ggml_backend_buffer_is_host(t->buffer)) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        if (!dev) { continue; }
+        const uint64_t sz = uint64_t(ggml_backend_buft_get_alloc_size(buft, t));
+        uint64_t & total = options->draft_device_bytes[dev];
+        total = total > UINT64_MAX - sz ? UINT64_MAX : total + sz;
+    }
+}
+
 void llama_ssd_options_free(llama_ssd_options * options) { delete options; }
 
 bool llama_ssd_options_has_experts(const llama_ssd_options * options) {
@@ -136,7 +155,8 @@ size_t llama_ssd_schema_json(char * output, size_t size) {
 }
 
 llama_ssd_context::llama_ssd_context(const llama_ssd_options & options, const std::string & mtp_path, int32_t mtp_layer)
-    : settings(options.settings), debug(options.debug), probe_mode(options.probe_mode), stream(services) {
+    : settings(options.settings), debug(options.debug), probe_mode(options.probe_mode),
+      draft_device_bytes(options.draft_device_bytes), stream(services) {
     // Every SSD context measures host memory, with routed experts or without: the context size
     // the engine fits (llama_context::fit_context) and the expert caches both take its reading.
     host_owner = ::host_owner();
@@ -173,6 +193,7 @@ llama_ssd_context::llama_ssd_context(const llama_ssd_options & options, const st
     GGML_LOG_INFO("[ssd.settings] %s\n", effective.value.c_str());
     services = {observed, &debug, host.get()};
     services.source = &sources;
+    services.probe_mode = options.probe_mode;
     const auto * reserve_mib = settings.integer("vram.reserve_mib");
     constexpr size_t mib = size_t{1} << 20;
     if (!reserve_mib || *reserve_mib > std::numeric_limits<size_t>::max() / mib) {

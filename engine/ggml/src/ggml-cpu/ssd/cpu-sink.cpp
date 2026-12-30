@@ -210,6 +210,7 @@ struct sink_configuration {
     bool device_shares_host_memory = false;
     bool gpu_ungated_relu_sqr = false;
     bool gpu_ungated_relu_sqr_decode = false;
+    bool probe_mode = false;
     int gpu_device = 0;
     const ssd::store::source_view * source = nullptr;
     void * gpu_transport = nullptr;
@@ -334,6 +335,7 @@ static void sink_copy_services(sink_configuration & value, const ssd::runtime_se
     value.gpu_transport = services->gpu_transport;
     value.events = services->events;
     value.device_shares_host_memory = services->device_shares_host_memory;
+    value.probe_mode = services->probe_mode;
     if (services->debug) { value.debug = *services->debug; }
     if (services->gpu) {
         const auto * gpu = services->gpu;
@@ -400,8 +402,9 @@ static ssd::host::expert_cache_options sink_cache_options(
     out.budget = sink_host_configuration(value);
     out.require_shared = value.production;
     const auto * tier = value.settings.vram_budget();
-    // a tier that keeps experts: a provider with residency (the graph lane has none)
-    out.gpu_tier = (sink_layout_all_gated(layout) || sink_layout_uses_ungated_gpu_decode(value, layout)) &&
+    // a tier that keeps experts: a provider with residency (the graph lane has none), disabled in probe_mode
+    out.gpu_tier = !value.probe_mode &&
+        (sink_layout_all_gated(layout) || sink_layout_uses_ungated_gpu_decode(value, layout)) &&
         (value.production ? tier && tier->tier_bytes(value.has_gpu) && value.gpu.residency : value.policy.vram_budget != 0);
     const auto & policy = value.policy;
     out.cache_policy = policy.cache_policy;

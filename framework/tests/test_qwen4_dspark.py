@@ -958,3 +958,307 @@ def test_deepseek41_dspark_vram_displacement_rejects_auto_launch_on_24gb_gpu(tmp
     assert "--spec-type" in res_80g.argv and "draft-dspark" in res_80g.argv
     assert dspark_80g in res_80g.argv
     assert any("draft head: loaded;" in note for note in line_80g["strategy"]["notes"])
+
+
+@linux_launch
+def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
+    # Regression for DeepSeek-V4.1-Flash-1214 UD-Q4_K_XL (~7.88 GiB GPU dense + 195 GiB CPU Engram
+    # + 288.8 GiB routed) with both discovered companions (Q8_0 ~7.42 GiB at repo root and BF16
+    # ~7.92 GiB in dspark/) on a unified-memory CUDA host (GB10, 4 GiB host.headroom_mib):
+    # - Infeasible automatic candidates whose resident GPU weights exceed usable unified room
+    #   must be skipped BEFORE launching a target decode probe (zero wasted target loads).
+    # - When memory fits only Q8_0 (not BF16), only Q8_0 is probed and eligible for selection.
+    # - When memory fits both (128 GiB), launch 1 probes and caches both, and launch 2 reuses the
+    #   kept measurements with zero decode_probe calls.
+    # - Explicit --draft-model remains available without triggering automatic probes.
+    # - Constrained discrete VRAM also skips infeasible companions before probing.
+    import copy
+    from functools import partial
+
+    from inferssd.launch.prepare import prepare
+    from inferssd.launch.typed import resolve_typed
+    from inferssd.launch.types import Reply
+    from inferssd.machine.characteristics import dumps as dump_characteristics
+    from inferssd.machine.store import load as load_characteristics
+
+    gib = 1 << 30
+    mib = 1 << 20
+    gb10_base = load_characteristics(Path(__file__).parent / "fixtures/machine/linux-arm-gb10.json")
+    rtx_base = load_characteristics(
+        Path(__file__).parent / "fixtures/machine/linux-x86-rtx5090.json"
+    )
+
+    repo_dir = tmp_path / "models" / "DeepSeek-V4.1-Flash-1214-GGUF"
+    shard_dir = repo_dir / "UD-Q4_K_XL"
+    model = touch(shard_dir / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf")
+    dspark_q8 = touch(repo_dir / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 16)
+    dspark_bf16 = touch(repo_dir / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 18)
+
+    dsv41_shape = dict(
+        experts=384, used=6, latent=5120, hidden=2304, gate=MXFP4, up=MXFP4, down=MXFP4
+    )
+    t_facts = recorded_facts(*moe_facts("deepseek41", layers=40, **dsv41_shape), path=model)
+    # 7.88 GiB GPU dense weights (40 blocks + output) plus 195 GiB CPU Engram/embedding tables.
+    gpu_dense_bytes = 8070 * mib
+    t_facts["dense_bytes"] = gpu_dense_bytes + 195 * gib
+    t_facts["dense_read_bytes"] = gpu_dense_bytes
+    t_facts["cuda_layer_bytes"] = [184 * mib] * 40 + [gpu_dense_bytes - 40 * 184 * mib]
+
+    q8_facts = companion_recorded(
+        dspark_q8,
+        kind="draft-dspark",
+        block_size=5,
+        dense_bytes=7602 * mib,
+        lookup_bytes=0,
+    )
+    q8_facts["dense_read_bytes"] = 1300 * mib
+    q8_facts["cuda_layer_bytes"] = [7602 * mib, 0]
+
+    bf16_facts = companion_recorded(
+        dspark_bf16,
+        kind="draft-dspark",
+        block_size=5,
+        dense_bytes=8107 * mib,
+        lookup_bytes=0,
+    )
+    bf16_facts["dense_read_bytes"] = 1400 * mib
+    bf16_facts["cuda_layer_bytes"] = [8107 * mib, 0]
+
+    fast_probe = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": d + 8.0 * (i + 1), "sink_ms": 8.0 * (i + 1), "dense_ms": d}
+            for i, d in enumerate((80.0, 82.0, 84.0, 86.0, 88.0, 90.0))
+        ],
+        "draft": {"ms": 4.0, "sink_ms": 0.0, "dense_ms": 4.0},
+        "homes": {"held": 0, "target": 40, "total": 40, "plain_target_fits": False},
+    }
+    slow_probe = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": d + 8.0 * (i + 1), "sink_ms": 8.0 * (i + 1), "dense_ms": d}
+            for i, d in enumerate((80.0, 85.0, 90.0, 95.0, 100.0, 105.0))
+        ],
+        "draft": {"ms": 8.0, "sink_ms": 0.0, "dense_ms": 8.0},
+        "homes": {"held": 0, "target": 40, "total": 40, "plain_target_fits": False},
+    }
+
+    base_inputs, base_spec, base_host, base_adapter, _ = strategic(tmp_path / "uma-env")
+
+    def _run_unified(
+        case_name: str,
+        *,
+        available_gib: float,
+        memory_gib: float,
+        cached_steps: Optional[dict[tuple[object, ...], object]] = None,
+        draft_model: Optional[str] = None,
+        run_dir_name: str = "run",
+    ):
+        from inferssd.engine import decode_steps
+
+        out = tmp_path / f"{case_name}-{run_dir_name}"
+        out.mkdir(exist_ok=True)
+        machine = copy.deepcopy(gb10_base)
+        machine["memory"]["total_bytes"] = max(int(available_gib * gib), 128 * gib)
+        machine["gpus"][0]["vram_total_bytes"] = machine["memory"]["total_bytes"]
+
+        base_host["model_facts"] = copy.deepcopy(t_facts)
+        base_host["draft_model_facts"] = {
+            dspark_q8: copy.deepcopy(q8_facts),
+            dspark_bf16: copy.deepcopy(bf16_facts),
+        }
+        base_host["machine_characteristics"] = dump_characteristics(machine)
+        base_host["model_drive_key"] = machine["storage"][0]["drive_key"]
+        base_host["runtime_facts"] = {
+            "cpus": [row["id"] for row in machine["cpu"]["logical"]],
+            "gpus": [{"uuid": machine["gpus"][0]["uuid"], "free_bytes": None, "processes": 0}],
+            "available_bytes": int(available_gib * gib),
+        }
+        base_host["decode_probe"] = {dspark_q8: fast_probe, dspark_bf16: slow_probe}
+
+        store: dict[tuple[object, ...], object] = {} if cached_steps is None else cached_steps
+        probed_heads: list[str] = []
+
+        def _cache_key(arguments: tuple[str, ...]) -> tuple[object, ...]:
+            req = decode_steps.Request.parse(arguments)
+            return (
+                req.characteristics_sha256,
+                req.settings_sha256,
+                req.head,
+                req.model,
+                tuple(req.stable_arguments()),
+            )
+
+        def observe(fact):
+            if fact.name == "decode_steps":
+                return Reply(store.get(_cache_key(fact.arguments)))
+            if fact.name == "decode_probe":
+                head = fact.arguments[2]
+                probed_heads.append(head)
+                reply = base_adapter(fact)
+                store[_cache_key(fact.arguments)] = reply.value
+                return reply
+            return base_adapter(fact)
+
+        spec = replace(
+            base_spec, model=model, settings_file=None, strategy=True, draft_model=draft_model
+        )
+        outputs = []
+        result = prepare(
+            replace(base_inputs, profile=""),
+            resolver=partial(
+                resolve_typed,
+                spec=spec,
+                platform="linux",
+                directory=str(out),
+                memory=int(memory_gib * gib),
+            ),
+            observe=observe,
+            emit=outputs.append,
+        )
+        line = [json.loads(o.text) for o in outputs if o.channel == "stdout"][-1]
+        return result, line, probed_heads, store
+
+    # 1. Constrained unified memory (18 GiB available, 4 GiB headroom -> 14 GiB room):
+    # plain target (7.88 GiB) fits, neither Q8_0 (15.30 GiB) nor BF16 (15.80 GiB) fits.
+    # Two consecutive default launches must skip both BEFORE probing (zero decode_probe calls).
+    cache_tight: dict[tuple[object, ...], object] = {}
+    for run_idx in (1, 2):
+        res, line, probed, _ = _run_unified(
+            "uma-tight",
+            available_gib=18.0,
+            memory_gib=18.0,
+            cached_steps=cache_tight,
+            run_dir_name=f"run-{run_idx}",
+        )
+        assert res.code == 0
+        assert probed == []
+        assert "--spec-type" not in res.argv
+        assert dspark_q8 not in res.argv and dspark_bf16 not in res.argv
+        notes = line["strategy"]["notes"]
+        assert any(
+            f"draft head: {dspark_q8} left out; resident weights" in n
+            and "exceed available unified memory" in n
+            for n in notes
+        )
+        assert any(
+            f"draft head: {dspark_bf16} left out; resident weights" in n
+            and "exceed available unified memory" in n
+            for n in notes
+        )
+
+    # 2. Boundary unified memory (19.6 GiB available, 4 GiB headroom -> 15.6 GiB room):
+    # Q8_0 (15.30 GiB) fits while BF16 (15.80 GiB) does not -> only Q8_0 is probed (and rejected
+    # after pricing its unified cache displacement), while BF16 is skipped before probing.
+    res_mid, line_mid, probed_mid, _ = _run_unified(
+        "uma-only-q8-fits",
+        available_gib=19.6,
+        memory_gib=19.6,
+    )
+    assert res_mid.code == 0
+    assert probed_mid == [dspark_q8]
+    assert "--spec-type" not in res_mid.argv
+    assert any(
+        f"draft head: {dspark_q8} left out; no draft length costs less" in n
+        and "routed experts" in n
+        for n in line_mid["strategy"]["notes"]
+    )
+    assert any(
+        f"draft head: {dspark_bf16} left out; resident weights" in n
+        and "exceed available unified memory" in n
+        for n in line_mid["strategy"]["notes"]
+    )
+
+    # 3. Ample unified memory (128 GiB DGX Spark) across two consecutive default launches:
+    # launch 1 probes and caches both Q8_0 and BF16; launch 2 reuses both with zero probes.
+    # Also proves no failure cache was persisted from case 1 when available memory rises.
+    res_full1, line_full1, probed_full1, shared_cache = _run_unified(
+        "uma-full",
+        available_gib=120.0,
+        memory_gib=120.0,
+        cached_steps=cache_tight,
+        run_dir_name="run-1",
+    )
+    assert res_full1.code == 0
+    assert sorted(probed_full1) == sorted([dspark_q8, dspark_bf16])
+    assert "--spec-type" in res_full1.argv and dspark_q8 in res_full1.argv
+
+    res_full2, line_full2, probed_full2, _ = _run_unified(
+        "uma-full",
+        available_gib=120.0,
+        memory_gib=120.0,
+        cached_steps=shared_cache,
+        run_dir_name="run-2",
+    )
+    assert res_full2.code == 0
+    assert probed_full2 == []
+    assert "--spec-type" in res_full2.argv and dspark_q8 in res_full2.argv
+    assert line_full2["strategy"]["chosen"] == line_full1["strategy"]["chosen"]
+
+    # 4. Explicit --draft-model stays available even under constrained unified memory.
+    res_exp, line_exp, probed_exp, _ = _run_unified(
+        "uma-explicit",
+        available_gib=18.0,
+        memory_gib=18.0,
+        draft_model=dspark_q8,
+    )
+    assert res_exp.code == 0
+    assert probed_exp == []
+    assert "--spec-draft-model" in res_exp.argv and dspark_q8 in res_exp.argv
+    assert (
+        line_exp["strategy"]["notes"][-1] == "draft head: the user configures speculative decoding"
+    )
+
+    # 5. Constrained discrete VRAM (14.5 GiB free) also skips infeasible pairs before probing.
+    case_dir = tmp_path / "discrete-tight"
+    inputs_d, spec_d, host_d, adapter_d, out_d = strategic(case_dir)
+    machine_d = copy.deepcopy(rtx_base)
+    machine_d["gpus"][0]["vram_total_bytes"] = 16 * gib
+    host_d["model_facts"] = copy.deepcopy(t_facts)
+    host_d["draft_model_facts"] = {
+        dspark_q8: copy.deepcopy(q8_facts),
+        dspark_bf16: copy.deepcopy(bf16_facts),
+    }
+    host_d["machine_characteristics"] = dump_characteristics(machine_d)
+    host_d["model_drive_key"] = machine_d["storage"][0]["drive_key"]
+    host_d["runtime_facts"] = {
+        "cpus": [row["id"] for row in machine_d["cpu"]["logical"]],
+        "gpus": [
+            {
+                "uuid": machine_d["gpus"][0]["uuid"],
+                "free_bytes": int(14.5 * gib),
+                "processes": 0,
+            }
+        ],
+        "available_bytes": 128 * gib,
+    }
+    probed_d: list[str] = []
+
+    def observe_d(fact):
+        if fact.name == "decode_probe":
+            probed_d.append(fact.arguments[2])
+        return adapter_d(fact)
+
+    outputs_d = []
+    res_d = prepare(
+        replace(inputs_d, profile=""),
+        resolver=partial(
+            resolve_typed,
+            spec=replace(spec_d, model=model, settings_file=None, strategy=True),
+            platform="linux",
+            directory=str(out_d),
+            memory=128 * gib,
+        ),
+        observe=observe_d,
+        emit=outputs_d.append,
+    )
+    assert res_d.code == 0
+    assert probed_d == []
+    assert "--spec-type" not in res_d.argv
+    line_d = [json.loads(o.text) for o in outputs_d if o.channel == "stdout"][-1]
+    assert any(
+        f"draft head: {dspark_q8} left out; resident weights" in n and "exceed available VRAM" in n
+        for n in line_d["strategy"]["notes"]
+    )

@@ -1254,12 +1254,15 @@ llama_context::llama_context(
 
         // The expert caches' storage once the worst-case graph is reserved (the GPU tier's on unified memory, the RAM
         // cache's elsewhere when it can give room back; the sink decides): its page population then leaves every
-        // request's path. Skip when every routed layer is already homed natively on the GPU.
+        // request's path. Skip when every routed layer is already homed natively on the GPU, or during
+        // --ssd-decode-probe (which suppresses dynamic VRAM tiering and avoids pre-faulting a full-host RAM arena).
         const bool all_experts_homed = model.expert_homes() && model.expert_homes()->all_held();
         if (cpu_sink_runtime && cpu_sink_runtime->has_cache() && backend_cpu && !all_experts_homed) {
-            sync_cpu_sink_layer_priority();
-            cpu_sink_runtime->reserve_tier(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)),
-                int(model.hparams.n_expert_used));
+            if (!(ssd_runtime && ssd_runtime->probe_mode)) {
+                sync_cpu_sink_layer_priority();
+                cpu_sink_runtime->reserve_tier(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)),
+                    int(model.hparams.n_expert_used));
+            }
             vram_tier_reserved = true;
         }
 
@@ -3202,6 +3205,9 @@ void llama_context::hold_expert_layers(bool reserve_after) {
                         draft_non_routed[dev] = sat_add(draft_non_routed[dev], sz);
                     }
                 }
+            }
+            for (const auto & [dev, sz] : ssd_runtime->draft_device_bytes) {
+                draft_non_routed[dev] = sat_add(draft_non_routed[dev], sz);
             }
             bool plain_fits = true;
             for (ggml_backend_dev_t dev : homes->devices()) {

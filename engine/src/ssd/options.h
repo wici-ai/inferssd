@@ -21,6 +21,8 @@ struct llama_ssd_options {
     bool layer_events = true;
     // Decode-probe mode: disables the dynamic per-expert VRAM tier while permitting full-fit GPU expert homing.
     bool probe_mode = false;
+    // Device weight bytes already allocated by a standalone draft model loaded before context creation.
+    std::map<ggml_backend_dev_t, uint64_t> draft_device_bytes;
 };
 
 struct llama_ssd_source_delete {
@@ -35,6 +37,7 @@ struct llama_ssd_context {
     const ssd::settings::snapshot settings;
     const ssd::telemetry::debug_channels debug;
     const bool probe_mode = false;
+    const std::map<ggml_backend_dev_t, uint64_t> draft_device_bytes;
     std::shared_ptr<ssd::host::process_arbiter> host_owner;
     std::unique_ptr<ssd::host::context_client> host;
     std::unique_ptr<void, llama_ssd_source_delete> source_owner;
