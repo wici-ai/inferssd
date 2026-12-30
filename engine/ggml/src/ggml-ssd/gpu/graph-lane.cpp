@@ -10,6 +10,7 @@
 #include "place/layer-plan.h"
 #include "platform/memory.h"
 #include "platform/threads.h"
+#include "../../ggml-backend-impl.h"
 #include "../../ggml-impl.h"
 
 #include <algorithm>
@@ -626,6 +627,7 @@ struct batch_fit {
 struct lane {
     using import_fn = ggml_backend_buffer_t (*)(ggml_backend_dev_t, void *, size_t, size_t);
     using weight_align_fn = size_t (*)(ggml_backend_dev_t, enum ggml_type);
+    using pool_hold_fn = void (*)(ggml_backend_t, bool);
     ggml_backend_dev_t device = nullptr;
     ggml_backend_t backend = nullptr;
     ssd::host::context_client * host = nullptr;
@@ -636,6 +638,7 @@ struct lane {
     double elapsed_us(double start) const { return now_us() - start; }
     import_fn import_no_res = nullptr;
     weight_align_fn weight_align = nullptr;
+    pool_hold_fn pool_hold = nullptr;
     bool decode_host_enabled = false;
     size_t tensor_alignment = 1;
     std::mutex imports_mutex;
@@ -967,10 +970,74 @@ struct lane {
             }
         }
     }
+    bool reserve_backend_graph(ggml_cgraph * graph) {
+        if (!backend || !backend->iface.graph_reserve || !graph) { return true; }
+        return backend->iface.graph_reserve(backend, &graph, 1);
+    }
+    void release_backend_scratch() {
+        if (!backend || !backend->iface.graph_reserve) { return; }
+        if (pool_hold) { pool_hold(backend, false); }
+        ggml_cgraph * empty = nullptr;
+        (void) backend->iface.graph_reserve(backend, &empty, 0);
+        if (pool_hold) { pool_hold(backend, true); }
+    }
+    // Pre-reserve the backend's internal scratch buffers (e.g. Vulkan prealloc_x/y/split_k/add_rms_partials)
+    // across all usable declared formats for both small-row (mul_mat_vec) and full-pass (mul_mm) dispatches
+    // so scratch OOM falls back cleanly to the CPU instead of aborting inside graph_compute.
+    bool reserve_backend_formats(int max_rows) {
+        if (!backend || !backend->iface.graph_reserve || max_rows <= 0) { return true; }
+        size_t usable_count = 0;
+        for (const auto & fmt : formats) {
+            if (fmt.usable) { ++usable_count; }
+        }
+        if (usable_count == 0) { return true; }
+        int row_counts[3] = { 1, 0, 0 };
+        size_t n_row_counts = 1;
+        if (max_rows > 1) {
+            const int mid = std::min(max_rows, 8);
+            row_counts[n_row_counts++] = mid;
+            if (max_rows > mid) {
+                row_counts[n_row_counts++] = max_rows;
+            }
+        }
+        const size_t combos = usable_count * n_row_counts;
+        const size_t nodes = combos * 12 + 16;
+        const size_t mem_bytes = ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false);
+        ggml_init_params params{ mem_bytes, nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) { return false; }
+        struct ctx_free { ggml_context * c; ~ctx_free() { ggml_free(c); } } owner{ ctx };
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, nodes, false);
+        for (const auto & fmt : formats) {
+            if (!fmt.usable) { continue; }
+            const bool gated = fmt.gate != GGML_TYPE_COUNT;
+            for (size_t ri = 0; ri < n_row_counts; ++ri) {
+                const int rows = row_counts[ri];
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, rows);
+                ggml_tensor * up = ggml_new_tensor_2d(ctx, fmt.up, latent, hidden);
+                ggml_tensor * u = ggml_mul_mat(ctx, up, x);
+                if (fmt.up == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(u, GGML_PREC_F32); }
+                ggml_build_forward_expand(graph, u);
+                if (gated) {
+                    ggml_tensor * gate = ggml_new_tensor_2d(ctx, fmt.gate, latent, hidden);
+                    ggml_tensor * g = ggml_mul_mat(ctx, gate, x);
+                    if (fmt.gate == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(g, GGML_PREC_F32); }
+                    ggml_build_forward_expand(graph, g);
+                }
+                ggml_tensor * act = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, rows);
+                ggml_tensor * down = ggml_new_tensor_2d(ctx, fmt.down, hidden, latent);
+                ggml_tensor * d = ggml_mul_mat(ctx, down, act);
+                if (fmt.down == GGML_TYPE_NVFP4) { ggml_mul_mat_set_prec(d, GGML_PREC_F32); }
+                ggml_build_forward_expand(graph, d);
+            }
+        }
+        return reserve_backend_graph(graph);
+    }
     void release_work() {
         work_slots[0].release(host);
         work_slots[1].release(host);
         pass_shared.release(host);
+        release_backend_scratch();
         pass_ready = false;
         pass_tokens = 0;
         decode_work_ready = false;
@@ -1040,6 +1107,11 @@ struct lane {
                     throw;
                 }
             }
+            if (!reserve_backend_formats(rows)) {
+                work_slots[0].release(host);
+                release_backend_scratch();
+                throw std::runtime_error("backend decode graph scratch reservation failed");
+            }
             decode_work_ready = true;
         } catch (const std::exception & e) {
             GGML_LOG_INFO("[graph_lane] decode stays on the CPU: %s\n", e.what());
@@ -1079,9 +1151,11 @@ struct lane {
                 work_slots[0].release(host);
                 work_slots[1].release(host);
                 pass_shared.release(host);
+                release_backend_scratch();
             } else {
                 if (work_slots[1].bytes > target_slot) { work_slots[1].release(host); }
                 if (pass_shared.bytes > shared_needed) { pass_shared.release(host); }
+                if (pass_tokens > tokens) { release_backend_scratch(); }
             }
         }
 
@@ -1101,6 +1175,10 @@ struct lane {
                         throw;
                     }
                 }
+            }
+            if (!reserve_backend_formats(tokens)) {
+                release_work();
+                throw std::runtime_error("backend graph scratch reservation failed");
             }
             pass_ready = true;
             pass_tokens = tokens;
@@ -2025,7 +2103,7 @@ struct lane {
         }
         const double build_us = elapsed_us(batch_start);
         const auto compute_start = now_us();
-        if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+        if (!reserve_backend_graph(graph) || ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("the GPU lane's decode graph failed");
         }
         const double submit_us = elapsed_us(compute_start);
@@ -2330,7 +2408,8 @@ struct lane {
                 if (failure.empty()) {
                     staged.submit_time = now_us();
                     staged.overlapped_cpu_us = 0.0;
-                    if (ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
+                    if (!reserve_backend_graph(staged.graph) ||
+                            ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
                         failure = "the GPU lane's graph failed";
                         release_prefill_credits(staged.indices);
                         free_prefill_ctx(staged);
@@ -2372,7 +2451,8 @@ struct lane {
             if (staged.ready && failure.empty()) {
                 staged.submit_time = now_us();
                 staged.overlapped_cpu_us = 0.0;
-                if (ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
+                if (!reserve_backend_graph(staged.graph) ||
+                        ggml_backend_graph_compute_async(backend, staged.graph) != GGML_STATUS_SUCCESS) {
                     failure = "the GPU lane's graph failed";
                     release_prefill_credits(staged.indices);
                     free_prefill_ctx(staged);
@@ -2895,10 +2975,13 @@ void * create_lane(const settings::snapshot *, const runtime_services * services
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_buffer_from_host_ptr")) : nullptr;
         created->weight_align = reg ? reinterpret_cast<lane::weight_align_fn>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_weight_alignment")) : nullptr;
+        created->pool_hold = reg ? reinterpret_cast<lane::pool_hold_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_pool_hold")) : nullptr;
         created->decode_host_enabled = can_decode_host(device, created->import_no_res);
         // Its own backend: the lane's worker runs while the context's graph waits for the sink.
         created->backend = ggml_backend_dev_init(device, nullptr);
         if (!created->backend) { throw std::runtime_error("the GPU lane cannot open its device"); }
+        if (created->pool_hold) { created->pool_hold(created->backend, true); }
         created->tensor_alignment = ggml_backend_get_alignment(created->backend);
         return created.release();
     } catch (const std::exception & e) {

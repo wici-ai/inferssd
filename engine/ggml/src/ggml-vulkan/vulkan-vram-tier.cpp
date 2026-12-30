@@ -13,6 +13,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "../ggml-backend-impl.h"
 #include "../ggml-impl.h"
 
 #include "gpu-tier-settings.h"
@@ -127,9 +128,11 @@ struct vk_tier {
     uint64_t arena_epoch = 0;
     bool     adopt_next_decode = false;
 
+    using pool_hold_fn = void (*)(ggml_backend_t, bool);
     int device = -1;
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_t backend = nullptr;
+    pool_hold_fn pool_hold = nullptr;
     ggml_backend_buffer_type_t dev_buft = nullptr;
     size_t dev_alignment = 256;
     size_t buft_max_size = size_t(1) << 30;
@@ -1500,6 +1503,78 @@ struct vk_tier {
 
     // ---- Decode & Prefill Workspace Buffers ----
 
+    bool reserve_backend_graph(ggml_cgraph * graph) {
+        if (!backend || !backend->iface.graph_reserve || !graph) { return true; }
+        return backend->iface.graph_reserve(backend, &graph, 1);
+    }
+
+    void release_backend_scratch() {
+        if (!backend || !backend->iface.graph_reserve) { return; }
+        if (pool_hold) { pool_hold(backend, false); }
+        ggml_cgraph * empty = nullptr;
+        (void) backend->iface.graph_reserve(backend, &empty, 0);
+        if (pool_hold) { pool_hold(backend, true); }
+    }
+
+    // Pre-reserve Vulkan backend scratch buffers (prealloc_x/y/split_k/add_rms_partials)
+    // for all usable declared expert formats across both small-row (mul_mat_vec) and full-pass
+    // (mul_mm) dispatches so VRAM shortfalls report a structured reserve failure instead of
+    // aborting inside graph_compute.
+    bool reserve_backend_formats(int max_rows) {
+        if (!backend || !backend->iface.graph_reserve || max_rows <= 0) { return true; }
+        size_t usable_count = 0;
+        for (const auto & fmt : formats) {
+            if (fmt.usable) { ++usable_count; }
+        }
+        if (usable_count == 0) { return true; }
+        int row_counts[3] = { 1, 0, 0 };
+        size_t n_row_counts = 1;
+        if (max_rows > 1) {
+            const int mid = std::min(max_rows, 8);
+            row_counts[n_row_counts++] = mid;
+            if (max_rows > mid) {
+                row_counts[n_row_counts++] = max_rows;
+            }
+        }
+        const size_t combos = usable_count * n_row_counts;
+        const size_t nodes = combos * 16 + 16;
+        const size_t mem_bytes = ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false);
+        ggml_init_params params{ mem_bytes, nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) { return false; }
+        struct ctx_guard { ggml_context * c; ~ctx_guard() { ggml_free(c); } } owner{ ctx };
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, nodes, false);
+        for (const auto & fmt : formats) {
+            if (!fmt.usable) { continue; }
+            const ggml_type t0 = ggml_type(fmt.type[0]);
+            const ggml_type t1 = fmt.ungated ? GGML_TYPE_COUNT : ggml_type(fmt.type[1]);
+            const ggml_type t2 = ggml_type(fmt.type[2]);
+            const bool can_fuse =
+                !fmt.ungated && fmt.type[0] == fmt.type[1] &&
+                fmt.role_offset[1] == fmt.role_offset[0] + fmt.payload[0] &&
+                fmt.payload[0] == ggml_row_size(t0, latent) * size_t(hidden) &&
+                fmt.payload[1] == fmt.payload[0];
+            for (size_t ri = 0; ri < n_row_counts; ++ri) {
+                const int rows = row_counts[ri];
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, latent, rows);
+                ggml_tensor * up = ggml_new_tensor_2d(ctx, t0, latent, hidden);
+                ggml_build_forward_expand(graph, ggml_mul_mat(ctx, up, x));
+                if (!fmt.ungated) {
+                    ggml_tensor * gate = ggml_new_tensor_2d(ctx, t1, latent, hidden);
+                    ggml_build_forward_expand(graph, ggml_mul_mat(ctx, gate, x));
+                    if (can_fuse) {
+                        ggml_tensor * ug = ggml_new_tensor_2d(ctx, t0, latent, 2 * hidden);
+                        ggml_build_forward_expand(graph, ggml_mul_mat(ctx, ug, x));
+                    }
+                }
+                ggml_tensor * act = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, rows);
+                ggml_tensor * down = ggml_new_tensor_2d(ctx, t2, hidden, latent);
+                ggml_build_forward_expand(graph, ggml_mul_mat(ctx, down, act));
+            }
+        }
+        return reserve_backend_graph(graph);
+    }
+
     void free_decode_buffers() {
         if (decode_in_buf)         { ggml_backend_buffer_free(decode_in_buf);         decode_in_buf = nullptr;         decode_in_bytes = 0; }
         if (decode_bias_buf)       { ggml_backend_buffer_free(decode_bias_buf);       decode_bias_buf = nullptr;       decode_bias_bytes = 0; }
@@ -1545,6 +1620,10 @@ struct vk_tier {
         decode_in_bytes = in_need;
         decode_work_bytes = work_need;
         decode_out_bytes = out_need;
+        if (!reserve_backend_formats(int(std::max<size_t>(1, routes)))) {
+            free_decode_buffers();
+            throw std::runtime_error("Vulkan VRAM tier cannot reserve decode graph scratch");
+        }
 
         // ggml_backend_vk_host_buffer_type() pins memory on Vulkan device 0; use it for
         // zero-copy async D2H readback (and async H2D when !is_rebar) when on device 0.
@@ -1584,6 +1663,7 @@ struct vk_tier {
         if (prefill_out_buf)        { ggml_backend_buffer_free(prefill_out_buf);        prefill_out_buf = nullptr;        prefill_out_bytes = 0; }
         if (prefill_pinned_buf)     { ggml_backend_buffer_free(prefill_pinned_buf);     prefill_pinned_buf = nullptr;     prefill_pinned_bytes = 0; }
         if (prefill_transient_buf)  { ggml_backend_buffer_free(prefill_transient_buf);  prefill_transient_buf = nullptr;  prefill_transient_bytes = 0; prefill_transient_slots = 0; prefill_transient_banks = 0; prefill_transient_bank_slots = 0; }
+        release_backend_scratch();
         prefill_reserved_rows = 0;
         prefill_x_rows = 0;
         prefill_acc_rows = 0;
@@ -1711,6 +1791,21 @@ struct vk_tier {
             prefill_in_bytes = in_need;
         }
 
+        // Pre-reserve Vulkan's internal prealloc scratch buffers before allocating best-effort
+        // metadata/transient buffers so optional buffers cannot crowd out mandatory scratch, and
+        // capture any structured failure BEFORE free_prefill_buffers() resets backend reserve state.
+        if (!reserve_backend_formats(rows)) {
+            auto get_res_fail = reg
+                ? reinterpret_cast<ggml_backend_get_last_reserve_failure_fn>(
+                      ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_GET_LAST_RESERVE_FAILURE_PROC_NAME))
+                : nullptr;
+            ggml_backend_alloc_failure_info res_info = {};
+            const bool have_res_info = get_res_fail != nullptr && get_res_fail(backend, &res_info);
+            last_pass_fail = ssd::gpu::vk_prefill_pass_failure(res_info, have_res_info, true, 0);
+            free_prefill_buffers();
+            throw std::runtime_error("Vulkan VRAM tier cannot reserve prefill graph scratch");
+        }
+
         // Best-effort metadata, optional sub-chunk GPU gather, and FP32 accumulator are allocated
         // strictly AFTER the mandatory input path so they can never crowd out prefill_in_buf.
         if (!prefill_idx_buf) {
@@ -1817,6 +1912,10 @@ struct vk_tier {
             ensure_device();
             backend = ggml_backend_dev_init(dev, nullptr);
             if (!backend) { throw std::runtime_error("Vulkan VRAM tier cannot open device backend"); }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            pool_hold = reg ? reinterpret_cast<pool_hold_fn>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_pool_hold")) : nullptr;
+            if (pool_hold) { pool_hold(backend, true); }
             backend_ready = true;
             worker = std::thread([this] { worker_loop(); });
             upload_thread = std::thread([this] { upload_loop(); });
@@ -2379,7 +2478,7 @@ struct vk_tier {
             write_buffer(decode_bias_buf, 0, decode_host_bias.data(), bias_cursor);
         }
 
-        if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+        if (!reserve_backend_graph(graph) || ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Vulkan VRAM tier decode graph execution failed");
         }
 
@@ -2788,7 +2887,7 @@ struct vk_tier {
 
         const auto compute_start = clock_type::now();
         if (gpu_acc_ready) {
-            if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
+            if (!reserve_backend_graph(graph) || ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
             }
             std::vector<vk_prefill_scatter_item> scatter(count);
@@ -2803,7 +2902,7 @@ struct vk_tier {
             }
             ggml_backend_synchronize(backend);
         } else {
-            if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            if (!reserve_backend_graph(graph) || ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Vulkan VRAM tier prefill graph execution failed");
             }
         }

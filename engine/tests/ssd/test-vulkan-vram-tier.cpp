@@ -2361,6 +2361,49 @@ int main() {
         std::printf("  PASS multi_chunk_prefill_retains_buffers_with_empty_decode_blocks\n");
     }
 
+    // ---- Test 15: reserve_pass reports structured failure when Vulkan graph_reserve scratch fails ----
+    {
+        using set_limit_fn = void (*)(size_t);
+        ggml_backend_reg_t vk_reg = ggml_backend_dev_backend_reg(device);
+        auto set_limit = vk_reg
+            ? reinterpret_cast<set_limit_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_set_prealloc_limit"))
+            : nullptr;
+        if (set_limit) {
+            struct limit_guard {
+                set_limit_fn fn;
+                ~limit_guard() { fn(0); }
+            } lguard{ set_limit };
+
+            void * stier = provider->testing->create(UINT64_MAX, &opts, err, sizeof(err));
+            if (!stier) { fail(err); }
+            if (provider->api->declare(stier, &layout.c, err, sizeof(err))) { fail(err); }
+            if (provider->api->begin(stier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+
+            // Tight 1-byte simulated scratch budget must fail reserve_pass cleanly with structured
+            // SSD_RESERVE_FAIL_RESOURCE instead of passing reserve and aborting inside graph_compute.
+            set_limit(1);
+            const int rc = provider->elastic->reserve_pass(stier, 8, err, sizeof(err));
+            ssd_reserve_failure fail_info = {};
+            provider->elastic->last_pass_failure(stier, &fail_info);
+            set_limit(0);
+            if (rc == 0) {
+                provider->api->destroy(stier);
+                fail("reserve_pass succeeded despite 1-byte Vulkan scratch prealloc limit");
+            }
+            if (fail_info.cause != SSD_RESERVE_FAIL_RESOURCE) {
+                provider->api->destroy(stier);
+                fail("reserve_pass scratch failure did not report SSD_RESERVE_FAIL_RESOURCE");
+            }
+            // Once scratch budget is restored, reserve_pass must recover cleanly.
+            if (provider->elastic->reserve_pass(stier, 8, err, sizeof(err))) {
+                provider->api->destroy(stier);
+                fail(err);
+            }
+            provider->api->destroy(stier);
+            std::printf("  PASS reserve_pass_graph_reserve_scratch_oom_recovery\n");
+        }
+    }
+
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",
         pre_err, pre_edge_err, costs.pageable_us_per_mb > 0.0 ? 1e3 / costs.pageable_us_per_mb : 0.0,
         const8_costs.resident_call_us, const8_costs.resident_expert_us);

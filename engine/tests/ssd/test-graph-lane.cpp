@@ -134,6 +134,12 @@ struct fake_uma_device {
     int                      buft_allocs         = 0;
     int                      graph_launches      = 0;
     int                      in_place_weights    = 0;
+    bool                     fail_graph_reserve  = false;
+    int                      graph_reserve_calls = 0;
+    int                      graph_reserve_empty_calls = 0;
+    bool                     pool_hold           = false;
+    int                      pool_hold_true_calls  = 0;
+    int                      pool_hold_false_calls = 0;
     size_t                   total_mem           = size_t(4) << 30;
     size_t                   allocated_mem       = 0;
 };
@@ -228,10 +234,20 @@ size_t fake_uma_weight_align(ggml_backend_dev_t dev, enum ggml_type type) {
     if (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) { return std::min<size_t>(st->alignment, 16); }
     return st->alignment;
 }
+void fake_uma_pool_hold(ggml_backend_t backend, bool hold) {
+    if (!backend || !backend->context) { return; }
+    auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
+    ctx->dev->pool_hold = hold;
+    if (hold) { ++ctx->dev->pool_hold_true_calls; }
+    else      { ++ctx->dev->pool_hold_false_calls; }
+}
 void * fake_uma_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     auto * st = static_cast<fake_uma_device *>(reg->context);
     if (std::strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
         return reinterpret_cast<void *>(fake_uma_buft_is_host_accessible);
+    }
+    if (std::strcmp(name, "ggml_backend_pool_hold") == 0) {
+        return reinterpret_cast<void *>(fake_uma_pool_hold);
     }
     if (st->allow_no_res_import && std::strcmp(name, "ggml_backend_ssd_dev_buffer_from_host_ptr") == 0) {
         return reinterpret_cast<void *>(fake_uma_import_no_res);
@@ -356,6 +372,18 @@ enum ggml_status fake_uma_backend_graph_compute(ggml_backend_t backend, ggml_cgr
     });
     return GGML_STATUS_SUCCESS;
 }
+bool fake_uma_backend_graph_reserve(ggml_backend_t backend, ggml_cgraph * const * graphs, int n_graphs) {
+    auto * ctx = static_cast<fake_uma_backend_ctx *>(backend->context);
+    if (n_graphs <= 0) {
+        ++ctx->dev->graph_reserve_empty_calls;
+        return true;
+    }
+    for (int g = 0; g < n_graphs; ++g) {
+        if (!graphs || !graphs[g]) { return false; }
+    }
+    ++ctx->dev->graph_reserve_calls;
+    return !ctx->dev->fail_graph_reserve;
+}
 ggml_backend_t fake_uma_dev_init(ggml_backend_dev_t dev, const char *) {
     auto * st = static_cast<fake_uma_device *>(dev->context);
     auto * ctx = new fake_uma_backend_ctx();
@@ -380,7 +408,7 @@ ggml_backend_t fake_uma_dev_init(ggml_backend_dev_t dev, const char *) {
         /* .event_record       = */ nullptr,
         /* .event_wait         = */ nullptr,
         /* .graph_optimize     = */ nullptr,
-        /* .graph_reserve      = */ nullptr,
+        /* .graph_reserve      = */ fake_uma_backend_graph_reserve,
     };
     static ggml_guid guid = { 0x47, 0x4c, 0x55, 0x4d, 0x41, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x01 };
     return new ggml_backend{ &guid, iface, dev, ctx };
@@ -2567,6 +2595,141 @@ void nvfp4_situ_scaled_suite(const ssd::gpu::provider_v1 & provider, const ssd::
         label, max_raw_dot, pre_rel, dec_rel, mdec_rel);
     provider.api->destroy(lane);
 }
+
+// Verifies backend->iface.graph_reserve is called before graph_compute on both prefill and decode
+// paths, that scratch reservation failures fall back cleanly to the CPU without leaking working
+// slots or SSD ring credits, and that phase_complete(decode) releases backend scratch.
+void graph_reserve_suite(const ssd::gpu::provider_v1 * provider) {
+    if (!provider) { return; }
+    fake_uma_device dev;
+    init_fake_uma_device(dev, /*allow_no_res=*/false);
+    ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
+    const int ord = provider->device_ordinal(probe);
+    ggml_backend_free(probe);
+    if (ord < 0) { fail("graph_reserve_suite: synthetic UMA device rejected"); }
+
+    ssd::runtime_services services;
+    services.gpu = provider;
+    services.gpu_device = ord;
+    char error[512] = {};
+    void * lane = provider->settings->create(nullptr, &services, error, sizeof(error));
+    if (!lane) { fail(error); }
+    if (!dev.pool_hold || dev.pool_hold_true_calls < 1) {
+        fail("graph_reserve_suite: lane did not enable pool_hold on its backend");
+    }
+
+    const declared_layout layout(latent, hidden, 4, { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 } });
+    if (provider->api->declare(lane, &layout.c, error, sizeof(error))) { fail(error); }
+    std::vector<ssd_vram_request> reqs(4);
+    for (int e = 0; e < 4; ++e) { reqs[size_t(e)].layer = 0; reqs[size_t(e)].expert = e; }
+    std::vector<int> slots(4, -1);
+
+    // 1. Prefill reserve_pass failure falls back to CPU cleanly with zero leaked UMA slots and zero launches.
+    dev.fail_graph_reserve = true;
+    if (provider->elastic->reserve_pass(lane, tokens, error, sizeof(error))) { fail(error); }
+    if (provider->prefill->prepare(lane, reqs.data(), 4, slots.data(), error, sizeof(error))) { fail(error); }
+    if (dev.graph_reserve_calls < 1) {
+        fail("graph_reserve_suite: reserve_pass did not invoke backend graph_reserve");
+    }
+    if (provider->prefill->transient_available(lane)) {
+        fail("graph_reserve_suite: prefill stayed GPU-available after graph_reserve failed");
+    }
+    if (dev.allocated_mem != 0 || dev.graph_launches != 0) {
+        fail("graph_reserve_suite: reserve_pass failure leaked UMA working memory or launched graph");
+    }
+
+    // 2. Runtime prefill graph_reserve failure aborts cleanly without invoking graph_compute or leaking SSD credits.
+    dev.fail_graph_reserve = false;
+    if (provider->elastic->reserve_accumulate(lane, tokens, error, sizeof(error))) { fail(error); }
+    if (provider->prefill->prepare(lane, reqs.data(), 4, slots.data(), error, sizeof(error))) { fail(error); }
+    if (!provider->prefill->transient_available(lane)) {
+        fail("graph_reserve_suite: prefill did not recover once graph_reserve succeeded");
+    }
+    const size_t up_bytes = ggml_row_size(GGML_TYPE_Q8_0, latent) * hidden;
+    const size_t down_bytes = ggml_row_size(GGML_TYPE_Q8_0, hidden) * latent;
+    const size_t exp_bytes = 2 * up_bytes + down_bytes;
+    memory weights(4 * exp_bytes);
+    std::memset(weights.data, 0, weights.bytes);
+    const auto input = normal(size_t(tokens) * latent, 901);
+    std::vector<int32_t> routes(size_t(tokens), 0);
+    std::vector<float> rweights(size_t(tokens), 1.0f);
+    for (int t = 0; t < tokens; ++t) { routes[size_t(t)] = t % 4; }
+    stage_state st;
+    std::vector<ssd_vram_prefill_transient> tr(4);
+    for (int e = 0; e < 4; ++e) {
+        const char * base = weights.at(size_t(e) * exp_bytes);
+        const bool is_ssd = (e >= 2);
+        tr[size_t(e)] = { e, is_ssd ? SSD_VRAM_PREFILL_TRANSIENT_SSD : SSD_VRAM_PREFILL_TRANSIENT_RAM,
+            { base, base + up_bytes, base + 2 * up_bytes }, is_ssd ? stage_state::call : nullptr, is_ssd ? &st : nullptr };
+    }
+    ssd_vram_prefill_launch opts = { { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f }, nullptr, 0.0f, 1 };
+    std::vector<float> out(size_t(tokens) * latent, 0.0f);
+    ssd_vram_prefill_stats pstats = {};
+    dev.fail_graph_reserve = true;
+    const int launches_before = dev.graph_launches;
+    if (provider->prefill->launch(lane, input.data(), size_t(latent) * sizeof(float),
+            routes.data(), rweights.data(), 1, tokens, tr.data(), 4, &opts, error, sizeof(error))) {
+        fail(error);
+    }
+    if (provider->prefill->finish(lane, out.data(), latent, &pstats, error, sizeof(error)) == 0) {
+        fail("graph_reserve_suite: prefill finish succeeded despite runtime graph_reserve failure");
+    }
+    if (dev.graph_launches != launches_before) {
+        fail("graph_reserve_suite: prefill invoked graph_compute after graph_reserve failed");
+    }
+    if (st.released != 2) {
+        fail("graph_reserve_suite: runtime prefill graph_reserve failure leaked SSD stage credits");
+    }
+
+    // 3. phase_complete(decode) releases backend scratch; decode ensure_decode_work failure stays on CPU cleanly.
+    const int empty_before = dev.graph_reserve_empty_calls;
+    if (provider->elastic->phase_complete(lane, 1, error, sizeof(error))) { fail(error); }
+    if (dev.graph_reserve_empty_calls <= empty_before || dev.pool_hold_false_calls < 1 || !dev.pool_hold) {
+        fail("graph_reserve_suite: phase_complete(decode) did not release backend scratch cleanly");
+    }
+    ssd_vram_activation dec_act = { SSD_VRAM_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f };
+    if (provider->format->prepare(lane, reqs.data(), 4, slots.data(), error, sizeof(error))) { fail(error); }
+    if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &dec_act, error, sizeof(error))) {
+        fail(error);
+    }
+    if (provider->host->available(lane)) {
+        fail("graph_reserve_suite: decode stayed GPU-available after graph_reserve failed");
+    }
+    if (dev.allocated_mem != 0 || dev.graph_launches != launches_before) {
+        fail("graph_reserve_suite: decode scratch failure leaked UMA memory or launched graph");
+    }
+    if (provider->api->finish(lane, nullptr, latent, error, sizeof(error))) { fail(error); }
+
+    // 4. Runtime decode graph_reserve failure aborts cleanly without invoking graph_compute.
+    dev.fail_graph_reserve = false;
+    if (provider->format->prepare(lane, reqs.data(), 4, slots.data(), error, sizeof(error))) { fail(error); }
+    if (provider->format->launch(lane, input.data(), size_t(latent) * sizeof(float), &dec_act, error, sizeof(error))) {
+        fail(error);
+    }
+    if (!provider->host->available(lane)) {
+        fail("graph_reserve_suite: decode did not recover once graph_reserve succeeded");
+    }
+    dev.fail_graph_reserve = true;
+    std::vector<ssd_vram_host_job> jobs;
+    for (int e = 0; e < 2; ++e) {
+        const char * base = weights.at(size_t(e) * exp_bytes);
+        jobs.push_back({ e, 1.0f, { base, base + up_bytes, base + 2 * up_bytes } });
+    }
+    int accepted = 0;
+    const int lrc = provider->host->launch(lane, jobs.data(), int(jobs.size()), &accepted, error, sizeof(error));
+    std::vector<float> dec_out(4 * size_t(latent), 0.0f);
+    const int frc = provider->api->finish(lane, dec_out.data(), latent, error, sizeof(error));
+    if (lrc == 0 && frc == 0) {
+        fail("graph_reserve_suite: decode succeeded despite runtime graph_reserve failure");
+    }
+    if (dev.graph_launches != launches_before) {
+        fail("graph_reserve_suite: decode invoked graph_compute after graph_reserve failed");
+    }
+
+    provider->api->destroy(lane);
+    std::printf("GRAPH_LANE_RESERVE_PASS reserves=%d releases=%d\n",
+        dev.graph_reserve_calls, dev.graph_reserve_empty_calls);
+}
 } // namespace
 
 int main() {
@@ -2595,6 +2758,7 @@ int main() {
 #endif
     if (synthetic_provider) {
         run_synthetic_uma_tests(synthetic_provider);
+        graph_reserve_suite(synthetic_provider);
         fake_uma_device dev;
         init_fake_uma_device(dev, /*allow_no_res=*/false);
         ggml_backend_t probe = ggml_backend_dev_init(&dev.device, nullptr);
