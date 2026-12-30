@@ -151,8 +151,8 @@ const ssd::gpu::provider_v1 * serving_provider() {
         [](void *, double * resident, double * hosted) { *resident = *hosted = 0; },
         [](void *, const void *, size_t, char *, size_t) { return 0; }, [](void *, const void *, char *, size_t) { return 0; },
         [](void *, ssd_vram_host_costs * costs) { *costs = {}; } };
-    static const ssd_vram_policy_api policy = { 9, sizeof(ssd_vram_policy_api), [](void *, double, double) {},
-        [](void *, uint64_t) {}, [](void *, uint64_t) {}, [](void *, uint64_t) { return 0; },
+    static const ssd_vram_policy_api policy = { 10, sizeof(ssd_vram_policy_api), [](void *, double, double) {},
+        [](void *, uint64_t) {}, [](void *, uint64_t) {}, [](void *, uint64_t, uint64_t) { return 0; },
         [](void *) { return uint64_t(0); }, [](void *, const int *, int, char *, size_t) { return 0; },
         [](void *, int (*)(void *, int32_t, int32_t), void *) {},
         [](void *, const int32_t *, int) {},

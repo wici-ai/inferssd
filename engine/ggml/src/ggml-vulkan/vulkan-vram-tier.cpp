@@ -4827,7 +4827,7 @@ void policy_set_miss_cost(void * p, double ram_us, double drive_us) {
 }
 void policy_set_host_demand(void *, uint64_t) {}
 void policy_set_host_floor(void *, uint64_t) {}
-int  policy_reclaim_host(void *, uint64_t) { return 1; }
+int  policy_reclaim_host(void *, uint64_t, uint64_t) { return 1; }
 uint64_t policy_host_bytes(void *) { return 0; }
 int policy_set_thread_cpus(void * p, const int * cpus, int count, char * e, size_t n) {
     auto * t = static_cast<vk_tier *>(p);
@@ -4976,7 +4976,7 @@ const ssd_vram_host_api host_table = {
     host_available, host_launch, host_costs, host_register, host_unregister, host_costs2,
 };
 const ssd_vram_policy_api policy_table = {
-    9, sizeof(ssd_vram_policy_api),
+    10, sizeof(ssd_vram_policy_api),
     policy_set_miss_cost, policy_set_host_demand, policy_set_host_floor,
     policy_reclaim_host, policy_host_bytes, policy_set_thread_cpus, policy_set_ram_holds,
     policy_set_homed_layers, policy_device_bytes, policy_release_storage, policy_set_ram_demote,

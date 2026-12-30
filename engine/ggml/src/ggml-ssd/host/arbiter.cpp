@@ -279,7 +279,7 @@ struct process_arbiter::impl {
                     if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
                     need = add(add(extra, pages()), pending);
                 }
-                callbacks.reclaim_tier(need);
+                callbacks.reclaim_tier(need, device);
                 std::lock_guard<std::mutex> lock(mutex);
                 if (const auto * error = invalid(*state)) { return failed<bool>(status::invalid, error); }
                 observed = measure(host, device, true);

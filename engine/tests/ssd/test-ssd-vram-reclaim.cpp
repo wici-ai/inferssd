@@ -6,8 +6,8 @@
 //    copying it waits for the copy, gives the block back, and collect reports that upload as aborted;
 //  - reclaim_host gives blocks back for a host allocation until free memory covers it, keeping one block, and
 //    refuses while a layer is live; where the driver keeps a freed block's pages, charged to the cgroup, for its next
-//    allocation, a prompt's reclaims give back the blocks its request lacks and no more, what only host memory lacks is
-//    left to the RAM cache, and the tier grows back into those pages;
+//    allocation, a prompt's reclaims give back the blocks its request lacks and no more, what only host memory lacks,
+//    the grouped engine's page-locked rows among it, is left to the RAM cache, and the tier grows back into those pages;
 //  - auto is refused without an elastic tier and gives back on demand only;
 //  - with ggml's memory query replaced by a model of a unified DRAM (so this runs on any CUDA device): the
 //    host-memory ledger's floor and the RAM cache's demand, published before the first prepare, bound the base and
@@ -409,12 +409,12 @@ int main() {
         // a block, and the envelope, which keeps those two free already, nothing.
         require(bool(client->set_prefill_pages(8 * stride)), "the prefill's pages were not held");
         auto graph = client->take(0, 8 * stride);
-        require(bool(graph) && t.reclaim_host((8 + 8 + 4) * stride, "test") && t.slot_locations.size() == 64,
+        require(bool(graph) && t.reclaim_host((8 + 8 + 4) * stride, "test", 4 * stride) && t.slot_locations.size() == 64,
                 "a pass's reclaim counted the pending graph and the prefill's pages twice");
         graph.value.cancel();
         require(bool(client->set_prefill_pages(0)), "the prefill's pages were not let go");
         // More than the envelope has left: the blocks given back for it cover it, kept by the driver or returned.
-        require(t.reclaim_host(56 * stride, "test") && t.slot_locations.size() == 32 && model_free() >= floor + 56 * stride + low,
+        require(t.reclaim_host(56 * stride, "test", 56 * stride) && t.slot_locations.size() == 32 && model_free() >= floor + 56 * stride + low,
                 "a graph's reclaim did not see the memory of the blocks it gave back");
         // The tier grows back into it at once.
         t.decode_growth_done = false;
@@ -431,6 +431,51 @@ int main() {
         t.reclaim_host(0, "test");
         t.make_room_for_prefill_transient(t.prefill_transient_slots);
         require(t.slot_locations.size() == left, "a shortage of host memory kept taking blocks");
+        if (keeps) {
+            // The grouped engine's pass keeps its rows on both sides. The kept pages hold the device's copy; the envelope,
+            // with four slots left, does not hold the host's, so the RAM cache gives room for that one or a smaller pass
+            // has to do.
+            require(bool(client->set_prefill_pages(spare - 4 * stride)), "the prefill's pages were not held");
+            vram_group_compute_api engine = {};
+            engine.reserve = [](void * reserves, int, int, char *, size_t) { ++*static_cast<int *>(reserves); return 0; };
+            engine.geometry = [](void *, vram_group_geometry * g) { *g = {}; };
+            engine.device_bytes = engine.host_bytes = [](void *) { return size_t(0); };
+            int reserves = 0;
+            struct lent_engine {
+                tier & t; const vram_group_compute_api * api; void * group; size_t fixed;
+                ~lent_engine() { t.group_api = api; t.group = group; t.group_fixed_bytes = fixed; t.group_rows = 0; }
+            } own{ t, std::exchange(t.group_api, &engine), std::exchange(t.group, &reserves),
+                   std::exchange(t.group_fixed_bytes, size_t(0)) };
+            const size_t row = 2 * size_t(t.latent) * sizeof(float) + 16 * (sizeof(int32_t) + sizeof(float));
+            const int rows = int(6 * stride / row);
+            bool refused = false;
+            try { t.reserve_group(rows); } catch (const std::runtime_error &) { refused = true; }
+            require(refused && !reserves && t.last_pass_fail.cause == SSD_RESERVE_FAIL_RESOURCE &&
+                    t.last_pass_fail.deficit_bytes == rows * row - 4 * stride,
+                    "the host's copy of a pass was admitted into pages only the driver can use");
+            uint64_t asked = 0;
+            ssd::host::actions reclaim;
+            reclaim.reclaim_cache = [&](uint64_t bytes) { asked = bytes; files.current -= 2 * stride; return true; };
+            require(bool(client->set_reclaimer(reclaim)), "the reclaimer was not set");
+            t.reserve_group(rows);
+            require(reserves == 1 && asked == rows * row, "the RAM cache did not give room for the host's copy of a pass alone");
+            client->clear_reclaimer();
+            require(bool(client->set_prefill_pages(0)), "the prefill's pages were not let go");
+            // With room in the DRAM, host memory the envelope lacks takes nothing from the tier, and the same amount of
+            // device memory does.
+            pool += 200 * stride;
+            uint64_t from_cache = 0;
+            reclaim.reclaim_tier = [&](uint64_t bytes, uint64_t device) { return t.reclaim_host(bytes, "test", device); };
+            reclaim.reclaim_cache = [&](uint64_t bytes) { from_cache = bytes; return false; };
+            require(bool(client->set_reclaimer(reclaim)), "the reclaimer was not set");
+            const size_t before = t.slot_locations.size();
+            (void) client->take(spare + 64 * stride, 0);
+            require(t.slot_locations.size() == before && from_cache == spare + 64 * stride,
+                    "a request for host memory alone took blocks whose pages the driver keeps");
+            (void) client->take(0, spare + 64 * stride);
+            require(t.slot_locations.size() < before, "a request for device memory took no block");
+            client->clear_reclaimer();
+        }
         require(bool(client->set_prefill_pages(0)) && !t.poisoned, "the reclaims poisoned the tier");
         modeled = nullptr;
         inputs.set("tier.max_slots", "40");

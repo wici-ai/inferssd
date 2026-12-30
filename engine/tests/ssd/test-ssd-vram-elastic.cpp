@@ -592,9 +592,9 @@ int main() {
                 {1,2,3,4});
         const size_t small=stride,big=2*role+((ggml_row_size(GGML_TYPE_Q5_K,256)*256+4095)&~size_t(4095));
         const auto * policy = ssd_vram_policy_get_api();
-        require(policy && policy->version == 9 && policy->size == sizeof(*policy) && policy->set_homed_layers &&
+        require(policy && policy->version == 10 && policy->size == sizeof(*policy) && policy->set_homed_layers &&
                 policy->device_bytes && policy->release_storage && policy->set_ram_demote && policy->set_ram_demote_async,
-                "policy API v9 set_homed_layers/device_bytes/release_storage/set_ram_demote/set_ram_demote_async missing");
+                "policy API v10 set_homed_layers/device_bytes/release_storage/set_ram_demote/set_ram_demote_async missing");
 
         tier t(16*big, inputs.tier_policy());
         t.declare(two.c);

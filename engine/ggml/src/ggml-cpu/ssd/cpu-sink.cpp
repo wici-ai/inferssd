@@ -1315,7 +1315,7 @@ struct ssd_cpu_sink {
     ssd::host::actions reclaimer() {
         ssd::host::actions out;
         out.collect_deferred = [this] { quiescent([this] { vram.collect_deferred(cache, SSD_VRAM_COLLECT_IF_IDLE); return true; }); };
-        out.reclaim_tier = [this](uint64_t bytes) { return quiescent([&] { return vram.reclaim_host(bytes); }); };
+        out.reclaim_tier = [this](uint64_t bytes, uint64_t device) { return quiescent([&] { return vram.reclaim_host(bytes, device); }); };
         out.reclaim_cache = [this](uint64_t bytes) {
             const bool nested = run_mutex.held();
             return quiescent([&] {

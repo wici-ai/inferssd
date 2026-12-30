@@ -174,7 +174,7 @@ static void races_and_reclaim() {
     std::vector<int> order;
     actions reclaim;
     reclaim.collect_deferred = [&] { (void)b->state(); order.push_back(1); };
-    reclaim.reclaim_tier = [&](uint64_t) { (void)a->measure(0); order.push_back(2); f.available = GiB; return true; };
+    reclaim.reclaim_tier = [&](uint64_t, uint64_t) { (void)a->measure(0); order.push_back(2); f.available = GiB; return true; };
     reclaim.reclaim_cache = [&](uint64_t) { (void)b->state(); order.push_back(3); f.current = 0; return true; };
     a->set_reclaimer(reclaim);
     must_throw([&] { a->set_reclaimer(reclaim); }, "a second reclaimer replaced the context's");
@@ -249,7 +249,7 @@ static void close_waits_for_reclaimer() {
     std::promise<void> entered, release; auto proceed = release.get_future();
     actions reclaim;
     reclaim.collect_deferred = [&] { entered.set_value(); proceed.wait(); };
-    reclaim.reclaim_tier = [](uint64_t) { return false; };
+    reclaim.reclaim_tier = [](uint64_t, uint64_t) { return false; };
     std::atomic<bool> rejected{false}, closed{false};
     a->set_reclaimer(reclaim);
     std::thread worker([&] {
@@ -353,7 +353,7 @@ static void unified_device_held() {
     // An allocation outside the caches that only the envelope refuses has the GPU tier give room first.
     std::vector<int> order;
     actions reclaim;
-    reclaim.reclaim_tier = [&](uint64_t) { order.push_back(2); checked(a->raw->set_device_held(GiB)); return true; };
+    reclaim.reclaim_tier = [&](uint64_t, uint64_t) { order.push_back(2); checked(a->raw->set_device_held(GiB)); return true; };
     reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return false; };
     a->set_reclaimer(reclaim);
     auto outside = a->take(3*GiB);
@@ -418,7 +418,7 @@ static void reclaim_order() {
     bool tier_live = false;
     actions reclaim;
     reclaim.collect_deferred = [&] { calls.push_back("collect"); };
-    reclaim.reclaim_tier = [&](uint64_t bytes) {
+    reclaim.reclaim_tier = [&](uint64_t bytes, uint64_t) {
         calls.push_back("tier"); tier_bytes = bytes;
         if (tier_live) { return false; }
         m.available += 512*MiB; // one block of the tier, outside the cgroup
@@ -817,7 +817,7 @@ static void homes_device_held_and_reclaimer() {
     checked(c->raw->set_homes_device_held(3*GiB));
     m.available = 1*GiB;
     actions reclaim;
-    reclaim.reclaim_tier = [&](uint64_t) { order.push_back(2); return true; };
+    reclaim.reclaim_tier = [&](uint64_t, uint64_t) { order.push_back(2); return true; };
     reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return true; };
     c->set_reclaimer(reclaim);
     auto pass = c->take(2*GiB, 0, requester::pass, false, allocation_class::tracked);
@@ -830,7 +830,7 @@ static void homes_device_held_and_reclaimer() {
     checked(c->raw->set_homes_device_held(3*GiB));
     m.available = 1*GiB;
     actions reclaim_for_homes;
-    reclaim_for_homes.reclaim_tier = [&](uint64_t) { order.push_back(2); m.available += 1*GiB; return true; };
+    reclaim_for_homes.reclaim_tier = [&](uint64_t, uint64_t) { order.push_back(2); m.available += 1*GiB; return true; };
     reclaim_for_homes.reclaim_cache = [&](uint64_t) { order.push_back(3); m.available += 2*GiB; return true; };
     c->raw->clear_reclaimer();
     c->set_reclaimer(reclaim_for_homes);
@@ -990,7 +990,7 @@ static void page_cache_reclaimer_step0_and_lifecycle() {
             "page_cache: duplicate page-cache reclaimer accepted");
 
         actions reclaim;
-        reclaim.reclaim_tier = [&](uint64_t) { order.push_back(2); return true; };
+        reclaim.reclaim_tier = [&](uint64_t, uint64_t) { order.push_back(2); return true; };
         reclaim.reclaim_cache = [&](uint64_t) { order.push_back(3); return true; };
         c->set_reclaimer(reclaim);
         checked(c->raw->set_homes_reclaimer([&](uint64_t) { order.push_back(4); return true; }));
@@ -1123,7 +1123,7 @@ static void page_cache_proactive_trim() {
         return true;
     }));
     actions higher;
-    higher.reclaim_tier = [&](uint64_t) { higher_reclaim_ran = true; return true; };
+    higher.reclaim_tier = [&](uint64_t, uint64_t) { higher_reclaim_ran = true; return true; };
     higher.reclaim_cache = [&](uint64_t) { higher_reclaim_ran = true; return true; };
     c->set_reclaimer(higher);
 
@@ -1844,7 +1844,7 @@ static void try_take_free_never_reclaims_decode_entry() {
         int reclaim_calls = 0;
         actions act;
         act.reclaim_cache = [&](uint64_t) { ++reclaim_calls; return true; };
-        act.reclaim_tier = [&](uint64_t) { ++reclaim_calls; return true; };
+        act.reclaim_tier = [&](uint64_t, uint64_t) { ++reclaim_calls; return true; };
         checked(client->set_reclaimer(act));
         checked(client->set_homes_reclaimer([&](uint64_t) { ++reclaim_calls; return true; }));
         checked(client->set_page_cache_reclaimer([&](uint64_t) { ++reclaim_calls; return true; }));
@@ -2232,13 +2232,14 @@ static void unified_cgroup_charged_gpu_memory() {
         require(bool(more) && more.value.cgroup_shortage == 512 * MiB && !more.value.device_shortage,
             "driver_pool: a shortage of host memory was put on the device");
         // The RAM cache is asked for the host memory alone, whose room its slots are.
-        uint64_t asked = 0;
+        uint64_t asked = 0, of_device = 0;
         actions reclaim;
-        reclaim.reclaim_tier = [](uint64_t) { return false; };
+        reclaim.reclaim_tier = [&](uint64_t, uint64_t device) { of_device = device; return false; };
         reclaim.reclaim_cache = [&](uint64_t bytes) { asked = bytes; return false; };
         checked(c->set_reclaimer(reclaim));
         require(bool(c->take(5 * GiB, 6 * GiB)) && asked == 5 * GiB,
             "driver_pool: the RAM cache was asked for device memory the kept pages cover");
+        require(of_device == 6 * GiB, "driver_pool: the tier was not told what of the request is device memory");
         c->clear_reclaimer();
         // No more than the driver keeps, and no more than this process's charge past what its caches hold.
         kept(2 * GiB);

@@ -105,7 +105,7 @@ static void test_transport_stage_nonreclaiming_admission() {
     // regression fail immediately on reclaim_calls == 0 instead of hanging.
     int reclaim_calls = 0;
     ssd::host::actions reclaimer{};
-    reclaimer.reclaim_tier = [&](uint64_t) -> bool {
+    reclaimer.reclaim_tier = [&](uint64_t, uint64_t) -> bool {
         ++reclaim_calls;
         return false;
     };

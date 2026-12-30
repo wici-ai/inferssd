@@ -37,8 +37,10 @@ struct client_config {
 struct actions {
     // Publishes the GPU tier's finished deferred uploads and returns their RAM leases.
     std::function<void()> collect_deferred;
-    // Unified memory: the GPU tier gives blocks back for `bytes` more in both terms (false when it could not).
-    std::function<bool(uint64_t bytes)> reclaim_tier;
+    // Unified memory: the GPU tier gives blocks back until the free memory holds `bytes` (the request, the open
+    // prefill's pages and the pending tickets) and the envelope the request, `device` of it device memory (false when
+    // it could not).
+    std::function<bool(uint64_t bytes, uint64_t device)> reclaim_tier;
     // The RAM cache gives slots back until room for `bytes` fits (false when it cannot).
     std::function<bool(uint64_t bytes)> reclaim_cache;
 };

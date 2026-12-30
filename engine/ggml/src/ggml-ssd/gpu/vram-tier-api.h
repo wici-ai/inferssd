@@ -414,7 +414,8 @@ struct ssd_vram_host_api {
 // slots). On unified memory the tier keeps it free, with the host floor, instead of taking it first.
 // set_host_floor: the floor of the sink's host-memory ledger (file reserve + margin + explicit reserves). On
 // unified memory the tier keeps it free and publishes floor + demand as ggml's allocation reserve.
-// reclaim_host: on unified memory, room for `bytes` of host memory the ledger is about to grant outside the tier.
+// reclaim_host: on unified memory, room for `bytes` the ledger is about to grant outside the tier, `device` of them
+// (version 10) device memory: a freed block's pages the driver keeps are room for those and not for host memory.
 // The tier gives its last blocks back (keeping one) while MemAvailable less the floor and the demand is below
 // bytes plus its low watermark, waiting for deferred uploads first (collect reports those in a freed block as
 // aborted). 0 when that much is free; 1 when a layer is live (nothing waits or is freed) or not enough could go.
@@ -454,11 +455,11 @@ typedef uint64_t (*ssd_vram_ram_demote_begin_fn)(void * arg, const struct ssd_vr
                                                  void * dst_out[3]);
 typedef void (*ssd_vram_ram_demote_end_fn)(void * arg, uint64_t token, int ok);
 struct ssd_vram_policy_api {
-    uint32_t version, size;   // 9
+    uint32_t version, size;   // 10
     void (*set_miss_cost)(void * context, double ram_us, double drive_us);
     void (*set_host_demand)(void * context, uint64_t bytes);
     void (*set_host_floor)(void * context, uint64_t bytes);
-    int (*reclaim_host)(void * context, uint64_t bytes);
+    int (*reclaim_host)(void * context, uint64_t bytes, uint64_t device);
     uint64_t (*host_bytes)(void * context);
     int (*set_thread_cpus)(void * context, const int * cpus, int count, char * error, size_t error_size);
     void (*set_ram_holds)(void * context, int (*holds)(void * arg, int32_t layer, int32_t expert), void * arg);

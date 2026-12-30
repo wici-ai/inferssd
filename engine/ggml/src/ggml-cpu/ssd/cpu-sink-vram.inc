@@ -223,7 +223,7 @@ struct sink_vram {
         }
         if (configuration.gpu.policy) {
             policy_api = configuration.gpu.policy;
-            if (!policy_api || policy_api->version != 9 || policy_api->size != sizeof(*policy_api) ||
+            if (!policy_api || policy_api->version != 10 || policy_api->size != sizeof(*policy_api) ||
                     !policy_api->set_miss_cost || !policy_api->set_host_demand || !policy_api->set_host_floor ||
                     !policy_api->reclaim_host || !policy_api->host_bytes || !policy_api->set_thread_cpus ||
                     !policy_api->set_ram_holds || !policy_api->set_homed_layers ||
@@ -495,10 +495,10 @@ struct sink_vram {
     void set_host_floor(uint64_t bytes) {
         if (context && policy_api) { policy_api->set_host_floor(context, bytes); }
     }
-    // Unified memory: tier blocks go so that `bytes` of host memory can be allocated (false: a layer is live, or not
-    // enough could go). Deferred uploads are collected first by the caller.
-    bool reclaim_host(uint64_t bytes) {
-        return context && policy_api && !policy_api->reclaim_host(context, bytes);
+    // Unified memory: tier blocks go so that `bytes` can be allocated, `device` of them device memory (false: a layer is
+    // live, or not enough could go). Deferred uploads are collected first by the caller.
+    bool reclaim_host(uint64_t bytes, uint64_t device = 0) {
+        return context && policy_api && !policy_api->reclaim_host(context, bytes, device);
     }
     // DRAM the tier holds on unified memory (0 on a discrete GPU).
     uint64_t host_bytes() {
