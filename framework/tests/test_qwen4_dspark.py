@@ -769,7 +769,10 @@ def test_deepseek41_dspark_vram_displacement_rejects_auto_launch_on_24gb_gpu(tmp
         probe_data: dict[str, object],
         extra_sets: tuple[tuple[str, str], ...] = (),
         draft_model: Optional[str] = None,
+        with_gpu_compute: bool = False,
     ):
+        from test_decode_profiling import synthetic_row
+
         case_dir = tmp_path / case_name
         inputs, spec, host, adapter, out = strategic(case_dir)
         repo_dir = case_dir / "models" / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
@@ -804,6 +807,11 @@ def test_deepseek41_dspark_vram_displacement_rejects_auto_launch_on_24gb_gpu(tmp
 
         chars = copy.deepcopy(profile_24g)
         chars["gpus"][0]["vram_total_bytes"] = int(vram_gib * gib)
+        if with_gpu_compute:
+            chars["gpus"][0]["decode_compute"] = [
+                synthetic_row("Q8_0"),
+                synthetic_row("MXFP4"),
+            ]
         host["model_facts"] = t_facts
         host["draft_model_facts"] = {dspark: c_facts}
         host["decode_probe"] = {dspark: probe_data}
@@ -845,33 +853,82 @@ def test_deepseek41_dspark_vram_displacement_rejects_auto_launch_on_24gb_gpu(tmp
         line = [json.loads(o.text) for o in outputs if o.channel == "stdout"][-1]
         return result, line, dspark
 
-    # 1. Default auto launch on 24 GB discrete GPU rejects DSpark and prices VRAM displacement.
-    res_def, line_def, dspark_def = _run_case(
-        "default-24g", vram_gib=23.56, probe_data=measured_24g
-    )
-    assert res_def.code == 0
-    assert "--spec-type" not in res_def.argv and dspark_def not in res_def.argv
-    note_def = line_def["strategy"]["notes"][-1]
-    assert note_def.startswith(f"draft head: {dspark_def} left out; ")
-    match = re.search(
-        r"routed experts ([0-9.]+) ms a token without the head, ([0-9.]+) ms with it", note_def
-    )
-    assert match is not None, note_def
-    plain_routed, head_routed = float(match.group(1)), float(match.group(2))
-    assert head_routed > plain_routed + 4.0, (plain_routed, head_routed)
+    def _routed_pair(note: str) -> tuple[float, float]:
+        match = re.search(
+            r"routed experts ([0-9.]+) ms a token without the head, ([0-9.]+) ms with it", note
+        )
+        assert match is not None, note
+        return float(match.group(1)), float(match.group(2))
 
-    # 2. Reproducible vram.budget=0 launch also rejects DSpark (plain-vs-plain parity).
-    res_num, line_num, dspark_num = _run_case(
-        "numeric-24g",
-        vram_gib=23.56,
-        probe_data=measured_24g,
-        extra_sets=(("vram.budget", "0"),),
-    )
-    assert res_num.code == 0
-    assert "--spec-type" not in res_num.argv and dspark_num not in res_num.argv
-    assert line_num["strategy"]["notes"][-1].startswith(f"draft head: {dspark_num} left out; ")
+    # 1. Auto, zero, and positive byte-capped VRAM budgets behave consistently both without and
+    # with profiled GPU decode_compute rows.
+    for tag, with_gpu in (("no-gpu-compute", False), ("with-gpu-compute", True)):
+        # 1a. Default auto budget on 24 GB rejects DSpark and prices VRAM displacement.
+        res_def, line_def, dspark_def = _run_case(
+            f"default-24g-{tag}",
+            vram_gib=23.56,
+            probe_data=measured_24g,
+            with_gpu_compute=with_gpu,
+        )
+        assert res_def.code == 0
+        assert "--spec-type" not in res_def.argv and dspark_def not in res_def.argv
+        note_def = line_def["strategy"]["notes"][-1]
+        assert note_def.startswith(f"draft head: {dspark_def} left out; ")
+        plain_auto, head_auto = _routed_pair(note_def)
+        assert head_auto > plain_auto + 4.0, (tag, plain_auto, head_auto)
 
-    # 3. Explicit --draft-model still keeps paired drafting available on user demand.
+        # 1b. Zero budget (reproducible CPU-sink config) also rejects DSpark with equal routed ms.
+        res_num, line_num, dspark_num = _run_case(
+            f"numeric-24g-{tag}",
+            vram_gib=23.56,
+            probe_data=measured_24g,
+            extra_sets=(("vram.budget", "0"),),
+            with_gpu_compute=with_gpu,
+        )
+        assert res_num.code == 0
+        assert "--spec-type" not in res_num.argv and dspark_num not in res_num.argv
+        note_num = line_num["strategy"]["notes"][-1]
+        assert note_num.startswith(f"draft head: {dspark_num} left out; ")
+        plain_zero, head_zero = _routed_pair(note_num)
+        assert plain_zero == pytest.approx(head_zero, abs=0.05)
+        assert plain_zero > head_auto + 20.0, (tag, plain_zero, head_auto)
+
+        # 1c. Explicit 1 GiB byte cap (below both 18.25 GiB plain and 10.33 GiB loaded room)
+        # caps both sides equally in bytes (not MiB), eliminating VRAM displacement.
+        res_cap, line_cap, dspark_cap = _run_case(
+            f"cap-1g-{tag}",
+            vram_gib=23.56,
+            probe_data=measured_24g,
+            extra_sets=(("vram.budget", str(1 * gib)),),
+            with_gpu_compute=with_gpu,
+        )
+        assert res_cap.code == 0
+        note_cap = line_cap["strategy"]["notes"][-1]
+        plain_cap, head_cap = _routed_pair(note_cap)
+        assert plain_cap == pytest.approx(head_cap, abs=0.05)
+        assert plain_auto + 15.0 < plain_cap < plain_zero - 10.0, (
+            tag,
+            plain_auto,
+            plain_cap,
+            plain_zero,
+        )
+        assert "--spec-type" in res_cap.argv and dspark_cap in res_cap.argv
+        assert note_cap.startswith("draft head: loaded;")
+
+        # 1d. Explicit vram.reserve_mib reduces free VRAM available to both launches.
+        res_res, line_res, dspark_res = _run_case(
+            f"reserve-4g-{tag}",
+            vram_gib=23.56,
+            probe_data=measured_24g,
+            extra_sets=(("vram.reserve_mib", "4096"),),
+            with_gpu_compute=with_gpu,
+        )
+        assert res_res.code == 0
+        assert "--spec-type" not in res_res.argv and dspark_res not in res_res.argv
+        plain_res, head_res = _routed_pair(line_res["strategy"]["notes"][-1])
+        assert plain_res > plain_auto + 1.0 and head_res > head_auto + 1.0
+
+    # 2. Explicit --draft-model still keeps paired drafting available on user demand.
     explicit_path = touch(tmp_path / "explicit-dspark.gguf", 16)
     res_exp, line_exp, _ = _run_case(
         "explicit-24g",
@@ -885,7 +942,7 @@ def test_deepseek41_dspark_vram_displacement_rejects_auto_launch_on_24gb_gpu(tmp
         line_exp["strategy"]["notes"][-1] == "draft head: the user configures speculative decoding"
     )
 
-    # 4. Ample VRAM (80 GiB) with fast routed experts still automatically admits DSpark.
+    # 3. Ample VRAM (80 GiB) with fast routed experts still automatically admits DSpark.
     measured_80g = {
         "version": 1,
         "steps": 8,

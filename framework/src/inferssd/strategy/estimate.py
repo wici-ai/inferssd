@@ -248,7 +248,11 @@ def shared_gpu_bytes(c: Characteristics, runtime: RuntimeFacts, gpu_work_bytes: 
 
 
 def tier_gpu(
-    c: Characteristics, runtime: RuntimeFacts, gpu_work_bytes: int
+    c: Characteristics,
+    runtime: RuntimeFacts,
+    gpu_work_bytes: int,
+    *,
+    vram_reserve_mib: Optional[int] = None,
 ) -> tuple[Optional[GPU], int, list[ComputeRow]]:
     """The one discrete GPU with the VRAM tier (CUDA, ROCm) the engine puts dense weights on, the
     bytes available after the launch reserve and GPU_WORK_BYTES, and its one-token matrix
@@ -258,7 +262,9 @@ def tier_gpu(
         return None, 0, []
     usable = tier_gpus(runtime, c)
     free = usable[0].free_bytes if usable else None
-    reserve_bytes = gpu_reserve_mib(usable) << 20
+    reserve_bytes = (
+        gpu_reserve_mib(usable) if vram_reserve_mib is None else vram_reserve_mib
+    ) << 20
     room = max(0, min(free or 0, gpu["vram_total_bytes"]) - reserve_bytes - gpu_work_bytes)
     return gpu, room, gpu.get("decode_compute", [])
 
@@ -387,6 +393,9 @@ def decode_estimate(
     measured_dense_ms: Optional[float] = None,
     measured_includes_experts: bool = False,
     dense_placement_bytes: Optional[int] = None,
+    vram_budget_bytes: Optional[int] = None,
+    vram_reserve_mib: Optional[int] = None,
+    allow_gpu_bandwidth_fallback: bool = False,
 ) -> Estimate:
     """Estimate default placement, optionally reserving known KV/graph working memory.
 
@@ -399,9 +408,19 @@ def decode_estimate(
     machine (inferssd.engine.decode_steps), replaces the dense time priced from bytes; when
     MEASURED_INCLUDES_EXPERTS is true (a GPU-homed probe with sink_ms == 0) and the model
     remains resident under this budget, routed experts are already included in MEASURED_DENSE_MS.
+    DENSE_PLACEMENT_BYTES overrides the resident non-routed placement footprint (for example,
+    including all resident experts of a MoE companion drafter). VRAM_BUDGET_BYTES caps the
+    discrete VRAM expert cache in bytes (None for auto, 0 to disable the VRAM expert tier), and
+    VRAM_RESERVE_MIB overrides the discrete GPU launch reserve in MiB. When
+    ALLOW_GPU_BANDWIDTH_FALLBACK is true and a discrete GPU profile omits decode_compute, VRAM
+    expert hits fall back to measured GPU read bandwidth so launch selection still prices VRAM
+    expert-cache capacity.
     """
-    if min(host_work_bytes, gpu_work_bytes, dense_read_bytes) < 0 or (
-        dense_placement_bytes is not None and dense_placement_bytes < 0
+    if (
+        min(host_work_bytes, gpu_work_bytes, dense_read_bytes) < 0
+        or (dense_placement_bytes is not None and dense_placement_bytes < 0)
+        or (vram_budget_bytes is not None and vram_budget_bytes < 0)
+        or (vram_reserve_mib is not None and vram_reserve_mib < 0)
     ):
         raise ValueError("memory sizes must be nonnegative")
     if observed_hits is not None and (
@@ -437,7 +456,9 @@ def decode_estimate(
         - host_work_bytes
         - shared_gpu_bytes(characteristics, runtime, gpu_work_bytes),
     )
-    gpu, gpu_room, rows = tier_gpu(characteristics, runtime, gpu_work_bytes)
+    gpu, gpu_room, rows = tier_gpu(
+        characteristics, runtime, gpu_work_bytes, vram_reserve_mib=vram_reserve_mib
+    )
     unified_gpu, unified_room, unified_rows = (
         (None, 0, []) if gpu else _unified_gpu(characteristics, runtime, room, gpu_work_bytes)
     )
@@ -456,7 +477,7 @@ def decode_estimate(
         "Attention, non-matmul graph work, lookup I/O and cache warm-up are unpriced.",
         "KV/graph working memory is unreserved unless work-byte arguments are supplied.",
     ]
-    reserve = gpu_reserve_mib(devices)
+    reserve = gpu_reserve_mib(devices) if vram_reserve_mib is None else vram_reserve_mib
     if reserve:
         assumptions.append(
             f"A busy GPU leaves the launch reserve of {reserve} MiB. "
@@ -502,19 +523,39 @@ def decode_estimate(
     routed = experts.routed_bytes
     total_slots = experts.layers * experts.count
     host_slot_bytes, gpu_slot_bytes = cache_slot_bytes(experts)
-    use_gpu = bool(gpu and gpu_room >= placement_bytes and dense_rate and not missing)
+    has_gpu_compute = bool(dense_rate and not missing)
+    gpu_bw_fallback = False
+    if (
+        allow_gpu_bandwidth_fallback
+        and gpu is not None
+        and gpu_room >= placement_bytes
+        and not has_gpu_compute
+        and gpu.get("read_Bps", 0) > 0
+    ):
+        read_bps = float(gpu["read_Bps"])
+        dense_rate = read_bps
+        gpu_expert_s = gpu_fast_s = gpu_slow_s = experts.expert_bytes / read_bps
+        gpu_bw_fallback = True
+    use_gpu = bool(gpu and gpu_room >= placement_bytes and (has_gpu_compute or gpu_bw_fallback))
     # Under elastic GPU homing (llama_expert_homes), a unified-memory GPU holds every routed
     # layer natively when the full dense + routed working set fits within unified room.
     unified_homed = bool(
-        unified_gpu and unified_room >= placement_bytes + routed and dense_rate and not missing
+        vram_budget_bytes != 0
+        and unified_gpu
+        and unified_room >= placement_bytes + routed
+        and has_gpu_compute
     )
     gpu_compute = use_gpu or unified_homed
     for note in (
         proxy_note("CPU", cpu_proxies),
-        proxy_note("GPU", gpu_proxies) if gpu_compute else None,
+        proxy_note("GPU", gpu_proxies) if (gpu_compute and not gpu_bw_fallback) else None,
     ):
         if note:
             assumptions.append(note)
+    if gpu_bw_fallback:
+        assumptions.append(
+            "GPU decode_compute is missing; VRAM expert hits use measured GPU read bandwidth."
+        )
     if gpu and not use_gpu:
         reasons: list[str] = []
         if not gpu_rows:
@@ -536,10 +577,13 @@ def decode_estimate(
         resident = dense_read_bytes
         cache = room  # dense weights are in VRAM, not subtracted again from RAM
         gpu_cache = max(0, gpu_room - placement_bytes)
+        if vram_budget_bytes is not None:
+            gpu_cache = min(gpu_cache, vram_budget_bytes)
         dense_s = dense_read_bytes / (dense_rate or 1)
-        assumptions.append(
-            "Dense weights on one GPU; dense Q8_0 matvec proxy (actual types unknown)."
-        )
+        if not gpu_bw_fallback:
+            assumptions.append(
+                "Dense weights on one GPU; dense Q8_0 matvec proxy (actual types unknown)."
+            )
         host_slots = min(total_slots, cache // host_slot_bytes)
         gpu_slots = min(total_slots, gpu_cache // gpu_slot_bytes)
     elif unified_homed:
@@ -593,7 +637,11 @@ def decode_estimate(
     routes = experts.layers * top_k
     io_all_s = routes * experts.mean_read_bytes / drive_Bps if drive_Bps else 0.0
 
-    pinned = link_rates(characteristics, runtime)[0].get("link_gbps") if use_gpu else None
+    pinned = (
+        link_rates(characteristics, runtime)[0].get("link_gbps")
+        if use_gpu and not gpu_bw_fallback and gpu_slots > 0
+        else None
+    )
     # The copy contains the role payloads, without the drive read's page padding.
     copy_expert_s = routed / total_slots / (pinned * GB) if pinned else 0.0
     if use_gpu:
@@ -627,10 +675,14 @@ def decode_estimate(
     )
     if gpu_compute:
         dense_fast = dense_read_bytes / (
-            matvec_rate(gpu_rows, "Q8_0", 4096, 4096, "q1") or dense_rate or 1
+            (matvec_rate(gpu_rows, "Q8_0", 4096, 4096, "q1") if not gpu_bw_fallback else None)
+            or dense_rate
+            or 1
         )
         dense_slow = dense_read_bytes / (
-            matvec_rate(gpu_rows, "Q8_0", 4096, 4096, "q3") or dense_rate or 1
+            (matvec_rate(gpu_rows, "Q8_0", 4096, 4096, "q3") if not gpu_bw_fallback else None)
+            or dense_rate
+            or 1
         )
     else:
         dense_fast = resident / memory_Bps + (spill / io_high if spill else 0)
