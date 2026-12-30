@@ -356,6 +356,9 @@ static struct llama_model * llama_model_load_from_file_impl(
         }
     }
 
+    // preserve the ordered eligible devices before single-GPU mode narrows `model->devices` to `main_gpu`
+    model->eligible_devices = model->devices;
+
     // if using single GPU mode, remove all except the main GPU
     if (params.split_mode == LLAMA_SPLIT_MODE_NONE) {
         if (params.main_gpu < 0) {

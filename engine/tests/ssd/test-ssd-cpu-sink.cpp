@@ -5,6 +5,8 @@
 #include "ggml-cpu.h"
 #include "ssd/cpu-sink.h"
 #include "ssd/cpu-prefill.h"
+#include "ssd/runtime.h"
+#include "ggml-ssd/gpu/provider.h"
 #include "ggml-ssd/settings/settings.h"
 #include <thread>
 #include <array>
@@ -4456,6 +4458,81 @@ static void threadpool_tests(fixture_inputs & inputs, int depth) {
             }
             std::printf("case=threadpool threads=%d decode_participants=%d bit_exact=1 status=PASS\n", n, fixed);
         }
+    }
+    // F6: real ssd_cpu_sink::decode_threads_setup() under expert.parallel > 1 vs single-rank.
+    // With expert.parallel=2 and cpu.decode_participants=4, each EP rank runs on its partitioned team
+    // (threads=2 for even teams, threads=1 for uneven/sequential ranks) without throwing, while
+    // ssd_cpu_sink_decode_threads preserves the decode pool and single-rank still rejects fixed > threads.
+    {
+        auto layout_ep = f.layout(error, sizeof(error));
+        require(bool(layout_ep), std::string("EP threadpool layout: ") + error);
+        static ssd_vram_residency_api dummy_residency = {};
+        static ssd_vram_tier_api dummy_api = {};
+        static ssd_vram_prefill_api dummy_prefill = {};
+        static ssd::gpu::settings_api dummy_settings = {};
+        ssd::gpu::provider_v1 mock_gpu = {};
+        mock_gpu.version = 2;
+        mock_gpu.size = sizeof(mock_gpu);
+        mock_gpu.api = &dummy_api;
+        mock_gpu.prefill = &dummy_prefill;
+        mock_gpu.settings = &dummy_settings;
+        mock_gpu.residency = &dummy_residency;
+        mock_gpu.device_is_unified = [](int) noexcept { return false; };
+        mock_gpu.device_ordinal = [](ggml_backend_t) noexcept { return 0; };
+        mock_gpu.attach_services = [](ggml_backend_t, const ssd::runtime_services *, char *, size_t) noexcept { return true; };
+        mock_gpu.stream = [](ggml_backend_t) noexcept -> void * { return nullptr; };
+
+        auto host_owner = std::make_shared<ssd::host::process_arbiter>();
+        auto host_client = host_owner->make_client();
+        require(bool(host_client), "EP threadpool host client failed");
+        ssd::runtime_services ep_services = {};
+        ep_services.host = host_client.value.get();
+        ep_services.gpu = &mock_gpu;
+        ep_services.gpu_device = 0;
+
+        auto run_real_sink = [&](int ep_val, int fixed_val, int call_threads, bool expect_ok) {
+            const auto parsed = ssd::settings::parse(
+                "inferssd-settings 1\nexpert.parallel = " + std::to_string(ep_val) +
+                "\ncpu.decode_participants = " + std::to_string(fixed_val) +
+                "\nvram.budget = 0\n", "ep-tp.ssd");
+            require(bool(parsed), "EP threadpool settings parse failed");
+            std::unique_ptr<ssd_cpu_sink, decltype(&ssd_cpu_sink_destroy)> ep_sink(
+                ssd::cpu::create_configured(&parsed.value, &ep_services, layout_ep->abi(),
+                    error, sizeof(error)),
+                ssd_cpu_sink_destroy);
+            require(bool(ep_sink), std::string("EP threadpool real sink create: ") + error);
+            require(ssd_cpu_sink_decode_threads(ep_sink.get(), 4) == 4,
+                "fixed cpu.decode_participants must preserve decode pool size");
+
+            std::vector<float> out(f.latent, 0.0f);
+            ssd_cpu_sink_stats st = {};
+            char call_err[512] = {};
+            require(ssd_cpu_sink_call_open(ep_sink.get(), call_threads, call_err, sizeof(call_err)),
+                std::string("EP real sink call_open: ") + call_err);
+            std::vector<std::thread> workers;
+            for (int ith = 1; ith < call_threads; ++ith) {
+                workers.emplace_back([&, ith] { ssd_cpu_sink_call_join(ep_sink.get(), ith, call_threads); });
+            }
+            const bool ok = ssd_cpu_sink_run(ep_sink.get(), 1, x.data(), ids1.data(), w1.data(), 8, 4.0f, 25.0f,
+                out.data(), &st, call_err, sizeof(call_err));
+            ssd_cpu_sink_call_close(ep_sink.get());
+            for (auto & t : workers) { t.join(); }
+            require(ok == expect_ok, expect_ok
+                ? std::string("EP real sink decode failed unexpectedly: ") + call_err
+                : std::string("single-rank real sink must reject cpu.decode_participants > threads"));
+            if (expect_ok) {
+                const auto ref1 = reference(f, 1, x, ids1, w1, 4, 25);
+                require(!std::memcmp(out.data(), ref1.data(), ref1.size() * sizeof(float)),
+                    "EP real sink decode output differs from reference");
+            }
+        };
+
+        // EP=2 with fixed=4 runs cleanly on partitioned teams of 2 threads and 1 thread (uneven/sequential).
+        run_real_sink(2, 4, 2, true);
+        run_real_sink(2, 4, 1, true);
+        // Single-rank (EP=1) with fixed=4 still rejects call_threads=2 in decode_threads_setup().
+        run_real_sink(1, 4, 2, false);
+        std::printf("case=threadpool_ep_decode_participants status=PASS\n");
     }
     std::printf("CPU_SINK_THREADPOOL_OK counts=%zu\n", counts.size());
 }

@@ -19,6 +19,20 @@
             },
             "default": []
         },
+        "expert.parallel": {
+            "description": "Routed expert-parallel discrete GPUs per MoE layer; 1 disables expert parallelism",
+            "kind": "integer",
+            "unit": "GPUs",
+            "producer": "launch",
+            "scope": "all",
+            "backend": "CUDA,ROCm",
+            "cli": "--ssd-expert-parallel",
+            "default_literal": "1",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16,
+            "default": 1
+        },
         "cpu.io_cpus": {
             "description": "Ordered unique CPU IDs for I/O participants",
             "kind": "cpus",
