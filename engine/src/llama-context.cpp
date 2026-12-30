@@ -2939,13 +2939,9 @@ void llama_context::hold_expert_layers(bool reserve_after) {
         dev_avail_full_fit[dev] = (shared && total == 0)
             ? SIZE_MAX
             : (free > keep_full_fit ? free - keep_full_fit : 0);
-        const size_t ceiling = homes->alloc_ceiling_on(dev);
-        if (ceiling != SIZE_MAX) {
-            const size_t held_dev = homes->held_bytes_on(dev);
-            const size_t cap_avail = ceiling > held_dev ? ceiling - held_dev : 0;
-            dev_avail[dev] = std::min(dev_avail[dev], cap_avail);
-            dev_avail_full_fit[dev] = std::min(dev_avail_full_fit[dev], cap_avail);
-        }
+        const size_t cap_avail = homes->alloc_headroom_on(dev);
+        dev_avail[dev] = std::min(dev_avail[dev], cap_avail);
+        dev_avail_full_fit[dev] = std::min(dev_avail_full_fit[dev], cap_avail);
         const size_t tier_keep = ssd_runtime->services.gpu_reserve_bytes +
             std::min<size_t>(safety, driver_margin_bytes) + kv_keep;
         dev_tier_budget[dev] = (shared && total == 0)
@@ -2996,6 +2992,7 @@ void llama_context::hold_expert_layers(bool reserve_after) {
     const size_t unheld_unified = homes->unheld_unified_bytes();
     std::vector<const ssd::runtime_services *> discrete_release_targets;
     bool all_fit_on_devs = homes->eligible_layers() == homes->total_layers() &&
+        !homes->has_alloc_blocked_layer() &&
         unheld_total <= budget_remaining &&
         unheld_unified <= host_avail_full_fit;
     if (all_fit_on_devs) {
@@ -3014,16 +3011,13 @@ void llama_context::hold_expert_layers(bool reserve_after) {
             }
             const size_t tier_bonus = size_t(std::min<uint64_t>(bonus64, SIZE_MAX));
             const size_t base_avail = dev_avail_full_fit[dev];
-            const size_t effective_dev = base_avail > SIZE_MAX - tier_bonus
-                ? SIZE_MAX
-                : base_avail + tier_bonus;
-            const size_t unheld_dev = homes->unheld_bytes_on(dev);
-            if (unheld_dev > effective_dev) {
+            bool needs_tier_release = false;
+            if (!homes->can_full_fit_on(dev, base_avail, tier_bonus, &needs_tier_release)) {
                 all_fit_on_devs = false;
                 discrete_release_targets.clear();
                 break;
             }
-            if (!shared && tier_bonus > 0 && unheld_dev > base_avail) {
+            if (!shared && needs_tier_release) {
                 discrete_release_targets.push_back(svc);
             }
         }
@@ -3139,9 +3133,7 @@ void llama_context::hold_expert_layers(bool reserve_after) {
                 const size_t tier_bonus = has_residency_tier
                     ? size_t(std::min<uint64_t>(reclaimable_tier, SIZE_MAX))
                     : 0;
-                const size_t dev_with_tier = avail > SIZE_MAX - tier_bonus
-                    ? SIZE_MAX
-                    : avail + tier_bonus;
+                const size_t dev_with_tier = homes->effective_avail_on(dev, avail, tier_bonus);
                 avail = std::min<size_t>(dev_with_tier, size_t(std::min<uint64_t>(b_host, SIZE_MAX)));
             }
         }

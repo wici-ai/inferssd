@@ -37,6 +37,10 @@ struct mock_gpu_state {
     bool host_accessible = false;
     int fail_after_allocs = -1; // >= 0: fail alloc once alloc_count reaches this
     int alloc_count = 0;
+    bool expose_alloc_failure = false;
+    bool fail_is_memory_pressure = true;
+    bool has_last_alloc_failure = false;
+    ggml_backend_alloc_failure_info last_alloc_failure{};
     std::atomic<int> live_buffers{0};
     ggml_backend_reg reg{};
     ggml_backend_device dev{};
@@ -62,12 +66,31 @@ static ggml_backend_dev_t mock_reg_get_device(ggml_backend_reg_t reg, size_t) {
     auto * st = static_cast<mock_gpu_state *>(reg->context);
     return &st->dev;
 }
-static void * mock_reg_get_proc_address(ggml_backend_reg_t, const char * name) {
+static bool mock_buft_get_last_alloc_failure(
+        ggml_backend_buffer_type_t buft,
+        struct ggml_backend_alloc_failure_info * out) {
+    if (!buft || !out || !buft->context) {
+        return false;
+    }
+    const auto * st = static_cast<const mock_gpu_state *>(buft->context);
+    if (!st->expose_alloc_failure || !st->has_last_alloc_failure) {
+        return false;
+    }
+    *out = st->last_alloc_failure;
+    return true;
+}
+
+static void * mock_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    const auto * st = reg ? static_cast<const mock_gpu_state *>(reg->context) : nullptr;
     if (std::strcmp(name, "ggml_backend_ssd_dev_shares_host_memory") == 0) {
         return reinterpret_cast<void *>(&mock_shares_host_memory);
     }
     if (std::strcmp(name, "ggml_backend_buft_is_host_accessible") == 0) {
         return reinterpret_cast<void *>(&mock_buft_is_host_accessible);
+    }
+    if (st && st->expose_alloc_failure &&
+            std::strcmp(name, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME) == 0) {
+        return reinterpret_cast<void *>(&mock_buft_get_last_alloc_failure);
     }
     return nullptr;
 }
@@ -123,7 +146,11 @@ static const char * mock_buft_get_name(ggml_backend_buffer_type_t buft) {
 }
 static ggml_backend_buffer_t mock_buft_alloc(ggml_backend_buffer_type_t buft, size_t size) {
     auto * st = static_cast<mock_gpu_state *>(buft->context);
+    st->has_last_alloc_failure = false;
+    st->last_alloc_failure = {};
     if (st->fail_after_allocs >= 0 && st->alloc_count >= st->fail_after_allocs) {
+        st->has_last_alloc_failure = true;
+        st->last_alloc_failure = { st->fail_is_memory_pressure, false, false, 0 };
         return nullptr;
     }
     ++st->alloc_count;
@@ -153,6 +180,10 @@ void init_mock_gpu(mock_gpu_state & st, const char * name, bool unified, bool ho
     st.host_accessible = host_accessible;
     st.fail_after_allocs = -1;
     st.alloc_count = 0;
+    st.expose_alloc_failure = false;
+    st.fail_is_memory_pressure = true;
+    st.has_last_alloc_failure = false;
+    st.last_alloc_failure = {};
 
     st.reg = {};
     st.reg.api_version = GGML_BACKEND_API_VERSION;
@@ -714,22 +745,121 @@ void test_oom_backoff_and_device_ceiling() {
         }
         require(homes.is_alloc_capped(&gpu.dev) && homes.alloc_ceiling_on(&gpu.dev) == 3 * layer_bytes,
             "device allocation ceiling must equal 3 layers after OOM backoff");
+        require(homes.alloc_headroom_on(&gpu.dev) == 0,
+            "alloc_headroom_on must be 0 when device is already at its recorded OOM ceiling");
+
+        // Positive reclaimable tier credit must NOT override the recorded safe device ceiling
+        // on either the full-fit admission path or the UMA effective availability path.
+        const size_t huge_tier_bonus = 16 * layer_bytes;
+        require(homes.effective_avail_on(&gpu.dev, 0, huge_tier_bonus) == 0 &&
+                homes.effective_avail_on(&gpu.dev, 8 * layer_bytes, huge_tier_bonus) == 0,
+            "tier_bonus must not raise effective_avail_on past recorded OOM ceiling");
+        bool needs_release = true;
+        require(!homes.can_full_fit_on(&gpu.dev, 0, huge_tier_bonus, &needs_release) && !needs_release,
+            "full-fit admission must reject capped device even when tier_bonus covers unheld layers");
 
         // Even with unlimited reported device memory, plan_hold must stop at the recorded ceiling.
         std::map<ggml_backend_dev_t, size_t> huge = { { &gpu.dev, SIZE_MAX } };
         require(homes.plan_hold(huge, SIZE_MAX, n_layers) == 3,
             "plan_hold must not retry past the safe device ceiling");
 
-        // After give_back evicts 1 layer (down to 2), plan_hold may re-promote back up to 3
-        // (the safe ceiling) and must still stop at 3 without retrying layer 3 or 4.
+        // After give_back evicts 1 layer (down to 2), headroom is 1 layer: full-fit still refuses
+        // (4 unheld > 1 headroom, even with huge tier_bonus), while plan_hold may re-promote back
+        // up to 3 (the safe ceiling) and must still stop at 3 without retrying layer 3 or 4.
         gpu.fail_after_allocs = -1;
         const size_t evicted = homes.give_back(&gpu.dev, 1, /*unified_only=*/true);
         require(evicted == layer_bytes && homes.held_layers() == 2, "give_back should evict layer 2");
+        require(homes.alloc_headroom_on(&gpu.dev) == layer_bytes &&
+                homes.effective_avail_on(&gpu.dev, 0, huge_tier_bonus) == layer_bytes &&
+                !homes.can_full_fit_on(&gpu.dev, 0, huge_tier_bonus, &needs_release) && !needs_release,
+            "headroom after give_back must stay bounded by safe ceiling regardless of tier_bonus");
         require(homes.plan_hold(huge, SIZE_MAX, n_layers) == 3,
             "plan_hold after give_back should allow re-promotion up to safe ceiling only");
         const size_t repromoted = homes.hold_to(3);
         require(repromoted == layer_bytes && homes.held_layers() == 3,
             "re-promotion up to safe ceiling must succeed");
+    }
+
+    // 1b. Uncapped device with reclaimable tier credit still admits full-fit and requests tier release.
+    {
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, "MOCK_DISC_FIT", /*unified=*/false, /*host_accessible=*/false);
+        host_tensor_fixture fix(4, 2, 32, 16);
+        llama_expert_homes homes;
+        for (int il = 0; il < 4; ++il) {
+            homes.add_tensor(il, &gpu.buft, fix.tensors[size_t(il * 2)]);
+            homes.add_tensor(il, &gpu.buft, fix.tensors[size_t(il * 2 + 1)]);
+        }
+        homes.finish();
+        const size_t layer_bytes = homes.next_bytes();
+        require(homes.hold_to(2) == 2 * layer_bytes, "initial hold of 2 layers should succeed");
+        bool needs_release = false;
+        require(homes.can_full_fit_on(&gpu.dev, layer_bytes, layer_bytes, &needs_release) && needs_release,
+            "uncapped device should still admit full-fit with tier_bonus and flag tier release");
+    }
+
+    // 4. Confirmed non-pressure allocation failure (e.g. Vulkan layer exceeding max_buffer_size)
+    //    must preserve the healthy staged prefix without backing off or capping the device, whereas
+    //    confirmed memory-pressure failure through the same hook still backs off and caps.
+    {
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, "MOCK_VK_NON_OOM", /*unified=*/false, /*host_accessible=*/false);
+        gpu.expose_alloc_failure = true;
+        gpu.fail_is_memory_pressure = false;
+        host_tensor_fixture fix(3, 2, 32, 16);
+
+        llama_expert_homes homes;
+        for (int il = 0; il < 3; ++il) {
+            homes.add_tensor(il, &gpu.buft, fix.tensors[size_t(il * 2)]);
+            homes.add_tensor(il, &gpu.buft, fix.tensors[size_t(il * 2 + 1)]);
+        }
+        homes.finish();
+        const size_t layer_bytes = homes.next_bytes();
+
+        gpu.fail_after_allocs = 2; // layers 0 and 1 fit; layer 2 fails with !is_memory_pressure
+        const size_t held = homes.hold_to(3);
+        require(held == 2 * layer_bytes && homes.held_layers() == 2,
+            "confirmed non-pressure failure must keep both healthy staged layers");
+        require(homes.is_held(0) && homes.is_held(1) && !homes.is_held(2),
+            "non-pressure failure must keep layers 0..1 and leave layer 2 unheld");
+        require(gpu.live_buffers.load() == 2, "non-pressure failure must keep both healthy GPU buffers");
+        require(!homes.is_alloc_capped(&gpu.dev) && homes.alloc_ceiling_on(&gpu.dev) == SIZE_MAX,
+            "confirmed non-pressure failure must not pressure-cap the device");
+        require(homes.has_alloc_blocked_layer() && !homes.can_full_fit_on(&gpu.dev, SIZE_MAX, 0),
+            "blocked oversized layer must prevent full-fit retries");
+        std::map<ggml_backend_dev_t, size_t> huge = { { &gpu.dev, SIZE_MAX } };
+        require(homes.plan_hold(huge, SIZE_MAX, 3) == 2,
+            "plan_hold must stop before the non-pressure blocked layer");
+
+        // Evicting layer 1 and re-promoting restores both healthy layers cleanly.
+        gpu.fail_after_allocs = -1;
+        require(homes.give_back(&gpu.dev, 1) == layer_bytes && homes.held_layers() == 1,
+            "give_back should evict layer 1");
+        require(homes.plan_hold(huge, SIZE_MAX, 3) == 2 && homes.hold_to(2) == layer_bytes && homes.held_layers() == 2,
+            "re-promotion after non-pressure failure must restore full healthy prefix");
+    }
+    {
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, "MOCK_VK_OOM", /*unified=*/false, /*host_accessible=*/false);
+        gpu.expose_alloc_failure = true;
+        gpu.fail_is_memory_pressure = true;
+        host_tensor_fixture fix(3, 2, 32, 16);
+
+        llama_expert_homes homes;
+        for (int il = 0; il < 3; ++il) {
+            homes.add_tensor(il, &gpu.buft, fix.tensors[size_t(il * 2)]);
+            homes.add_tensor(il, &gpu.buft, fix.tensors[size_t(il * 2 + 1)]);
+        }
+        homes.finish();
+        const size_t layer_bytes = homes.next_bytes();
+
+        gpu.fail_after_allocs = 2; // layers 0 and 1 succeed; layer 2 fails with is_memory_pressure == true
+        const size_t held = homes.hold_to(3);
+        require(held == layer_bytes && homes.held_layers() == 1,
+            "confirmed memory-pressure failure through hook must still back off 1 staged layer");
+        require(gpu.live_buffers.load() == 1, "backed-off layer buffer must be freed");
+        require(homes.is_alloc_capped(&gpu.dev) && homes.alloc_ceiling_on(&gpu.dev) == layer_bytes,
+            "confirmed memory-pressure failure must still cap the device at safe prefix");
     }
 
     // 2. When only 1 layer was staged before the next layer OOMs, backing off returns 0 cleanly

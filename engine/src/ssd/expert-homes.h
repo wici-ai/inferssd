@@ -86,9 +86,26 @@ public:
     int order_layer_id(size_t order_idx) const;
     std::vector<ggml_backend_dev_t> devices() const { return devices_; }
 
-    // Safe byte ceiling recorded on `dev` after a device allocation failure (SIZE_MAX if uncapped).
+    // Safe byte ceiling recorded on `dev` after a memory-pressure allocation failure (SIZE_MAX if uncapped).
     size_t alloc_ceiling_on(ggml_backend_dev_t dev) const;
     bool is_alloc_capped(ggml_backend_dev_t dev) const { return alloc_ceiling_on(dev) != SIZE_MAX; }
+
+    // Remaining safe allocation headroom on `dev` under its recorded ceiling (SIZE_MAX if uncapped).
+    size_t alloc_headroom_on(ggml_backend_dev_t dev) const;
+
+    // Effective additional bytes available on `dev` after combining base free headroom and
+    // reclaimable tier credit, bounded by any recorded device allocation ceiling.
+    size_t effective_avail_on(ggml_backend_dev_t dev, size_t base_avail, size_t tier_bonus = 0) const;
+
+    // True when every remaining unheld eligible layer on `dev` fits within `effective_avail_on`
+    // and no eligible layer is blocked by a confirmed non-pressure allocation limit.
+    bool can_full_fit_on(
+        ggml_backend_dev_t dev,
+        size_t base_avail,
+        size_t tier_bonus = 0,
+        bool * out_needs_tier_release = nullptr) const;
+
+    bool has_alloc_blocked_layer() const;
 
     // Monotonic counter incremented whenever the set of held layers changes.
     uint64_t generation() const { return generation_; }
@@ -130,6 +147,7 @@ private:
         int il = -1;
         bool present = false;
         bool eligible = true;
+        bool alloc_blocked = false;
         ggml_backend_dev_t dev = nullptr;
         ggml_backend_buffer_type_t buft = nullptr;
         bool unified = false;

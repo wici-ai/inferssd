@@ -339,6 +339,53 @@ size_t llama_expert_homes::alloc_ceiling_on(ggml_backend_dev_t dev) const {
     return it != alloc_ceiling_bytes_.end() ? it->second : SIZE_MAX;
 }
 
+size_t llama_expert_homes::alloc_headroom_on(ggml_backend_dev_t dev) const {
+    const size_t ceiling = alloc_ceiling_on(dev);
+    if (ceiling == SIZE_MAX) {
+        return SIZE_MAX;
+    }
+    const size_t held_dev = held_bytes_on(dev);
+    return ceiling > held_dev ? ceiling - held_dev : 0;
+}
+
+size_t llama_expert_homes::effective_avail_on(
+        ggml_backend_dev_t dev, size_t base_avail, size_t tier_bonus) const {
+    const size_t headroom = alloc_headroom_on(dev);
+    const size_t combined = base_avail > SIZE_MAX - tier_bonus ? SIZE_MAX : base_avail + tier_bonus;
+    return std::min(combined, headroom);
+}
+
+bool llama_expert_homes::has_alloc_blocked_layer() const {
+    for (size_t idx : order_) {
+        if (layers_[idx].alloc_blocked) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_expert_homes::can_full_fit_on(
+        ggml_backend_dev_t dev,
+        size_t base_avail,
+        size_t tier_bonus,
+        bool * out_needs_tier_release) const {
+    if (out_needs_tier_release) {
+        *out_needs_tier_release = false;
+    }
+    if (has_alloc_blocked_layer()) {
+        return false;
+    }
+    const size_t effective_dev = effective_avail_on(dev, base_avail, tier_bonus);
+    const size_t unheld_dev = unheld_bytes_on(dev);
+    if (unheld_dev > effective_dev) {
+        return false;
+    }
+    if (out_needs_tier_release && tier_bonus > 0 && unheld_dev > base_avail) {
+        *out_needs_tier_release = true;
+    }
+    return true;
+}
+
 size_t llama_expert_homes::plan_hold(
         const std::map<ggml_backend_dev_t, size_t> & dev_budget,
         size_t total_budget,
@@ -352,14 +399,12 @@ size_t llama_expert_homes::plan_hold(
 
     while (planned < limit) {
         const layer & l = layers_[order_[planned]];
+        if (l.alloc_blocked) {
+            break;
+        }
         const auto it = dev_budget.find(l.dev);
         size_t avail_dev = it != dev_budget.end() ? it->second : 0;
-        const size_t ceiling = alloc_ceiling_on(l.dev);
-        if (ceiling != SIZE_MAX) {
-            const size_t held_dev = held_bytes_on(l.dev);
-            const size_t cap_avail = ceiling > held_dev ? ceiling - held_dev : 0;
-            avail_dev = std::min(avail_dev, cap_avail);
-        }
+        avail_dev = std::min(avail_dev, alloc_headroom_on(l.dev));
         if (l.device_bytes > total_budget - used_total) {
             break;
         }
@@ -410,17 +455,31 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
 
     // Phase 1: allocate per-layer GPU buffers and initialize tensor placements.
     bool alloc_failed = false;
+    bool alloc_memory_pressure = true;
     ggml_backend_dev_t failed_dev = nullptr;
     int failed_il = -1;
     size_t failed_layer_bytes = 0;
     for (size_t i = first_new; i < target_held; ++i) {
         layer & l = layers_[order_[i]];
+        if (l.alloc_blocked) {
+            break;
+        }
         ggml_backend_buffer_t copy = ggml_backend_buft_alloc_buffer(l.buft, l.device_bytes);
         if (!copy) {
             alloc_failed = true;
             failed_dev = l.dev;
             failed_il = l.il;
             failed_layer_bytes = l.device_bytes;
+            if (ggml_backend_reg_t reg = l.dev ? ggml_backend_dev_backend_reg(l.dev) : nullptr) {
+                if (auto get_fail = reinterpret_cast<ggml_backend_buft_get_last_alloc_failure_fn>(
+                        ggml_backend_reg_get_proc_address(reg, GGML_BACKEND_BUFT_GET_LAST_ALLOC_FAILURE_PROC_NAME))) {
+                    ggml_backend_alloc_failure_info info = {};
+                    if (get_fail(l.buft, &info) && !info.is_memory_pressure) {
+                        alloc_memory_pressure = false;
+                        l.alloc_blocked = true;
+                    }
+                }
+            }
             break;
         }
         ggml_backend_buffer_set_usage(copy, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -442,6 +501,8 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
             restore_layer_to_host(l);
             ggml_backend_buffer_free(copy);
             alloc_failed = true;
+            alloc_memory_pressure = false;
+            l.alloc_blocked = true;
             failed_dev = l.dev;
             failed_il = l.il;
             failed_layer_bytes = l.device_bytes;
@@ -451,45 +512,54 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
         allocated_end = i + 1;
     }
 
-    // When device memory allocation stops early (for example when a driver's reported free memory
-    // overstates real allocatable headroom on a unified-memory GPU), back off the last staged layer
-    // on the failing device so at least one full layer of real headroom remains free for compute
-    // scratch and graph buffers, and record the resulting safe byte ceiling so subsequent passes
-    // do not repeatedly thrash into OOM.
+    // When device memory allocation stops early due to memory pressure (for example when a driver's
+    // reported free memory overstates real allocatable headroom on a unified-memory GPU), back off
+    // the last staged layer on the failing device so at least one full layer of real headroom
+    // remains free for compute scratch and graph buffers, and record the resulting safe byte
+    // ceiling so subsequent passes do not repeatedly thrash into OOM.
+    // For confirmed non-pressure failures (such as a single layer exceeding max_buffer_size),
+    // preserve the entire healthy prefix and leave the device's pressure ceiling untouched.
     if (alloc_failed && failed_dev) {
-        size_t backed_off_layers = 0;
-        size_t backed_off_bytes = 0;
-        if (!staged.empty()) {
-            layer & tail = layers_[order_[staged.back().order_idx]];
-            if (tail.dev == failed_dev) {
-                restore_layer_to_host(tail);
-                if (staged.back().copy) {
-                    ggml_backend_buffer_free(staged.back().copy);
+        if (!alloc_memory_pressure) {
+            LLAMA_LOG_WARN(
+                "%s: non-pressure allocation failure on layer %d (%.2f MiB); preserving %zu staged "
+                "layer(s) without backoff or device ceiling cap\n",
+                __func__, failed_il, failed_layer_bytes / 1048576.0, staged.size());
+        } else {
+            size_t backed_off_layers = 0;
+            size_t backed_off_bytes = 0;
+            if (!staged.empty()) {
+                layer & tail = layers_[order_[staged.back().order_idx]];
+                if (tail.dev == failed_dev) {
+                    restore_layer_to_host(tail);
+                    if (staged.back().copy) {
+                        ggml_backend_buffer_free(staged.back().copy);
+                    }
+                    backed_off_bytes = tail.device_bytes;
+                    backed_off_layers = 1;
+                    staged.pop_back();
+                    allocated_end = first_new + staged.size();
                 }
-                backed_off_bytes = tail.device_bytes;
-                backed_off_layers = 1;
-                staged.pop_back();
-                allocated_end = first_new + staged.size();
             }
-        }
-        size_t staged_on_failed_dev = 0;
-        for (const auto & s : staged) {
-            const layer & sl = layers_[order_[s.order_idx]];
-            if (sl.dev == failed_dev) {
-                staged_on_failed_dev += sl.device_bytes;
+            size_t staged_on_failed_dev = 0;
+            for (const auto & s : staged) {
+                const layer & sl = layers_[order_[s.order_idx]];
+                if (sl.dev == failed_dev) {
+                    staged_on_failed_dev += sl.device_bytes;
+                }
             }
+            const size_t safe_ceiling = held_bytes_on(failed_dev) + staged_on_failed_dev;
+            const auto cur_cap = alloc_ceiling_bytes_.find(failed_dev);
+            if (cur_cap == alloc_ceiling_bytes_.end() || safe_ceiling < cur_cap->second) {
+                alloc_ceiling_bytes_[failed_dev] = safe_ceiling;
+            }
+            LLAMA_LOG_WARN(
+                "%s: allocation failed on layer %d (%.2f MiB); backed off %zu staged layer(s) (%.2f MiB) "
+                "to preserve device headroom, capping device at %.2f GiB\n",
+                __func__, failed_il, failed_layer_bytes / 1048576.0,
+                backed_off_layers, backed_off_bytes / 1048576.0,
+                alloc_ceiling_bytes_[failed_dev] / 1073741824.0);
         }
-        const size_t safe_ceiling = held_bytes_on(failed_dev) + staged_on_failed_dev;
-        const auto cur_cap = alloc_ceiling_bytes_.find(failed_dev);
-        if (cur_cap == alloc_ceiling_bytes_.end() || safe_ceiling < cur_cap->second) {
-            alloc_ceiling_bytes_[failed_dev] = safe_ceiling;
-        }
-        LLAMA_LOG_WARN(
-            "%s: allocation failed on layer %d (%.2f MiB); backed off %zu staged layer(s) (%.2f MiB) "
-            "to preserve device headroom, capping device at %.2f GiB\n",
-            __func__, failed_il, failed_layer_bytes / 1048576.0,
-            backed_off_layers, backed_off_bytes / 1048576.0,
-            alloc_ceiling_bytes_[failed_dev] / 1073741824.0);
     }
 
     if (staged.empty()) {
