@@ -817,7 +817,7 @@ static void test_loop_diag_real_update_slots(const fs::path & model) {
         }
 
         // 2. Second request reuses slot 0 over real HTTP SSE with a long prompt (> n_batch=4) so
-        //    slot.state == SLOT_STATE_PROCESSING_PROMPT (1) while llama_decode() stalls > 1s.
+        //    slot.state == SLOT_STATE_PROCESSING_PROMPT while llama_decode() stalls > 1s.
         probe.stall_next_prefill.store(true);
         httplib::Client client("127.0.0.1", http.port);
         client.set_read_timeout(10s);
@@ -854,13 +854,17 @@ static void test_loop_diag_real_update_slots(const fs::path & model) {
 
     common_log_flush(common_log_main());
     std::ifstream in(log_path);
-    std::ostringstream buf;
-    buf << in.rdbuf();
-    const std::string logs = buf.str();
-    require(logs.find("[srv_stream_stall]") != std::string::npos &&
-            logs.find("loop_phase=decode") != std::string::npos &&
-            logs.find("slot_state=3") != std::string::npos &&
-            logs.find("n_decoded=0") != std::string::npos,
+    bool saw_prefill_stall = false;
+    for (std::string line; std::getline(in, line);) {
+        if (line.find("[srv_stream_stall]") != std::string::npos &&
+            line.find("loop_phase=decode ") != std::string::npos &&
+            line.find("slot_state=3 ") != std::string::npos &&
+            line.find("n_decoded=0 ") != std::string::npos) {
+            saw_prefill_stall = true;
+            break;
+        }
+    }
+    require(saw_prefill_stall,
             "real loop_diag test: [srv_stream_stall] did not report live decode phase with n_decoded=0 during prefill");
 }
 

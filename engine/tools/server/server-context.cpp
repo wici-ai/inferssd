@@ -5841,6 +5841,8 @@ private:
                     try {
                         id = common_sampler_sample(slot.smpl.get(), slot.ctx, tok_idx);
                     } catch (const std::exception & e) {
+                        // Error reporting and slot release run before the sample guard unwinds.
+                        loop_diag.set_phase(SERVER_LOOP_PHASE_UPDATE_SLOTS, ggml_time_ms());
                         SLT_ERR(slot, "sampling failed: %s\n", e.what());
                         send_error(slot, e.what(), ERROR_TYPE_SERVER);
                         slot.release();

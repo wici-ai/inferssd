@@ -551,8 +551,9 @@ static void test_batch_budget_full_and_concurrent(const fs::path & work, const f
                 "FULL-mode speculative replay llama_decode() ran outside SERVER_LOOP_PHASE_DECODE");
         require(rprobe.saw_single_row_replay,
                 "expected single-row sequential replay decode inside recompute_speculative_prefix()");
-        // 1 prompt decode + >=1 speculative verifier block + 12 single-row replay decodes > 12 total calls.
-        require(snap.decode_calls > 12,
+        // The prompt produces the first token. Each later token needs a plain or replay decode,
+        // and every speculative verifier block adds a call on top of those.
+        require(snap.decode_calls > done->tokens.size(),
                 "loop_diag.decode_calls must count sequential recompute_speculative_prefix() decodes");
     }
 
