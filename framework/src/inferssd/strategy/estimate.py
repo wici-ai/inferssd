@@ -386,6 +386,7 @@ def decode_estimate(
     graph_weights: Optional[DenseWeights] = None,
     measured_dense_ms: Optional[float] = None,
     measured_includes_experts: bool = False,
+    dense_placement_bytes: Optional[int] = None,
 ) -> Estimate:
     """Estimate default placement, optionally reserving known KV/graph working memory.
 
@@ -399,7 +400,9 @@ def decode_estimate(
     MEASURED_INCLUDES_EXPERTS is true (a GPU-homed probe with sink_ms == 0) and the model
     remains resident under this budget, routed experts are already included in MEASURED_DENSE_MS.
     """
-    if min(host_work_bytes, gpu_work_bytes, dense_read_bytes) < 0:
+    if min(host_work_bytes, gpu_work_bytes, dense_read_bytes) < 0 or (
+        dense_placement_bytes is not None and dense_placement_bytes < 0
+    ):
         raise ValueError("memory sizes must be nonnegative")
     if observed_hits is not None and (
         len(observed_hits) != 2
@@ -487,7 +490,13 @@ def decode_estimate(
                 gpu_expert_s += weight / for_median
                 gpu_fast_s += weight / (fast or for_median)
                 gpu_slow_s += weight / (slow or for_median)
-    placement_bytes = graph_weights.placement_bytes if graph_weights else dense_read_bytes
+    placement_bytes = (
+        dense_placement_bytes
+        if dense_placement_bytes is not None
+        else graph_weights.placement_bytes
+        if graph_weights
+        else dense_read_bytes
+    )
     if graph_weights:
         assumptions.extend(graph_weights.graph_assumptions())
     routed = experts.routed_bytes

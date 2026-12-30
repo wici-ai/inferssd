@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from test_draft_head import FLASH_SHAPE, NEVER, PAYS, Files, linux_launch, probe, touch
 from test_launch_strategy import native, resolved, strategic
-from test_strategy_inputs import EngineHost, recorded_facts
+from test_strategy_inputs import MXFP4, EngineHost, recorded_facts
 from test_strategy_inputs import moe as moe_facts
 
 from inferssd.app import command as app_command
@@ -690,3 +690,213 @@ def test_cli_parsers_expose_draft_model():
 
     cli_args = root.parse_args(["cli", "--model", "m.gguf", "--draft-model", "dspark.gguf"])
     assert cli_args.draft_model == "dspark.gguf"
+
+
+def test_breakeven_token_acceptance_accounts_for_prefix_decay():
+    # For n=1, per-token acceptance equals mean acceptance; for n >= 2, prefix acceptance
+    # E[k | n, p] = sum_{j=1..n} p^j requires a strictly higher per-token match rate p.
+    choice = drafting(
+        [17.369, 19.922, 24.175, 24.175, 27.111, 27.111],
+        4.509,
+        24.91,
+        32.15,
+        40,
+        0,
+        parallel=True,
+    )
+    assert choice.breakeven_token_acceptance(1) == pytest.approx(choice.breakeven_acceptance(1))
+    for n in range(2, 6):
+        mean = choice.breakeven_acceptance(n)
+        tok = choice.breakeven_token_acceptance(n)
+        assert mean is not None and tok is not None
+        if 0.0 < mean < 1.0:
+            assert tok > mean
+            assert sum(tok**j for j in range(1, n + 1)) / n == pytest.approx(mean, rel=1e-6)
+        else:
+            assert tok == pytest.approx(mean)
+    assert choice.breakeven_token_acceptance(0) is None
+    assert choice.breakeven_token_acceptance(6) is None
+    # At n=5, mean acceptance 86.2% requires >95% per-token match probability.
+    tok5 = choice.breakeven_token_acceptance(5)
+    assert tok5 is not None and tok5 > 0.94
+
+
+@linux_launch
+def test_deepseek41_dspark_vram_displacement_rejects_auto_launch_on_24gb_gpu(tmp_path):
+    # Regression for a heavy (~7.92 GiB) MoE DSpark companion paired with DeepSeek-V4.1-Flash-1214
+    # (~5.31 GiB GPU dense + 103 GiB CPU Engram + 107 GiB routed) on a 24 GB discrete CUDA GPU
+    # whose profile omits GPU decode_compute: loading the companion nearly halves the dynamic VRAM
+    # expert tier, so automatic selection must price the full resident VRAM footprint and measured
+    # CPU-sink cost rather than admitting a net slowdown.
+    import copy
+    import re
+    from functools import partial
+
+    from inferssd.launch.prepare import prepare
+    from inferssd.launch.typed import resolve_typed
+    from inferssd.machine.characteristics import dumps as dump_characteristics
+    from inferssd.machine.store import load as load_characteristics
+
+    gib = 1 << 30
+    profile_24g = copy.deepcopy(
+        load_characteristics(Path(__file__).parent / "fixtures/machine/linux-x86-rtx5090.json")
+    )
+    profile_24g["gpus"][0].pop("decode_compute", None)
+    profile_24g["gpus"][0]["vram_total_bytes"] = int(23.56 * gib)
+    profile_24g["memory"]["total_bytes"] = int(125.72 * gib)
+
+    # Measured decode-probe timings from a 24 GB discrete GPU (dense_ms + CPU-sink ms).
+    measured_24g = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": 1, "ms": 110.358, "sink_ms": 92.947, "dense_ms": 17.369},
+            {"rows": 2, "ms": 167.355, "sink_ms": 147.449, "dense_ms": 19.922},
+            {"rows": 3, "ms": 286.793, "sink_ms": 261.561, "dense_ms": 25.267},
+            {"rows": 4, "ms": 356.383, "sink_ms": 332.204, "dense_ms": 24.175},
+            {"rows": 5, "ms": 493.011, "sink_ms": 462.945, "dense_ms": 29.021},
+            {"rows": 6, "ms": 538.303, "sink_ms": 511.219, "dense_ms": 27.111},
+        ],
+        "draft": {"ms": 4.509, "sink_ms": 0.0, "dense_ms": 4.509},
+        "homes": {"held": 0, "target": 40, "total": 40, "plain_target_fits": False},
+    }
+
+    def _run_case(
+        case_name: str,
+        *,
+        vram_gib: float,
+        probe_data: dict[str, object],
+        extra_sets: tuple[tuple[str, str], ...] = (),
+        draft_model: str | None = None,
+    ):
+        case_dir = tmp_path / case_name
+        inputs, spec, host, adapter, out = strategic(case_dir)
+        repo_dir = case_dir / "models" / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+        model = touch(repo_dir / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf")
+        dspark = touch(repo_dir / "dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf", 16)
+
+        # Target facts matching DeepSeek-V4.1-Flash-1214 IQ1_M (~7.8 MB/expert, ~112 GiB routed,
+        # fits in 125.7 GiB host RAM; 5.31 GiB GPU dense + 103 GiB CPU Engram).
+        dsv41_shape = dict(
+            experts=384, used=6, latent=5120, hidden=960, gate=MXFP4, up=MXFP4, down=MXFP4
+        )
+        t_facts = recorded_facts(*moe_facts("deepseek41", layers=40, **dsv41_shape), path=model)
+        t_facts["dense_bytes"] = int(108.737 * gib)
+        t_facts["dense_read_bytes"] = int(5.313 * gib)
+        per_layer_cuda = int(5.313 * gib) // 41
+        t_facts["cuda_layer_bytes"] = [per_layer_cuda] * 40 + [
+            int(5.313 * gib) - 40 * per_layer_cuda
+        ]
+        # Companion facts matching 7.92 GiB resident MoE DSpark (only ~1.29 GiB active read).
+        c_facts = companion_recorded(
+            dspark,
+            kind="draft-dspark",
+            block_size=5,
+            dense_bytes=int(1.289 * gib),
+            lookup_bytes=0,
+        )
+        c_facts["dense_bytes"] = int(7.917 * gib)
+        c_facts["dense_read_bytes"] = int(1.289 * gib)
+        c_facts["cuda_layer_bytes"] = [int(7.917 * gib) // 3] * 2 + [
+            int(7.917 * gib) - 2 * (int(7.917 * gib) // 3)
+        ]
+
+        chars = copy.deepcopy(profile_24g)
+        chars["gpus"][0]["vram_total_bytes"] = int(vram_gib * gib)
+        host["model_facts"] = t_facts
+        host["draft_model_facts"] = {dspark: c_facts}
+        host["decode_probe"] = {dspark: probe_data}
+        host["machine_characteristics"] = dump_characteristics(chars)
+        host["model_drive_key"] = chars["storage"][0]["drive_key"]
+        host["runtime_facts"] = {
+            "cpus": [row["id"] for row in chars["cpu"]["logical"]],
+            "gpus": [
+                {
+                    "uuid": chars["gpus"][0]["uuid"],
+                    "free_bytes": int(vram_gib * gib),
+                    "processes": 0,
+                }
+            ],
+            "available_bytes": int(125.72 * gib),
+        }
+        template = case_dir / "repo" / "engine/models/templates/muse-spark.jinja"
+        spec = replace(
+            spec,
+            model=model,
+            template=str(template),
+            settings_file=None,
+            overrides=extra_sets,
+            draft_model=draft_model,
+        )
+        outputs = []
+        result = prepare(
+            inputs,
+            resolver=partial(
+                resolve_typed,
+                spec=spec,
+                platform="linux",
+                directory=str(out),
+                memory=int(125.72 * gib),
+            ),
+            observe=adapter,
+            emit=outputs.append,
+        )
+        line = [json.loads(o.text) for o in outputs if o.channel == "stdout"][-1]
+        return result, line, dspark
+
+    # 1. Default auto launch on 24 GB discrete GPU rejects DSpark and prices VRAM displacement.
+    res_def, line_def, dspark_def = _run_case(
+        "default-24g", vram_gib=23.56, probe_data=measured_24g
+    )
+    assert res_def.code == 0
+    assert "--spec-type" not in res_def.argv and dspark_def not in res_def.argv
+    note_def = line_def["strategy"]["notes"][-1]
+    assert note_def.startswith(f"draft head: {dspark_def} left out; ")
+    match = re.search(
+        r"routed experts ([0-9.]+) ms a token without the head, ([0-9.]+) ms with it", note_def
+    )
+    assert match is not None, note_def
+    plain_routed, head_routed = float(match.group(1)), float(match.group(2))
+    assert head_routed > plain_routed + 4.0, (plain_routed, head_routed)
+
+    # 2. Reproducible vram.budget=0 launch also rejects DSpark (plain-vs-plain parity).
+    res_num, line_num, dspark_num = _run_case(
+        "numeric-24g",
+        vram_gib=23.56,
+        probe_data=measured_24g,
+        extra_sets=(("vram.budget", "0"),),
+    )
+    assert res_num.code == 0
+    assert "--spec-type" not in res_num.argv and dspark_num not in res_num.argv
+    assert line_num["strategy"]["notes"][-1].startswith(f"draft head: {dspark_num} left out; ")
+
+    # 3. Explicit --draft-model still keeps paired drafting available on user demand.
+    explicit_path = touch(tmp_path / "explicit-dspark.gguf", 16)
+    res_exp, line_exp, _ = _run_case(
+        "explicit-24g",
+        vram_gib=23.56,
+        probe_data=measured_24g,
+        draft_model=explicit_path,
+    )
+    assert res_exp.code == 0
+    assert "--spec-draft-model" in res_exp.argv and explicit_path in res_exp.argv
+    assert (
+        line_exp["strategy"]["notes"][-1] == "draft head: the user configures speculative decoding"
+    )
+
+    # 4. Ample VRAM (80 GiB) with fast routed experts still automatically admits DSpark.
+    measured_80g = {
+        "version": 1,
+        "steps": 8,
+        "rows": [
+            {"rows": i + 1, "ms": d + 32.0 * (i + 1), "sink_ms": 32.0 * (i + 1), "dense_ms": d}
+            for i, d in enumerate((14.0, 14.8, 15.6, 16.4, 17.2, 18.0))
+        ],
+        "draft": {"ms": 3.5, "sink_ms": 0.0, "dense_ms": 3.5},
+        "homes": {"held": 0, "target": 40, "total": 40, "plain_target_fits": False},
+    }
+    res_80g, line_80g, dspark_80g = _run_case("admit-80g", vram_gib=80.0, probe_data=measured_80g)
+    assert res_80g.code == 0
+    assert "--spec-type" in res_80g.argv and "draft-dspark" in res_80g.argv
+    assert dspark_80g in res_80g.argv
+    assert any("draft head: loaded;" in note for note in line_80g["strategy"]["notes"])

@@ -18,21 +18,32 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from statistics import median
 from typing import Any, Optional, Union, cast
 
 from inferssd.configuration.settings import Snapshot
 from inferssd.launch.types import State, Threads
-from inferssd.machine.characteristics import loads
-from inferssd.strategy.derive import Strategy, derive, tier_backends
+from inferssd.machine.characteristics import Characteristics, loads
+from inferssd.strategy.derive import Strategy, derive, tier_backends, tier_gpus
 from inferssd.strategy.drafting import drafting, routed_ms
 from inferssd.strategy.estimate import (
     Estimate,
     decode_estimate,
     dense_gpu_residency_room,
+    headroom_bytes,
+    host_memory_bytes,
     tier_gpu,
 )
-from inferssd.strategy.inputs import ModelFacts, cuda_device_order, runtime_facts_from, visible_gpus
+from inferssd.strategy.inputs import (
+    Experts,
+    ModelFacts,
+    RuntimeFacts,
+    cuda_device_order,
+    runtime_facts_from,
+    visible_gpus,
+)
 from inferssd.strategy.merge import apply, server_arguments
+from inferssd.strategy.routing import cache_slot_bytes, hit_at_slots, rank_hit_curve
 
 
 @dataclass(frozen=True)
@@ -92,6 +103,169 @@ def user_speculates(extra: Sequence[str], environment: Mapping[str, str]) -> boo
     return any(argument.split("=", 1)[0].startswith(SPEC_OPTIONS) for argument in extra) or any(
         key.startswith("LLAMA_ARG_SPEC") for key in environment
     )
+
+
+def _resident_placement_bytes(priced: ModelFacts) -> int:
+    """Resident non-routed weight bytes occupying GPU/host placement capacity.
+
+    Active per-token traffic (`dense_read_bytes`) counts only top-k slices of ordinary-graph
+    packed MoE weights (such as a MoE paired drafter), whereas all slices stay resident in VRAM
+    (`cuda_layer_bytes`).
+    """
+    read = priced.dense_bytes if priced.dense_read_bytes is None else priced.dense_read_bytes
+    return max(read, sum(priced.cuda_layer_bytes))
+
+
+def _drafting_routed_ms(
+    characteristics: Characteristics,
+    runtime: RuntimeFacts,
+    platform: str,
+    model: ModelFacts,
+    facts: ModelFacts,
+    plain: Optional[Estimate],
+    loaded: Optional[Estimate],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    vram_budget: object,
+    vram_reserve_mib: Optional[int],
+) -> tuple[Optional[float], Optional[float]]:
+    """Per-token routed-expert costs without and with a drafter for launch selection.
+
+    Starts from decode_estimate(), then:
+    - On discrete GPUs whose profile lacks GPU decode_compute (so decode_estimate fell back to
+      CPU-only with gpu_cache == 0), models the dynamic VRAM expert tier from free VRAM,
+      resident GPU placement bytes, rank-based slot hits, and measured GPU read bandwidth so
+      VRAM cache displacement by the drafter is priced.
+    - Calibrates CPU-sink expert time with the decode probe's measured per-row sink_ms when
+      actual model routing/dispatch is slower than the pre-download synthetic CPU estimate.
+    """
+    plain_ms = None if plain is None else routed_ms(plain)
+    head_ms = None if loaded is None else routed_ms(loaded)
+    if (
+        plain is None
+        or loaded is None
+        or plain_ms is None
+        or head_ms is None
+        or model.experts is None
+        or facts.experts is None
+        or not model.experts.used
+        or not facts.experts.used
+    ):
+        return plain_ms, head_ms
+
+    per_row_sinks = [float(row["sink_ms"]) / row["rows"] for row in rows if row["rows"] > 0]
+    measured_sink_ms = median(per_row_sinks) if per_row_sinks else 0.0
+    vram_enabled = vram_budget != 0
+    gpu, gpu_room, _ = tier_gpu(characteristics, runtime, 0)
+    if gpu is not None and vram_reserve_mib is not None:
+        usable = tier_gpus(runtime, characteristics)
+        free = usable[0].free_bytes if usable else None
+        gpu_room = max(0, min(free or 0, gpu["vram_total_bytes"]) - (vram_reserve_mib << 20))
+    plain_gpu_bytes = _resident_placement_bytes(model)
+    loaded_gpu_bytes = _resident_placement_bytes(facts)
+    vram_cap = (
+        vram_budget << 20
+        if isinstance(vram_budget, int) and not isinstance(vram_budget, bool) and vram_budget > 0
+        else None
+    )
+
+    def _storage_0gpu_ms(experts: Experts, est: Estimate) -> float:
+        drive_bps = est.components.get("drive_Bps", 0.0)
+        if drive_bps <= 0 or not experts.used:
+            return 0.0
+        host_slot_bytes, _ = cache_slot_bytes(experts)
+        total_slots = experts.layers * experts.count
+        host_cache = int(est.components.get("host_cache_capacity_bytes", 0.0))
+        host_slots = min(total_slots, host_cache // host_slot_bytes)
+        hits = rank_hit_curve(experts.count, experts.used)
+        miss = 1.0 - hit_at_slots(hits, host_slots / experts.layers)
+        io_all_ms = experts.layers * experts.used * experts.mean_read_bytes / drive_bps * 1e3
+        return io_all_ms * miss
+
+    plain_storage_0gpu = _storage_0gpu_ms(model.experts, plain)
+    probe_cpu_base_ms = max(0.0, measured_sink_ms - plain_storage_0gpu)
+
+    if (
+        gpu is not None
+        and vram_enabled
+        and gpu_room > plain_gpu_bytes
+        and plain.components.get("gpu_cache_capacity_bytes", 0.0) == 0.0
+    ):
+        read_bps = gpu.get("read_Bps", 0)
+        host_room = max(
+            0,
+            host_memory_bytes(characteristics, runtime)
+            - headroom_bytes(characteristics, runtime, platform),
+        )
+
+        def _tiered(priced: ModelFacts, est: Estimate, gpu_bytes: int) -> float:
+            assert priced.experts is not None and model.experts is not None
+            experts = priced.experts
+            used = experts.used
+            assert used is not None
+            host_slot_bytes, gpu_slot_bytes = cache_slot_bytes(experts)
+            total_slots = experts.layers * experts.count
+            vram_cache = max(0, gpu_room - gpu_bytes)
+            if vram_cap is not None:
+                vram_cache = min(vram_cache, vram_cap)
+            host_slots = min(total_slots, host_room // host_slot_bytes)
+            gpu_slots = min(total_slots, vram_cache // gpu_slot_bytes)
+            hits = rank_hit_curve(experts.count, used)
+            gpu_hit = hit_at_slots(hits, gpu_slots / experts.layers)
+            inclusive = max(host_slots, gpu_slots)
+            disjoint = min(total_slots, host_slots + gpu_slots)
+            shared = (inclusive + disjoint) / 2.0
+            disk_miss = 1.0 - hit_at_slots(hits, shared / experts.layers)
+            drive_bps = est.components.get("drive_Bps", 0.0)
+            io_all_ms = (
+                experts.layers * used * experts.mean_read_bytes / drive_bps * 1e3
+                if drive_bps > 0
+                else 0.0
+            )
+            storage_ms = io_all_ms * disk_miss
+            layer_scale = experts.layers / model.experts.layers
+            cpu_all_ms = max(
+                est.components.get("cpu_experts_ms", 0.0), probe_cpu_base_ms * layer_scale
+            )
+            gpu_all_ms = (
+                experts.layers * used * experts.expert_bytes / read_bps * 1e3
+                if read_bps > 0
+                else 0.0
+            )
+            return cpu_all_ms * (1.0 - gpu_hit) + gpu_all_ms * gpu_hit + storage_ms
+
+        return _tiered(model, plain, plain_gpu_bytes), _tiered(facts, loaded, loaded_gpu_bytes)
+
+    if not vram_enabled and plain.components.get("gpu_execution_fraction", 0.0) > 0.0:
+
+        def _cpu_only(priced: ModelFacts, est: Estimate) -> float:
+            assert priced.experts is not None and model.experts is not None
+            storage_ms = _storage_0gpu_ms(priced.experts, est)
+            executed = est.components.get("gpu_execution_fraction", 0.0)
+            est_cpu_all = (
+                est.components.get("cpu_experts_ms", 0.0) / (1.0 - executed)
+                if executed < 1.0
+                else 0.0
+            )
+            layer_scale = priced.experts.layers / model.experts.layers
+            return max(est_cpu_all, probe_cpu_base_ms * layer_scale) + storage_ms
+
+        return _cpu_only(model, plain), _cpu_only(facts, loaded)
+
+    def _calibrated(priced: ModelFacts, est: Estimate, base_ms: float) -> float:
+        assert priced.experts is not None and model.experts is not None
+        executed = est.components.get("gpu_execution_fraction", 0.0)
+        cpu_share = 1.0 - executed
+        if cpu_share <= 0.0 or probe_cpu_base_ms <= 0.0:
+            return base_ms
+        est_cpu_ms = est.components.get("cpu_experts_ms", 0.0)
+        layer_scale = priced.experts.layers / model.experts.layers
+        probe_cpu_ms = probe_cpu_base_ms * layer_scale * cpu_share
+        if probe_cpu_ms <= est_cpu_ms:
+            return base_ms
+        return base_ms + (probe_cpu_ms - est_cpu_ms)
+
+    return _calibrated(model, plain, plain_ms), _calibrated(facts, loaded, head_ms)
 
 
 def plan(
@@ -233,11 +407,18 @@ def plan(
     def estimated(priced: ModelFacts) -> Estimate:
         # Facts recorded without what a token reads whole keep every dense byte resident.
         read = priced.dense_bytes if priced.dense_read_bytes is None else priced.dense_read_bytes
-        return decode_estimate(characteristics, priced, read, runtime, platform, key)
+        return decode_estimate(
+            characteristics,
+            priced,
+            read,
+            runtime,
+            platform,
+            key,
+            dense_placement_bytes=_resident_placement_bytes(priced),
+        )
 
     is_dense = model.experts is None
     plain = None if is_dense else estimated(model)
-    plain_ms = None if plain is None else routed_ms(plain)
     rejections: list[str] = []
     # (cost_ms, label, drafted_strategy, head, expert_source, win_note)
     admitted: list[tuple[float, str, Strategy, str, bool, str]] = []
@@ -297,8 +478,25 @@ def plan(
         target_gpu_homed = not is_dense and all(row["sink_ms"] == 0 for row in rows)
         draft_gpu_homed = not is_dense and measured["draft"]["sink_ms"] == 0
         all_gpu_homed = target_gpu_homed and draft_gpu_homed
-        probe_plain_ms = None if (is_dense or target_gpu_homed) else plain_ms
-        head_ms = None if (is_dense or target_gpu_homed or loaded is None) else routed_ms(loaded)
+        if is_dense or target_gpu_homed:
+            probe_plain_ms: Optional[float] = None
+            head_ms: Optional[float] = None
+        else:
+            eff_vram_reserve = drafted_plan.settings.at("vram.reserve_mib")
+            probe_plain_ms, head_ms = _drafting_routed_ms(
+                characteristics,
+                runtime,
+                platform,
+                model,
+                facts,
+                plain,
+                loaded,
+                rows,
+                vram_budget=drafted_plan.settings.at("vram.budget").value,
+                vram_reserve_mib=cast(int, eff_vram_reserve.value)
+                if eff_vram_reserve.origin != "default"
+                else None,
+            )
         draft_step_ms = (
             measured["draft"]["ms"]
             if target_gpu_homed and not draft_gpu_homed
@@ -417,6 +615,7 @@ def plan(
                         )
                         continue
         best_breakeven: Optional[float] = None
+        best_token_acceptance: Optional[float] = None
         if choice.length is not None:
             be_values = [
                 be
@@ -425,6 +624,14 @@ def plan(
             ]
             if be_values:
                 best_breakeven = min(be_values)
+            tok_values = [
+                tok
+                for n, cost_n in enumerate(choice.costs_ms, start=1)
+                if cost_n < choice.plain_ms
+                and (tok := choice.breakeven_token_acceptance(n)) is not None
+            ]
+            if tok_values:
+                best_token_acceptance = min(tok_values)
         if choice.length is None:
             least = min(choice.costs_ms, default=None)
             rejections.append(
@@ -439,6 +646,13 @@ def plan(
             rejections.append(
                 f"draft head: {label} left out; requires {best_breakeven * 100:.1f}% mean draft "
                 f"acceptance to break even (above {limit_pct:.0f}% threshold); " + numbers
+            )
+        elif best_token_acceptance is not None and best_token_acceptance > MAX_BREAKEVEN_ACCEPTANCE:
+            limit_pct = MAX_BREAKEVEN_ACCEPTANCE * 100
+            rejections.append(
+                f"draft head: {label} left out; requires {best_token_acceptance * 100:.1f}% "
+                f"per-token draft acceptance to break even (above {limit_pct:.0f}% threshold); "
+                + numbers
             )
         else:
             cost = choice.costs_ms[choice.length - 1]

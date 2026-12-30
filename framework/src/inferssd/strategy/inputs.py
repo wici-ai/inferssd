@@ -341,7 +341,10 @@ def combine_paired_facts(target: ModelFacts, companion: ModelFacts) -> ModelFact
     )
     cuda_layers = target.cuda_layer_bytes
     if cuda_layers:
-        cuda_layers = (*cuda_layers[:-1], cuda_layers[-1] + companion.dense_bytes)
+        companion_cuda = (
+            sum(companion.cuda_layer_bytes) if companion.cuda_layer_bytes else companion.dense_bytes
+        )
+        cuda_layers = (*cuda_layers[:-1], cuda_layers[-1] + companion_cuda)
     return ModelFacts(
         paths=target.paths,
         architecture=target.architecture,

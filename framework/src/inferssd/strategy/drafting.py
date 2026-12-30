@@ -54,6 +54,37 @@ class Drafting:
         step_ms = (chosen + 1) * self.costs_ms[chosen - 1]
         return max(0.0, (step_ms / self.plain_ms - 1.0) / chosen)
 
+    def breakeven_token_acceptance(self, n: Optional[int] = None) -> Optional[float]:
+        """Minimum per-token match probability p in [0, 1] at which drafting N tokens breaks even
+        under sequential prefix acceptance E[accepted | n, p] = sum_{j=1..n} p^j, or None when
+        unavailable.
+
+        Equals breakeven_acceptance(1) for n == 1 and exceeds breakeven_acceptance(n) for n >= 2
+        when 0 < breakeven_acceptance(n) < 1, because later positions in a draft block are only
+        accepted when every earlier position matched. Returns >= 1.0 when drafting cannot beat
+        plain decoding even at 100% acceptance.
+        """
+        chosen = self.length if n is None else n
+        mean = self.breakeven_acceptance(chosen)
+        if mean is None or chosen is None:
+            return None
+        if chosen == 1 or mean <= 0.0 or mean >= 1.0:
+            return mean
+        target = mean * chosen
+        lo, hi = 0.0, 1.0
+        for _ in range(60):
+            mid = (lo + hi) * 0.5
+            expected = 0.0
+            power = 1.0
+            for _ in range(chosen):
+                power *= mid
+                expected += power
+            if expected < target:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) * 0.5
+
 
 def routed_ms(estimate: Estimate) -> Optional[float]:
     """A token's routed experts in a decode estimate: their CPU and GPU work, their copies to the
