@@ -374,10 +374,15 @@ llama_token argmax_logits(const float * logits, int32_t n_vocab) {
     return best;
 }
 
-bool decode_tokens(llama_context * ctx, const std::vector<llama_token> & toks, llama_pos pos0, bool all_logits) {
+bool decode_tokens(
+        llama_context * ctx,
+        const std::vector<llama_token> & toks,
+        llama_pos pos0,
+        bool all_logits,
+        llama_seq_id seq_id = 0) {
     llama_batch batch = llama_batch_init((int32_t) toks.size(), 0, 1);
     for (size_t i = 0; i < toks.size(); ++i) {
-        common_batch_add(batch, toks[i], pos0 + (llama_pos) i, { 0 }, all_logits || i + 1 == toks.size());
+        common_batch_add(batch, toks[i], pos0 + (llama_pos) i, { seq_id }, all_logits || i + 1 == toks.size());
     }
     const int rc = llama_decode(ctx, batch);
     llama_batch_free(batch);
@@ -387,11 +392,12 @@ bool decode_tokens(llama_context * ctx, const std::vector<llama_token> & toks, l
 bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
     const char * tag = ngl > 0 ? "gpu" : "cpu";
 
-    auto make_ctx = [&](uint32_t n_rs_seq, uint32_t n_ubatch) {
+    auto make_ctx = [&](uint32_t n_rs_seq, uint32_t n_ubatch, uint32_t n_seq_max = 1) {
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx      = 128;
+        cp.n_ctx      = 128 * n_seq_max;
         cp.n_batch    = 64;
         cp.n_ubatch   = n_ubatch;
+        cp.n_seq_max  = n_seq_max;
         cp.n_threads  = 2;
         cp.n_threads_batch = 2;
         cp.offload_kqv = ngl > 0;
@@ -401,7 +407,8 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
     };
 
     // Case 1: speculative verification batch crosses both ratio=2 and ratio=4 boundaries,
-    // then rejects 3 tokens and decodes a different suffix. Must match clean decode identically.
+    // then rejects 3 tokens and decodes a different suffix. The clean reference decodes the
+    // kept prefix and the same 3-token replacement batch to isolate rollback from batching.
     llama_context * ctx_rb  = make_ctx(/*n_rs_seq=*/5, /*n_ubatch=*/32);
     llama_context * ctx_ref = make_ctx(/*n_rs_seq=*/0, /*n_ubatch=*/32);
     if (!ctx_rb || !ctx_ref) {
@@ -421,6 +428,7 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
 
     const std::vector<llama_token> prompt = { 1, 2, 3, 4, 5, 6 };           // pos 0..5
     const std::vector<llama_token> spec   = { 7, 8, 9, 10, 11 };            // pos 6..10 (crosses pos 7 ratio=4 & pos 9 ratio=2)
+    const std::vector<llama_token> kept   = { 7, 8 };                       // pos 6..7 kept after rollback
     const std::vector<llama_token> alt    = { 15, 16, 17 };                 // pos 8..10 after rolling back pos 8..10
 
     bool ok = decode_tokens(ctx_rb, prompt, 0, false) && decode_tokens(ctx_rb, spec, 6, true);
@@ -455,8 +463,9 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
     }
 
     ok = decode_tokens(ctx_rb, alt, 8, true);
-    std::vector<llama_token> clean = { 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17 };
-    ok = ok && decode_tokens(ctx_ref, clean, 0, true);
+    ok = ok && decode_tokens(ctx_ref, prompt, 0, false) &&
+         decode_tokens(ctx_ref, kept, 6, false) &&
+         decode_tokens(ctx_ref, alt, 8, true);
     if (!ok) {
         std::fprintf(stderr, "[rollback-%s] decode after rollback failed\n", tag);
         llama_free(ctx_rb);
@@ -465,7 +474,7 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
     }
 
     const float * logits_rb  = llama_get_logits_ith(ctx_rb, (int32_t) alt.size() - 1);
-    const float * logits_ref = llama_get_logits_ith(ctx_ref, (int32_t) clean.size() - 1);
+    const float * logits_ref = llama_get_logits_ith(ctx_ref, (int32_t) alt.size() - 1);
     float max_diff = 0.0f;
     for (int i = 0; i < kVocab; ++i) {
         max_diff = std::max(max_diff, std::fabs(logits_rb[i] - logits_ref[i]));
@@ -480,7 +489,7 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
     }
 
     // Case 2: multi-ubatch prompt with n_ubatch=8, n_rs_seq=4 -> n_keep_tail=5 keeps trailing tokens together
-    // so rolling back 4 tokens from an 11-token prompt matches a clean 7-token prefix + suffix.
+    // so rolling back 4 tokens from an 11-token prompt matches a clean 7-token prefix + same 2-token suffix.
     llama_context * ctx_split = make_ctx(/*n_rs_seq=*/4, /*n_ubatch=*/8);
     llama_context * ctx_clean = make_ctx(/*n_rs_seq=*/0, /*n_ubatch=*/8);
     if (!ctx_split || !ctx_clean) {
@@ -494,8 +503,9 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
     ok = decode_tokens(ctx_split, long_prompt, 0, false) &&
          llama_memory_seq_rm(llama_get_memory(ctx_split), 0, 7, -1) &&
          decode_tokens(ctx_split, suffix, 7, true);
-    std::vector<llama_token> clean_split = { 1, 2, 3, 4, 5, 6, 7, 20, 21 };
-    ok = ok && decode_tokens(ctx_clean, clean_split, 0, true);
+    ok = ok && decode_tokens(ctx_clean, prompt, 0, false) &&
+         decode_tokens(ctx_clean, { 7 }, 6, false) &&
+         decode_tokens(ctx_clean, suffix, 7, true);
     if (!ok) {
         std::fprintf(stderr, "[rollback-%s] multi-ubatch rollback failed\n", tag);
         llama_free(ctx_split);
@@ -504,7 +514,7 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
     }
 
     const float * ls = llama_get_logits_ith(ctx_split, 1);
-    const float * lc = llama_get_logits_ith(ctx_clean, (int32_t) clean_split.size() - 1);
+    const float * lc = llama_get_logits_ith(ctx_clean, 1);
     float max_diff_split = 0.0f;
     for (int i = 0; i < kVocab; ++i) {
         max_diff_split = std::max(max_diff_split, std::fabs(ls[i] - lc[i]));
@@ -517,7 +527,70 @@ bool test_dsv41_rollback_exactness(const llama_model * tgt_model, int32_t ngl) {
         return false;
     }
 
-    std::printf("[PASS] dsv41_rollback_%s (max_diff=%.2e, multi_ubatch_diff=%.2e)\n", tag, max_diff, max_diff_split);
+    // Case 3: copying a rolled-back sequence before its next decode must copy the selected
+    // rollback snapshot plane (not plane 0 with rejected token state).
+    llama_context * ctx_2seq   = make_ctx(/*n_rs_seq=*/5, /*n_ubatch=*/32, /*n_seq_max=*/2);
+    llama_context * ctx_clean2 = make_ctx(/*n_rs_seq=*/0, /*n_ubatch=*/32, /*n_seq_max=*/1);
+    if (!ctx_2seq || !ctx_clean2) {
+        llama_free(ctx_2seq);
+        llama_free(ctx_clean2);
+        return false;
+    }
+
+    const std::vector<llama_token> cont = { 22, 23, 24 };
+    auto * mem_2seq = llama_get_memory(ctx_2seq);
+    ok = decode_tokens(ctx_2seq, prompt, 0, false, /*seq_id=*/0) &&
+         decode_tokens(ctx_2seq, spec, 6, true, /*seq_id=*/0) &&
+         llama_memory_seq_rm(mem_2seq, 0, 7, -1);
+    if (!ok) {
+        std::fprintf(stderr, "[rollback-%s] 2-seq setup/rollback failed\n", tag);
+        llama_free(ctx_2seq);
+        llama_free(ctx_clean2);
+        return false;
+    }
+    llama_memory_seq_cp(mem_2seq, 0, 1, -1, -1);
+
+    ok = decode_tokens(ctx_clean2, prompt, 0, false, 0) &&
+         decode_tokens(ctx_clean2, { 7 }, 6, false, 0) &&
+         decode_tokens(ctx_clean2, cont, 7, true, 0);
+    ok = ok && decode_tokens(ctx_2seq, cont, 7, true, /*seq_id=*/1);
+    if (!ok) {
+        std::fprintf(stderr, "[rollback-%s] 2-seq continuation on copied seq 1 failed\n", tag);
+        llama_free(ctx_2seq);
+        llama_free(ctx_clean2);
+        return false;
+    }
+
+    const float * l_ref2 = llama_get_logits_ith(ctx_clean2, (int32_t) cont.size() - 1);
+    const float * l_seq1 = llama_get_logits_ith(ctx_2seq,   (int32_t) cont.size() - 1);
+    float max_diff_seq1 = 0.0f;
+    for (int i = 0; i < kVocab; ++i) {
+        max_diff_seq1 = std::max(max_diff_seq1, std::fabs(l_seq1[i] - l_ref2[i]));
+    }
+
+    ok = decode_tokens(ctx_2seq, cont, 7, true, /*seq_id=*/0);
+    if (!ok) {
+        std::fprintf(stderr, "[rollback-%s] 2-seq continuation on source seq 0 failed\n", tag);
+        llama_free(ctx_2seq);
+        llama_free(ctx_clean2);
+        return false;
+    }
+    const float * l_seq0 = llama_get_logits_ith(ctx_2seq, (int32_t) cont.size() - 1);
+    float max_diff_seq0 = 0.0f;
+    for (int i = 0; i < kVocab; ++i) {
+        max_diff_seq0 = std::max(max_diff_seq0, std::fabs(l_seq0[i] - l_ref2[i]));
+    }
+    llama_free(ctx_2seq);
+    llama_free(ctx_clean2);
+
+    if (max_diff_seq1 > tol || max_diff_seq0 > tol) {
+        std::fprintf(stderr, "[rollback-%s] 2-seq seq_cp after rollback mismatch: seq1=%g seq0=%g (tol=%g)\n",
+                tag, max_diff_seq1, max_diff_seq0, tol);
+        return false;
+    }
+
+    std::printf("[PASS] dsv41_rollback_%s (max_diff=%.2e, multi_ubatch_diff=%.2e, seq_cp_seq1=%.2e, seq_cp_seq0=%.2e)\n",
+            tag, max_diff, max_diff_split, max_diff_seq1, max_diff_seq0);
     return true;
 }
 

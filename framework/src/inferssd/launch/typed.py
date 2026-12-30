@@ -96,7 +96,7 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
     here = os_path.dirname(model)
     above = os_path.dirname(here)
     name = os_path.basename(model).lower()
-    found: set[str] = set()
+    found: dict[str, str] = {}
     search_dirs = dict.fromkeys(
         (
             here,
@@ -120,8 +120,8 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
             kind = paired_draft_kind(base)
             named = paired_draft_model(base)
             if kind and named and name.startswith(named + "-"):
-                found.add(path)
-    return sorted(found)
+                found.setdefault(os_path.normcase(path), path)
+    return sorted(found.values())
 
 
 def head_model(name: str) -> str:

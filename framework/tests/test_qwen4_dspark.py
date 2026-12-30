@@ -3,6 +3,7 @@ cost model, unified launch planning, and CLI flags."""
 
 import argparse
 import json
+import ntpath
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -205,6 +206,58 @@ def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
     other = touch(tmp_path / "other" / QWEN4)
     touch(tmp_path / "other" / "dspark-Qwen3.6-35B-A3B-Q8_0.gguf", 8)
     assert paired_drafts(Files(), other, os.path) == []
+
+
+def test_paired_draft_discovery_handles_case_insensitive_and_case_sensitive_dirs(
+    tmp_path, monkeypatch
+):
+    # Case-insensitive volume simulation (Windows / default macOS APFS): querying both dspark/
+    # and DSpark/ reaches the same directory; RecordedArtifacts preserves the actual on-disk
+    # spelling and paired_drafts returns each companion once.
+    repo = tmp_path / "ci_vol"
+    model = touch(repo / "UD-Q4_K_XL" / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf")
+    real_upper = touch(repo / "DSpark" / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 10)
+    alias_lower = repo / "dspark"
+
+    orig_is_dir = Path.is_dir
+
+    def fake_is_dir(self: Path) -> bool:
+        if self == alias_lower:
+            return True
+        return orig_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    assert paired_drafts(Files(), model, os.path) == [real_upper]
+    monkeypatch.undo()
+
+    # Windows ntpath deduplication also guards against duplicate case-variant state replies.
+    class CaseInsensitiveWindowsState:
+        def value(self, name: str, *arguments: object) -> object:
+            assert name == "paired_drafts"
+            directory = str(arguments[0])
+            if directory.lower() == r"c:\models\qwen4\dspark":
+                return [[directory + r"\dspark-Qwen4-35B-A3B-Q8_0.gguf", 10]]
+            return []
+
+    win_found = paired_drafts(
+        CaseInsensitiveWindowsState(),
+        r"C:\models\qwen4\UD-Q4_K_M\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        ntpath,
+    )
+    assert len(win_found) == 1
+
+    # On case-sensitive volumes, distinct dspark/ and DSpark/ directories both stay visible.
+    cs_root = tmp_path / "cs_vol"
+    cs_a = cs_root / "probe_case"
+    cs_b = cs_root / "PROBE_CASE"
+    cs_a.mkdir(parents=True)
+    if not cs_b.exists():
+        cs_model = touch(
+            cs_root / "UD-Q4_K_XL" / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"
+        )
+        lower_file = touch(cs_root / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 12)
+        upper_file = touch(cs_root / "DSpark" / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 10)
+        assert paired_drafts(Files(), cs_model, os.path) == sorted([lower_file, upper_file])
 
 
 def test_companion_facts_exclude_lookup_tables_and_count_borrowed_weights_once(tmp_path):

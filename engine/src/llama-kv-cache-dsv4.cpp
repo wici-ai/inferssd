@@ -436,7 +436,6 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         // Emit restore/snapshot entries for all layout streams so that the
         // graph tensor sizes do not depend on the ubatch's sequence count.
         // Streams not present in the ubatch get no-op entries.
-        // fork: unreachable (n_rs_seq is always 0), kept to mirror upstream
         for (uint32_t stream = 0; stream < n_stream; ++stream) {
             llama_seq_id seq_id = -1;
             if (n_stream == 1) {
@@ -750,9 +749,9 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
         std::vector<ggml_tensor *> kv_stream;
         std::vector<ggml_tensor *> score_stream;
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            kv_stream.push_back(ggml_view_2d(ctx, kv, n_embd_state, state_size, kv->nb[1], s*kv->nb[2]));
-            score_stream.push_back(ggml_view_2d(ctx, score, n_embd_state, state_size, score->nb[1], s*score->nb[2]));
+        for (uint32_t p = 0; p < n_planes; ++p) {
+            kv_stream.push_back(ggml_view_2d(ctx, kv, n_embd_state, state_size, kv->nb[1], p*kv->nb[2]));
+            score_stream.push_back(ggml_view_2d(ctx, score, n_embd_state, state_size, score->nb[1], p*score->nb[2]));
         }
 
         map_layer_ids[il] = layers.size();
@@ -801,9 +800,10 @@ void llama_dsv4_comp_state::clear(llama_seq_id seq_id, bool data) {
     }
 }
 
-void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
+void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, uint32_t src_rs_idx) {
     GGML_ASSERT(seq_id_src >= 0 && (uint32_t) seq_id_src < n_stream);
     GGML_ASSERT(seq_id_dst >= 0 && (uint32_t) seq_id_dst < n_stream);
+    GGML_ASSERT(src_rs_idx <= n_rs_seq);
 
     if (seq_id_src == seq_id_dst) {
         return;
@@ -811,7 +811,7 @@ void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_
 
     clear(seq_id_dst, true);
 
-    sc_info.ssrc.push_back((uint32_t) seq_id_src);
+    sc_info.ssrc.push_back(src_rs_idx*n_stream + (uint32_t) seq_id_src);
     sc_info.sdst.push_back((uint32_t) seq_id_dst);
 }
 
@@ -1336,15 +1336,19 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
 
 void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "DSV4 only supports full sequence copies");
+    GGML_ASSERT(seq_id_src >= 0 && (uint32_t) seq_id_src < n_seq_max);
+    GGML_ASSERT(seq_id_dst >= 0 && (uint32_t) seq_id_dst < n_seq_max);
 
     kv_raw->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_csa->seq_cp(seq_id_src, seq_id_dst, -1, -1);
     kv_hca->seq_cp(seq_id_src, seq_id_dst, -1, -1);
     kv_lid->seq_cp(seq_id_src, seq_id_dst, -1, -1);
 
-    csa_state->seq_cp(seq_id_src, seq_id_dst);
-    hca_state->seq_cp(seq_id_src, seq_id_dst);
-    lid_state->seq_cp(seq_id_src, seq_id_dst);
+    const uint32_t src_rs_idx = rs_idx[seq_id_src];
+
+    csa_state->seq_cp(seq_id_src, seq_id_dst, src_rs_idx);
+    hca_state->seq_cp(seq_id_src, seq_id_dst, src_rs_idx);
+    lid_state->seq_cp(seq_id_src, seq_id_dst, src_rs_idx);
 
     if (seq_id_src != seq_id_dst) {
         rs_idx[seq_id_dst] = 0;

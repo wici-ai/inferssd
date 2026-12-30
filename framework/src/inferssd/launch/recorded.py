@@ -49,10 +49,24 @@ class RecordedArtifacts:
             directory = Path(args[0])
             if not directory.is_dir():
                 return Reply([])
+            # Preserve the real on-disk leaf directory spelling on case-insensitive volumes
+            # (Windows NTFS, default macOS APFS) so querying both dspark/ and DSpark/ returns
+            # the same canonical path while case-sensitive volumes keep distinct directories.
+            real_dir = directory
+            if directory.name and directory.parent != directory:
+                try:
+                    for entry in directory.parent.iterdir():
+                        if entry.name == directory.name:
+                            real_dir = directory
+                            break
+                        if entry.name.lower() == directory.name.lower() and entry.is_dir():
+                            real_dir = directory.parent / entry.name
+                except OSError:
+                    pass
             return Reply(
                 sorted(
                     [str(path), path.stat().st_size]
-                    for path in directory.iterdir()
+                    for path in real_dir.iterdir()
                     if path.name.lower().endswith(".gguf")
                     and any(tag in path.name.lower() for tag in ("dspark", "dflash2", "dflash"))
                     and path.is_file()
