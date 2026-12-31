@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize("corrupt_installer", [False, True])
 @pytest.mark.parametrize(
     "suffix,platform,extension,listing,script_name",
     [
@@ -17,7 +18,7 @@ import pytest
     ],
 )
 def test_publish_verified_package_to_its_platform_list(
-    tmp_path, monkeypatch, suffix, platform, extension, listing, script_name
+    tmp_path, monkeypatch, suffix, platform, extension, listing, script_name, corrupt_installer
 ):
     script = Path(__file__).resolve().parents[2] / "scripts/release/publish-package.py"
     spec = importlib.util.spec_from_file_location("publisher", script)
@@ -40,7 +41,8 @@ def test_publish_verified_package_to_its_platform_list(
     }
     (tmp_path / (name + ".json")).write_text(json.dumps(package))
     installer = (script.parents[1] / script_name).read_bytes()
-    files = {archive.name: archive.read_bytes(), "inferssd-261109.401-" + script_name: installer}
+    installer_name = "inferssd-261109.401-" + script_name
+    files = {archive.name: archive.read_bytes(), installer_name: installer}
     url, requests = "https://cdn.example/", []
 
     def call(method, address, body=None, headers=None, token=None):
@@ -54,13 +56,15 @@ def test_publish_verified_package_to_its_platform_list(
             assert upload["length"] == len(data)
             return 200, json.dumps({"status": "exists", "url": url + upload["name"]}).encode()
         if method == "GET" and address.startswith(url):
+            if corrupt_installer and address == url + installer_name:
+                return 200, b"wrong installer"
             return 200, files[address[len(url) :]]
         if method == "PUT" and address.endswith("/config/" + listing):
             assert json.loads(body) == {
                 **package,
                 "url": url + archive.name,
                 "installer": {
-                    "url": url + "inferssd-261109.401-" + script_name,
+                    "url": url + installer_name,
                     "size": len(installer),
                     "sha256": hashlib.sha256(installer).hexdigest(),
                 },
@@ -71,6 +75,11 @@ def test_publish_verified_package_to_its_platform_list(
     monkeypatch.setattr(module, "call", call)
     monkeypatch.setenv("APP_VERSIONING_TOKEN", "test-only-token")
     monkeypatch.setattr(module.sys, "argv", [str(script), str(tmp_path)])
+    if corrupt_installer:
+        with pytest.raises(SystemExit, match="does not serve"):
+            module.main()
+        assert not any(method == "PUT" for method, _, _ in requests)
+        return
     module.main()
     assert requests[0][1].endswith("/config/" + listing)
     assert requests[-1][1].endswith("/config/" + listing)

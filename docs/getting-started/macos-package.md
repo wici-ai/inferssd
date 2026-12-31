@@ -8,9 +8,8 @@ Xcode or Command Line Tools, Git, Python, CMake or compiler.
 curl -fsSL https://raw.githubusercontent.com/wici-ai/inferssd/main/scripts/install.sh | sh
 ```
 
-`INFERSSD_FROM_SOURCE=1` or an explicit branch or tag in `INFERSSD_REF` builds from source instead;
-each release's installer downloads that release's pinned prebuilt package. The installer on `main`
-also falls back to building from source if the package list answers 404.
+`INFERSSD_FROM_SOURCE=1` or an explicit branch or tag in `INFERSSD_REF` builds from source instead.
+The installer on `main` also falls back to building from source if the package list answers 404.
 
 ## What it is
 
@@ -61,10 +60,11 @@ its head, or the earlier commit of `main` its `revision` input names, as its ver
 for CUDA, at that commit, with the release's tag, which is the version, and each package is checked
 against it. macOS builds on macOS 15 and checks on macOS 15 and 26; Windows also checks
 installation without developer tools, and signs (see [the Windows package](windows-package.md)).
-Each package, once its own checks pass, reaches the CDN and its package list points at it
-(`scripts/release/publish-package.py`, which publishes nothing but a release's package): none waits for
-the slowest, so the macOS and Vulkan packages reach the app while the CUDA one still builds. Once
-all three are published, the release job attaches the archives, manifests and pinned installers to
+Once a package passes its checks, `scripts/release/publish-package.py` uploads it and the installer
+from the same commit to `https://cdn.wici.ai/apps/inferssd/`. It verifies the SHA-256 of both files
+served by the CDN before updating the package list and refuses to move the list to an older build.
+The macOS and Vulkan packages can reach the app while the CUDA one still builds. Once all three
+are published, the release job attaches the archives, manifests and pinned installers to
 the GitHub release named by the version, which tags the commit when it is published. A version
 that is already a tag stops the run before anything is built. `APP_VERSIONING_TOKEN` is required.
 
@@ -84,13 +84,8 @@ packages already published stay, and the failed one's list keeps its earlier ver
 a change to how the package is built. Pull requests and merges to `main` build no package. A run
 produces the `package-macos` Actions artifact.
 
-Each release's installers pin their package lists to that same GitHub release. The installer
-from `main` follows the latest package list; explicit `INFERSSD_REF` or `INFERSSD_FROM_SOURCE`
-requests a source build.
-
-The publisher uploads the package and the installer from the same commit to
-`https://cdn.wici.ai/apps/inferssd/`, checks the served bytes before updating the list, and
-refuses a list older than the one already published.
+The installers on the CDN follow the latest package lists, just like the scripts on `main`.
+Only the installers attached to a GitHub release pin their lists to that release.
 
 The CDN keeps a file for a year, so a name never gets other bytes: a version already uploaded is
 not uploaded again with other bytes. If publishing fails, re-run the release's failed job: it
