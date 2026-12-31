@@ -3,117 +3,82 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import sys
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from inferssd.app.hub import download, native_options
-from inferssd.configuration.settings import host_platform, schema
+from inferssd.configuration.settings import host_platform, parse, schema
 from inferssd.launch import typed_command
-from inferssd.launch.resources import data_directory, installed_resources, read_resources
-from inferssd.launch.typed import LOOPBACK, connect_host, listen_host, reject_mmproj_conflicts
+from inferssd.launch.resources import (
+    EngineResources,
+    data_directory,
+    installed_resources,
+    read_resources,
+)
+from inferssd.launch.typed import (
+    LOOPBACK,
+    LaunchSpec,
+    connect_host,
+    gpu_arguments,
+    listen_host,
+    reject_mmproj_conflicts,
+)
 from inferssd.platform.captured_command import run_captured
+from inferssd.platform.host import acquire_lock
 from inferssd.platform.resources import scope_memory
 from inferssd.platform.windows import win32
+
+if TYPE_CHECKING:
+    from inferssd.app.service import ServiceRef
+
+
+def _filename(value: str) -> str:
+    # Validate before Path turns an empty argument into the current directory.
+    if not value.strip() or value.startswith("-"):
+        raise argparse.ArgumentTypeError("expected a path (use ./ for names starting with '-')")
+    return value
+
+
+def _path(value: str) -> Path:
+    return Path(_filename(value))
+
+
+def _shards(value: str) -> str:
+    # Match the server's CSV syntax, including quoted paths containing commas.
+    try:
+        names = next(csv.reader([value], strict=True))
+    except csv.Error as error:
+        raise argparse.ArgumentTypeError(
+            "expected a comma-separated list of shard paths"
+        ) from error
+    if not names:
+        raise argparse.ArgumentTypeError("expected at least one shard path")
+    for name in names:
+        _filename(name)
+    return value
 
 
 def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     setting_names = ", ".join(schema()["properties"])
-    for mode in ("cli", "serve"):
+    descriptions = {
+        "chat": "chat with a local or downloaded GGUF",
+        "cli": "load a GGUF and chat in the terminal",
+        "serve": "load a GGUF and start the OpenAI-compatible API",
+    }
+    for mode, description in descriptions.items():
         parser = commands.add_parser(
             mode,
-            help="load a GGUF and "
-            + ("chat in the terminal" if mode == "cli" else "start the OpenAI-compatible API"),
+            help=description,
+            description=description,
             epilog=f"Typed settings for --set: {setting_names}.",
         )
-        source = parser.add_mutually_exclusive_group(required=True)
-        source.add_argument(
-            "-hf", "-hfr", "--hf-repo", help="Hugging Face repository[:quantization]"
-        )
-        source.add_argument("-m", "--model", type=Path, help="local first GGUF shard (no download)")
-        parser.add_argument(
-            "-hff", "--hf-file", help="exact GGUF path inside the Hugging Face repo"
-        )
-        parser.add_argument(
-            "--ple",
-            "--shard",
-            dest="shards",
-            action="append",
-            default=[],
-            metavar="FNAME,...",
-            help="extra GGUF shards of the model, comma separated, repeatable: a per-layer "
-            "embedding table kept apart from the model, say",
-        )
-        parser.add_argument(
-            "-mm",
-            "--mmproj",
-            type=Path,
-            metavar="PATH",
-            help="multimodal projector GGUF for image or audio input",
-        )
-        parser.add_argument(
-            "--draft-model",
-            metavar="PATH|off",
-            help=(
-                "external paired draft GGUF (DSpark / DFlash2 / DFlash), "
-                "or 'off' to disable automatic drafting"
-            ),
-        )
-        parser.add_argument("--revision", default="main", help="Hugging Face revision")
-        parser.add_argument("--model-dir", type=Path, default=data_directory() / "models")
-        parser.add_argument(
-            "--resources",
-            type=Path,
-            help="engine descriptor of a source build (the installer sets this)",
-        )
-        if mode == "serve":
-            parser.add_argument(
-                "--host",
-                default=LOOPBACK,
-                help="IPv4 address to listen on: 127.0.0.1 (default) is this machine only; "
-                "0.0.0.0 also accepts other devices on your network",
-            )
-        typed_command.gpu_options(parser)
-        parser.add_argument("--port", type=int, default=8080)
-        parser.add_argument(
-            "--context",
-            type=int,
-            help="context in tokens (default: the largest multiple of 8192, up to the model's "
-            "trained context, that memory holds when full)",
-        )
-        parser.add_argument(
-            "--settings",
-            type=Path,
-            help="typed settings file (see docs/reference/configuration.md)",
-        )
-        parser.add_argument(
-            "--set",
-            dest="overrides",
-            action="append",
-            default=[],
-            metavar="KEY=VALUE",
-            help="override one setting; repeat for more",
-        )
-        parser.add_argument("--machine", type=Path, help=argparse.SUPPRESS)
-        parser.add_argument("--reprofile", action="store_true")
-        parser.add_argument(
-            "--prompt-cache-mib",
-            type=int,
-            metavar="N",
-            help="size limit of each model's prompt cache on disk, in MiB",
-        )
-        parser.add_argument(
-            "--layer-events",
-            action="store_true",
-            help="record the engine's event for each layer in the run's events file, for "
-            "measuring; left out by default, since a server left running writes them without end",
-        )
-        if mode == "cli":
-            parser.add_argument("-p", "--prompt", help="answer one prompt and exit")
-            parser.add_argument("-n", "--max-tokens", type=int, default=512)
+        _launch_options(parser, mode)
+
     options = commands.add_parser(
         "model-options",
         help="list the models a folder's or repository's GGUF files hold, as JSON",
@@ -131,6 +96,107 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
         type=Path,
         help="engine descriptor of a source build (the installer sets this)",
     )
+
+
+def _launch_options(parser: argparse.ArgumentParser, mode: str) -> None:
+    legacy = mode in ("cli", "serve")
+    path_type = Path if legacy else _path
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("-hf", "-hfr", "--hf-repo", help="Hugging Face repository[:quantization]")
+    source.add_argument(
+        "-m", "--model", type=path_type, help="local first GGUF shard (no download)"
+    )
+    if not legacy:
+        parser.set_defaults(usage_error=parser.error)
+    parser.add_argument("-hff", "--hf-file", help="exact GGUF path inside the Hugging Face repo")
+    parser.add_argument(
+        "--ple",
+        "--shard",
+        dest="shards",
+        type=str if legacy else _shards,
+        action="append",
+        default=[],
+        metavar="FNAME,...",
+        help="extra GGUF shards of the model, comma separated, repeatable: a per-layer "
+        "embedding table kept apart from the model, say",
+    )
+    parser.add_argument(
+        "-mm",
+        "--mmproj",
+        type=path_type,
+        metavar="PATH",
+        help="multimodal projector GGUF for image or audio input",
+    )
+    parser.add_argument(
+        "--draft-model",
+        type=str if legacy else _filename,
+        metavar="PATH|off",
+        help=(
+            "external paired draft GGUF (DSpark / DFlash2 / DFlash), "
+            "or 'off' to disable automatic drafting"
+        ),
+    )
+    parser.add_argument(
+        "--revision", default="main" if legacy else None, help="Hugging Face revision"
+    )
+    parser.add_argument(
+        "--model-dir", type=path_type, default=data_directory() / "models" if legacy else None
+    )
+    parser.add_argument(
+        "--resources",
+        type=path_type,
+        help="engine descriptor of a source build (the installer sets this)",
+    )
+    if mode == "serve":
+        parser.add_argument(
+            "--host",
+            default=LOOPBACK,
+            help="IPv4 address to listen on: 127.0.0.1 (default) is this machine only; "
+            "0.0.0.0 also accepts other devices on your network",
+        )
+    typed_command.gpu_options(parser)
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8080 if legacy else None,
+        help="local port (default 8080)",
+    )
+    parser.add_argument(
+        "--context",
+        type=int,
+        help="context in tokens (default: the largest multiple of 8192, up to the model's "
+        "trained context, that memory holds when full)",
+    )
+    parser.add_argument(
+        "--settings",
+        type=path_type,
+        help="typed settings file (see docs/reference/configuration.md)",
+    )
+    parser.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="override one setting; repeat for more",
+    )
+    parser.add_argument("--machine", type=path_type, help=argparse.SUPPRESS)
+    parser.add_argument("--reprofile", action="store_true")
+    parser.add_argument(
+        "--prompt-cache-mib",
+        type=int,
+        metavar="N",
+        help="size limit of each model's prompt cache on disk, in MiB",
+    )
+    parser.add_argument(
+        "--layer-events",
+        action="store_true",
+        help="record the engine's event for each layer in the run's events file, for "
+        "measuring; left out by default, since a server left running writes them without end",
+    )
+    if mode in ("cli", "chat"):
+        parser.add_argument("-p", "--prompt", help="answer one prompt and exit")
+        parser.add_argument("-n", "--max-tokens", type=int, default=512)
 
 
 def physical_memory() -> int:
@@ -177,6 +243,20 @@ def default_policy(state: Path) -> dict[str, object]:
     }
 
 
+def deployment_for(resources: Path) -> EngineResources:
+    if not resources.is_file():
+        raise ValueError(
+            "engine not installed; run the installer (see docs/getting-started/quickstart.md) "
+            "or pass --resources FILE"
+        )
+    deployment = read_resources(resources)
+    if deployment.platform is not None and deployment.platform != host_platform():
+        raise ValueError("engine resources target a different platform")
+    if not Path(deployment.binary).is_file() or not os.access(deployment.binary, os.X_OK):
+        raise ValueError("engine server is missing or not executable; rerun the installer")
+    return deployment
+
+
 def model_options(args: argparse.Namespace) -> int:
     # JSON is UTF-8 from a file or a pipe alike, whatever text encoding the process gives stdin.
     if args.listing == "-":
@@ -199,6 +279,110 @@ def model_options(args: argparse.Namespace) -> int:
 def run(args: argparse.Namespace) -> int:
     if args.command == "model-options":
         return model_options(args)
+    if args.command == "chat":
+        return _select(args)
+    return _launch(args)
+
+
+def _validate(args: argparse.Namespace) -> None:
+    """Check explicit loading options before adding defaults, probing or launching."""
+    from inferssd.app import hub
+
+    error = args.usage_error
+    if args.port is not None and not 1 <= args.port <= 65535:
+        error("--port must be 1..65535")
+    if args.context is not None and args.context < 1:
+        error("--context must be positive")
+    if args.machine and args.reprofile:
+        error("choose --machine or --reprofile")
+    if args.prompt_cache_mib is not None and args.prompt_cache_mib < 1:
+        error("--prompt-cache-mib must be positive")
+    if args.hf_repo is None and (args.hf_file is not None or args.revision is not None):
+        error("--hf-file and --revision require --hf-repo")
+    if args.revision is not None and not args.revision.strip():
+        error("--revision requires a nonempty revision")
+    try:
+        gpu_arguments(
+            LaunchSpec(
+                str(args.model or args.hf_repo or ""),
+                args.port or 8080,
+                main_gpu=args.main_gpu,
+                split_mode=args.split_mode,
+                tensor_split=args.tensor_split,
+            )
+        )
+        if args.hf_repo is not None:
+            hub.selection(args.hf_repo)
+        if args.hf_file is not None:
+            hub.check_filename(args.hf_file)
+    except ValueError as exc:
+        error(str(exc))
+    if args.settings is not None or args.overrides:
+        try:
+            # Validate before downloading. The launcher reads the file again to apply it
+            # and emit the authoritative warnings and receipt.
+            parse(
+                args.settings.read_text(encoding="utf-8") if args.settings else None,
+                str(args.settings or ""),
+                overrides=typed_command.setting_overrides(args.overrides),
+                platform=host_platform(),
+                warn=lambda _: None,
+            )
+        except ValueError as exc:
+            error(str(exc))
+    if args.max_tokens < 1:
+        error("--max-tokens must be positive")
+    if args.prompt is not None:
+        if not (args.model or args.hf_repo):
+            error("--prompt requires -m or -hf")
+    elif not sys.stdin.isatty() or not sys.stdout.isatty():
+        error("an interactive terminal is required; use -p with -m or -hf")
+
+
+def _available(port: int) -> None:
+    """Fail before a download on a known conflict. The launcher owns the final lease."""
+    state = data_directory() / "state"
+    if (state / "runtime.stop").exists():
+        raise RuntimeError("A stop request is active. Check the existing service before starting.")
+    lock = state / "runtime.lock"
+    if lock.exists():
+        try:
+            os.close(acquire_lock(str(lock)))
+        except BlockingIOError as error:
+            raise RuntimeError(
+                "Device in use. Stop the active service in its own terminal."
+            ) from error
+    from inferssd.engine.core import NativeEffects
+
+    if NativeEffects(LOOPBACK).port_busy(port):
+        raise RuntimeError(f"Local port {port} is already in use.")
+
+
+def _use_service(args: argparse.Namespace, ref: ServiceRef) -> int:
+    from inferssd.app import session
+
+    return session.run(ref, args.prompt, args.max_tokens)
+
+
+def _select(args: argparse.Namespace) -> int:
+    _validate(args)
+    args.port = args.port or 8080
+    args.revision = args.revision if args.revision is not None else "main"
+    args.model_dir = args.model_dir or data_directory() / "models"
+    if args.hf_repo is not None:
+        destination = args.model_dir.expanduser()
+        if destination.exists() and not destination.is_dir():
+            raise RuntimeError(f"model download destination is not a directory: {destination}")
+    if args.draft_model is not None and args.draft_model.lower() != "off":
+        if not Path(args.draft_model).expanduser().is_file():
+            raise RuntimeError(f"draft model file does not exist: {args.draft_model}")
+    if args.machine is not None and not args.machine.is_file():
+        raise RuntimeError(f"machine profile does not exist: {args.machine}")
+    _available(args.port)
+    return _launch(args)
+
+
+def _launch(args: argparse.Namespace) -> int:
     from inferssd.app.chat import chat
     from inferssd.engine.command import run_native
 
@@ -219,16 +403,7 @@ def run(args: argparse.Namespace) -> int:
             raise ValueError(f"mmproj file does not exist: {mmproj}")
         reject_mmproj_conflicts((), os.environ, platform=host_platform())
     resources = args.resources or installed_resources()
-    if not resources.is_file():
-        raise ValueError(
-            "engine not installed; run the installer (see docs/getting-started/quickstart.md) "
-            "or pass --resources FILE"
-        )
-    deployment = read_resources(resources)
-    if deployment.platform is not None and deployment.platform != host_platform():
-        raise ValueError("engine resources target a different platform")
-    if not Path(deployment.binary).is_file() or not os.access(deployment.binary, os.X_OK):
-        raise ValueError("engine server is missing or not executable; rerun the installer")
+    deployment = deployment_for(resources)
     state = (data_directory() / "state").resolve()
     state.mkdir(parents=True, exist_ok=True)
     policy_path = state / ("policy-" + uuid.uuid4().hex + ".json")
@@ -270,12 +445,14 @@ def run(args: argparse.Namespace) -> int:
         "--output-dir",
         str(state / "runs" / uuid.uuid4().hex),
     ]
+    # Pass each value with its option. Path("./-file") becomes "-file", and a valid
+    # tensor split such as "-0,1" can also resemble an option to the inner parser.
     for name in ("main_gpu", "split_mode", "tensor_split"):
         option = getattr(args, name)
         if option is not None:
-            command.extend(["--" + name.replace("_", "-"), str(option)])
+            command.append("--" + name.replace("_", "-") + "=" + str(option))
     for shard in args.shards:
-        command.extend(["--shard", shard])
+        command.append("--shard=" + shard)
     if mmproj is not None:
         command.extend(["--mmproj", str(mmproj)])
     if args.draft_model is not None:
@@ -291,9 +468,9 @@ def run(args: argparse.Namespace) -> int:
         command.extend(["--context", str(args.context)])
     for name in ("settings", "machine"):
         if getattr(args, name):
-            command.extend(["--" + name, str(getattr(args, name))])
+            command.append(f"--{name}={getattr(args, name)}")
     for value in args.overrides:
-        command.extend(["--set", value])
+        command.append("--set=" + value)
     if args.reprofile:
         command.append("--reprofile")
     if args.prompt_cache_mib is not None:
@@ -310,6 +487,16 @@ def run(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
         return typed_command.run(launch)
+    if args.command == "chat":
+        from inferssd.app.service import owned
+
+        print(f"Starting a temporary server on {LOOPBACK}:{args.port}...", file=sys.stderr)
+        return run_native(
+            launch,
+            typed_command.inputs(launch),
+            session=lambda: _use_service(args, owned(launch.output_dir, args.port)),
+            show_receipt=False,
+        )
     return run_native(
         launch,
         typed_command.inputs(launch),

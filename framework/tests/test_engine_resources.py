@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sys
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from test_engine_runtime import policy
@@ -16,6 +18,68 @@ from inferssd.launch.live import Command, LiveArtifacts, NativeHost
 from inferssd.launch.resources import cmake_gpu_backends
 from inferssd.launch.types import Fact, LaunchInput
 from inferssd.platform import resources
+
+
+def polling_owner(directory, platform):
+    owner = owned.OwnedProcess.__new__(owned.OwnedProcess)
+    owner.directory = directory
+    owner.policy = policy(directory, platform=platform)
+    owner.guardian = Mock()
+    owner.guardian.poll.return_value = None
+    owner.guardian.wait.return_value = 0
+    owner.connection = None
+    owner._lock = None
+    return owner
+
+
+@pytest.mark.parametrize("returncode", [0, 7, None])
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_poll_during_ownership_replacement(tmp_path, monkeypatch, platform, returncode):
+    owner = polling_owner(tmp_path, platform)
+    (tmp_path / "server-state.json").write_text(json.dumps({"returncode": returncode}))
+    receipt = tmp_path / "ownership.json"
+    receipt.write_text('{"status": "failed"}')
+    assert owner.poll() == 1
+    read = Path.read_text
+
+    def locked(path, *args, **kwargs):
+        if path == receipt:
+            raise PermissionError("ownership receipt is being replaced")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", locked)
+    if platform == "windows" and returncode is not None:
+        assert owner.poll() == returncode
+    else:
+        with pytest.raises(PermissionError):
+            owner.poll()
+    owner.guardian.poll.return_value = 9
+    assert owner.poll() == 9
+    with pytest.raises(RuntimeError, match="cleanup receipt is missing or unconfirmed"):
+        owner.stop()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing modes")
+def test_windows_ownership_sharing_violation_during_stop(tmp_path):
+    from inferssd.platform.windows import win32
+
+    owner = polling_owner(tmp_path, "windows")
+    (tmp_path / "server-state.json").write_text('{"returncode": 0}')
+    receipt = tmp_path / "ownership.json"
+    receipt.write_text(
+        '{"status":"passed","server":{"owned_processes_gone":true,"resource_scope_gone":true}}'
+    )
+    handle = win32.open_exclusive(str(receipt))
+    assert handle is not None
+    try:
+        with pytest.raises(PermissionError):
+            receipt.read_text()
+        assert owner.poll() == 0
+    finally:
+        win32.close(handle)
+    owner.stop()
+    owner.guardian.wait.assert_called_once()
+
 
 if sys.platform != "win32":
     import resource
@@ -180,6 +244,37 @@ def test_darwin_explicit_soft_budget_and_growth(tmp_path, monkeypatch):
     replies["vm_stat"] = replies["vm_stat"].replace("compressor: 2", "compressor: 3")
     with pytest.raises(RuntimeError, match="compressor growth"):
         runtime.sample(123)
+
+
+def test_linux_listener_survives_unrelated_descriptor_churn(tmp_path, monkeypatch):
+    runtime = resources.Resources(policy(tmp_path, "linux"))
+    fd = Path("/proc/123/fd")
+    vanished, listener = fd / "4", fd / "5"
+    ip = int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder)
+    table = f"header\n0: {ip:08X}:1F90 0 0A 0 0 0 0 0 12345\n"
+    reads = []
+
+    def link(path):
+        reads.append(path)
+        if path == vanished:
+            raise FileNotFoundError
+        return Path("socket:[12345]")
+
+    monkeypatch.setattr(Path, "iterdir", lambda _: iter((vanished, listener)))
+    monkeypatch.setattr(Path, "readlink", link)
+    monkeypatch.setattr(Path, "read_text", lambda _: table)
+    runtime.confirm_listener(123, "127.0.0.1", 8080)
+    assert reads == [vanished, listener]
+    monkeypatch.setattr(Path, "iterdir", lambda _: iter((vanished,)))
+    with pytest.raises(RuntimeError, match="exact server PID"):
+        runtime.confirm_listener(123, "127.0.0.1", 8080)
+
+    def denied(path):
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "readlink", denied)
+    with pytest.raises(PermissionError):
+        runtime.confirm_listener(123, "127.0.0.1", 8080)
 
 
 def test_exact_listener_pid_is_required(tmp_path, monkeypatch):

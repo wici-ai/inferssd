@@ -196,18 +196,22 @@ def prefix_cache_directory() -> Path:
     return cache_directory() / "prefix-cache"
 
 
-def specification(args: argparse.Namespace, *, strategy: bool = False) -> LaunchSpec:
+def setting_overrides(values: list[str]) -> tuple[tuple[str, str], ...]:
     overrides = []
-    for item in args.overrides:
+    for item in values:
         key, equal, value = item.partition("=")
         if not key or not equal:
             raise ValueError("--set requires key=literal")
         overrides.append((key, value))
+    return tuple(overrides)
+
+
+def specification(args: argparse.Namespace, *, strategy: bool = False) -> LaunchSpec:
     return LaunchSpec(
         str(preserve_file_symlink(args.model)),
         args.port,
         str(args.settings.resolve()) if args.settings else None,
-        tuple(overrides),
+        setting_overrides(args.overrides),
         str(args.binary.resolve()) if args.binary else None,
         args.context,
         args.batch,

@@ -44,7 +44,11 @@ def io_uring_refusal() -> Optional[int]:
 
 
 def run_native(
-    args: argparse.Namespace, inputs: LaunchInput, *, session: Optional[Callable[[], int]] = None
+    args: argparse.Namespace,
+    inputs: LaunchInput,
+    *,
+    session: Optional[Callable[[], int]] = None,
+    show_receipt: bool = True,
 ) -> int:
     if args.result is not None:
         raise ValueError("--result is dry-run only; execution writes receipts in --output-dir")
@@ -72,6 +76,10 @@ def run_native(
             )
 
     def emit(event: Output) -> None:
+        # The interactive commands show a short model status instead of the launch JSON.
+        # Keep warnings and progress, and leave the run directory's artifacts untouched.
+        if not show_receipt and event.channel == "stdout":
+            return
         stream = sys.stdout if event.channel == "stdout" and session is None else sys.stderr
         stream.write(event.text)
         stream.flush()

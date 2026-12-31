@@ -301,11 +301,15 @@ class Resources:
         # /proc/net/tcp shows the address as its 32-bit word in hex, in memory order.
         word = struct.unpack("=I", socket.inet_aton(host))[0]
         address = f"{word:08X}:{port:04X}"
-        sockets = {
-            p.readlink().as_posix()[8:-1]
-            for p in Path(f"/proc/{pid}/fd").iterdir()
-            if p.is_symlink() and str(p.readlink()).startswith("socket:[")
-        }
+        sockets: set[str] = set()
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                target = str(fd.readlink())
+            except FileNotFoundError:
+                # An unrelated connection can close during a listener check.
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                sockets.add(target[8:-1])
         for line in Path(f"/proc/{pid}/net/tcp").read_text().splitlines()[1:]:
             fields = line.split()
             if fields[1] == address and fields[3] == "0A" and fields[9] in sockets:

@@ -1,4 +1,4 @@
-"""The inferssd command offers serve, cli, model-options, profile and diffusion, and lists all."""
+"""The public root help lists every supported command once."""
 
 import json
 from importlib import metadata
@@ -9,11 +9,38 @@ from inferssd.cli import main
 from inferssd.launch.typed import PROFILES
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--version", "chat", "-hf", "org/repo", "-p", "hello"],
+        ["--json", "chat", "-m", "demo.gguf", "-p", "hello"],
+    ],
+)
+def test_conflicting_root_flags_never_run_the_command(args, monkeypatch, capsys):
+    from inferssd import cli
+
+    monkeypatch.setattr(cli, "run_app", lambda _: pytest.fail("unexpected command dispatch"))
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    text = capsys.readouterr()
+    assert error.value.code == 2 and not text.out
+    assert args[0] in text.err and args[1] in text.err
+
+
 def test_help_lists_every_command(capsys):
     with pytest.raises(SystemExit) as error:
         main(["--help"])
     text = " ".join(capsys.readouterr().out.split())
-    assert error.value.code == 0 and "{cli,serve,model-options,profile,diffusion}" in text
+    commands = text.split("{", 1)[1].split("}", 1)[0].replace(" ", "").split(",")
+    assert error.value.code == 0
+    assert commands == [
+        "chat",
+        "cli",
+        "serve",
+        "model-options",
+        "profile",
+        "diffusion",
+    ]
     for line in (
         "chat in the terminal",
         "start the OpenAI-compatible API",

@@ -208,11 +208,23 @@ class OwnedProcess:
         if ended is not None:
             return ended
         receipt = self.directory / "ownership.json"
-        if (
-            receipt.exists()
-            and json.loads(receipt.read_text(encoding="utf-8")).get("status") == "failed"
-        ):
-            return 1
+        try:
+            record = receipt.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            # Windows can deny a read while the guardian replaces the worker's receipt.
+            # The worker publishes the server's exit first. Use it only for liveness.
+            # stop() still waits for the guardian and requires its final cleanup proof.
+            if self.policy.platform != "windows":
+                raise
+            code = self.state()["returncode"]
+            if code is None:
+                raise
+            return int(code)
+        else:
+            if json.loads(record).get("status") == "failed":
+                return 1
         value = self.state()["returncode"]
         return None if value is None else int(value)
 
