@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -792,9 +793,13 @@ bool llama_direct_upload_to_device(
         try {
             // Allocate bounce scratch lazily only if a direct aligned read into pinned
             // host_ptrs must bounce (e.g., unaligned EOF tail or Linux Vulkan VM_PFNMAP).
-            // Avoids committing per-worker scratch upfront on Windows when zero-copy direct
-            // I/O succeeds straight into ring.host_ptrs.
-            llama_direct_scratch scratch;
+            // Bound to a full aligned batch window derived from slot_usable_bytes and
+            // max_alignment so any bounced batch still completes in a single direct read
+            // while avoiding eager per-worker commit on Windows zero-copy uploads.
+            const size_t worker_scratch_cap = slot_usable_bytes <= (std::numeric_limits<size_t>::max() - 2 * max_alignment)
+                ? (slot_usable_bytes + 2 * max_alignment)
+                : slot_usable_bytes;
+            llama_direct_scratch scratch(worker_scratch_cap);
             while (true) {
                 size_t slot_idx = 0;
                 size_t batch_idx = 0;

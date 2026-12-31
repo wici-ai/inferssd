@@ -1004,6 +1004,40 @@ void test_aligned_direct_load_no_scratch_alloc() {
     }
 }
 
+void test_unaligned_full_chunk_single_direct_read() {
+    for (bool host_accessible : { true, false }) {
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, host_accessible ? "MOCK_UMA_8M" : "MOCK_DISC_8M",
+                      /*unified=*/host_accessible, host_accessible);
+
+        // One full 8 MiB (chunk_aligned) tensor starting at unaligned GGUF offset 32.
+        constexpr int n_layers = 1;
+        constexpr int per_layer = 1;
+        host_tensor_fixture fix(n_layers, per_layer, 2048, 1024); // 2048 * 1024 * 4 = 8 MiB
+        temp_weights_file file(host_accessible ? "unaligned-8m-uma" : "unaligned-8m-disc",
+                               fix.tensors, /*pad_bytes=*/32);
+
+        const size_t probe_align = llama_file(file.path.string().c_str(), "rb", /*use_direct_io=*/true).read_alignment();
+
+        llama_expert_homes homes;
+        homes.add_file(file.path.string());
+        homes.add_tensor(0, &gpu.buft, fix.tensors[0], 0u, file.offsets[0]);
+        homes.finish();
+
+        const uint64_t reads_before = llama_direct_scratch::direct_read_count();
+        const size_t held = homes.hold_to(1);
+        const uint64_t reads_after = llama_direct_scratch::direct_read_count();
+
+        require(held == homes.total_bytes() && homes.all_held(),
+                "unaligned 8 MiB expert homes load did not hold layer");
+        verify_tensor_bytes(fix.tensors[0], fix.orig_data[0]);
+        if (probe_align > 1) {
+            require(reads_after - reads_before == 1,
+                    "unaligned 8 MiB expert homes chunk issued more than one direct OS read");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1016,6 +1050,7 @@ int main() {
         test_discrete_tier_partial_homing();
         test_oom_backoff_and_device_ceiling();
         test_aligned_direct_load_no_scratch_alloc();
+        test_unaligned_full_chunk_single_direct_read();
         std::printf("expert homes: UMA direct I/O, discrete direct I/O ring, host-copy fallback, eligibility, tail eviction, rollback, OOM backoff/ceiling, UMA/discrete elastic coverage homing and teardown passed\n");
         return 0;
     } catch (const std::exception & e) {

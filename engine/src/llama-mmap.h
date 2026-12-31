@@ -14,11 +14,15 @@ using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
 using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 
 struct llama_direct_scratch {
-    void * ptr   = nullptr;
-    size_t cap   = 0;
-    size_t align = 0;
+    static constexpr size_t kDefaultMaxBytes = 4 * 1024 * 1024;
 
-    llama_direct_scratch() = default;
+    void * ptr       = nullptr;
+    size_t cap       = 0;
+    size_t align     = 0;
+    size_t max_bytes = kDefaultMaxBytes;
+
+    explicit llama_direct_scratch(size_t max_bytes = kDefaultMaxBytes) noexcept
+        : max_bytes(max_bytes) {}
     llama_direct_scratch(const llama_direct_scratch &) = delete;
     llama_direct_scratch & operator=(const llama_direct_scratch &) = delete;
     ~llama_direct_scratch();
@@ -29,6 +33,8 @@ struct llama_direct_scratch {
 
     // Monotonic count of OS allocations performed by llama_direct_scratch::ensure() (for tests).
     static uint64_t allocation_count() noexcept;
+    // Monotonic count of direct OS read syscalls (pread/ReadFile) issued by llama_file (for tests).
+    static uint64_t direct_read_count() noexcept;
 };
 
 struct llama_file {

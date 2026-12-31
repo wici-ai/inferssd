@@ -627,6 +627,9 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
             constexpr size_t chunk_unaligned = 16ULL << 20;
             constexpr size_t chunk_aligned   =  8ULL << 20;
             const size_t chunk_cap = max_align == 1 ? chunk_unaligned : chunk_aligned;
+            // Allow a bounced worker read to cover one complete aligned chunk window in a single
+            // direct read syscall (matching the chunk_cap + 2*max_align window without eager commit).
+            const size_t bounce_cap = max_align > 1 ? (chunk_cap + 2 * max_align) : 0;
 
             std::vector<load_span> direct_host_spans;
             std::vector<load_span> discrete_spans;
@@ -671,7 +674,7 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                     : size_t(1);
 
                 if (n_workers <= 1) {
-                    llama_direct_scratch scratch;
+                    llama_direct_scratch scratch(bounce_cap);
                     for (const auto & sp : direct_host_spans) {
                         direct_files.at(sp.file_idx)->read_raw_at(
                             sp.host_accessible_dst, sp.file_offs, sp.len, scratch);
@@ -687,7 +690,7 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                     for (size_t w = 0; w < n_workers; ++w) {
                         workers.emplace_back([&]() {
                             try {
-                                llama_direct_scratch scratch;
+                                llama_direct_scratch scratch(bounce_cap);
                                 while (!failed.load(std::memory_order_relaxed)) {
                                     const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
                                     if (idx >= direct_host_spans.size()) {
@@ -728,7 +731,7 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
 
                 if (n_readers <= 1 || discrete_spans.size() == 1) {
                     aligned_bounce_buffer data_buf(slot_align, chunk_cap);
-                    llama_direct_scratch io_scratch;
+                    llama_direct_scratch io_scratch(bounce_cap);
                     for (const auto & sp : discrete_spans) {
                         direct_files.at(sp.file_idx)->read_raw_at(
                             data_buf.ptr, sp.file_offs, sp.len, io_scratch);
@@ -760,7 +763,7 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                     for (size_t r = 0; r < n_readers; ++r) {
                         readers.emplace_back([&]() {
                             try {
-                                llama_direct_scratch io_scratch;
+                                llama_direct_scratch io_scratch(bounce_cap);
                                 for (;;) {
                                     size_t slot_id = n_slots;
                                     size_t span_id = 0;
