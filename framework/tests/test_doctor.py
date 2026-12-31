@@ -141,8 +141,7 @@ def test_agent_and_service_checked_independently(isolated, monkeypatch, capsys, 
     monkeypatch.setattr(doctor, "resolve_client", Mock(side_effect=RuntimeError("missing")))
     checks = report(capsys, 1, "--agent", agent)
     assert checks["agent"]["status"] == checks["service"]["status"] == "fail"
-    hint = "start codex" if agent == "codex" else "inferssd serve"
-    assert hint in checks["service"]["hint"]
+    assert f"start {agent}" in checks["service"]["hint"]
     monkeypatch.setattr(doctor, "resolve_client", lambda name: SimpleNamespace(version=None))
     ref = service.ServiceRef(
         "a" * 32, 42, "127.0.0.1", 18181, Path("demo.gguf"), "Demo", 8192, True

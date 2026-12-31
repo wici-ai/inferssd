@@ -15,6 +15,7 @@ from inferssd.launch.typed import PROFILES
         ["--version", "chat", "-hf", "org/repo", "-p", "hello"],
         ["--version", "models"],
         ["--version", "doctor", "--json"],
+        ["--version", "start", "claude", "-m", "demo.gguf"],
         ["--json", "chat", "--attach", "-p", "hello"],
         ["--json", "start", "codex", "-hf", "org/repo"],
     ],

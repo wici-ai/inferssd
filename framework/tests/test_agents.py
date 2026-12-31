@@ -56,9 +56,8 @@ def test_invalid_windows_client_prevents_download_and_fails_diagnosis(
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(command, "_available", lambda *args: pytest.fail("late client check"))
-    if name == "codex":
-        assert main(["start", name, "-hf", "org/repo"]) == 1
-        assert "trusted" in capsys.readouterr().err
+    assert main(["start", name, "-hf", "org/repo"]) == 1
+    assert "trusted" in capsys.readouterr().err
     assert main(["doctor", "--agent", name, "--json"]) == 1
     checks = json.loads(capsys.readouterr().out)["checks"]
     assert [item["status"] for item in checks if item["id"] == "agent"] == ["fail"]
@@ -68,7 +67,7 @@ def test_invalid_windows_client_prevents_download_and_fails_diagnosis(
     assert not Path(os.environ["INFERSSD_HOME"]).exists()
 
 
-@pytest.mark.parametrize("name", ["codex"])
+@pytest.mark.parametrize("name", ["codex", "claude"])
 @pytest.mark.parametrize("args", [["--attach"], ["-m", "unused.gguf"], ["-hf", "org/repo"]])
 def test_missing_client_fails_before_service_or_launch(name, args, monkeypatch, capsys):
     from inferssd.app import command, service
@@ -205,12 +204,7 @@ def test_no_model_option_injection(tmp_path, model):
 @pytest.mark.parametrize("port", [0, 65536, -1, True, "8080"])
 def test_port_must_be_integer_in_range(tmp_path, port):
     with pytest.raises(RuntimeError, match="port"):
-        run_client(Client("codex", tmp_path / "missing"), "demo", port, lambda: pytest.fail())
-
-
-def test_discovery_does_not_enable_an_unconfigured_launcher(tmp_path):
-    with pytest.raises(RuntimeError, match="Unsupported coding client"):
-        run_client(Client("claude", tmp_path / "unused"), "demo", 8080, lambda: pytest.fail())
+        run_client(Client("claude", tmp_path / "missing"), "demo", port, lambda: pytest.fail())
 
 
 def fake_client(tmp_path, name, source):
@@ -225,7 +219,7 @@ _CAPTURE = """
 import json, os, sys
 from pathlib import Path
 env = os.environ
-home = Path(env["CODEX_HOME"])
+home = Path(env.get("CODEX_HOME") or env["CLAUDE_CONFIG_DIR"])
 record = {
     "argv": sys.argv[1:],
     "cwd": str(Path.cwd()),
@@ -240,11 +234,11 @@ Path("result.json").write_text(json.dumps(record), encoding="utf-8")
 """
 
 
-@pytest.mark.parametrize("name,code", [("codex", 0), ("codex", 7)])
+@pytest.mark.parametrize("name,code", [("codex", 0), ("claude", 7)])
 def test_session_uses_only_temporary_config(tmp_path, monkeypatch, capsys, name, code):
     original = tmp_path / "personal"
     original.mkdir()
-    settings = original / "config.toml"
+    settings = original / ("config.toml" if name == "codex" else "settings.json")
     settings.write_text("private-sentinel", encoding="utf-8")
     for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
         monkeypatch.setenv(key, str(original))
@@ -279,52 +273,71 @@ def test_session_uses_only_temporary_config(tmp_path, monkeypatch, capsys, name,
     assert list(original.iterdir()) == [settings]
     assert settings.read_text() == "private-sentinel"
     assert "private-sentinel" not in capsys.readouterr().err
-    assert Path(result["home"]).parent == Path.home()
-    assert Path(result["home"]).name.startswith(".inferssd-codex-")
-    assert not list(Path.home().iterdir())
-    assert result["argv"] == [
-        "--model",
-        model,
-        "--sandbox",
-        "read-only",
-        "--ask-for-approval",
-        "on-request",
-        "-c",
-        'web_search="disabled"',
-        "-c",
-        'model_provider="inferssd"',
-        "-c",
-        'model_providers.inferssd.base_url="http://127.0.0.1:18080/v1"',
-        "-c",
-        "features.plugins=false",
-        "-c",
-        "check_for_update_on_startup=false",
-    ]
-    assert result["url"] is None and not result["local_token"]
-    assert result["toml"].splitlines() == [
-        'model_provider = "inferssd"',
-        'sandbox_mode = "read-only"',
-        'approval_policy = "on-request"',
-        'web_search = "disabled"',
-        "",
-        "[model_providers.inferssd]",
-        'name = "InferSSD"',
-        'base_url = "http://127.0.0.1:18080/v1"',
-        'wire_api = "responses"',
-        "requires_openai_auth = false",
-    ]
+    if name == "codex":
+        assert Path(result["home"]).parent == Path.home()
+        assert Path(result["home"]).name.startswith(".inferssd-codex-")
+        assert not list(Path.home().iterdir())
+        assert result["argv"] == [
+            "--model",
+            model,
+            "--sandbox",
+            "read-only",
+            "--ask-for-approval",
+            "on-request",
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            'model_provider="inferssd"',
+            "-c",
+            'model_providers.inferssd.base_url="http://127.0.0.1:18080/v1"',
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "check_for_update_on_startup=false",
+        ]
+        assert result["url"] is None and not result["local_token"]
+        assert result["toml"].splitlines() == [
+            'model_provider = "inferssd"',
+            'sandbox_mode = "read-only"',
+            'approval_policy = "on-request"',
+            'web_search = "disabled"',
+            "",
+            "[model_providers.inferssd]",
+            'name = "InferSSD"',
+            'base_url = "http://127.0.0.1:18080/v1"',
+            'wire_api = "responses"',
+            "requires_openai_auth = false",
+        ]
+    else:
+        assert result["argv"] == [
+            "--model",
+            model,
+            "--permission-mode",
+            "default",
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+        ]
+        assert result["url"] == "http://127.0.0.1:18080"
+        assert result["local_token"]
+        assert result["toml"] is None
 
 
-def test_verified_context_window_is_scoped_to_the_active_client(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["codex", "claude"])
+def test_verified_context_window_is_scoped_to_the_active_client(tmp_path, monkeypatch, name):
     monkeypatch.setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000")
-    client = fake_client(tmp_path, "codex", _CAPTURE)
+    client = fake_client(tmp_path, name, _CAPTURE)
     assert run_client(client, "demo", 18080, lambda: None, n_ctx=32768) == 0
     result = json.loads(Path("result.json").read_text(encoding="utf-8"))
-    root, _, provider = result["toml"].partition("[model_providers.inferssd]")
-    assert "model_context_window = 32768" in root.splitlines()
-    assert "model_context_window" not in provider
-    assert result["argv"][-2:] == ["-c", "model_context_window=32768"]
-    assert result["claude_context"] is None
+    if name == "codex":
+        root, _, provider = result["toml"].partition("[model_providers.inferssd]")
+        assert "model_context_window = 32768" in root.splitlines()
+        assert "model_context_window" not in provider
+        assert result["argv"][-2:] == ["-c", "model_context_window=32768"]
+        assert result["claude_context"] is None
+    else:
+        assert result["claude_context"] == "32768"
+        assert result["toml"] is None
     assert os.environ["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "1000000"
 
 
@@ -333,6 +346,7 @@ def test_unverified_context_is_omitted(tmp_path, n_ctx):
     env = {}
     args = agents.codex.prepare(tmp_path, env, "demo", 8080, n_ctx=n_ctx)
     assert all("model_context_window" not in arg for arg in args)
+    agents.claude.prepare(tmp_path, env, "demo", 8080, n_ctx=n_ctx)
     assert "model_context_window" not in (tmp_path / "config.toml").read_text(encoding="utf-8")
     assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in env
 
@@ -422,7 +436,7 @@ def test_service_change_before_spawn(tmp_path, monkeypatch):
 
     monkeypatch.setattr(process, "supervise", lambda *args: pytest.fail("client started"))
     with pytest.raises(RuntimeError, match="service changed"):
-        run_client(Client("codex", tmp_path / "unused"), "demo", 8080, verify)
+        run_client(Client("claude", tmp_path / "unused"), "demo", 8080, verify)
 
 
 @pytest.mark.parametrize("failure", [KeyboardInterrupt, RuntimeError])

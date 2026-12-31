@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
-from inferssd.app.agents import codex, process
+from inferssd.app.agents import claude, codex, process
 from inferssd.app.agents.discovery import Client, directories, resolve_client
 
 __all__ = ["Client", "resolve_client", "run_client"]
@@ -94,13 +94,14 @@ def run_client(
         raise RuntimeError("The local service supplied an invalid model ID")
     if type(port) is not int or not 1 <= port <= 65535:
         raise RuntimeError("Invalid local service port")
-    if client.name != "codex":
+    if client.name not in ("codex", "claude"):
         raise RuntimeError("Unsupported coding client")
+    prepare = codex.prepare if client.name == "codex" else claude.prepare
     verify()
     try:
         with _client_home(client.name) as home:
             env = _environment()
-            args = codex.prepare(home, env, model_id, port, n_ctx=n_ctx)
+            args = prepare(home, env, model_id, port, n_ctx=n_ctx)
             print(
                 f"Starting {client.name} with temporary settings. Personal plugins, sign-in and "
                 "history may be unavailable. The client runs in the current directory.",

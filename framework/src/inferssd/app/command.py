@@ -98,7 +98,7 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
 
     start = commands.add_parser("start", help="run an installed coding client on a local model")
     agents = start.add_subparsers(dest="client", required=True)
-    for name in ("codex",):
+    for name in clients:
         client = agents.add_parser(name, help=f"start {name} in the current directory")
         _launch_options(client, "start")
 

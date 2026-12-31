@@ -63,10 +63,8 @@ def _service(port: Optional[int], agent: Optional[str]) -> dict[str, str]:
     hint = "Use inferssd chat to choose a model."
     if port is not None:
         hint = f"Check inferssd serve on port {port}."
-    elif agent == "codex":
-        hint = "Use inferssd start codex to choose a model and start a temporary server."
     elif agent:
-        hint = "Start a model with inferssd serve first."
+        hint = f"Use inferssd start {agent} to choose a model and start a temporary server."
     return _check("service", "fail" if port is not None or agent else "warn", message, hint)
 
 
@@ -83,7 +81,7 @@ def _agent(name: str) -> dict[str, str]:
         "agent",
         "warn",
         f"Found {name}{version}. Protocol compatibility is unverified.",
-        "Check the client version and its local endpoint.",
+        f"Run inferssd start {name} to check the local connection.",
     )
 
 

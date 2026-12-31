@@ -439,7 +439,7 @@ def test_stop_request_is_respected_before_download(tmp_path, monkeypatch, capsys
     assert list(state.iterdir()) == [stop]
 
 
-@pytest.mark.parametrize("name", ["codex"])
+@pytest.mark.parametrize("name", ["codex", "claude"])
 @pytest.mark.parametrize("mode", ["reuse", "select", "attach"])
 def test_client_routes_and_exit_status(monkeypatch, ref, name, mode):
     terminal(monkeypatch, "")
