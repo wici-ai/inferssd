@@ -93,5 +93,44 @@ class Resources:
 
     def confirm_listener(self, pid: int, host: str, port: int) -> None:
         """PID listens on IPv4 HOST at PORT; 0.0.0.0 is every interface."""
-        if (host, port, pid) not in win32.tcp_listeners():
-            raise RuntimeError("health listener is not owned by the exact server PID")
+        listeners = win32.tcp_listeners()
+        if (host, port, pid) not in listeners:
+            raise RuntimeError(_listener_mismatch_message(pid, host, port, listeners))
+
+
+_SAFE_LISTENER_ADDRS = frozenset({"0.0.0.0", "127.0.0.1", "::", "::1"})
+
+
+def _redact_listener_addr(addr: str) -> str:
+    if addr in _SAFE_LISTENER_ADDRS:
+        return addr
+    return "<non-loopback-ipv6>" if ":" in addr else "<non-loopback-ipv4>"
+
+
+def _listener_mismatch_message(
+    pid: int, host: str, port: int, listeners: list[tuple[str, int, int]]
+) -> str:
+    ipv4_on_port = [
+        (_redact_listener_addr(addr), owner)
+        for addr, listener_port, owner in listeners
+        if listener_port == port
+    ]
+    try:
+        ipv6_on_port = [
+            (_redact_listener_addr(addr), owner)
+            for addr, listener_port, owner in win32.tcp6_listeners()
+            if listener_port == port
+        ]
+    except OSError:
+        ipv6_on_port = []
+    try:
+        job_pids = sorted(win32.job_processes(None))
+    except OSError:
+        job_pids = []
+    return (
+        "health listener is not owned by the exact server PID"
+        f" (expected={_redact_listener_addr(host)}:{port} pid={pid}"
+        f" ipv4_on_port={ipv4_on_port}"
+        f" ipv6_on_port={ipv6_on_port}"
+        f" job_pids={job_pids})"
+    )

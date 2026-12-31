@@ -613,10 +613,37 @@ def test_listener_must_belong_to_the_exact_server(monkeypatch):
     runtime = windows_resources.Resources(policy())
     runtime.confirm_listener(9, "127.0.0.1", 8080)
     runtime.confirm_listener(9, "0.0.0.0", 8081)
-    with pytest.raises(RuntimeError, match="exact server PID"):
+    with pytest.raises(RuntimeError, match="exact server PID") as exc_pid:
         runtime.confirm_listener(10, "127.0.0.1", 8080)
-    with pytest.raises(RuntimeError, match="exact server PID"):
+    assert "expected=127.0.0.1:8080 pid=10" in str(exc_pid.value)
+    assert "ipv4_on_port=[('127.0.0.1', 9)]" in str(exc_pid.value)
+    with pytest.raises(RuntimeError, match="exact server PID") as exc_addr:
         runtime.confirm_listener(9, "127.0.0.1", 8081)
+    assert "ipv4_on_port=[('0.0.0.0', 9)]" in str(exc_addr.value)
+
+
+def test_listener_mismatch_reports_ipv6_job_pids_and_redacts_non_loopback(monkeypatch):
+    monkeypatch.setattr(
+        win32,
+        "tcp_listeners",
+        lambda: [("93.184.216.34", 8080, 42), ("127.0.0.1", 9000, 99)],
+    )
+    monkeypatch.setattr(
+        win32,
+        "tcp6_listeners",
+        lambda: [("::1", 8080, 77), ("2001:db8::1", 8080, 88)],
+    )
+    monkeypatch.setattr(win32, "job_processes", lambda _job: [77, 10, 5])
+    runtime = windows_resources.Resources(policy())
+    with pytest.raises(RuntimeError, match="exact server PID") as exc:
+        runtime.confirm_listener(10, "127.0.0.1", 8080)
+    message = str(exc.value)
+    assert "expected=127.0.0.1:8080 pid=10" in message
+    assert "ipv4_on_port=[('<non-loopback-ipv4>', 42)]" in message
+    assert "ipv6_on_port=[('::1', 77), ('<non-loopback-ipv6>', 88)]" in message
+    assert "job_pids=[5, 10, 77]" in message
+    assert "93.184.216.34" not in message
+    assert "2001:db8::1" not in message
 
 
 class Finished:
