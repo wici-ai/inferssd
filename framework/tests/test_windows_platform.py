@@ -622,28 +622,77 @@ def test_listener_must_belong_to_the_exact_server(monkeypatch):
     assert "ipv4_on_port=[('0.0.0.0', 9)]" in str(exc_addr.value)
 
 
-def test_listener_mismatch_reports_ipv6_job_pids_and_redacts_non_loopback(monkeypatch):
+def test_listener_mismatch_reports_ipv6_owned_pids_and_redacts_non_loopback(monkeypatch):
     monkeypatch.setattr(
         win32,
         "tcp_listeners",
-        lambda: [("93.184.216.34", 8080, 42), ("127.0.0.1", 9000, 99)],
+        lambda: [("93.184.216.34", 8080, 42), ("127.0.0.2", 8080, 43), ("127.0.0.1", 9000, 99)],
     )
     monkeypatch.setattr(
         win32,
         "tcp6_listeners",
         lambda: [("::1", 8080, 77), ("2001:db8::1", 8080, 88)],
     )
-    monkeypatch.setattr(win32, "job_processes", lambda _job: [77, 10, 5])
+
+    def forbidden_controller_job(_job):
+        raise AssertionError("confirm_listener must not query controller's job")
+
+    monkeypatch.setattr(win32, "job_processes", forbidden_controller_job)
     runtime = windows_resources.Resources(policy())
     with pytest.raises(RuntimeError, match="exact server PID") as exc:
-        runtime.confirm_listener(10, "127.0.0.1", 8080)
+        runtime.confirm_listener(10, "127.0.0.2", 8080, owned_pids=[77, 10, 5])
     message = str(exc.value)
-    assert "expected=127.0.0.1:8080 pid=10" in message
-    assert "ipv4_on_port=[('<non-loopback-ipv4>', 42)]" in message
+    assert "expected=127.0.0.2:8080 pid=10" in message
+    assert "ipv4_on_port=[('<non-loopback-ipv4>', 42), ('127.0.0.2', 43)]" in message
     assert "ipv6_on_port=[('::1', 77), ('<non-loopback-ipv6>', 88)]" in message
-    assert "job_pids=[5, 10, 77]" in message
+    assert "owned_job_pids=[5, 10, 77]" in message
     assert "93.184.216.34" not in message
     assert "2001:db8::1" not in message
+
+
+def test_owned_process_confirm_listener_uses_worker_published_job_pids(tmp_path, monkeypatch):
+    from inferssd.engine import owned
+
+    out = tmp_path / "run"
+    out.mkdir()
+    (out / "server-state.json").write_text(
+        '{"pid": 10, "returncode": null, "job_pids": [77, 10, 5]}', encoding="utf-8"
+    )
+    monkeypatch.setattr(owned, "Resources", windows_resources.Resources)
+    monkeypatch.setattr(win32, "tcp_listeners", lambda: [("127.0.0.2", 8080, 77)])
+    monkeypatch.setattr(win32, "tcp6_listeners", lambda: [])
+
+    handle = object.__new__(owned.OwnedProcess)
+    handle.directory = out
+    handle.policy = policy()
+    handle.host = "127.0.0.2"
+
+    # Case 1: Controller runs outside any job (job_processes(None) raises OSError).
+    def no_job(_job):
+        raise OSError("controller is not in a job")
+
+    monkeypatch.setattr(win32, "job_processes", no_job)
+    with pytest.raises(RuntimeError, match="exact server PID") as exc_no_job:
+        handle.confirm_listener(8080)
+    assert "expected=127.0.0.2:8080 pid=10" in str(exc_no_job.value)
+    assert "ipv4_on_port=[('127.0.0.2', 77)]" in str(exc_no_job.value)
+    assert "owned_job_pids=[5, 10, 77]" in str(exc_no_job.value)
+
+    # Case 2: Controller runs in a broader job containing unrelated PIDs 55 and 99.
+    monkeypatch.setattr(win32, "job_processes", lambda _job: [55, 99])
+    with pytest.raises(RuntimeError, match="exact server PID") as exc_broader:
+        handle.confirm_listener(8080)
+    broader_msg = str(exc_broader.value)
+    assert "owned_job_pids=[5, 10, 77]" in broader_msg
+    assert "55" not in broader_msg
+    assert "99" not in broader_msg
+
+
+def test_windows_resources_owned_pids_queries_worker_job(monkeypatch):
+    monkeypatch.setattr(win32, "job_processes", lambda _job: [77, 10, 5])
+    assert windows_resources.Resources(policy()).owned_pids() == [5, 10, 77]
+    monkeypatch.setattr(win32, "job_processes", lambda _job: (_ for _ in ()).throw(OSError("no job")))
+    assert windows_resources.Resources(policy()).owned_pids() is None
 
 
 class Finished:

@@ -217,10 +217,17 @@ class OwnedProcess:
         return None if value is None else int(value)
 
     def confirm_listener(self, port: int) -> None:
-        pid = self.state()["pid"]
+        state = self.state()
+        pid = state["pid"]
         if not isinstance(pid, int):
             raise RuntimeError("owned server PID has not been published")
-        Resources(self.policy).confirm_listener(pid, self.host, port)
+        raw_job_pids = state.get("job_pids")
+        owned_pids = (
+            [member for member in raw_job_pids if isinstance(member, int)]
+            if isinstance(raw_job_pids, list)
+            else None
+        )
+        Resources(self.policy).confirm_listener(pid, self.host, port, owned_pids=owned_pids)
 
     def stop(self) -> None:
         assert self.guardian is not None

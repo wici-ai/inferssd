@@ -343,7 +343,16 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                 start_new_session=True,
                 pass_fds=(lease.fd,),
             )
-        save(out / "server-state.json", {"pid": child.pid, "returncode": None})
+        def server_state(
+            pid: Optional[int], returncode: Optional[int], job_pids: Optional[list[int]]
+        ) -> dict[str, Any]:
+            row: dict[str, Any] = {"pid": pid, "returncode": returncode}
+            if job_pids is not None:
+                row["job_pids"] = job_pids
+            return row
+
+        last_owned_pids = runtime.owned_pids()
+        save(out / "server-state.json", server_state(child.pid, None, last_owned_pids))
         started = time.monotonic()
         written: Optional[dict[str, Any]] = None
         samples_stream: Optional[TextIO] = None
@@ -366,6 +375,10 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                     break
                 # Every sample checks the host's reserve; only the ones worth keeping are written.
                 sample = dict(runtime.sample(child.pid), monotonic=time.monotonic())
+                current_owned_pids = runtime.owned_pids()
+                if current_owned_pids != last_owned_pids:
+                    last_owned_pids = current_owned_pids
+                    save(out / "server-state.json", server_state(child.pid, None, last_owned_pids))
                 if keep_sample(sample, started, written):
                     written = sample
                     if samples_stream is None:

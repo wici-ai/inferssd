@@ -277,8 +277,18 @@ class Resources:
                 raise RuntimeError("sampled swap growth exceeded policy")
         return row
 
-    def confirm_listener(self, pid: int, host: str, port: int) -> None:
+    def owned_pids(self) -> Optional[list[int]]:
+        return None
+
+    def confirm_listener(
+        self,
+        pid: int,
+        host: str,
+        port: int,
+        owned_pids: Optional[Sequence[int]] = None,
+    ) -> None:
         """PID listens on IPv4 HOST at PORT; 0.0.0.0 is every interface."""
+        _ = owned_pids
         if self.policy.platform == "darwin":
             raw = command(
                 [
