@@ -48,6 +48,7 @@ def run_native(
     inputs: LaunchInput,
     *,
     session: Optional[Callable[[], int]] = None,
+    on_ready: Optional[Callable[[], None]] = None,
     show_receipt: bool = True,
 ) -> int:
     if args.result is not None:
@@ -113,6 +114,8 @@ def run_native(
             trigger = "session_returned"
             exit_code = session()
             return exit_code
+        if on_ready is not None:
+            on_ready()
         while engine.alive():
             time.sleep(0.5)
         trigger = "alive_ended"

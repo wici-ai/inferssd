@@ -1,4 +1,4 @@
-"""Private chat cleanup and device ownership without model weights."""
+"""Loopback discovery and generation using the actual HTTP client, without model weights."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import signal
 import threading
+import uuid
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +20,7 @@ import pytest
 from inferssd.app import command as app
 from inferssd.app import service
 from inferssd.cli import main
+from inferssd.configuration.settings import host_platform
 from inferssd.engine import command, owned
 from inferssd.engine.core import NativeEffects
 from inferssd.launch import typed_command
@@ -38,6 +40,32 @@ def state(tmp_path, monkeypatch):
     for name in ("HOME", "USERPROFILE", "XDG_STATE_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(name, str(tmp_path / name))
     return root / "state"
+
+
+def records(state, port, model, *, publish=True):
+    directory = state / "runs" / uuid.uuid4().hex
+    directory.mkdir(parents=True)
+    policy = dict(
+        platform=host_platform(),
+        lock_path=str(state / "runtime.lock"),
+        stop_path=str(state / "runtime.stop"),
+        memory_budget_bytes=1 << 30,
+        minimum_memlock_bytes=0,
+        cleanup_seconds=30,
+    )
+    write(
+        directory / "runtime.json",
+        dict(
+            directory=str(directory),
+            policy=policy,
+            command_mode=False,
+            argv=["server", "-m", str(model), "--host", LOOPBACK, "--port", str(port)],
+        ),
+    )
+    write(directory / "server-state.json", dict(pid=os.getpid(), returncode=None))
+    if publish:
+        service.publish_ready(directory, port)
+    return directory
 
 
 @contextmanager
@@ -101,6 +129,14 @@ def loopback(state, port=0):
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.fixture
+def live(state):
+    with loopback(state) as info:
+        info.run = records(state, info.port, info.model)
+        info.index = state / f"serve-{info.port}.json"
+        yield info
 
 
 def _native_launch(monkeypatch, *, race=None, fault=None):
@@ -238,3 +274,200 @@ def test_two_chat_processes_race_for_one_device(state):
     assert not (loser / "STOP").exists()
     (winner,) = (run for run in runs if (run / "runtime.json").exists())
     assert (winner / "STOP").is_file()
+
+
+def test_publication_requires_healthy_standalone_engine(state, monkeypatch):
+    port = 18080
+    directory = records(state, port, state / "model.gguf", publish=False)
+    index = state / f"serve-{port}.json"
+    runtime = Mock()
+    engine = runtime.engine.return_value
+    engine.alive.return_value = False
+    monkeypatch.setattr(command, "Runtime", Mock(return_value=runtime))
+    monkeypatch.setattr(command, "io_uring_refusal", lambda: None)
+    monkeypatch.setattr(command, "specification", Mock())
+    monkeypatch.setattr(command.signal, "signal", Mock())
+    monkeypatch.setattr(
+        typed_command, "inputs", lambda args: SimpleNamespace(mode="server", extra=())
+    )
+    write(state / "policy.json", json.loads((directory / "runtime.json").read_text())["policy"])
+    args = SimpleNamespace(
+        execute=True,
+        dry_run=False,
+        platform=host_platform(),
+        runtime_policy=state / "policy.json",
+        port=port,
+        result=None,
+        output_dir=directory,
+        host_facts=None,
+        machine=None,
+        reprofile=False,
+    )
+    publish = Mock(side_effect=lambda: service.publish_ready(directory, port))
+    engine.ok = False
+    with pytest.raises(RuntimeError, match="healthy"):
+        typed_command.run(args, on_ready=publish)
+    publish.assert_not_called()
+    engine.ok = True
+    assert (
+        command.run_native(args, typed_command.inputs(args), session=lambda: 0, on_ready=publish)
+        == 0
+    )
+    publish.assert_not_called()
+    assert not index.exists()
+    assert typed_command.run(args, on_ready=publish) == 0
+    publish.assert_called_once()
+    assert engine.stop.call_count == 3
+    assert json.loads(index.read_bytes()) == dict(
+        schema_version=1, host=LOOPBACK, port=port, run_id=directory.name
+    )
+
+
+def test_index_publish_failure_keeps_old_record(state, live, monkeypatch, capsys):
+    old = live.index.read_bytes()
+    monkeypatch.setattr(service, "save", Mock(side_effect=OSError("read-only")))
+    service.publish_ready(live.run, live.port)
+    assert "Warning" in capsys.readouterr().err
+    assert live.index.read_bytes() == old
+
+
+@pytest.mark.parametrize("host", [LOOPBACK, "0.0.0.0", "127.0.0.2"])
+def test_only_loopback_serve_installs_publisher(state, monkeypatch, host):
+    model = state.parent / "example.gguf"
+    model.parent.mkdir(parents=True)
+    model.touch()
+    monkeypatch.setattr(app, "deployment_for", Mock())
+    monkeypatch.setattr(app, "memory_budget", lambda: 1 << 30)
+    run = Mock(return_value=0)
+    monkeypatch.setattr(typed_command, "run", run)
+    assert main(["serve", "-m", str(model), "--host", host, "--port", "17421"]) == 0
+    index = state / "serve-17421.json"
+    assert not index.exists()
+    if host == LOOPBACK:
+        run.call_args.kwargs["on_ready"]()
+        assert json.loads(index.read_bytes())["run_id"] == run.call_args.args[0].output_dir.name
+    else:
+        assert run.call_args.kwargs.get("on_ready") is None
+
+
+def test_private_session_not_discovered(state):
+    with loopback(state) as info:
+        run = records(state, info.port, info.model, publish=False)
+        assert service.discover() == []
+        with pytest.raises(service.ServiceError, match="inferssd serve"):
+            service.attach(info.port)
+        assert not info.requests
+        ref = service.owned(run, info.port)
+        assert ref.owned and service.verify(ref) == ref
+        assert not list(state.glob("serve-*"))
+
+
+def test_new_install_has_no_state_or_probe(state):
+    assert service.discover() == service.discover(8080) == []
+    with pytest.raises(service.ServiceError, match="inferssd serve"):
+        service.attach(8080)
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("marker", service.STOPPING + ("runtime.stop",))
+def test_shutdown_never_probes_or_deletes(state, live, marker):
+    path = (state if marker == "runtime.stop" else live.run) / marker
+    path.touch()
+    assert service.discover() == []
+    with pytest.raises(service.ServiceError):
+        service.attach(live.port)
+    assert path.exists() and live.index.exists()
+    assert not live.requests
+
+
+@pytest.mark.parametrize(
+    "file,change",
+    [
+        ("index", {"run_id": "../foreign"}),
+        ("index", {"port": 0}),
+        ("index", {"schema_version": True}),
+        ("index", {"host": "0.0.0.0"}),
+        ("index", {"unexpected": True}),
+        ("runtime.json", {"directory": ".."}),
+        ("runtime.json", {"policy": {}}),
+        ("runtime.json", {"command_mode": True}),
+        ("runtime.json", {"argv": ["server", "--host"]}),
+        ("server-state.json", {"pid": True}),
+        ("server-state.json", {"pid": os.getpid() + 1}),
+        ("server-state.json", {"returncode": 0}),
+    ],
+)
+def test_invalid_record_prevents_even_get(live, file, change):
+    path = live.index if file == "index" else live.run / file
+    write(path, {**json.loads(path.read_bytes()), **change})
+    assert service.discover() == []
+    with pytest.raises(service.ServiceError):
+        service.attach(live.port)
+    assert not live.requests and path.is_file()
+
+
+@pytest.mark.parametrize("option,value", [("--host", "0.0.0.0"), ("--port", "0"), ("-m", "../x")])
+def test_launch_arguments_must_describe_the_local_server(live, option, value):
+    record = live.run / "runtime.json"
+    runtime = json.loads(record.read_bytes())
+    runtime["argv"][runtime["argv"].index(option) + 1] = value
+    write(record, runtime)
+    assert service.discover(live.port) == []
+    assert not live.requests
+
+
+def test_discovery_is_ordered_and_port_specific(state, live):
+    with loopback(state) as second:
+        records(state, second.port, second.model)
+        assert [ref.port for ref in service.discover(live.port)] == [live.port]
+        assert not second.requests
+        assert [ref.port for ref in service.discover()] == sorted((live.port, second.port))
+
+
+@pytest.mark.parametrize("status", [401, 503, 302])
+def test_reject_probe_http_errors_without_following_redirects(live, status):
+    live.status["/props"] = status
+    with pytest.raises(service.ServiceError, match=str(status)):
+        service.attach(live.port)
+    assert [path for path, _ in live.requests] == ["/health", "/props"]
+
+
+def test_no_credentials_or_proxy_needed_for_direct_probe(live, monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    ref = service.attach(live.port)
+    assert ref.is_sleeping and ref.n_ctx == 2048 and not ref.owned
+    assert ref.model_path == live.model and ref.model_id == "\u6a21\u578b"
+    props = live.responses["/props"]
+    props["is_sleeping"] = False
+    del props["default_generation_settings"]
+    updated = service.verify(ref)
+    assert updated.n_ctx is None and not updated.is_sleeping
+    assert not live.posts
+
+
+def test_expired_probe_does_not_generate(live, monkeypatch):
+    monkeypatch.setattr(service, "PROBE_SECONDS", 0)
+    with pytest.raises(service.ServiceError, match="timed out"):
+        service.attach(live.port)
+    assert not live.posts
+
+
+def test_partial_reads_share_the_probe_deadline(live, monkeypatch):
+    # Deliver one byte per simulated second, faster than any individual timeout.
+    # A single /health response must not consume a fresh budget for every read.
+    live.close = "/health"
+    clock = SimpleNamespace(now=0.0)
+    read = service._ProbeSocket.recv_into
+
+    def slow_read(sock, buffer, nbytes=0, flags=0):
+        size = read(sock, buffer, 1, flags)
+        clock.now += 1
+        return size
+
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(service._ProbeSocket, "recv_into", slow_read)
+    with pytest.raises(service.ServiceError, match="timed out"):
+        service.attach(live.port)
+    assert clock.now == service.PROBE_SECONDS
+    assert not live.posts

@@ -87,6 +87,12 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
     models.add_argument("--json", action="store_true", help="print one JSON object")
     models.set_defaults(usage_error=models.error)
 
+    doctor = commands.add_parser("doctor", help="check the local engine, models and service")
+    doctor.add_argument("--resources", type=_path, help="engine descriptor of a source build")
+    doctor.add_argument("--json", action="store_true", help="print one JSON object")
+    doctor.add_argument("--port", type=int, help="require a service at this port")
+    doctor.set_defaults(usage_error=doctor.error)
+
     options = commands.add_parser(
         "model-options",
         help="list the models a folder's or repository's GGUF files hold, as JSON",
@@ -296,6 +302,12 @@ def run(args: argparse.Namespace) -> int:
             list_models(root, engine.binary, explicit=args.model_dir is not None), args.json
         )
         return 0
+    if args.command == "doctor":
+        from inferssd.app.doctor import diagnose
+
+        if args.port is not None and not 1 <= args.port <= 65535:
+            args.usage_error("--port must be 1..65535")
+        return diagnose(args.resources or installed_resources(), args.port, args.json)
     if args.command == "chat":
         return _select(args)
     return _launch(args)
@@ -515,6 +527,12 @@ def _launch(args: argparse.Namespace) -> int:
             print(
                 f"Other devices reach it at this machine's network address, port {args.port}",
                 file=sys.stderr,
+            )
+        if host == LOOPBACK:
+            from inferssd.app.service import publish_ready
+
+            return typed_command.run(
+                launch, on_ready=lambda: publish_ready(launch.output_dir, args.port)
             )
         return typed_command.run(launch)
     if args.command == "chat":

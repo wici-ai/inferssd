@@ -1,4 +1,4 @@
-"""Verify an owned local server for a private chat session."""
+"""Publish standalone servers and borrow a verified loopback connection without owning it."""
 
 from __future__ import annotations
 
@@ -23,9 +23,11 @@ from inferssd.launch.resources import data_directory
 from inferssd.launch.typed import LOOPBACK
 from inferssd.platform.host import Resources
 from inferssd.platform.policy import Policy
+from inferssd.platform.worker import save
 
 PROBE_SECONDS = 3.0
 RUN_ID = re.compile(r"[0-9a-f]{32}")
+INDEX = re.compile(r"serve-([1-9][0-9]{0,4})\.json")
 # The worker can still have a null returncode while cleanup retains the device lock.
 STOPPING = (
     "STOP",
@@ -61,6 +63,24 @@ def _state() -> Path:
     return data_directory().resolve() / "state"
 
 
+def _index(run_id: str, port: int) -> dict[str, Any]:
+    if not RUN_ID.fullmatch(run_id) or type(port) is not int or not 1 <= port <= 65535:
+        raise ServiceError("Invalid server run ID or port.")
+    return {"schema_version": 1, "run_id": run_id, "host": LOOPBACK, "port": port}
+
+
+def publish_ready(run_dir: Path, port: int) -> None:
+    """Best-effort hint published after the controller confirms its listener."""
+    try:
+        state = _state()
+        if run_dir != state / "runs" / run_dir.name:
+            raise ServiceError("Unexpected run directory.")
+        # The device lease serializes publishers. save replaces a complete sibling file.
+        save(state / f"serve-{port}.json", _index(run_dir.name, port))
+    except (OSError, ValueError, RuntimeError):
+        print("Warning: server is running but discovery could not be published.", file=sys.stderr)
+
+
 def _info(path: Path, *, directory: bool = False) -> os.stat_result:
     info = path.lstat()
     matches = stat.S_ISDIR if directory else stat.S_ISREG
@@ -79,13 +99,32 @@ def _record(path: Path) -> dict[str, Any]:
     return value
 
 
+def _published(state: Path, port: int) -> str:
+    try:
+        index = _record(state / f"serve-{port}.json")
+    except FileNotFoundError:
+        raise ServiceError(
+            f"No published server on port {port}. Start or restart it with this version of "
+            "'inferssd serve'."
+        ) from None
+    run_id = index.get("run_id")
+    if (
+        not isinstance(run_id, str)
+        or type(index.get("schema_version")) is not int
+        or type(index.get("port")) is not int
+        or index != _index(run_id, port)
+    ):
+        raise ServiceError("Invalid server discovery record.")
+    return run_id
+
+
 def _launch_model(argv: object, port: int) -> Path:
     # Match the final native server command, not the CLI's source argument or a draft model.
     if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
         raise ServiceError("Invalid server launch arguments.")
     for name, value in (("--host", LOOPBACK), ("--port", str(port))):
         if argv.count(name) != 1 or argv[-1] == name or argv[argv.index(name) + 1] != value:
-            raise ServiceError("Server listener differs from the expected address.")
+            raise ServiceError("Server listener differs from the published address.")
     if len(argv) < 3 or argv[1] != "-m" or argv.count("-m") != 1:
         raise ServiceError("Missing server model.")
     path = Path(argv[2])
@@ -94,16 +133,16 @@ def _launch_model(argv: object, port: int) -> Path:
     return path
 
 
-def _running(port: int, private: Path) -> ServiceRef:
+def _running(port: int, private: Optional[Path] = None) -> ServiceRef:
     """Locate the server process, never the launcher, controller or guardian."""
     state = _state()
     if type(port) is not int or not 1 <= port <= 65535:
         raise ServiceError("Invalid server port.")
     try:
         _info(state, directory=True)
-        run_id = private.name
+        run_id = _published(state, port) if private is None else private.name
         run_dir = state / "runs" / run_id
-        if not RUN_ID.fullmatch(run_id) or private != run_dir:
+        if not RUN_ID.fullmatch(run_id) or (private is not None and private != run_dir):
             raise ServiceError("Invalid server run directory.")
         _info(run_dir.parent, directory=True)
         info = _info(run_dir, directory=True)
@@ -144,20 +183,22 @@ def _running(port: int, private: Path) -> ServiceRef:
             "",
             None,
             False,
-            True,
+            private is not None,
             (info.st_dev, info.st_ino),
         )
     except ServiceError:
         raise
     except FileNotFoundError:
-        raise ServiceError(f"No live server records for port {port}.") from None
+        raise ServiceError(
+            f"No live server records for port {port}. Start or restart with 'inferssd serve'."
+        ) from None
     except (OSError, ValueError, RuntimeError, OverflowError, TypeError, SubprocessError):
         raise ServiceError(f"Could not verify server records or listener on port {port}.") from None
 
 
 def check_process(ref: ServiceRef) -> None:
     """Recheck the same process without sending an HTTP request."""
-    private = _state() / "runs" / ref.run_id
+    private = _state() / "runs" / ref.run_id if ref.owned else None
     current = _running(ref.port, private)
     if current != replace(ref, model_id="", n_ctx=None, is_sleeping=False):
         raise ServiceError("The selected server changed. Reconnect explicitly.")
@@ -257,6 +298,10 @@ def _verified(candidate: ServiceRef) -> ServiceRef:
         return current
 
 
+def attach(port: int) -> ServiceRef:
+    return _verified(_running(port))
+
+
 def owned(run_dir: Path, port: int) -> ServiceRef:
     """For a private session only, a server which has never been published."""
     return _verified(_running(port, run_dir))
@@ -265,6 +310,28 @@ def owned(run_dir: Path, port: int) -> ServiceRef:
 def verify(ref: ServiceRef) -> ServiceRef:
     check_process(ref)
     return _verified(ref)
+
+
+def discover(port: Optional[int] = None) -> list[ServiceRef]:
+    """Ignore unavailable or stale entries. Explicit attachment reports the reason."""
+    if port is None:
+        try:
+            state = _state()
+            _info(state, directory=True)
+            ports = sorted(
+                int(match[1]) for path in state.iterdir() if (match := INDEX.fullmatch(path.name))
+            )
+        except (OSError, ServiceError):
+            return []
+    else:
+        ports = [port]
+    result = []
+    for candidate in ports:
+        try:
+            result.append(attach(candidate))
+        except ServiceError:
+            continue
+    return result
 
 
 @contextmanager

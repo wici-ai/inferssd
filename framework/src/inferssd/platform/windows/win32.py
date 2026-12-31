@@ -260,6 +260,7 @@ _PROTOTYPES: Mapping[str, Mapping[str, tuple[Any, list[Any]]]] = {
         "CreateJobObjectW": (_H, [_P, c_wchar_p]),
         "CreateToolhelp32Snapshot": (_H, [_D, _D]),
         "GenerateConsoleCtrlEvent": (_B, [_D, _D]),
+        "GetBinaryTypeW": (_B, [c_wchar_p, POINTER(_D)]),
         "GetCurrentProcess": (_H, []),
         "GlobalMemoryStatusEx": (_B, [POINTER(_MemoryStatus)]),
         "IsProcessInJob": (_B, [_H, _H, POINTER(_B)]),
@@ -326,6 +327,13 @@ def _handle(value: Any, what: str) -> int:
     if value in (None, _INVALID_HANDLE):
         raise _failed(what)
     return int(value)
+
+
+def is_windows_executable(path: str) -> bool:
+    """Identify a Win32 or Win64 executable without starting it."""
+    kind = _D()
+    _check(_dll("kernel32").GetBinaryTypeW(path, byref(kind)), "GetBinaryTypeW")
+    return kind.value in (0, 6)  # SCS_32BIT_BINARY or SCS_64BIT_BINARY
 
 
 def close(handle: int) -> None:

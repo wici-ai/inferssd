@@ -148,7 +148,7 @@ def read_resources(path: Path) -> EngineResources:
     backends = capabilities.get("gpu_backends")
     if backends is not None and (
         not isinstance(backends, list)
-        or any(backend not in GPU_BACKENDS for backend in backends)
+        or any(not isinstance(backend, str) or backend not in GPU_BACKENDS for backend in backends)
         or len(set(backends)) != len(backends)
     ):
         raise ValueError("engine gpu_backends must list distinct " + ", ".join(GPU_BACKENDS))
