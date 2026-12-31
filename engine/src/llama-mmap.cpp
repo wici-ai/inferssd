@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <condition_variable>
 #include <deque>
@@ -313,7 +314,7 @@ struct llama_file::impl {
         return direct_read_status::ok;
     }
 
-    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0) {
+    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0, llama_direct_scratch * lazy_scratch = nullptr) {
         if (len == 0) {
             return;
         }
@@ -343,10 +344,23 @@ struct llama_file::impl {
             void * bounce = nullptr;
             size_t bounce_cap = 0;
 
-            if (scratch != nullptr && scratch != ptr && scratch_size >= 2 * alignment && (reinterpret_cast<uintptr_t>(scratch) & mask) == 0) {
+            if (lazy_scratch != nullptr) {
+                size_t want_cap = std::min<size_t>(aligned_len, 4 * 1024 * 1024);
+                want_cap = std::max<size_t>(alignment, (want_cap + mask) & ~mask);
+                if (want_cap < 2 * alignment && aligned_len >= 2 * alignment) {
+                    want_cap = 2 * alignment;
+                }
+                void * raw = lazy_scratch->ensure(alignment, want_cap);
+                if (raw != nullptr && raw != ptr) {
+                    bounce = raw;
+                    bounce_cap = lazy_scratch->cap & ~mask;
+                }
+            }
+            if (bounce == nullptr && scratch != nullptr && scratch != ptr && scratch_size >= 2 * alignment && (reinterpret_cast<uintptr_t>(scratch) & mask) == 0) {
                 bounce = scratch;
                 bounce_cap = scratch_size & ~mask;
-            } else {
+            }
+            if (bounce == nullptr) {
                 bounce_cap = std::min<size_t>(aligned_len, 4 * 1024 * 1024);
                 bounce_cap = std::max<size_t>(alignment, (bounce_cap + mask) & ~mask);
                 if (bounce_cap < 2 * alignment && aligned_len >= 2 * alignment) {
@@ -715,7 +729,7 @@ struct llama_file::impl {
         return direct_read_status::ok;
     }
 
-    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0) {
+    void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0, llama_direct_scratch * lazy_scratch = nullptr) {
         if (len == 0) {
             return;
         }
@@ -765,10 +779,23 @@ struct llama_file::impl {
             void * bounce = nullptr;
             size_t bounce_cap = 0;
 
-            if (scratch != nullptr && scratch != ptr && scratch_size >= 2 * alignment && (reinterpret_cast<uintptr_t>(scratch) & mask) == 0) {
+            if (lazy_scratch != nullptr) {
+                size_t want_cap = std::min<size_t>(aligned_len, 4 * 1024 * 1024);
+                want_cap = std::max<size_t>(alignment, (want_cap + mask) & ~mask);
+                if (want_cap < 2 * alignment && aligned_len >= 2 * alignment) {
+                    want_cap = 2 * alignment;
+                }
+                void * raw = lazy_scratch->ensure(alignment, want_cap);
+                if (raw != nullptr && raw != ptr) {
+                    bounce = raw;
+                    bounce_cap = lazy_scratch->cap & ~mask;
+                }
+            }
+            if (bounce == nullptr && scratch != nullptr && scratch != ptr && scratch_size >= 2 * alignment && (reinterpret_cast<uintptr_t>(scratch) & mask) == 0) {
                 bounce = scratch;
                 bounce_cap = scratch_size & ~mask;
-            } else {
+            }
+            if (bounce == nullptr) {
                 bounce_cap = std::min<size_t>(aligned_len, 4 * 1024 * 1024);
                 bounce_cap = std::max<size_t>(alignment, (bounce_cap + mask) & ~mask);
                 if (bounce_cap < 2 * alignment && aligned_len >= 2 * alignment) {
@@ -927,8 +954,64 @@ int llama_file::file_id() const {
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
+llama_direct_scratch::~llama_direct_scratch() {
+    reset();
+}
+
+void llama_direct_scratch::reset() noexcept {
+    if (ptr) {
+#if defined(_WIN32)
+        _aligned_free(ptr);
+#else
+        free(ptr);
+#endif
+        ptr = nullptr;
+    }
+    cap = 0;
+    align = 0;
+}
+
+void * llama_direct_scratch::ensure(size_t alignment, size_t bytes) {
+    if (alignment <= 1 || bytes == 0) {
+        return nullptr;
+    }
+    if ((alignment & (alignment - 1)) != 0) {
+        throw std::runtime_error("direct I/O scratch alignment must be a power of two");
+    }
+    const size_t eff_align = std::max<size_t>(alignment, sizeof(void *));
+    if (bytes > std::numeric_limits<size_t>::max() - (eff_align - 1)) {
+        throw std::runtime_error("direct I/O scratch size overflow");
+    }
+    const size_t aligned_bytes = (bytes + eff_align - 1) & ~(eff_align - 1);
+    if (ptr != nullptr && cap >= aligned_bytes && align >= eff_align) {
+        return ptr;
+    }
+
+    void * next = nullptr;
+#if defined(_WIN32)
+    next = _aligned_malloc(aligned_bytes, eff_align);
+    if (!next) {
+        throw std::runtime_error("failed to allocate aligned direct I/O bounce buffer");
+    }
+#else
+    const int rc = posix_memalign(&next, eff_align, aligned_bytes);
+    if (rc != 0 || !next) {
+        throw std::runtime_error(format("posix_memalign failed with error %d", rc));
+    }
+#endif
+    reset();
+    ptr = next;
+    cap = aligned_bytes;
+    align = eff_align;
+    return ptr;
+}
+
 void llama_file::read_raw_at(void * ptr, size_t offset, size_t len, void * scratch, size_t scratch_size) {
     pimpl->read_raw_at(ptr, offset, len, scratch, scratch_size);
+}
+
+void llama_file::read_raw_at(void * ptr, size_t offset, size_t len, llama_direct_scratch & scratch) {
+    pimpl->read_raw_at(ptr, offset, len, nullptr, 0, &scratch);
 }
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }

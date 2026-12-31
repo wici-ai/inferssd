@@ -13,6 +13,21 @@ using llama_files  = std::vector<std::unique_ptr<llama_file>>;
 using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
 using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 
+struct llama_direct_scratch {
+    void * ptr   = nullptr;
+    size_t cap   = 0;
+    size_t align = 0;
+
+    llama_direct_scratch() = default;
+    llama_direct_scratch(const llama_direct_scratch &) = delete;
+    llama_direct_scratch & operator=(const llama_direct_scratch &) = delete;
+    ~llama_direct_scratch();
+
+    // Lazily allocates or grows an aligned bounce buffer on first bounce need.
+    void * ensure(size_t alignment, size_t bytes);
+    void   reset() noexcept;
+};
+
 struct llama_file {
     llama_file(const char * fname, const char * mode, bool use_direct_io = false);
     llama_file(FILE * file);
@@ -31,6 +46,9 @@ struct llama_file {
     // Optional caller-provided aligned scratch buffer avoids per-call bounce allocations when
     // read_alignment() > 1 or the destination pointer is not directly DMA-accessible.
     void read_raw_at(void * ptr, size_t offset, size_t len, void * scratch = nullptr, size_t scratch_size = 0);
+    // Overload that allocates/reuses a bounce buffer lazily only if a direct read must bounce,
+    // avoiding eager memory/commit allocation when aligned direct I/O succeeds zero-copy.
+    void read_raw_at(void * ptr, size_t offset, size_t len, llama_direct_scratch & scratch);
     void read_aligned_chunk(void * dest, size_t size);
     uint32_t read_u32();
 

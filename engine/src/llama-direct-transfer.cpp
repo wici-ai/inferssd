@@ -790,10 +790,11 @@ bool llama_direct_upload_to_device(
 
     auto upload_worker = [&]() {
         try {
-            // Demand-paged aligned scratch per worker: untouched (0 physical RSS) when
-            // direct I/O into pinned host_ptrs succeeds, and avoids repeated alloc/free
-            // churn when a driver mapping (e.g., Linux Vulkan VM_PFNMAP) requires bouncing.
-            aligned_scratch scratch(max_alignment, slot_usable_bytes);
+            // Allocate bounce scratch lazily only if a direct aligned read into pinned
+            // host_ptrs must bounce (e.g., unaligned EOF tail or Linux Vulkan VM_PFNMAP).
+            // Avoids committing per-worker scratch upfront on Windows when zero-copy direct
+            // I/O succeeds straight into ring.host_ptrs.
+            llama_direct_scratch scratch;
             while (true) {
                 size_t slot_idx = 0;
                 size_t batch_idx = 0;
@@ -823,7 +824,7 @@ bool llama_direct_upload_to_device(
                 const size_t read_len = batch.valid_end - batch.aligned_start;
 
                 file->read_raw_at(reinterpret_cast<void *>(ptr_dest_aligned), batch.aligned_start, read_len,
-                                  scratch.ptr, scratch.cap);
+                                  scratch);
 
                 {
                     std::lock_guard<std::mutex> lock(pipe_mutex);

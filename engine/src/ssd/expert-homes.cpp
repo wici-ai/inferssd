@@ -671,11 +671,10 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                     : size_t(1);
 
                 if (n_workers <= 1) {
-                    aligned_bounce_buffer scratch(max_align > 1 ? max_align : 0,
-                        max_align > 1 ? chunk_cap + 2 * max_align : 0);
+                    llama_direct_scratch scratch;
                     for (const auto & sp : direct_host_spans) {
                         direct_files.at(sp.file_idx)->read_raw_at(
-                            sp.host_accessible_dst, sp.file_offs, sp.len, scratch.ptr, scratch.cap);
+                            sp.host_accessible_dst, sp.file_offs, sp.len, scratch);
                     }
                 } else {
                     std::atomic<size_t> next{0};
@@ -688,8 +687,7 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                     for (size_t w = 0; w < n_workers; ++w) {
                         workers.emplace_back([&]() {
                             try {
-                                aligned_bounce_buffer scratch(max_align > 1 ? max_align : 0,
-                                    max_align > 1 ? chunk_cap + 2 * max_align : 0);
+                                llama_direct_scratch scratch;
                                 while (!failed.load(std::memory_order_relaxed)) {
                                     const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
                                     if (idx >= direct_host_spans.size()) {
@@ -697,7 +695,7 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                                     }
                                     const auto & sp = direct_host_spans[idx];
                                     direct_files.at(sp.file_idx)->read_raw_at(
-                                        sp.host_accessible_dst, sp.file_offs, sp.len, scratch.ptr, scratch.cap);
+                                        sp.host_accessible_dst, sp.file_offs, sp.len, scratch);
                                 }
                             } catch (...) {
                                 failed.store(true, std::memory_order_relaxed);
@@ -722,7 +720,6 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                 std::sort(discrete_spans.begin(), discrete_spans.end(), span_order);
                 constexpr size_t n_slots = 4;
                 const size_t slot_align = std::max<size_t>(max_align, 4096);
-                const size_t slot_bytes = chunk_cap + 2 * slot_align;
 
                 const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
                 const size_t n_readers = all_concurrent
@@ -731,11 +728,10 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
 
                 if (n_readers <= 1 || discrete_spans.size() == 1) {
                     aligned_bounce_buffer data_buf(slot_align, chunk_cap);
-                    aligned_bounce_buffer io_scratch(max_align > 1 ? max_align : 0,
-                        max_align > 1 ? slot_bytes : 0);
+                    llama_direct_scratch io_scratch;
                     for (const auto & sp : discrete_spans) {
                         direct_files.at(sp.file_idx)->read_raw_at(
-                            data_buf.ptr, sp.file_offs, sp.len, io_scratch.ptr, io_scratch.cap);
+                            data_buf.ptr, sp.file_offs, sp.len, io_scratch);
                         ggml_backend_tensor_set(sp.tensor, data_buf.ptr, sp.tensor_offs, sp.len);
                     }
                 } else {
@@ -764,8 +760,7 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                     for (size_t r = 0; r < n_readers; ++r) {
                         readers.emplace_back([&]() {
                             try {
-                                aligned_bounce_buffer io_scratch(max_align > 1 ? max_align : 0,
-                                    max_align > 1 ? slot_bytes : 0);
+                                llama_direct_scratch io_scratch;
                                 for (;;) {
                                     size_t slot_id = n_slots;
                                     size_t span_id = 0;
@@ -798,7 +793,7 @@ size_t llama_expert_homes::hold_to(size_t target_held) {
                                     const auto & sp = discrete_spans[span_id];
                                     direct_files.at(sp.file_idx)->read_raw_at(
                                         ring[slot_id]->data.ptr, sp.file_offs, sp.len,
-                                        io_scratch.ptr, io_scratch.cap);
+                                        io_scratch);
                                     {
                                         std::lock_guard<std::mutex> lock(mu);
                                         ring[slot_id]->busy = false;
