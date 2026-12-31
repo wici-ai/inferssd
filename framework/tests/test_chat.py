@@ -11,7 +11,6 @@ from unittest.mock import Mock
 import pytest
 
 from inferssd.app import command, hub, service, session
-from inferssd.app.local_models import ModelOption
 from inferssd.cli import main
 from inferssd.engine import command as engine
 from inferssd.launch.resources import EngineResources
@@ -23,9 +22,7 @@ def ref(tmp_path, monkeypatch):
     model = tmp_path / "models" / "first.gguf"
     model.parent.mkdir()
     model.write_bytes(b"model")
-    return service.ServiceRef(
-        "a" * 32, 37, "127.0.0.1", 18080, model, "Local", 8192, False, owned=True
-    )
+    return service.ServiceRef("a" * 32, 37, "127.0.0.1", 18080, model, "Local", 8192, False)
 
 
 def terminal(monkeypatch, *lines):
@@ -92,7 +89,7 @@ def test_transactional_history_and_commands(monkeypatch, ref, capsys):
     assert all(item["stream"] and item["max_tokens"] == 77 for item in requests)
     output = capsys.readouterr()
     assert "No answer to retry" in output.err and "/quit" in output.err
-    assert "temporary" in output.err and "context per slot: 8192" in output.err
+    assert "attached" in output.err and "context per slot: 8192" in output.err
     assert output.out.splitlines() == ["a1", "a2", "replacement", "a3", "a4", "done"]
 
 
@@ -119,56 +116,38 @@ def test_failed_turn_or_retry_does_not_change_history(monkeypatch, ref, fault, c
     assert capsys.readouterr().err.count("Answer incomplete") == 2
 
 
-@pytest.fixture
-def owned_chat(monkeypatch, ref):
-    monkeypatch.setattr(command, "deployment_for", lambda path: EngineResources("test"))
-    monkeypatch.setattr(command, "memory_budget", lambda: 1 << 30)
-    monkeypatch.setattr(command, "_available", Mock())
-    monkeypatch.setattr(service, "owned", lambda run, port: replace(ref, port=port))
-
-    def launch(args, inputs, *, session, show_receipt):
-        assert args.model == ref.model_path
-        assert not show_receipt
-        return session()
-
-    monkeypatch.setattr(engine, "run_native", launch)
-    return ["chat", "-m", str(ref.model_path)]
-
-
-def test_single_turn_is_literal_and_streams_only_answer(monkeypatch, owned_chat, capsys):
+def test_single_turn_is_literal_and_streams_only_answer(monkeypatch, ref, capsys):
+    monkeypatch.setattr(service, "attach", lambda port: ref)
     calls = stream(monkeypatch, "\u4f60\u597d", b"data: {")
-    assert main([*owned_chat, "-p", "/exit", "-n", "16"]) == 0
+    assert main(["chat", "--attach", "-p", "/exit", "-n", "16"]) == 0
     result = capsys.readouterr()
-    assert result.out == "\u4f60\u597d\n" and "temporary" in result.err
+    assert result.out == "\u4f60\u597d\n" and not result.err
     assert calls[0]["messages"][0]["content"] == "/exit"
     assert calls[0]["max_tokens"] == 16
-    assert main([*owned_chat, "-p", "two"]) == 1
+    assert main(["chat", "--attach", "-p", "two"]) == 1
     assert len(calls) == 2 and "incomplete" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
     "fault,code", [(KeyboardInterrupt(), 130), (service.ServiceError("changed"), 1)]
 )
-def test_lost_service_and_interrupt_end_session(monkeypatch, owned_chat, fault, code):
+def test_lost_service_and_interrupt_end_session(monkeypatch, ref, fault, code):
     terminal(monkeypatch, "one", "must never be sent")
+    monkeypatch.setattr(service, "attach", lambda port: ref)
     requests = stream(monkeypatch, fault)
-    assert main(owned_chat) == code
+    assert main(["chat", "--attach"]) == code
     assert len(requests) == 1
 
 
-@pytest.mark.parametrize("stage", ["menu", "owned"])
+@pytest.mark.parametrize("stage", ["menu", "attached", "owned"])
 def test_interrupt_before_first_prompt(monkeypatch, ref, stage, capsys):
-    if stage == "menu":
-        terminal(monkeypatch, KeyboardInterrupt())
-    else:
-        terminal(monkeypatch, "", KeyboardInterrupt())
+    terminal(monkeypatch, KeyboardInterrupt())
     monkeypatch.setattr(command, "deployment_for", lambda path: EngineResources("test"))
     monkeypatch.setattr(command, "memory_budget", lambda: 1 << 30)
     monkeypatch.setattr(command, "_available", Mock())
-    monkeypatch.setattr(
-        "inferssd.app.local_models.list_models",
-        lambda *a, **kw: [ModelOption(["first.gguf"], "Q4", 5, [])],
-    )
+    monkeypatch.setattr("inferssd.app.local_models.list_models", lambda *a, **kw: [])
+    monkeypatch.setattr(service, "discover", lambda port: [ref])
+    monkeypatch.setattr(service, "attach", lambda port: ref)
     monkeypatch.setattr(service, "owned", lambda run, port: replace(ref, port=port, owned=True))
     runtime = Mock()
     monkeypatch.setattr(engine, "Runtime", Mock(return_value=runtime))
@@ -176,7 +155,8 @@ def test_interrupt_before_first_prompt(monkeypatch, ref, stage, capsys):
     monkeypatch.setattr(engine, "specification", Mock())
     monkeypatch.setattr(engine.signal, "signal", Mock())
     requests = stream(monkeypatch)
-    assert main(["chat"]) == 130
+    options = {"menu": [], "attached": ["--attach"], "owned": ["-m", str(ref.model_path)]}
+    assert main(["chat", *options[stage]]) == 130
     output = capsys.readouterr()
     assert not requests and not output.out
     assert ("Select a model" if stage == "menu" else "Enter a message") in output.err
@@ -186,6 +166,39 @@ def test_interrupt_before_first_prompt(monkeypatch, ref, stage, capsys):
     else:
         runtime.engine.assert_not_called()
         assert not (command.data_directory() / "state").exists()
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--model-dir", "."],
+        ["--main-gpu", "0"],
+        ["--split-mode", "none"],
+        ["--tensor-split", "1"],
+        ["--set", "prefetch.depth=64"],
+        ["--context", "512"],
+        ["--settings", "file"],
+        ["--draft-model", "off"],
+        ["--layer-events"],
+        ["--mmproj", "x"],
+        ["--ple", "shard"],
+        ["--machine", "file"],
+        ["--reprofile"],
+        ["--revision", "main"],
+        ["--resources", "file"],
+        ["-hff", "model.gguf"],
+        ["--prompt-cache-mib", "32"],
+        ["-m", "file"],
+        ["-hf", "a/b"],
+    ],
+)
+def test_attach_rejects_explicit_loading_before_probe(monkeypatch, tmp_path, option):
+    monkeypatch.setenv("INFERSSD_HOME", str(tmp_path))
+    monkeypatch.setattr(service, "attach", lambda port: pytest.fail("unexpected service probe"))
+    with pytest.raises(SystemExit) as exc:
+        main(["chat", "--attach", "-p", "hello", *option])
+    assert exc.value.code == 2
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -265,11 +278,12 @@ def test_new_chat_reuses_typed_launch(monkeypatch, ref, source):
         download.assert_not_called()
 
 
-def test_service_exit_mid_stream_ends_chat(monkeypatch, owned_chat):
+def test_service_exit_mid_stream_ends_chat(monkeypatch, ref):
     terminal(monkeypatch, "first", "/quit")
     stream(monkeypatch, ConnectionResetError())
+    monkeypatch.setattr(service, "attach", lambda port: ref)
     monkeypatch.setattr(service, "check_process", Mock(side_effect=service.ServiceError("gone")))
-    assert main(owned_chat) == 1
+    assert main(["chat", "--attach"]) == 1
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -167,6 +168,27 @@ def test_directory_junction_is_skipped(root, monkeypatch):
     query.assert_not_called()
 
 
+def service(path, port=8080, sleeping=False):
+    return SimpleNamespace(
+        model_path=path, model_id=path.stem, port=port, n_ctx=4096, is_sleeping=sleeping
+    )
+
+
+def test_services_first_with_stable_port_order_and_no_duplicate_local_model(
+    root, monkeypatch, capsys
+):
+    models = model_files(root)
+    first = service(root / LOOSE, sleeping=True)
+    second = service(root / "other.gguf", port=9000)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("0\ninvalid\n5\n\n"))
+    assert pick([second, first], models, root) is first
+    out, err = capsys.readouterr()
+    assert not out and "\x1b" not in err
+    assert err.index(":8080") < err.index(":9000") < err.index("[local]")
+    assert err.count("[local]") == 2 and "wakes" in err
+    assert err.count("Enter a number") == 3
+
+
 @pytest.mark.parametrize("reply", ["q\n", "Q\n", ""])
 def test_quit_or_eof_cancels_the_menu(root, monkeypatch, reply):
     monkeypatch.setattr(sys, "stdin", io.StringIO(reply))
@@ -176,12 +198,12 @@ def test_quit_or_eof_cancels_the_menu(root, monkeypatch, reply):
 @pytest.mark.parametrize("command", [["chat"]])
 @pytest.mark.parametrize("redirect", ["stdin", "stdout"])
 def test_redirected_terminal_does_not_enter_picker(root, monkeypatch, command, redirect):
-    from inferssd.app import local_models
+    from inferssd.app import service
 
-    def unexpected(*args, **kwargs):
+    def unexpected(*args):
         pytest.fail("terminal check must precede model discovery")
 
-    monkeypatch.setattr(local_models, "list_models", unexpected)
+    monkeypatch.setattr(service, "discover", unexpected)
     for name in ("stdin", "stdout"):
         stream = io.StringIO()
         stream.isatty = Mock(return_value=name != redirect)
@@ -193,11 +215,13 @@ def test_redirected_terminal_does_not_enter_picker(root, monkeypatch, command, r
 
 
 def test_unprintable_labels_cannot_control_the_terminal(root, monkeypatch, capsys):
-    model = ModelOption(["bad\x1b[2J\nlabel.gguf"], "", 10 << 30, [])
+    running = service(root / LOOSE)
+    running.model_id = "Example\x1b[2J\n"
+    model = ModelOption(["bad\nlabel.gguf"], "", 10 << 30, [])
     monkeypatch.setattr(sys, "stdin", io.StringIO("q\n"))
-    assert pick([], [model], root) is None
+    assert pick([running], [model], root) is None
     out, err = capsys.readouterr()
-    assert not out and "\x1b" not in err and len(err.splitlines()) == 2
+    assert not out and "\x1b" not in err and len(err.splitlines()) == 3
     assert "10.0 GiB" in err
 
 

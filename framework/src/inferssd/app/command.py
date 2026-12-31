@@ -66,7 +66,7 @@ def _shards(value: str) -> str:
 def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     setting_names = ", ".join(schema()["properties"])
     descriptions = {
-        "chat": "choose a local GGUF and chat",
+        "chat": "chat with a running local model or choose a GGUF",
         "cli": "load a GGUF and chat in the terminal",
         "serve": "load a GGUF and start the OpenAI-compatible API",
     }
@@ -121,6 +121,11 @@ def _launch_options(parser: argparse.ArgumentParser, mode: str) -> None:
         "-m", "--model", type=path_type, help="local first GGUF shard (no download)"
     )
     if not legacy:
+        source.add_argument(
+            "--attach",
+            action="store_true",
+            help="require an existing local InferSSD serve (default port 8080)",
+        )
         parser.set_defaults(usage_error=parser.error)
     parser.add_argument("-hff", "--hf-file", help="exact GGUF path inside the Hugging Face repo")
     parser.add_argument(
@@ -173,7 +178,7 @@ def _launch_options(parser: argparse.ArgumentParser, mode: str) -> None:
         "--port",
         type=int,
         default=8080 if legacy else None,
-        help="local port (default 8080)",
+        help="local port (default 8080 for launch or --attach)",
     )
     parser.add_argument(
         "--context",
@@ -313,7 +318,7 @@ def run(args: argparse.Namespace) -> int:
     return _launch(args)
 
 
-def _validate(args: argparse.Namespace) -> None:
+def _validate(args: argparse.Namespace) -> bool:
     """Check explicit loading options before adding defaults, probing or launching."""
     from inferssd.app import hub
 
@@ -346,6 +351,29 @@ def _validate(args: argparse.Namespace) -> None:
             hub.check_filename(args.hf_file)
     except ValueError as exc:
         error(str(exc))
+    configure = bool(
+        args.shards
+        or args.overrides
+        or args.reprofile
+        or args.layer_events
+        or any(
+            x is not None
+            for x in (
+                args.context,
+                args.settings,
+                args.mmproj,
+                args.draft_model,
+                args.resources,
+                args.main_gpu,
+                args.split_mode,
+                args.tensor_split,
+                args.machine,
+                args.prompt_cache_mib,
+            )
+        )
+    )
+    if args.attach and (configure or args.model_dir is not None):
+        error("--attach cannot change model loading options")
     if args.settings is not None or args.overrides:
         try:
             # Validate before downloading. The launcher reads the file again to apply it
@@ -362,10 +390,11 @@ def _validate(args: argparse.Namespace) -> None:
     if args.max_tokens < 1:
         error("--max-tokens must be positive")
     if args.prompt is not None:
-        if not (args.model or args.hf_repo):
-            error("--prompt requires -m or -hf")
+        if not (args.attach or args.model or args.hf_repo):
+            error("--prompt requires -m, -hf or --attach")
     elif not sys.stdin.isatty() or not sys.stdout.isatty():
-        error("an interactive terminal is required; use -p with -m or -hf")
+        error("an interactive terminal is required; use -p with -m, -hf or --attach")
+    return configure
 
 
 def _available(port: int) -> None:
@@ -379,7 +408,7 @@ def _available(port: int) -> None:
             os.close(acquire_lock(str(lock)))
         except BlockingIOError as error:
             raise RuntimeError(
-                "Device in use. Stop the active service in its own terminal."
+                "Device in use. Stop the active service in its own terminal or use --attach."
             ) from error
     from inferssd.engine.core import NativeEffects
 
@@ -394,18 +423,34 @@ def _use_service(args: argparse.Namespace, ref: ServiceRef) -> int:
 
 
 def _select(args: argparse.Namespace) -> int:
+    from inferssd.app import service
     from inferssd.app.local_models import list_models
     from inferssd.app.picker import pick
 
-    _validate(args)
+    configure = _validate(args)
+    if args.attach:
+        return _use_service(args, service.attach(args.port or 8080))
+
     if args.model is None and args.hf_repo is None:
+        services = [] if configure else service.discover(args.port)
         root = (args.model_dir or data_directory() / "models").expanduser().absolute()
-        engine = deployment_for(args.resources or installed_resources())
-        models = list_models(root, engine.binary, explicit=args.model_dir is not None)
-        choice = pick([], models, root)
+        try:
+            engine = deployment_for(args.resources or installed_resources())
+            models = list_models(root, engine.binary, explicit=args.model_dir is not None)
+        except (OSError, ValueError, RuntimeError) as error:
+            if not services:
+                raise
+            print(f"Local models unavailable: {error}", file=sys.stderr)
+            models = []
+        choice = pick(services, models, root)
         if choice is None:
             return 0
-        assert isinstance(choice, Path)
+        if not isinstance(choice, Path):
+            return _use_service(args, service.verify(choice))
+        if services:
+            raise RuntimeError(
+                "Stop the running service in its own terminal before changing models."
+            )
         args.model = choice
 
     args.port = args.port or 8080

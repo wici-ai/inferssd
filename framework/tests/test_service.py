@@ -6,6 +6,7 @@ import io
 import json
 import multiprocessing
 import os
+import shutil
 import signal
 import threading
 import uuid
@@ -18,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from inferssd.app import command as app
-from inferssd.app import service
+from inferssd.app import service, session
 from inferssd.cli import main
 from inferssd.configuration.settings import host_platform
 from inferssd.engine import command, owned
@@ -471,3 +472,150 @@ def test_partial_reads_share_the_probe_deadline(live, monkeypatch):
         service.attach(live.port)
     assert clock.now == service.PROBE_SECONDS
     assert not live.posts
+
+
+def test_guarded_stream_shares_checked_socket_and_keeps_server(state, live):
+    ref = service.attach(live.port)
+    payload = dict(messages=[{"role": "user", "content": "question"}], stream=True)
+    with service.post(ref, payload) as response:
+        assert list(response) == [b"data: [DONE]\n"]
+    assert live.posts == [{**payload, "reasoning_effort": "low"}]
+    assert [path for path, _ in live.requests[-4:]] == [
+        "/health",
+        "/props",
+        "/v1/models",
+        "/v1/chat/completions",
+    ]
+    assert len({address for _, address in live.requests[-4:]}) == 1
+    assert service.attach(live.port) == ref
+    assert not (state / "runtime.lock").exists()
+    assert not (live.run / "STOP").exists()
+
+
+def test_attach_cli_has_no_engine_side_effects(live, state, monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        pytest.fail("tried to acquire or stop an engine")
+
+    for name in ("download", "default_policy", "acquire_lock", "deployment_for"):
+        monkeypatch.setattr(app, name, forbidden)
+    monkeypatch.setattr(command, "run_native", forbidden)
+    live.stream = (
+        'data: {"choices":[{"delta":{"content":"\u4f60\u597d"}}]}\n\ndata: [DONE]\n'.encode()
+    )
+    before = set(state.rglob("*"))
+    assert main(["chat", "--attach", "--port", str(live.port), "-p", "ask", "-n", "16"]) == 0
+    assert capsys.readouterr().out == "\u4f60\u597d\n"
+    assert live.posts == [
+        {
+            "messages": [{"role": "user", "content": "ask"}],
+            "max_tokens": 16,
+            "stream": True,
+            "reasoning_effort": "low",
+        }
+    ]
+    assert set(state.rglob("*")) == before
+    assert service.attach(live.port).run_id == live.run.name
+
+
+def test_same_name_directory_replacement_invalidates_reference(live):
+    ref = service.attach(live.port)
+    old = live.run.rename(live.run.with_name("previous"))
+    shutil.copytree(old, live.run)
+    with pytest.raises(service.ServiceError, match="changed"):
+        service.check_process(ref)
+
+
+@pytest.mark.parametrize("fault", ["alias", "model", "health", "closed", "replaced", "stopped"])
+def test_lost_identity_does_not_post(live, fault):
+    ref = service.attach(live.port)
+    if fault == "alias":
+        live.responses["/v1/models"]["data"][0]["id"] = "other"
+    elif fault == "model":
+        live.responses["/props"]["model_path"] = str(live.model.parent.parent / live.model.name)
+    elif fault == "health":
+        live.responses["/health"]["status"] = "loading"
+    elif fault == "closed":
+        live.close = "/v1/models"
+    elif fault == "replaced":
+        live.last_get = lambda: service.publish_ready(live.run.parent / uuid.uuid4().hex, live.port)
+    else:
+        live.last_get = lambda: (live.run / "STOP").touch()
+    with pytest.raises(service.ServiceError):
+        with service.post(ref, {"messages": []}):
+            pytest.fail("sent prompt")
+    assert not live.posts
+
+
+def test_no_reconnect_during_a_turn(live):
+    ref = service.attach(live.port)
+    live.requests.clear()
+    live.close = "/props"
+    with pytest.raises(service.ServiceError):
+        with service.post(ref, {"messages": []}):
+            pytest.fail("unexpected reconnect")
+    assert [path for path, _ in live.requests] == ["/health", "/props"]
+
+
+def test_new_server_on_same_port_does_not_receive_history(state):
+    with loopback(state) as first:
+        records(state, first.port, first.model)
+        ref = service.attach(first.port)
+        with service.post(ref, {"messages": []}) as response:
+            response.read()
+    # New run, same PID, endpoint, model name and path.
+    with loopback(state, first.port) as second:
+        records(state, second.port, second.model)
+        with pytest.raises(service.ServiceError, match="changed"):
+            with service.post(ref, {"messages": [{"role": "user", "content": "old history"}]}):
+                pytest.fail("replayed history")
+        assert not second.requests
+
+
+def test_busy_service_does_not_retry(live):
+    live.status["/v1/chat/completions"] = 503
+    ref = service.attach(live.port)
+    with pytest.raises(RuntimeError, match="busy"):
+        with service.post(ref, {"messages": []}):
+            pytest.fail("accepted busy server")
+    assert len(live.posts) == 1
+    assert service.verify(ref) == ref
+
+
+def test_two_sessions_keep_independent_histories_after_busy(live, monkeypatch, capsys):
+    first = service.attach(live.port)
+
+    def ask(question, answer):
+        delta = {"choices": [{"delta": {"content": answer}}]}
+        live.stream = f"data: {json.dumps(delta)}\n\ndata: [DONE]\n".encode()
+        return question
+
+    def second_inputs():
+        yield ask("B1", "reply B1")
+        live.status["/v1/chat/completions"] = 503
+        yield "B busy"
+        live.status.clear()
+        yield ask("B2", "reply B2")
+        yield "/exit"
+
+    def first_inputs():
+        yield ask("A1", "reply A1")
+        # Keep A's conversation open while B uses the same slot, without racing input threads.
+        with monkeypatch.context() as other:
+            other.setattr("builtins.input", second_inputs().__next__)
+            assert session.run(service.attach(live.port), None, 16) == 0
+        yield ask("A2", "reply A2")
+        yield "/exit"
+
+    monkeypatch.setattr("builtins.input", first_inputs().__next__)
+    assert session.run(first, None, 16) == 0
+    assert [[m["content"] for m in post["messages"]] for post in live.posts] == [
+        ["A1"],
+        ["B1"],
+        ["B1", "reply B1", "B busy"],
+        ["B1", "reply B1", "B2"],
+        ["A1", "reply A1", "A2"],
+    ]
+    output = capsys.readouterr()
+    assert output.err.count("server is busy") == 1
+    assert output.out.splitlines() == ["reply A1", "reply B1", "reply B2", "reply A2"]
+    assert service.verify(first) == first

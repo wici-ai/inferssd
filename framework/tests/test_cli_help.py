@@ -15,7 +15,7 @@ from inferssd.launch.typed import PROFILES
         ["--version", "chat", "-hf", "org/repo", "-p", "hello"],
         ["--version", "models"],
         ["--version", "doctor", "--json"],
-        ["--json", "chat", "-m", "demo.gguf", "-p", "hello"],
+        ["--json", "chat", "--attach", "-p", "hello"],
     ],
 )
 def test_conflicting_root_flags_never_run_the_command(args, monkeypatch, capsys):
