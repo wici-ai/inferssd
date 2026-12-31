@@ -26,6 +26,9 @@ struct llama_direct_scratch {
     // Lazily allocates or grows an aligned bounce buffer on first bounce need.
     void * ensure(size_t alignment, size_t bytes);
     void   reset() noexcept;
+
+    // Monotonic count of OS allocations performed by llama_direct_scratch::ensure() (for tests).
+    static uint64_t allocation_count() noexcept;
 };
 
 struct llama_file {

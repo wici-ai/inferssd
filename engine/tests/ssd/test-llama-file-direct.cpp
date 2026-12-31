@@ -197,7 +197,8 @@ int main() {
             }
         }
 
-        // 4. Alias safety: scratch == ptr must not corrupt output.
+        // 4. Alias safety: scratch == ptr (including lazy scratch whose aligned bounce window
+        //    exceeds scratch.cap) must not free or corrupt the destination.
         {
             const size_t step = std::max<size_t>(align, 4096);
             aligned_buf aliased(step, 8 * step);
@@ -205,6 +206,18 @@ int main() {
             const size_t len = 1379;
             file.read_raw_at(aliased.ptr, file_size - len, len, aliased.ptr, aliased.cap);
             require(std::memcmp(aliased.ptr, expected.data() + file_size - len, len) == 0, "scratch==ptr alias mismatch");
+
+            llama_direct_scratch lazy_aliased;
+            void * p = lazy_aliased.ensure(step, step);
+            require(p != nullptr && lazy_aliased.cap == step, "lazy alias setup failed");
+            std::memset(p, 0xDD, step);
+            // Offset 1 with len == step straddles two aligned blocks (aligned window == 2 * step > cap);
+            // read_raw_at must fall back to a separate bounce buffer without growing/freeing p.
+            file.read_raw_at(p, 1, step, lazy_aliased);
+            require(lazy_aliased.ptr == p && lazy_aliased.cap == step,
+                    "lazy scratch grew and freed aliased destination pointer");
+            require(std::memcmp(p, expected.data() + 1, step) == 0,
+                    "lazy scratch aliased read_raw_at mismatch");
         }
 
         // 5. Sequential seek / tell / read_raw / read_raw_unsafe including aligned EOF tail.

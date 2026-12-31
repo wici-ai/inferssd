@@ -3,6 +3,7 @@
 // tail-first elastic eviction with device/unified filters, allocation-failure rollback, and
 // destructor pointer restoration.
 #include "ssd/expert-homes.h"
+#include "llama-mmap.h"
 #include "ggml-ssd/place/runtime-policy.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -28,6 +29,8 @@ void require(bool ok, const std::string & msg) {
 
 struct mock_buf_ctx {
     std::vector<uint8_t> storage;
+    size_t base_offset = 0;
+    size_t logical_size = 0;
     std::atomic<int> * live_buffers = nullptr;
 };
 
@@ -35,6 +38,7 @@ struct mock_gpu_state {
     const char * name = "MOCK_GPU";
     bool unified = false;
     bool host_accessible = false;
+    bool page_aligned = false;
     int fail_after_allocs = -1; // >= 0: fail alloc once alloc_count reaches this
     int alloc_count = 0;
     bool expose_alloc_failure = false;
@@ -122,7 +126,7 @@ static void mock_buf_free(ggml_backend_buffer_t buffer) {
 }
 static void * mock_buf_get_base(ggml_backend_buffer_t buffer) {
     auto * ctx = static_cast<mock_buf_ctx *>(buffer->context);
-    return ctx->storage.data();
+    return ctx->storage.data() + ctx->base_offset;
 }
 static enum ggml_status mock_buf_init_tensor(ggml_backend_buffer_t, ggml_tensor *) {
     return GGML_STATUS_SUCCESS;
@@ -138,7 +142,7 @@ static void mock_buf_get_tensor(ggml_backend_buffer_t, const ggml_tensor * tenso
 }
 static void mock_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = static_cast<mock_buf_ctx *>(buffer->context);
-    std::memset(ctx->storage.data(), value, ctx->storage.size());
+    std::memset(ctx->storage.data() + ctx->base_offset, value, ctx->logical_size);
 }
 
 static const char * mock_buft_get_name(ggml_backend_buffer_type_t buft) {
@@ -155,7 +159,16 @@ static ggml_backend_buffer_t mock_buft_alloc(ggml_backend_buffer_type_t buft, si
     }
     ++st->alloc_count;
     auto * ctx = new mock_buf_ctx();
-    ctx->storage.resize(size, 0);
+    ctx->logical_size = size;
+    if (st->page_aligned) {
+        constexpr size_t kAlign = 4096;
+        ctx->storage.resize(size + kAlign, 0);
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(ctx->storage.data());
+        const uintptr_t aligned = (raw + kAlign - 1) & ~(kAlign - 1);
+        ctx->base_offset = static_cast<size_t>(aligned - raw);
+    } else {
+        ctx->storage.resize(size, 0);
+    }
     ctx->live_buffers = &st->live_buffers;
     st->live_buffers.fetch_add(1, std::memory_order_relaxed);
     ggml_backend_buffer_i iface{};
@@ -168,7 +181,10 @@ static ggml_backend_buffer_t mock_buft_alloc(ggml_backend_buffer_type_t buft, si
     iface.clear = mock_buf_clear;
     return ggml_backend_buffer_init(buft, iface, ctx, size);
 }
-static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t) { return 64; }
+static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t buft) {
+    const auto * st = static_cast<const mock_gpu_state *>(buft->context);
+    return (st && st->page_aligned) ? 4096 : 64;
+}
 static size_t mock_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor * tensor) {
     return ggml_nbytes(tensor);
 }
@@ -249,14 +265,17 @@ struct temp_weights_file {
     std::filesystem::path path;
     std::vector<size_t> offsets;
 
-    temp_weights_file(const std::string & tag, const std::vector<ggml_tensor *> & tensors) {
+    temp_weights_file(const std::string & tag, const std::vector<ggml_tensor *> & tensors, size_t pad_bytes = 32) {
         path = std::filesystem::temp_directory_path() / ("inferssd-expert-homes-" + tag + ".bin");
         std::FILE * f = std::fopen(path.string().c_str(), "wb");
         require(f != nullptr, "failed to create temp weights file");
-        // Deliberately start at a non-4K-aligned offset (32 bytes, like GGUF) to test unaligned direct I/O spans.
-        std::vector<uint8_t> pad(32, 0xA5);
-        require(std::fwrite(pad.data(), 1, pad.size(), f) == pad.size(), "fwrite header failed");
-        size_t off = pad.size();
+        // Default 32-byte pad tests unaligned GGUF spans; pad_bytes=0 tests 4K-aligned direct I/O spans.
+        size_t off = 0;
+        if (pad_bytes > 0) {
+            std::vector<uint8_t> pad(pad_bytes, 0xA5);
+            require(std::fwrite(pad.data(), 1, pad.size(), f) == pad.size(), "fwrite header failed");
+            off = pad.size();
+        }
         for (auto * t : tensors) {
             offsets.push_back(off);
             const size_t sz = ggml_nbytes(t);
@@ -946,6 +965,42 @@ void test_oom_backoff_and_device_ceiling() {
     }
 }
 
+void test_aligned_direct_load_no_scratch_alloc() {
+    for (bool host_accessible : { true, false }) {
+        mock_gpu_state gpu;
+        init_mock_gpu(gpu, host_accessible ? "MOCK_UMA_ALIGNED" : "MOCK_DISC_ALIGNED",
+                      /*unified=*/host_accessible, host_accessible);
+        gpu.page_aligned = host_accessible;
+
+        constexpr int n_layers = 4;
+        constexpr int per_layer = 3; // 8 KiB each (multiple of 4 KiB direct I/O alignment)
+        host_tensor_fixture fix(n_layers, per_layer, 64, 32);
+        temp_weights_file file(host_accessible ? "aligned-uma" : "aligned-disc", fix.tensors, /*pad_bytes=*/0);
+
+        llama_expert_homes homes;
+        homes.add_file(file.path.string());
+        for (int il = 0; il < n_layers; ++il) {
+            for (int r = 0; r < per_layer; ++r) {
+                const size_t idx = size_t(il * per_layer + r);
+                homes.add_tensor(il, &gpu.buft, fix.tensors[idx], 0u, file.offsets[idx]);
+            }
+        }
+        homes.finish();
+
+        const uint64_t allocs_before = llama_direct_scratch::allocation_count();
+        const size_t held = homes.hold_to(n_layers);
+        const uint64_t allocs_after = llama_direct_scratch::allocation_count();
+
+        require(held == homes.total_bytes() && homes.all_held(),
+                "aligned expert homes load did not hold all layers");
+        require(allocs_after == allocs_before,
+                "aligned expert homes direct load allocated bounce scratch unexpectedly");
+        for (size_t idx = 0; idx < fix.tensors.size(); ++idx) {
+            verify_tensor_bytes(fix.tensors[idx], fix.orig_data[idx]);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -957,6 +1012,7 @@ int main() {
         test_uma_coverage_preserving_homing();
         test_discrete_tier_partial_homing();
         test_oom_backoff_and_device_ceiling();
+        test_aligned_direct_load_no_scratch_alloc();
         std::printf("expert homes: UMA direct I/O, discrete direct I/O ring, host-copy fallback, eligibility, tail eviction, rollback, OOM backoff/ceiling, UMA/discrete elastic coverage homing and teardown passed\n");
         return 0;
     } catch (const std::exception & e) {

@@ -1763,6 +1763,84 @@ void test_direct_io_hold_async_uma_and_rollback() {
                 ggml_backend_buffer_free(host_buf);
                 ggml_free(ctx);
             }
+
+            // 4c: Aligned direct upload worker must not eagerly allocate slot_usable_bytes bounce scratch.
+            // Supplying an unallocatably large virtual slot_usable_bytes (16 TiB) with real aligned staging
+            // slots fails immediately if upload_worker reverts to eager aligned_scratch(align, slot_usable_bytes),
+            // and passes with zero llama_direct_scratch allocations on the zero-copy fast path.
+            {
+                const size_t span_bytes = std::max<size_t>(align, 4096) * 8; // 32 KiB, block-aligned
+                const size_t second_off = span_bytes + 128 * 1024;           // > LLAMA_DIRECT_COALESCE_MAX_GAP
+                const size_t aligned_file_size = second_off + span_bytes;
+                const fs::path aligned_path = tmp_dir / "aligned-upload.bin";
+                std::vector<uint8_t> aligned_bytes(aligned_file_size);
+                for (size_t i = 0; i < aligned_file_size; ++i) {
+                    aligned_bytes[i] = static_cast<uint8_t>((i * 73 + (i >> 8) * 19 + 7) & 0xff);
+                }
+                {
+                    std::ofstream ofs(aligned_path, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char *>(aligned_bytes.data()),
+                              static_cast<std::streamsize>(aligned_bytes.size()));
+                    require(ofs.good(), "direct_transfer[lazy-upload]: failed to write aligned backing file");
+                }
+                std::vector<std::unique_ptr<llama_file>> aligned_files;
+                aligned_files.push_back(std::make_unique<llama_file>(
+                    aligned_path.string().c_str(), "rb", /*use_direct_io=*/true));
+                const size_t a = aligned_files[0]->read_alignment();
+
+                mock_gpu_state gpu;
+                init_mock_gpu(gpu, "MOCK_DIRECT_LAZY", /*unified=*/false, /*has_host_buft=*/true);
+                gpu.support_async = true;
+
+                ggml_init_params p{ ggml_tensor_overhead() * 8, nullptr, true };
+                ggml_context * ctx = ggml_init(p);
+                require(ctx != nullptr, "direct_transfer[lazy-upload]: ggml_init failed");
+                ggml_backend_buffer_t dev_buf = ggml_backend_buft_alloc_buffer(&gpu.dev_buft, 2 * span_bytes);
+                require(dev_buf != nullptr, "direct_transfer[lazy-upload]: dev_buf alloc failed");
+                uint8_t * dev_base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(dev_buf));
+                ggml_tensor * t0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(span_bytes / sizeof(float)));
+                ggml_tensor * t1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(span_bytes / sizeof(float)));
+                t0->buffer = dev_buf;
+                t0->data   = dev_base;
+                t1->buffer = dev_buf;
+                t1->data   = dev_base + span_bytes;
+
+                std::vector<llama_direct_device_span> aligned_spans = {
+                    { 0, 0,          t0, 0, span_bytes },
+                    { 0, second_off, t1, 0, span_bytes },
+                };
+
+                const size_t real_usable = llama_direct_upload_slot_usable_bytes(span_bytes, a);
+                const size_t huge_usable = (size_t(1) << 44) & ~(a - 1); // 16 TiB, unallocatable eagerly
+                {
+                    llama_direct_upload_ring ring;
+                    require(ring.init(&gpu.dev, 4, 2, real_usable + a, nullptr, "test_direct_lazy"),
+                            "direct_transfer[lazy-upload]: ring.init failed");
+                    const size_t saved_slot_alloc = ring.slot_alloc_bytes;
+                    ring.slot_alloc_bytes = huge_usable + a;
+
+                    const uint64_t allocs_before = llama_direct_scratch::allocation_count();
+                    const bool ok = llama_direct_upload_to_device(
+                        ring, aligned_files, aligned_spans, a, huge_usable, "test_direct_lazy");
+                    const uint64_t allocs_after = llama_direct_scratch::allocation_count();
+                    ring.slot_alloc_bytes = saved_slot_alloc;
+
+                    require(ok, "direct_transfer[lazy-upload]: aligned direct upload failed");
+                    require(allocs_after == allocs_before,
+                            "direct_transfer[lazy-upload]: aligned direct upload allocated bounce scratch");
+                }
+
+                std::vector<uint8_t> got0(span_bytes), got1(span_bytes);
+                ggml_backend_tensor_get(t0, got0.data(), 0, span_bytes);
+                ggml_backend_tensor_get(t1, got1.data(), 0, span_bytes);
+                require(std::memcmp(got0.data(), aligned_bytes.data(), span_bytes) == 0,
+                        "direct_transfer[lazy-upload]: tensor 0 payload mismatch");
+                require(std::memcmp(got1.data(), aligned_bytes.data() + second_off, span_bytes) == 0,
+                        "direct_transfer[lazy-upload]: tensor 1 payload mismatch");
+
+                ggml_backend_buffer_free(dev_buf);
+                ggml_free(ctx);
+            }
         }
     }
 }
