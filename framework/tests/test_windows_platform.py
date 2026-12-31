@@ -691,7 +691,9 @@ def test_owned_process_confirm_listener_uses_worker_published_job_pids(tmp_path,
 def test_windows_resources_owned_pids_queries_worker_job(monkeypatch):
     monkeypatch.setattr(win32, "job_processes", lambda _job: [77, 10, 5])
     assert windows_resources.Resources(policy()).owned_pids() == [5, 10, 77]
-    monkeypatch.setattr(win32, "job_processes", lambda _job: (_ for _ in ()).throw(OSError("no job")))
+    monkeypatch.setattr(
+        win32, "job_processes", lambda _job: (_ for _ in ()).throw(OSError("no job"))
+    )
     assert windows_resources.Resources(policy()).owned_pids() is None
 
 
