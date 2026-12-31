@@ -67,7 +67,12 @@ mkdir -p "$HOME"
 
 echo "== Unpacked"
 "$package/bin/inferssd" --version
-"$package/bin/inferssd" serve --help >/dev/null
+for command in chat cli serve models doctor; do
+    "$package/bin/inferssd" "$command" --help >/dev/null
+done
+for client in codex claude; do
+    "$package/bin/inferssd" start "$client" --help >/dev/null
+done
 "$package/bin/inferssd-server" --list-devices 2>&1 | grep -A3 '^Available devices'
 
 echo "== Installed by scripts/install.sh from a package list"

@@ -159,8 +159,9 @@ def main() -> None:
     command = str(package / "bin/inferssd.exe")
     version = json.loads(subprocess.check_output([command, "--version", "--json"]))
     assert {"gemma4", "qwen4exp"} <= set(version["capabilities"]["model_profiles"])
-    subprocess.run([command, "cli", "--help"], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([command, "serve", "--help"], check=True, stdout=subprocess.DEVNULL)
+    for subcommand in (["chat"], ["cli"], ["serve"], ["models"], ["doctor"],
+                       ["start", "codex"], ["start", "claude"]):
+        subprocess.run([command, *subcommand, "--help"], check=True, stdout=subprocess.DEVNULL)
     argument = 'space \u4f60\u597d "quoted" C:\\trailing\\'
     rejected = subprocess.run([command, "serve", "-m", "unused.gguf", "--port", argument],
                               check=False, capture_output=True, encoding="utf-8")
