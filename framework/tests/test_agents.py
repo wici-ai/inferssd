@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from inferssd.app import agents
-from inferssd.app.agents import Client, discovery, process, resolve_client
+from inferssd.app.agents import Client, discovery, process, resolve_client, run_client
 from inferssd.cli import main
 
 
@@ -46,15 +46,44 @@ def executable(path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows executable format")
 @pytest.mark.parametrize("name", ["codex", "claude"])
-def test_invalid_windows_client_fails_diagnosis(name, tmp_path, monkeypatch, capsys):
+def test_invalid_windows_client_prevents_download_and_fails_diagnosis(
+    name, tmp_path, monkeypatch, capsys
+):
+    from inferssd.app import command
+
     malformed = executable(tmp_path / "bin" / (name + ".exe"))
     malformed.write_bytes(b"not a program")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(command, "_available", lambda *args: pytest.fail("late client check"))
+    if name == "codex":
+        assert main(["start", name, "-hf", "org/repo"]) == 1
+        assert "trusted" in capsys.readouterr().err
     assert main(["doctor", "--agent", name, "--json"]) == 1
     checks = json.loads(capsys.readouterr().out)["checks"]
     assert [item["status"] for item in checks if item["id"] == "agent"] == ["fail"]
     valid = executable(tmp_path / "other" / malformed.name)
     monkeypatch.setenv("PATH", os.pathsep.join(map(str, [malformed.parent, valid.parent])))
     assert resolve_client(name).path == valid.resolve()
+    assert not Path(os.environ["INFERSSD_HOME"]).exists()
+
+
+@pytest.mark.parametrize("name", ["codex"])
+@pytest.mark.parametrize("args", [["--attach"], ["-m", "unused.gguf"], ["-hf", "org/repo"]])
+def test_missing_client_fails_before_service_or_launch(name, args, monkeypatch, capsys):
+    from inferssd.app import command, service
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("service or launch work before checking the client")
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(command, "download", unexpected)
+    monkeypatch.setattr(command, "acquire_lock", unexpected)
+    monkeypatch.setattr(service, "discover", unexpected)
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    assert main(["start", name, *args]) == 1
+    assert name in capsys.readouterr().err.lower()
     assert not Path(os.environ["INFERSSD_HOME"]).exists()
 
 
@@ -167,6 +196,23 @@ def test_windows_npm_refuses_redirected_entry(tmp_path, monkeypatch):
         resolve_client("codex")
 
 
+@pytest.mark.parametrize("model", ["", "  ", "-m", " --help", "a\nb", "a\x00b", "bad\x7f"])
+def test_no_model_option_injection(tmp_path, model):
+    with pytest.raises(RuntimeError, match="model ID"):
+        run_client(Client("codex", tmp_path / "missing"), model, 8080, lambda: pytest.fail())
+
+
+@pytest.mark.parametrize("port", [0, 65536, -1, True, "8080"])
+def test_port_must_be_integer_in_range(tmp_path, port):
+    with pytest.raises(RuntimeError, match="port"):
+        run_client(Client("codex", tmp_path / "missing"), "demo", port, lambda: pytest.fail())
+
+
+def test_discovery_does_not_enable_an_unconfigured_launcher(tmp_path):
+    with pytest.raises(RuntimeError, match="Unsupported coding client"):
+        run_client(Client("claude", tmp_path / "unused"), "demo", 8080, lambda: pytest.fail())
+
+
 def fake_client(tmp_path, name, source):
     # Substitute an interpreter for the npm node executable so Windows exercises the actual
     # suspended launch, job assignment and argv handling without installing external tools.
@@ -178,21 +224,27 @@ def fake_client(tmp_path, name, source):
 _CAPTURE = """
 import json, os, sys
 from pathlib import Path
+env = os.environ
+home = Path(env["CODEX_HOME"])
 record = {
     "argv": sys.argv[1:],
     "cwd": str(Path.cwd()),
-    "home": os.environ["TEST_CLIENT_HOME"],
-    "leaked": "private-sentinel" in os.environ.values(),
+    "home": str(home),
+    "leaked": "private-sentinel" in env.values(),
+    "toml": (home / "config.toml").read_text() if "CODEX_HOME" in env else None,
+    "url": env.get("ANTHROPIC_BASE_URL"),
+    "local_token": env.get("ANTHROPIC_AUTH_TOKEN") == "inferssd-local",
+    "claude_context": env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
 }
 Path("result.json").write_text(json.dumps(record), encoding="utf-8")
 """
 
 
-@pytest.mark.parametrize("name,code", [("codex", 0), ("claude", 7)])
-def test_isolated_process_environment(tmp_path, monkeypatch, name, code):
+@pytest.mark.parametrize("name,code", [("codex", 0), ("codex", 7)])
+def test_session_uses_only_temporary_config(tmp_path, monkeypatch, capsys, name, code):
     original = tmp_path / "personal"
     original.mkdir()
-    settings = original / ("config.toml" if name == "codex" else "settings.json")
+    settings = original / "config.toml"
     settings.write_text("private-sentinel", encoding="utf-8")
     for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
         monkeypatch.setenv(key, str(original))
@@ -216,11 +268,7 @@ def test_isolated_process_environment(tmp_path, monkeypatch, name, code):
         monkeypatch.setenv(key, "private-sentinel")
     client = fake_client(tmp_path, name, _CAPTURE + f"sys.exit({code})\n")
     model = '\u6a21\u578b "demo" & %HOME% ! $(whoami)'
-    with agents._client_home(name) as home:
-        env = agents._environment()
-        assert "CODEX_HOME" not in env and "CLAUDE_CONFIG_DIR" not in env
-        env["TEST_CLIENT_HOME"] = str(home)
-        assert process.supervise(client.command() + [model], env, lambda: None) == code
+    assert run_client(client, model, 18080, lambda: None) == code
     result = json.loads(Path("result.json").read_text(encoding="utf-8"))
     assert not result["leaked"]
     assert Path(result["cwd"]) == Path.cwd()
@@ -230,32 +278,111 @@ def test_isolated_process_environment(tmp_path, monkeypatch, name, code):
     assert os.environ["CODEX_HOME"] == str(original)
     assert list(original.iterdir()) == [settings]
     assert settings.read_text() == "private-sentinel"
-    assert result["argv"] == [model]
+    assert "private-sentinel" not in capsys.readouterr().err
+    assert Path(result["home"]).parent == Path.home()
+    assert Path(result["home"]).name.startswith(".inferssd-codex-")
+    assert not list(Path.home().iterdir())
+    assert result["argv"] == [
+        "--model",
+        model,
+        "--sandbox",
+        "read-only",
+        "--ask-for-approval",
+        "on-request",
+        "-c",
+        'web_search="disabled"',
+        "-c",
+        'model_provider="inferssd"',
+        "-c",
+        'model_providers.inferssd.base_url="http://127.0.0.1:18080/v1"',
+        "-c",
+        "features.plugins=false",
+        "-c",
+        "check_for_update_on_startup=false",
+    ]
+    assert result["url"] is None and not result["local_token"]
+    assert result["toml"].splitlines() == [
+        'model_provider = "inferssd"',
+        'sandbox_mode = "read-only"',
+        'approval_policy = "on-request"',
+        'web_search = "disabled"',
+        "",
+        "[model_providers.inferssd]",
+        'name = "InferSSD"',
+        'base_url = "http://127.0.0.1:18080/v1"',
+        'wire_api = "responses"',
+        "requires_openai_auth = false",
+    ]
 
 
-def test_parallel_sessions_have_different_homes():
+def test_verified_context_window_is_scoped_to_the_active_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000")
+    client = fake_client(tmp_path, "codex", _CAPTURE)
+    assert run_client(client, "demo", 18080, lambda: None, n_ctx=32768) == 0
+    result = json.loads(Path("result.json").read_text(encoding="utf-8"))
+    root, _, provider = result["toml"].partition("[model_providers.inferssd]")
+    assert "model_context_window = 32768" in root.splitlines()
+    assert "model_context_window" not in provider
+    assert result["argv"][-2:] == ["-c", "model_context_window=32768"]
+    assert result["claude_context"] is None
+    assert os.environ["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "1000000"
+
+
+@pytest.mark.parametrize("n_ctx", [None, 0, -1, True, 3.5, "32768\nignore = true"])
+def test_unverified_context_is_omitted(tmp_path, n_ctx):
+    env = {}
+    args = agents.codex.prepare(tmp_path, env, "demo", 8080, n_ctx=n_ctx)
+    assert all("model_context_window" not in arg for arg in args)
+    assert "model_context_window" not in (tmp_path / "config.toml").read_text(encoding="utf-8")
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in env
+
+
+def test_parallel_sessions_have_different_homes(tmp_path, monkeypatch):
     homes = set()
     ready = threading.Barrier(2, timeout=10)
 
-    def check():
-        with agents._client_home("codex") as home:
-            homes.add(home)
-            ready.wait()
-            assert all(path.is_dir() for path in homes)
-            ready.wait()
+    def check(argv, env, verify):
+        home = Path(env["CODEX_HOME"])
+        homes.add(home)
+        ready.wait()
+        assert all((path / "config.toml").exists() for path in homes)
+        ready.wait()
+        return 0
 
+    monkeypatch.setattr(process, "supervise", check)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        calls = [pool.submit(check) for _ in range(2)]
-        for call in calls:
-            call.result()
+        client = Client("codex", tmp_path / "fake")
+        calls = [pool.submit(run_client, client, "demo", 8080, lambda: None) for _ in range(2)]
+        assert [call.result() for call in calls] == [0, 0]
     assert len(homes) == 2
     assert not any(path.exists() for path in homes)
+
+
+def test_startup_error_removes_home(tmp_path, monkeypatch):
+    homes = []
+    prepare = agents.codex.prepare
+
+    def capture(home, *args, **kwargs):
+        homes.append(home)
+        return prepare(home, *args, **kwargs)
+
+    monkeypatch.setattr(agents.codex, "prepare", capture)
+    with pytest.raises(RuntimeError, match="codex"):
+        run_client(Client("codex", tmp_path / "missing.exe"), "demo", 8080, lambda: None)
+    assert len(homes) == 1 and not homes[0].exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows file sharing")
 def test_cleanup_waits_for_open_files(monkeypatch):
     held = []
+    homes = []
     delays = []
+
+    def simulate_client(argv, env, verify):
+        home = Path(env["CODEX_HOME"])
+        homes.append(home)
+        held.append((home / "config.toml").open("rb"))
+        return 7
 
     def release(delay):
         delays.append(delay)
@@ -263,10 +390,10 @@ def test_cleanup_waits_for_open_files(monkeypatch):
             held[0].close()
 
     monkeypatch.setattr(agents.time, "sleep", release)
+    monkeypatch.setattr(process, "supervise", simulate_client)
     try:
-        with agents._client_home("codex") as home:
-            held.append((home / "busy").open("wb"))
-        assert len(delays) == 2 and not home.exists()
+        assert run_client(Client("codex", Path("unused")), "demo", 8080, lambda: None) == 7
+        assert len(delays) == 2 and not homes[0].exists()
     finally:
         for file in held:
             file.close()
@@ -285,9 +412,22 @@ def test_cleanup_reports_persistent_lock(monkeypatch):
         held.close()
 
 
+def test_service_change_before_spawn(tmp_path, monkeypatch):
+    calls = []
+
+    def verify():
+        calls.append(True)
+        if len(calls) > 1:
+            raise RuntimeError("service changed")
+
+    monkeypatch.setattr(process, "supervise", lambda *args: pytest.fail("client started"))
+    with pytest.raises(RuntimeError, match="service changed"):
+        run_client(Client("codex", tmp_path / "unused"), "demo", 8080, verify)
+
+
 @pytest.mark.parametrize("failure", [KeyboardInterrupt, RuntimeError])
 def test_service_loss_or_interrupt_reaps_client_and_helper(tmp_path, failure):
-    # Each process holds a distinct port. Both must be released before the private session ends.
+    # Each process holds a distinct port. Both must be released before run_client returns.
     script = """
 import json, os, socket, subprocess, sys, time
 from pathlib import Path
@@ -297,7 +437,7 @@ with socket.socket() as sock:
     if "helper" not in sys.argv:
         subprocess.Popen([sys.executable, __file__, "helper"])
     name = "helper" if "helper" in sys.argv else "parent"
-    Path(name).write_text(json.dumps([sock.getsockname()[1], os.environ["TEST_CLIENT_HOME"]]))
+    Path(name).write_text(json.dumps([sock.getsockname()[1], os.environ["CODEX_HOME"]]))
     time.sleep(30)
 """
     client = fake_client(tmp_path, "codex", script)
@@ -308,10 +448,7 @@ with socket.socket() as sock:
             raise failure("service lost")
 
     with pytest.raises(failure, match="service lost"):
-        with agents._client_home(client.name) as home:
-            env = agents._environment()
-            env["TEST_CLIENT_HOME"] = str(home)
-            process.supervise(client.command(), env, verify)
+        run_client(client, "demo", 8080, verify)
     for path in ports:
         port, home = json.loads(path.read_text())
         assert not Path(home).exists()

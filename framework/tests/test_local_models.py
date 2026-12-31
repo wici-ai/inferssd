@@ -195,14 +195,15 @@ def test_quit_or_eof_cancels_the_menu(root, monkeypatch, reply):
     assert pick([], model_files(root), root) is None
 
 
-@pytest.mark.parametrize("command", [["chat"]])
+@pytest.mark.parametrize("command", [["chat"], ["start", "codex"]])
 @pytest.mark.parametrize("redirect", ["stdin", "stdout"])
 def test_redirected_terminal_does_not_enter_picker(root, monkeypatch, command, redirect):
-    from inferssd.app import service
+    from inferssd.app import agents, service
 
     def unexpected(*args):
-        pytest.fail("terminal check must precede model discovery")
+        pytest.fail("terminal check must precede model and client discovery")
 
+    monkeypatch.setattr(agents, "resolve_client", unexpected)
     monkeypatch.setattr(service, "discover", unexpected)
     for name in ("stdin", "stdout"):
         stream = io.StringIO()

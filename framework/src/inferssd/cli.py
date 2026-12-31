@@ -48,11 +48,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     add_profile_command(commands)
     add_diffusion_command(commands)
     args = parser.parse_args(arguments)
-    if args.command in ("chat", "doctor", "models"):
+    if args.command in ("chat", "start", "doctor", "models"):
         if args.version:
             args.usage_error("--version must be used without a command")
         if args.root_json:
-            if args.command == "chat":
+            if args.command in ("chat", "start"):
                 args.usage_error("--json is not supported by this command")
             args.json = True
     if args.command == "profile":
@@ -70,7 +70,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, RuntimeError, SubprocessError, HTTPException) as error:
-        if args.command in ("chat", "doctor", "models"):
+        if args.command in ("chat", "start", "doctor", "models"):
             print(f"inferssd {args.command}: {error}", file=sys.stderr)
             return 1
         parser.exit(2, f"inferssd: {error}\n")

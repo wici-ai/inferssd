@@ -1,4 +1,4 @@
-"""Interaction, history boundaries and launch routing for the public chat command."""
+"""Interaction, history boundaries and launch routing for the public chat and start commands."""
 
 import io
 import json
@@ -10,7 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from inferssd.app import command, hub, service, session
+from inferssd.app import agents, command, hub, service, session
+from inferssd.app.local_models import ModelOption
 from inferssd.cli import main
 from inferssd.engine import command as engine
 from inferssd.launch.resources import EngineResources
@@ -312,7 +313,7 @@ def test_reject_before_download(monkeypatch, tmp_path, option, code):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("command_line", [["chat", "-p", "Q"]])
+@pytest.mark.parametrize("command_line", [["chat", "-p", "Q"], ["start", "codex"]])
 @pytest.mark.parametrize(
     "option",
     [
@@ -341,6 +342,7 @@ def test_bad_loading_value_precedes_all_side_effects(tmp_path, monkeypatch, comm
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("INFERSSD_HOME", str(tmp_path))
     terminal(monkeypatch)
+    monkeypatch.setattr(agents, "resolve_client", unexpected)
     monkeypatch.setattr(command, "_available", unexpected)
     monkeypatch.setattr(command, "download", unexpected)
     with pytest.raises(SystemExit) as exc:
@@ -435,3 +437,40 @@ def test_stop_request_is_respected_before_download(tmp_path, monkeypatch, capsys
     assert main(["chat", "-hf", "example/model", "-p", "question"]) == 1
     assert "stop request" in capsys.readouterr().err
     assert list(state.iterdir()) == [stop]
+
+
+@pytest.mark.parametrize("name", ["codex"])
+@pytest.mark.parametrize("mode", ["reuse", "select", "attach"])
+def test_client_routes_and_exit_status(monkeypatch, ref, name, mode):
+    terminal(monkeypatch, "")
+    client = agents.Client(name, ref.model_path)
+    monkeypatch.setattr(agents, "resolve_client", lambda expected: client)
+    monkeypatch.setattr(service, "verify", lambda target: target)
+    monkeypatch.setattr(service, "check_process", lambda target: None)
+    monkeypatch.setattr(service, "discover", lambda port: [ref] if mode == "reuse" else [])
+    monkeypatch.setattr(service, "attach", lambda port: ref)
+    monkeypatch.setattr(command, "_available", lambda port: None)
+    monkeypatch.setattr(command, "deployment_for", lambda path: EngineResources("test"))
+    monkeypatch.setattr(command, "memory_budget", lambda: 48 << 30)
+    monkeypatch.setattr(
+        "inferssd.app.local_models.list_models",
+        lambda *a, **kw: [ModelOption(["first.gguf"], "Q4", 5, [])],
+    )
+    started = []
+
+    def run_client(found, model_id, port, verify, *, n_ctx):
+        verify()
+        assert found == client and model_id == ref.model_id and port == ref.port and n_ctx == 8192
+        return 7
+
+    def launch(args, inputs, *, session, show_receipt):
+        started.append(args.model)
+        return session()
+
+    monkeypatch.setattr(service, "owned", lambda run, port: ref)
+    monkeypatch.setattr(agents, "run_client", run_client)
+    monkeypatch.setattr(engine, "run_native", launch)
+    args = ["--attach"] if mode == "attach" else []
+    assert main(["start", name, *args]) == 7
+    assert started == ([ref.model_path] if mode == "select" else [])
+    assert (command.data_directory() / "state").exists() == (mode == "select")

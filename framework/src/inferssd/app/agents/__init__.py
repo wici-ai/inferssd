@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
 
+from inferssd.app.agents import codex, process
 from inferssd.app.agents.discovery import Client, directories, resolve_client
 
-__all__ = ["Client", "resolve_client"]
+__all__ = ["Client", "resolve_client", "run_client"]
 
 
 # Start from the host and terminal essentials. In particular, do not forward provider
@@ -76,3 +79,35 @@ def _client_home(name: str) -> Iterator[Path]:
                         raise
                     continue
                 break
+
+
+def run_client(
+    client: Client,
+    model_id: str,
+    port: int,
+    verify: Callable[[], None],
+    *,
+    n_ctx: Optional[int] = None,
+) -> int:
+    """Launch a client only while it can talk to the same verified local service."""
+    if not model_id.strip() or model_id.lstrip().startswith("-") or not model_id.isprintable():
+        raise RuntimeError("The local service supplied an invalid model ID")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise RuntimeError("Invalid local service port")
+    if client.name != "codex":
+        raise RuntimeError("Unsupported coding client")
+    verify()
+    try:
+        with _client_home(client.name) as home:
+            env = _environment()
+            args = codex.prepare(home, env, model_id, port, n_ctx=n_ctx)
+            print(
+                f"Starting {client.name} with temporary settings. Personal plugins, sign-in and "
+                "history may be unavailable. The client runs in the current directory.",
+                file=sys.stderr,
+                flush=True,
+            )
+            verify()
+            return process.supervise(client.command() + args, env, verify)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Could not run or clean up {client.name}: {error}") from error

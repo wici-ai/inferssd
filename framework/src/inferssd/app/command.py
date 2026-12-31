@@ -34,6 +34,7 @@ from inferssd.platform.resources import scope_memory
 from inferssd.platform.windows import win32
 
 if TYPE_CHECKING:
+    from inferssd.app.agents import Client
     from inferssd.app.service import ServiceRef
 
 
@@ -94,6 +95,12 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
     doctor.add_argument("--agent", choices=clients, help="require this client and a ready service")
     doctor.add_argument("--port", type=int, help="require a service at this port")
     doctor.set_defaults(usage_error=doctor.error)
+
+    start = commands.add_parser("start", help="run an installed coding client on a local model")
+    agents = start.add_subparsers(dest="client", required=True)
+    for name in ("codex",):
+        client = agents.add_parser(name, help=f"start {name} in the current directory")
+        _launch_options(client, "start")
 
     options = commands.add_parser(
         "model-options",
@@ -315,7 +322,7 @@ def run(args: argparse.Namespace) -> int:
         if args.port is not None and not 1 <= args.port <= 65535:
             args.usage_error("--port must be 1..65535")
         return diagnose(args.resources or installed_resources(), args.port, args.agent, args.json)
-    if args.command == "chat":
+    if args.command in ("chat", "start"):
         return _select(args)
     return _launch(args)
 
@@ -389,13 +396,22 @@ def _validate(args: argparse.Namespace) -> bool:
             )
         except ValueError as exc:
             error(str(exc))
-    if args.max_tokens < 1:
-        error("--max-tokens must be positive")
-    if args.prompt is not None:
-        if not (args.attach or args.model or args.hf_repo):
-            error("--prompt requires -m, -hf or --attach")
-    elif not sys.stdin.isatty() or not sys.stdout.isatty():
-        error("an interactive terminal is required; use -p with -m, -hf or --attach")
+    if args.command == "chat":
+        if args.max_tokens < 1:
+            error("--max-tokens must be positive")
+        if args.prompt is not None:
+            if not (args.attach or args.model or args.hf_repo):
+                error("--prompt requires -m, -hf or --attach")
+            return configure
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        error(
+            "an interactive terminal is required"
+            + (
+                "; use -p with -m, -hf or --attach for a single answer"
+                if args.command == "chat"
+                else ""
+            )
+        )
     return configure
 
 
@@ -418,23 +434,39 @@ def _available(port: int) -> None:
         raise RuntimeError(f"Local port {port} is already in use.")
 
 
-def _use_service(args: argparse.Namespace, ref: ServiceRef) -> int:
-    from inferssd.app import session
+def _use_service(args: argparse.Namespace, ref: ServiceRef, client: Optional[Client]) -> int:
+    from inferssd.app import service, session
 
-    return session.run(ref, args.prompt, args.max_tokens)
+    if client is None:
+        return session.run(ref, args.prompt, args.max_tokens)
+    from inferssd.app.agents import run_client
+
+    current = service.verify(ref)
+    session.status(current)
+    return run_client(
+        client,
+        current.model_id,
+        current.port,
+        lambda: service.check_process(current),
+        n_ctx=current.n_ctx,
+    )
 
 
 def _select(args: argparse.Namespace) -> int:
     from inferssd.app import service
+    from inferssd.app.agents import resolve_client
     from inferssd.app.local_models import list_models
     from inferssd.app.picker import pick
 
     configure = _validate(args)
+    client = resolve_client(args.client) if args.command == "start" else None
     if args.attach:
-        return _use_service(args, service.attach(args.port or 8080))
+        return _use_service(args, service.attach(args.port or 8080), client)
 
     if args.model is None and args.hf_repo is None:
         services = [] if configure else service.discover(args.port)
+        if client is not None and len(services) == 1:
+            return _use_service(args, services[0], client)
         root = (args.model_dir or data_directory() / "models").expanduser().absolute()
         try:
             engine = deployment_for(args.resources or installed_resources())
@@ -448,7 +480,7 @@ def _select(args: argparse.Namespace) -> int:
         if choice is None:
             return 0
         if not isinstance(choice, Path):
-            return _use_service(args, service.verify(choice))
+            return _use_service(args, service.verify(choice), client)
         if services:
             raise RuntimeError(
                 "Stop the running service in its own terminal before changing models."
@@ -468,10 +500,10 @@ def _select(args: argparse.Namespace) -> int:
     if args.machine is not None and not args.machine.is_file():
         raise RuntimeError(f"machine profile does not exist: {args.machine}")
     _available(args.port)
-    return _launch(args)
+    return _launch(args, client)
 
 
-def _launch(args: argparse.Namespace) -> int:
+def _launch(args: argparse.Namespace, client: Optional[Client] = None) -> int:
     from inferssd.app.chat import chat
     from inferssd.engine.command import run_native
 
@@ -582,14 +614,14 @@ def _launch(args: argparse.Namespace) -> int:
                 launch, on_ready=lambda: publish_ready(launch.output_dir, args.port)
             )
         return typed_command.run(launch)
-    if args.command == "chat":
+    if args.command in ("chat", "start"):
         from inferssd.app.service import owned
 
         print(f"Starting a temporary server on {LOOPBACK}:{args.port}...", file=sys.stderr)
         return run_native(
             launch,
             typed_command.inputs(launch),
-            session=lambda: _use_service(args, owned(launch.output_dir, args.port)),
+            session=lambda: _use_service(args, owned(launch.output_dir, args.port), client),
             show_receipt=False,
         )
     return run_native(
