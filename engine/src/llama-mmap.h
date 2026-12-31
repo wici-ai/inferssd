@@ -33,7 +33,8 @@ struct llama_direct_scratch {
 
     // Monotonic count of OS allocations performed by llama_direct_scratch::ensure() (for tests).
     static uint64_t allocation_count() noexcept;
-    // Monotonic count of direct OS read syscalls (pread/ReadFile) issued by llama_file (for tests).
+    // Count pread/ReadFile attempts on alignment-restricted direct I/O paths for tests.
+    // macOS F_NOCACHE reads bypass these paths because they require no alignment.
     static uint64_t direct_read_count() noexcept;
 };
 
