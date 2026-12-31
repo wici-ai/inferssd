@@ -1765,9 +1765,8 @@ void test_direct_io_hold_async_uma_and_rollback() {
             }
 
             // 4c: Aligned direct upload worker must not eagerly allocate slot_usable_bytes bounce scratch.
-            // Supplying an unallocatably large virtual slot_usable_bytes (16 TiB) with real aligned staging
-            // slots fails immediately if upload_worker reverts to eager aligned_scratch(align, slot_usable_bytes),
-            // and passes with zero llama_direct_scratch allocations on the zero-copy fast path.
+            // Advertise a size above PTRDIFF_MAX so even an overcommitting allocator cannot reserve
+            // eager scratch. The gap keeps the two reads in separate batches that fit the real slots.
             {
                 const size_t span_bytes = std::max<size_t>(align, 4096) * 8; // 32 KiB, block-aligned
                 const size_t second_off = span_bytes + 128 * 1024;           // > LLAMA_DIRECT_COALESCE_MAX_GAP
@@ -1811,7 +1810,7 @@ void test_direct_io_hold_async_uma_and_rollback() {
                 };
 
                 const size_t real_usable = llama_direct_upload_slot_usable_bytes(span_bytes, a);
-                const size_t huge_usable = (size_t(1) << 44) & ~(a - 1); // 16 TiB, unallocatable eagerly
+                constexpr size_t huge_usable = size_t(PTRDIFF_MAX) + 1;
                 {
                     llama_direct_upload_ring ring;
                     require(ring.init(&gpu.dev, 4, 2, real_usable + a, nullptr, "test_direct_lazy"),

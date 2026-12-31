@@ -21,6 +21,9 @@
 
 namespace {
 
+// Cover direct I/O sector sizes through the largest alignment accepted by the Windows reader.
+constexpr size_t direct_test_alignment = 64 * 1024;
+
 void require(bool ok, const std::string & msg) {
     if (!ok) {
         throw std::runtime_error(msg);
@@ -161,7 +164,7 @@ static ggml_backend_buffer_t mock_buft_alloc(ggml_backend_buffer_type_t buft, si
     auto * ctx = new mock_buf_ctx();
     ctx->logical_size = size;
     if (st->page_aligned) {
-        constexpr size_t kAlign = 4096;
+        constexpr size_t kAlign = direct_test_alignment;
         ctx->storage.resize(size + kAlign, 0);
         const uintptr_t raw = reinterpret_cast<uintptr_t>(ctx->storage.data());
         const uintptr_t aligned = (raw + kAlign - 1) & ~(kAlign - 1);
@@ -183,7 +186,7 @@ static ggml_backend_buffer_t mock_buft_alloc(ggml_backend_buffer_type_t buft, si
 }
 static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t buft) {
     const auto * st = static_cast<const mock_gpu_state *>(buft->context);
-    return (st && st->page_aligned) ? 4096 : 64;
+    return (st && st->page_aligned) ? direct_test_alignment : 64;
 }
 static size_t mock_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor * tensor) {
     return ggml_nbytes(tensor);
@@ -269,7 +272,7 @@ struct temp_weights_file {
         path = std::filesystem::temp_directory_path() / ("inferssd-expert-homes-" + tag + ".bin");
         std::FILE * f = std::fopen(path.string().c_str(), "wb");
         require(f != nullptr, "failed to create temp weights file");
-        // Default 32-byte pad tests unaligned GGUF spans; pad_bytes=0 tests 4K-aligned direct I/O spans.
+        // The default pad tests unaligned GGUF spans. Use zero for aligned direct I/O.
         size_t off = 0;
         if (pad_bytes > 0) {
             std::vector<uint8_t> pad(pad_bytes, 0xA5);
@@ -973,8 +976,8 @@ void test_aligned_direct_load_no_scratch_alloc() {
         gpu.page_aligned = host_accessible;
 
         constexpr int n_layers = 4;
-        constexpr int per_layer = 3; // 8 KiB each (multiple of 4 KiB direct I/O alignment)
-        host_tensor_fixture fix(n_layers, per_layer, 64, 32);
+        constexpr int per_layer = 3;
+        host_tensor_fixture fix(n_layers, per_layer, 64, direct_test_alignment / (64 * sizeof(float)));
         temp_weights_file file(host_accessible ? "aligned-uma" : "aligned-disc", fix.tensors, /*pad_bytes=*/0);
 
         llama_expert_homes homes;
