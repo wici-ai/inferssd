@@ -13,6 +13,7 @@ from inferssd.launch.typed import PROFILES
     "args",
     [
         ["--version", "chat", "-hf", "org/repo", "-p", "hello"],
+        ["--version", "models"],
         ["--json", "chat", "-m", "demo.gguf", "-p", "hello"],
     ],
 )
@@ -27,6 +28,15 @@ def test_conflicting_root_flags_never_run_the_command(args, monkeypatch, capsys)
     assert args[0] in text.err and args[1] in text.err
 
 
+@pytest.mark.parametrize("command", ["models"])
+def test_json_flag_is_preserved_before_or_after_read_only_command(command, monkeypatch):
+    from inferssd import cli
+
+    monkeypatch.setattr(cli, "run_app", lambda args: int(not args.json))
+    assert main(["--json", command]) == main([command, "--json"]) == 0
+    assert main([command]) == 1
+
+
 def test_help_lists_every_command(capsys):
     with pytest.raises(SystemExit) as error:
         main(["--help"])
@@ -37,6 +47,7 @@ def test_help_lists_every_command(capsys):
         "chat",
         "cli",
         "serve",
+        "models",
         "model-options",
         "profile",
         "diffusion",

@@ -66,7 +66,7 @@ def _shards(value: str) -> str:
 def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     setting_names = ", ".join(schema()["properties"])
     descriptions = {
-        "chat": "chat with a local or downloaded GGUF",
+        "chat": "choose a local GGUF and chat",
         "cli": "load a GGUF and chat in the terminal",
         "serve": "load a GGUF and start the OpenAI-compatible API",
     }
@@ -78,6 +78,14 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
             epilog=f"Typed settings for --set: {setting_names}.",
         )
         _launch_options(parser, mode)
+
+    models = commands.add_parser("models", help="list offline GGUF model sets")
+    models.add_argument(
+        "--model-dir", type=_path, help="scan this directory instead of the local model store"
+    )
+    models.add_argument("--resources", type=_path, help="engine descriptor of a source build")
+    models.add_argument("--json", action="store_true", help="print one JSON object")
+    models.set_defaults(usage_error=models.error)
 
     options = commands.add_parser(
         "model-options",
@@ -101,7 +109,7 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
 def _launch_options(parser: argparse.ArgumentParser, mode: str) -> None:
     legacy = mode in ("cli", "serve")
     path_type = Path if legacy else _path
-    source = parser.add_mutually_exclusive_group(required=True)
+    source = parser.add_mutually_exclusive_group(required=legacy)
     source.add_argument("-hf", "-hfr", "--hf-repo", help="Hugging Face repository[:quantization]")
     source.add_argument(
         "-m", "--model", type=path_type, help="local first GGUF shard (no download)"
@@ -279,6 +287,15 @@ def model_options(args: argparse.Namespace) -> int:
 def run(args: argparse.Namespace) -> int:
     if args.command == "model-options":
         return model_options(args)
+    if args.command == "models":
+        from inferssd.app.local_models import list_models, print_models
+
+        engine = deployment_for(args.resources or installed_resources())
+        root = (args.model_dir or data_directory() / "models").expanduser().absolute()
+        print_models(
+            list_models(root, engine.binary, explicit=args.model_dir is not None), args.json
+        )
+        return 0
     if args.command == "chat":
         return _select(args)
     return _launch(args)
@@ -365,7 +382,20 @@ def _use_service(args: argparse.Namespace, ref: ServiceRef) -> int:
 
 
 def _select(args: argparse.Namespace) -> int:
+    from inferssd.app.local_models import list_models
+    from inferssd.app.picker import pick
+
     _validate(args)
+    if args.model is None and args.hf_repo is None:
+        root = (args.model_dir or data_directory() / "models").expanduser().absolute()
+        engine = deployment_for(args.resources or installed_resources())
+        models = list_models(root, engine.binary, explicit=args.model_dir is not None)
+        choice = pick([], models, root)
+        if choice is None:
+            return 0
+        assert isinstance(choice, Path)
+        args.model = choice
+
     args.port = args.port or 8080
     args.revision = args.revision if args.revision is not None else "main"
     args.model_dir = args.model_dir or data_directory() / "models"

@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from inferssd.app import command, hub, service, session
+from inferssd.app.local_models import ModelOption
 from inferssd.cli import main
 from inferssd.engine import command as engine
 from inferssd.launch.resources import EngineResources
@@ -155,11 +156,19 @@ def test_lost_service_and_interrupt_end_session(monkeypatch, owned_chat, fault, 
     assert len(requests) == 1
 
 
-def test_interrupt_before_first_prompt(monkeypatch, ref, capsys):
-    terminal(monkeypatch, KeyboardInterrupt())
+@pytest.mark.parametrize("stage", ["menu", "owned"])
+def test_interrupt_before_first_prompt(monkeypatch, ref, stage, capsys):
+    if stage == "menu":
+        terminal(monkeypatch, KeyboardInterrupt())
+    else:
+        terminal(monkeypatch, "", KeyboardInterrupt())
     monkeypatch.setattr(command, "deployment_for", lambda path: EngineResources("test"))
     monkeypatch.setattr(command, "memory_budget", lambda: 1 << 30)
     monkeypatch.setattr(command, "_available", Mock())
+    monkeypatch.setattr(
+        "inferssd.app.local_models.list_models",
+        lambda *a, **kw: [ModelOption(["first.gguf"], "Q4", 5, [])],
+    )
     monkeypatch.setattr(service, "owned", lambda run, port: replace(ref, port=port, owned=True))
     runtime = Mock()
     monkeypatch.setattr(engine, "Runtime", Mock(return_value=runtime))
@@ -167,11 +176,16 @@ def test_interrupt_before_first_prompt(monkeypatch, ref, capsys):
     monkeypatch.setattr(engine, "specification", Mock())
     monkeypatch.setattr(engine.signal, "signal", Mock())
     requests = stream(monkeypatch)
-    assert main(["chat", "-m", str(ref.model_path)]) == 130
+    assert main(["chat"]) == 130
     output = capsys.readouterr()
     assert not requests and not output.out
-    assert "Enter a message" in output.err and "temporary" in output.err
-    runtime.engine.return_value.stop.assert_called_once()
+    assert ("Select a model" if stage == "menu" else "Enter a message") in output.err
+    if stage == "owned":
+        assert "temporary" in output.err
+        runtime.engine.return_value.stop.assert_called_once()
+    else:
+        runtime.engine.assert_not_called()
+        assert not (command.data_directory() / "state").exists()
 
 
 @pytest.mark.parametrize(
