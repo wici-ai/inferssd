@@ -84,6 +84,7 @@ jobs:
           python3 scripts/tests/test-preflight.py
           python3 scripts/tests/test-check-native.py
           python3 scripts/tests/test-verify-local.py
+          python3 scripts/tests/test-cli-acceptance.py
           python3 scripts/tests/test-bench.py
           python3 scripts/tests/test-moe-copy-lru-sim.py
       - name: Install pinned secret scanner
