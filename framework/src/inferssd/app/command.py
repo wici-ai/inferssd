@@ -87,9 +87,11 @@ def add_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
     models.add_argument("--json", action="store_true", help="print one JSON object")
     models.set_defaults(usage_error=models.error)
 
+    clients = ("codex", "claude")
     doctor = commands.add_parser("doctor", help="check the local engine, models and service")
     doctor.add_argument("--resources", type=_path, help="engine descriptor of a source build")
     doctor.add_argument("--json", action="store_true", help="print one JSON object")
+    doctor.add_argument("--agent", choices=clients, help="require this client and a ready service")
     doctor.add_argument("--port", type=int, help="require a service at this port")
     doctor.set_defaults(usage_error=doctor.error)
 
@@ -312,7 +314,7 @@ def run(args: argparse.Namespace) -> int:
 
         if args.port is not None and not 1 <= args.port <= 65535:
             args.usage_error("--port must be 1..65535")
-        return diagnose(args.resources or installed_resources(), args.port, args.json)
+        return diagnose(args.resources or installed_resources(), args.port, args.agent, args.json)
     if args.command == "chat":
         return _select(args)
     return _launch(args)

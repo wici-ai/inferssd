@@ -9,6 +9,7 @@ from subprocess import SubprocessError
 from typing import Optional
 
 from inferssd.app import service
+from inferssd.app.agents import resolve_client
 from inferssd.app.command import deployment_for
 from inferssd.app.local_models import list_models
 from inferssd.launch.resources import data_directory
@@ -49,7 +50,7 @@ def _profile() -> dict[str, str]:
     return _check("profile", "warn", message, "Run inferssd profile to refresh it.")
 
 
-def _service(port: Optional[int]) -> dict[str, str]:
+def _service(port: Optional[int], agent: Optional[str]) -> dict[str, str]:
     try:
         servers = [service.attach(port)] if port is not None else service.discover()
         if servers:
@@ -62,10 +63,29 @@ def _service(port: Optional[int]) -> dict[str, str]:
     hint = "Use inferssd chat to choose a model."
     if port is not None:
         hint = f"Check inferssd serve on port {port}."
-    return _check("service", "fail" if port is not None else "warn", message, hint)
+    elif agent:
+        hint = "Start a model with inferssd serve first."
+    return _check("service", "fail" if port is not None or agent else "warn", message, hint)
 
 
-def diagnose(resources: Path, port: Optional[int], as_json: bool) -> int:
+def _agent(name: str) -> dict[str, str]:
+    try:
+        client = resolve_client(name)
+    except CHECK_ERRORS:
+        return _check(
+            "agent", "fail", f"No supported {name} executable.", f"Install {name} on PATH."
+        )
+    # Never execute a client, load account data or present a login prompt in diagnostics.
+    version = f" {client.version}" if client.version else ""
+    return _check(
+        "agent",
+        "warn",
+        f"Found {name}{version}. Protocol compatibility is unverified.",
+        "Check the client version and its local endpoint.",
+    )
+
+
+def diagnose(resources: Path, port: Optional[int], agent: Optional[str], as_json: bool) -> int:
     checks: list[dict[str, str]] = []
     try:
         engine = deployment_for(resources)
@@ -98,7 +118,9 @@ def diagnose(resources: Path, port: Optional[int], as_json: bool) -> int:
                 if local
                 else _check("models", "warn", "No local models.", "Use -m FILE or -hf OWNER/REPO.")
             )
-    checks.extend([models, _service(port)])
+    checks.extend([models, _service(port, agent)])
+    if agent:
+        checks.append(_agent(agent))
     if as_json:
         print(json.dumps({"schema_version": 1, "checks": checks}, separators=(",", ":")))
     else:

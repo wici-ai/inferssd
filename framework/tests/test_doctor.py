@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from inferssd.app import doctor
+from inferssd.app import doctor, service
 from inferssd.cli import main
 from inferssd.launch.resources import EngineResources
 
@@ -133,4 +133,24 @@ def test_stale_profile_and_broken_catalog(isolated, monkeypatch, capsys):
     checks = report(capsys, 1)
     assert checks["profile"]["status"] == "warn"
     assert checks["models"]["status"] == "fail"
+    assert not list(isolated.iterdir())
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_agent_and_service_checked_independently(isolated, monkeypatch, capsys, agent):
+    monkeypatch.setattr(doctor, "resolve_client", Mock(side_effect=RuntimeError("missing")))
+    checks = report(capsys, 1, "--agent", agent)
+    assert checks["agent"]["status"] == checks["service"]["status"] == "fail"
+    assert "inferssd serve" in checks["service"]["hint"]
+    monkeypatch.setattr(doctor, "resolve_client", lambda name: SimpleNamespace(version=None))
+    ref = service.ServiceRef(
+        "a" * 32, 42, "127.0.0.1", 18181, Path("demo.gguf"), "Demo", 8192, True
+    )
+    monkeypatch.setattr(service, "discover", lambda: [ref])
+    ready = report(capsys, 0, "--agent", agent)
+    assert ready["agent"]["status"] == "warn"
+    assert ready["service"]["status"] == "pass"
+    assert "sleeping" in ready["service"]["message"]
+    assert main(["doctor", "--agent", agent]) == 0
+    assert "[pass] service: Demo on 127.0.0.1:18181" in capsys.readouterr().out
     assert not list(isolated.iterdir())
