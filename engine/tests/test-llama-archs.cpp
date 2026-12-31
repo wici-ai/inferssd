@@ -102,7 +102,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 
 static void usage(char ** argv) {
     printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow]"
-           " [--kpool-tiled-select] [--dsa-tiled-select] [--dsv4-tiled-select] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--ssd-slots] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]"
+           " [--kpool-tiled-select] [--dsa-tiled-select] [--dsv4-tiled-select] [--lfm2moe-exp-probs-b] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--ssd-slots] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]"
 #if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
            " [--long-context-graph]"
 #endif
@@ -8207,6 +8207,13 @@ static int test_lfm2moe_exp_probs_b(const size_t seed, const ggml_log_level log_
     gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_LFM2MOE, /* moe */ true);
     auto base = get_model_and_ctx(kv.get(), nullptr, seed, {});
     const llama_model * base_model = base.first.get();
+    if (base_model->layers.size() <= 1 || base_model->layers[1].ffn_exp_probs_b == nullptr ||
+            std::string(base_model->layers[1].ffn_exp_probs_b->name) != "blk.1.exp_probs_b") {
+        fprintf(stderr, "lfm2moe virtual init changed callback tensor name: got '%s'\n",
+                (base_model->layers.size() > 1 && base_model->layers[1].ffn_exp_probs_b)
+                    ? base_model->layers[1].ffn_exp_probs_b->name : "<null>");
+        return 1;
+    }
 
     const std::string stem         = "test-lfm2moe-exp-probs-b";
     const std::string path_bias    = stem + "-bias.gguf";
