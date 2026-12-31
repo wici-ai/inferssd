@@ -74,6 +74,9 @@ struct llama_ssd_decode_progress {
     int32_t  n_splits;       // total scheduler splits in the active ubatch
 };
 LLAMA_API struct llama_ssd_decode_progress llama_ssd_decode_progress_get(const struct llama_context * ctx);
+// Per-sequence intra-batch progress for seq_id (tokens completed/active in this llama_decode() for seq_id).
+LLAMA_API struct llama_ssd_decode_progress llama_ssd_decode_progress_get_seq(
+    const struct llama_context * ctx, llama_seq_id seq_id);
 
 // KV storage refused while importing saved states since the context was created. A cache can compare before and
 // after a failed read to distinguish a temporary resource limit from unusable file contents.

@@ -113,6 +113,9 @@ struct server_context {
 
     // read-only atomic snapshot of main-loop progress diagnostics (thread-safe)
     server_loop_diag_snapshot get_loop_diag_snapshot() const;
+
+    // Test hook: force the next multi-token batch in update_slots() to refit once to split_batch_size.
+    void set_refit_once_for_test(int32_t split_batch_size);
 };
 
 

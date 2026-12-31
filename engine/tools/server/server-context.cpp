@@ -1211,6 +1211,7 @@ public:
     struct server_decode_cancel {
         struct progress_slot {
             server_slot *      slot = nullptr;
+            llama_seq_id       slot_id = -1;
             int                id = -1;
             size_t             index = 0;
             int32_t            total = 0;
@@ -1318,6 +1319,7 @@ public:
                     }
                     progress_slot ps;
                     ps.slot                   = slot;
+                    ps.slot_id                = slot->id;
                     ps.id                     = slot->task->id;
                     ps.index                  = slot->task->index;
                     ps.total                  = slot->task->n_tokens();
@@ -1384,17 +1386,6 @@ public:
                 return;
             }
 
-            const llama_ssd_decode_progress dp = llama_ssd_decode_progress_get(progress_ctx);
-            double frac = 0.0;
-            if (dp.tokens_total > 0) {
-                const double ubatch_frac = (dp.n_splits > 1 && dp.cur_split > 0)
-                    ? std::min(1.0, double(dp.cur_split) / double(dp.n_splits))
-                    : 0.0;
-                frac = std::clamp(
-                    (double(dp.tokens_done) + double(dp.ubatch_tokens) * ubatch_frac) / double(dp.tokens_total),
-                    0.0, 1.0);
-            }
-
             const int64_t now_us = ggml_time_us();
             bool emitted_any = false;
             for (auto & ps : progress_slots) {
@@ -1402,11 +1393,22 @@ public:
                 if (span <= 1) {
                     continue;
                 }
-                int32_t est = ps.start_processed + int32_t(frac * double(span));
+                const llama_ssd_decode_progress dp = llama_ssd_decode_progress_get_seq(progress_ctx, ps.slot_id);
+                // Do not advance a slot before any of its own rows have started executing in this decode.
+                if (dp.tokens_done == 0 && dp.ubatch_tokens == 0) {
+                    continue;
+                }
+                const double ubatch_frac = (dp.n_splits > 1 && dp.cur_split > 0)
+                    ? std::min(1.0, double(dp.cur_split) / double(dp.n_splits))
+                    : 0.0;
+                const double done_for_slot = double(dp.tokens_done) + double(dp.ubatch_tokens) * ubatch_frac;
+                int32_t est = ps.start_processed + int32_t(done_for_slot);
                 if (est >= ps.end_processed) {
                     est = ps.end_processed - 1;
                 }
-                if (est <= ps.last_emitted_processed && ps.last_emitted_processed + 1 < ps.end_processed) {
+                // On single-split graphs (n_splits <= 1), advance by +1 while this slot's own ubatch is active.
+                if (dp.ubatch_tokens > 0 && est <= ps.last_emitted_processed &&
+                        ps.last_emitted_processed + 1 < ps.end_processed) {
                     est = ps.last_emitted_processed + 1;
                 }
                 if (est <= ps.last_emitted_processed || est >= ps.end_processed) {
@@ -1464,6 +1466,8 @@ public:
             return data != nullptr && static_cast<server_decode_cancel *>(data)->check();
         }
     } decode_cancel;
+
+    std::atomic<int32_t> test_refit_once_batch { 0 };
 
     // usage events for the host, or nullptr when INFERSSD_USAGE_DIR is unset
     const std::shared_ptr<server_usage_log> usage_log = server_usage_log::from_environment();
@@ -3063,7 +3067,7 @@ private:
         return true;
     }
 
-    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
+    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false, int32_t progress_processed = -1) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
         res->id    = slot.task->id;
@@ -3074,7 +3078,7 @@ private:
             res->is_progress        = true;
             res->progress.total     = slot.task->n_tokens();
             res->progress.cache     = slot.n_prompt_tokens_cache;
-            res->progress.processed = slot.prompt.tokens.size();
+            res->progress.processed = progress_processed >= 0 ? progress_processed : int32_t(slot.prompt.tokens.size());
             res->progress.time_ms   = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
             slot.n_prompt_progress_emitted = std::max<int32_t>(
                 slot.n_prompt_progress_emitted, int32_t(res->progress.processed));
@@ -5718,6 +5722,14 @@ private:
                 queue_tasks, slots, batch, i, n_tokens,
                 ctx, &queue_results, &loop_diag, params_base.sse_ping_interval);
 
+            int32_t forced_refit = test_refit_once_batch.load(std::memory_order_relaxed);
+            if (forced_refit > 0 && i == 0 && n_tokens > forced_refit &&
+                    test_refit_once_batch.compare_exchange_strong(forced_refit, 0, std::memory_order_relaxed)) {
+                decode_cancel.end();
+                refit_limit = n_batch = forced_refit;
+                continue;
+            }
+
             const bool track_graph_reuse = server_graph_reuse_enabled();
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;
             const uint64_t captures_before = track_graph_reuse ? llama_ssd_backend_graph_captures(ctx) : 0;
@@ -5974,10 +5986,24 @@ private:
 
             std::vector<server_slot *> prefill_done_slots;
             for (auto & slot : slots) {
-                // optionally send prompt processing progress
+                // optionally send prompt processing progress using this view's actual completed prefix
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
                     if (!slot.task->side_job_ready_ms && slot.task->params.stream && slot.task->params.return_progress) {
-                        send_partial_response(slot, {}, true);
+                        int32_t remaining_for_slot = 0;
+                        for (int32_t k = i_next; k < batch.n_tokens; ++k) {
+                            for (int32_t s = 0; s < batch.n_seq_id[k]; ++s) {
+                                if (batch.seq_id[k][s] == slot.id) {
+                                    ++remaining_for_slot;
+                                    break;
+                                }
+                            }
+                        }
+                        const int32_t completed = std::max<int32_t>(
+                            slot.n_prompt_tokens_cache,
+                            slot.prompt.n_tokens() - remaining_for_slot);
+                        if (completed > slot.n_prompt_progress_emitted) {
+                            send_partial_response(slot, {}, true, false, completed);
+                        }
                     }
                 }
 
@@ -6467,6 +6493,10 @@ server_context_meta server_context::get_meta() const {
 
 server_loop_diag_snapshot server_context::get_loop_diag_snapshot() const {
     return impl->loop_diag.read_snapshot();
+}
+
+void server_context::set_refit_once_for_test(int32_t split_batch_size) {
+    impl->test_refit_once_batch.store(split_batch_size, std::memory_order_relaxed);
 }
 
 // generator-like API for HTTP response generation

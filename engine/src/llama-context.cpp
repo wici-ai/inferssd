@@ -7329,22 +7329,74 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         int64_t n_outputs_prev = 0;
         int64_t n_tokens_prev  = 0;
 
+        const size_t n_seq_slots = std::max<size_t>(cparams.n_seq_max, 1);
+        if (cur_decode_seq_done.size() < n_seq_slots) {
+            cur_decode_seq_done.assign(n_seq_slots, 0);
+            cur_decode_seq_active.assign(n_seq_slots, 0);
+            cur_decode_seq_total.assign(n_seq_slots, 0);
+        }
+
         struct scoped_decode_progress {
             uint32_t & done;
             uint32_t & total;
-            scoped_decode_progress(uint32_t & d, uint32_t & t, uint32_t n_all) : done(d), total(t) {
+            std::vector<uint32_t> & seq_done;
+            std::vector<uint32_t> & seq_active;
+            std::vector<uint32_t> & seq_total;
+            scoped_decode_progress(uint32_t & d, uint32_t & t,
+                                   std::vector<uint32_t> & sd,
+                                   std::vector<uint32_t> & sa,
+                                   std::vector<uint32_t> & st,
+                                   uint32_t n_all,
+                                   const llama_batch & batch_inp)
+                : done(d), total(t), seq_done(sd), seq_active(sa), seq_total(st) {
                 done  = 0;
                 total = n_all;
+                std::fill(seq_done.begin(), seq_done.end(), 0);
+                std::fill(seq_active.begin(), seq_active.end(), 0);
+                std::fill(seq_total.begin(), seq_total.end(), 0);
+                if (batch_inp.n_tokens > 0) {
+                    for (int32_t k = 0; k < batch_inp.n_tokens; ++k) {
+                        if (batch_inp.n_seq_id && batch_inp.seq_id && batch_inp.seq_id[k]) {
+                            for (int32_t s = 0; s < batch_inp.n_seq_id[k]; ++s) {
+                                const llama_seq_id sid = batch_inp.seq_id[k][s];
+                                if (sid >= 0 && static_cast<size_t>(sid) < seq_total.size()) {
+                                    ++seq_total[static_cast<size_t>(sid)];
+                                }
+                            }
+                        } else if (!seq_total.empty()) {
+                            ++seq_total[0];
+                        }
+                    }
+                }
             }
             ~scoped_decode_progress() {
                 done  = 0;
                 total = 0;
+                std::fill(seq_done.begin(), seq_done.end(), 0);
+                std::fill(seq_active.begin(), seq_active.end(), 0);
+                std::fill(seq_total.begin(), seq_total.end(), 0);
             }
-        } decode_progress_guard(cur_decode_tokens_done, cur_decode_tokens_total, n_tokens_all);
+        } decode_progress_guard(
+            cur_decode_tokens_done, cur_decode_tokens_total,
+            cur_decode_seq_done, cur_decode_seq_active, cur_decode_seq_total,
+            n_tokens_all, batch_inp);
 
         do {
             const auto & ubatch = mctx->get_ubatch();
             cur_decode_tokens_done = static_cast<uint32_t>(n_tokens_prev);
+            std::fill(cur_decode_seq_active.begin(), cur_decode_seq_active.end(), 0);
+            for (uint32_t k = 0; k < ubatch.n_tokens; ++k) {
+                if (ubatch.n_seq_id && ubatch.seq_id && ubatch.seq_id[k]) {
+                    for (int32_t s = 0; s < ubatch.n_seq_id[k]; ++s) {
+                        const llama_seq_id sid = ubatch.seq_id[k][s];
+                        if (sid >= 0 && static_cast<size_t>(sid) < cur_decode_seq_active.size()) {
+                            ++cur_decode_seq_active[static_cast<size_t>(sid)];
+                        }
+                    }
+                } else if (!cur_decode_seq_active.empty()) {
+                    ++cur_decode_seq_active[0];
+                }
+            }
 
             // count the outputs in this ubatch
             {
@@ -7848,6 +7900,10 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
             n_outputs_prev += n_outputs;
             n_tokens_prev  += ubatch.n_tokens;
             cur_decode_tokens_done = static_cast<uint32_t>(n_tokens_prev);
+            for (size_t s = 0; s < cur_decode_seq_done.size(); ++s) {
+                cur_decode_seq_done[s] += cur_decode_seq_active[s];
+                cur_decode_seq_active[s] = 0;
+            }
         } while (mctx->next());
 
         if (!refit) {
@@ -11490,10 +11546,35 @@ void llama_context::decode_progress(llama_ssd_decode_progress & out) const {
     out.n_splits  = n_splits;
 }
 
+void llama_context::decode_progress_seq(llama_seq_id seq_id, llama_ssd_decode_progress & out) const {
+    out = {};
+    if (seq_id >= 0 && static_cast<size_t>(seq_id) < cur_decode_seq_total.size()) {
+        const size_t idx  = static_cast<size_t>(seq_id);
+        out.tokens_done   = cur_decode_seq_done[idx];
+        out.ubatch_tokens = cur_decode_seq_active[idx];
+        out.tokens_total  = cur_decode_seq_total[idx];
+    }
+    int cur_split = 0;
+    int n_splits  = 0;
+    if (sched) {
+        ggml_backend_sched_get_progress(sched.get(), &cur_split, &n_splits);
+    }
+    out.cur_split = cur_split;
+    out.n_splits  = n_splits;
+}
+
 llama_ssd_decode_progress llama_ssd_decode_progress_get(const llama_context * ctx) {
     llama_ssd_decode_progress out{};
     if (ctx) {
         ctx->decode_progress(out);
+    }
+    return out;
+}
+
+llama_ssd_decode_progress llama_ssd_decode_progress_get_seq(const llama_context * ctx, llama_seq_id seq_id) {
+    llama_ssd_decode_progress out{};
+    if (ctx) {
+        ctx->decode_progress_seq(seq_id, out);
     }
     return out;
 }

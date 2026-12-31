@@ -343,6 +343,7 @@ struct llama_context {
     void     set_state_resource_refusals(uint64_t count) { n_state_resource_refusals = count; }
     uint32_t active_ubatch_tokens() const { return cur_ubatch_tokens; }
     void     decode_progress(llama_ssd_decode_progress & out) const;
+    void     decode_progress_seq(llama_seq_id seq_id, llama_ssd_decode_progress & out) const;
     // Active dense prompt pass size: equals cparams.n_ubatch unless a splittable dense prompt
     // shrank dense_text_ubatch under memory pressure (cparams.n_ubatch stays the configured capacity).
     uint32_t dense_active_ubatch() const;
@@ -705,6 +706,9 @@ private:
     uint32_t cur_ubatch_tokens = 0;
     uint32_t cur_decode_tokens_done = 0;
     uint32_t cur_decode_tokens_total = 0;
+    std::vector<uint32_t> cur_decode_seq_done;
+    std::vector<uint32_t> cur_decode_seq_active;
+    std::vector<uint32_t> cur_decode_seq_total;
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
     uint32_t cpu_sink_warm_reserve_ubatch = 0; // temporary token floor for warm prefill baseline step-down (does not inflate n_outputs)
