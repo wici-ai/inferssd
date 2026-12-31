@@ -9,15 +9,15 @@ import pytest
 
 
 @pytest.mark.parametrize(
-    "suffix,platform,extension,listing",
+    "suffix,platform,extension,listing,script_name",
     [
-        ("macos-arm64", "darwin-arm64", ".tar.gz", "latest-macos.json"),
-        ("windows-x64-vulkan", "windows-x64", ".zip", "latest-windows-vulkan.json"),
-        ("windows-x64-cuda", "windows-x64", ".zip", "latest-windows-cuda.json"),
+        ("macos-arm64", "darwin-arm64", ".tar.gz", "latest-macos.json", "install.sh"),
+        ("windows-x64-vulkan", "windows-x64", ".zip", "latest-windows-vulkan.json", "install.ps1"),
+        ("windows-x64-cuda", "windows-x64", ".zip", "latest-windows-cuda.json", "install.ps1"),
     ],
 )
 def test_publish_verified_package_to_its_platform_list(
-    tmp_path, monkeypatch, suffix, platform, extension, listing
+    tmp_path, monkeypatch, suffix, platform, extension, listing, script_name
 ):
     script = Path(__file__).resolve().parents[2] / "scripts/release/publish-package.py"
     spec = importlib.util.spec_from_file_location("publisher", script)
@@ -39,19 +39,32 @@ def test_publish_verified_package_to_its_platform_list(
         "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
     }
     (tmp_path / (name + ".json")).write_text(json.dumps(package))
-    url, requests = "https://cdn.example/" + archive.name, []
+    installer = (script.parents[1] / script_name).read_bytes()
+    files = {archive.name: archive.read_bytes(), "inferssd-261109.401-" + script_name: installer}
+    url, requests = "https://cdn.example/", []
 
     def call(method, address, body=None, headers=None, token=None):
         requests.append((method, address, body))
         if method == "GET" and address.endswith("/config/" + listing):
             return 404, b""
         if method == "POST":
-            assert json.loads(body)["sha256"] == package["sha256"]
-            return 200, json.dumps({"status": "exists", "url": url}).encode()
-        if method == "GET" and address == url:
-            return 200, archive.read_bytes()
+            upload = json.loads(body)
+            data = files[upload["name"]]
+            assert upload["sha256"] == hashlib.sha256(data).hexdigest()
+            assert upload["length"] == len(data)
+            return 200, json.dumps({"status": "exists", "url": url + upload["name"]}).encode()
+        if method == "GET" and address.startswith(url):
+            return 200, files[address[len(url) :]]
         if method == "PUT" and address.endswith("/config/" + listing):
-            assert body == json.dumps({**package, "url": url}, indent=2).encode() + b"\n"
+            assert json.loads(body) == {
+                **package,
+                "url": url + archive.name,
+                "installer": {
+                    "url": url + "inferssd-261109.401-" + script_name,
+                    "size": len(installer),
+                    "sha256": hashlib.sha256(installer).hexdigest(),
+                },
+            }
             return 200, b'{"url":"https://config.example/list"}'
         raise AssertionError((method, address))
 
@@ -61,6 +74,9 @@ def test_publish_verified_package_to_its_platform_list(
     module.main()
     assert requests[0][1].endswith("/config/" + listing)
     assert requests[-1][1].endswith("/config/" + listing)
+    # The list names both files only after the CDN has served them.
+    served = {address for method, address, _ in requests[:-1] if method == "GET"}
+    assert served >= {url + name for name in files}
 
 
 @pytest.mark.parametrize(

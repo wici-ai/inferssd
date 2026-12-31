@@ -88,8 +88,9 @@ Each release's installers pin their package lists to that same GitHub release. T
 from `main` follows the latest package list; explicit `INFERSSD_REF` or `INFERSSD_FROM_SOURCE`
 requests a source build.
 
-The publisher uploads to `https://cdn.wici.ai/apps/inferssd/`, checks the served bytes before
-updating the list, and refuses a list older than the one already published.
+The publisher uploads the package and the installer from the same commit to
+`https://cdn.wici.ai/apps/inferssd/`, checks the served bytes before updating the list, and
+refuses a list older than the one already published.
 
 The CDN keeps a file for a year, so a name never gets other bytes: a version already uploaded is
 not uploaded again with other bytes. If publishing fails, re-run the release's failed job: it
@@ -116,10 +117,17 @@ The installer reads `https://appapi.wici.ai/versioning/inferssd/config/latest-ma
   "file": "inferssd-261119.301-macos-arm64.tar.gz",
   "size": 27751636,
   "sha256": "…",
-  "url": "https://cdn.wici.ai/apps/inferssd/inferssd-261119.301-macos-arm64.tar.gz"
+  "url": "https://cdn.wici.ai/apps/inferssd/inferssd-261119.301-macos-arm64.tar.gz",
+  "installer": {
+    "url": "https://cdn.wici.ai/apps/inferssd/inferssd-261119.301-install.sh",
+    "size": 11840,
+    "sha256": "…"
+  }
 }
 ```
 
 It downloads `url`, refuses it unless its SHA-256 is `sha256`, unpacks it into a new directory
 under `releases` and runs `activate`. A failed download or check leaves the installed engine as
-it was. Whatever runs the engine can read the same list to learn of a newer `build`.
+it was. Whatever runs the engine can read the same list to learn of a newer `build`, and can run
+`installer`, after checking its SHA-256, to install without reaching GitHub. The Windows lists
+name `install.ps1` the same way.
