@@ -8185,6 +8185,130 @@ static int test_dsv4_tiled_select(const size_t seed, const ggml_log_level log_le
     return ok ? 0 : 1;
 }
 
+static int test_lfm2moe_exp_probs_b(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+    struct restore_log {
+        user_data_t & ud;
+        ~restore_log() { llama_log_set(ud.callback, ud.user_data); }
+    } restore{ud};
+
+    const std::vector<llama_token> tokens = get_tokens(8, 128, seed);
+    gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_LFM2MOE, /* moe */ true);
+    auto base = get_model_and_ctx(kv.get(), nullptr, seed, {});
+    const llama_model * base_model = base.first.get();
+
+    const std::string stem         = "test-lfm2moe-exp-probs-b";
+    const std::string path_bias    = stem + "-bias.gguf";
+    const std::string path_legacy  = stem + "-legacy.gguf";
+    const std::string path_missing = stem + "-missing.gguf";
+    struct remove_files {
+        std::vector<std::string> paths;
+        ~remove_files() {
+            for (const auto & p : paths) { std::remove(p.c_str()); }
+        }
+    } cleanup{ { path_bias, path_legacy, path_missing } };
+
+    auto is_exp_probs_b = [](const std::string & name) {
+        return name.find(".exp_probs_b") != std::string::npos;
+    };
+
+    auto write_variant = [&](const std::string & path, bool include_exp_probs_b, bool with_bias_suffix) {
+        gguf_context_ptr out(gguf_init_empty());
+        gguf_set_kv(out.get(), kv.get());
+
+        const size_t n_layers = std::max<size_t>(1, base_model->hparams.n_layer);
+        const size_t n_expert = std::max<size_t>(1, base_model->hparams.n_expert);
+        const size_t ctx_bytes = n_layers * (n_expert * sizeof(float) + ggml_tensor_overhead() + GGML_MEM_ALIGN) + 4096;
+        ggml_context_ptr dup_ctx(ggml_init({ ctx_bytes, nullptr, false }));
+
+        for (const auto & named : base_model->tensors_by_name) {
+            if (is_exp_probs_b(named.first)) {
+                if (!include_exp_probs_b) {
+                    continue;
+                }
+                std::string target_name = named.first;
+                const std::string bias_suffix = ".bias";
+                const bool has_bias = target_name.size() >= bias_suffix.size() &&
+                    target_name.compare(target_name.size() - bias_suffix.size(), bias_suffix.size(), bias_suffix) == 0;
+                if (with_bias_suffix && !has_bias) {
+                    target_name += bias_suffix;
+                } else if (!with_bias_suffix && has_bias) {
+                    target_name.resize(target_name.size() - bias_suffix.size());
+                }
+                if (gguf_find_tensor(out.get(), target_name.c_str()) < 0) {
+                    ggml_tensor * copy = ggml_dup_tensor(dup_ctx.get(), named.second);
+                    ggml_set_name(copy, target_name.c_str());
+                    std::memcpy(copy->data, named.second->data, ggml_nbytes(named.second));
+                    gguf_add_tensor(out.get(), copy);
+                }
+                continue;
+            }
+            if (gguf_find_tensor(out.get(), named.first.c_str()) < 0) {
+                gguf_add_tensor(out.get(), named.second);
+            }
+        }
+        if (!gguf_write_to_file(out.get(), path.c_str(), false)) {
+            throw std::runtime_error("failed to write " + path);
+        }
+    };
+
+    write_variant(path_bias,    /*include_exp_probs_b=*/true,  /*with_bias_suffix=*/true);
+    write_variant(path_legacy,  /*include_exp_probs_b=*/true,  /*with_bias_suffix=*/false);
+    write_variant(path_missing, /*include_exp_probs_b=*/false, /*with_bias_suffix=*/false);
+
+    auto load_and_eval = [&](const std::string & path) -> std::vector<float> {
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t no_devices[] = { nullptr };
+        mparams.devices = no_devices;
+        mparams.use_mmap = true;
+        llama_model_ptr m(llama_model_load_from_file(path.c_str(), mparams));
+        if (!m) {
+            return {};
+        }
+        llama_context_params cparams = get_ctx_params(false);
+        llama_context_ptr c(llama_init_from_model(m.get(), cparams));
+        if (!c) {
+            throw std::runtime_error("failed to create context for " + path);
+        }
+        return decode_range(c.get(), tokens, 0, tokens.size());
+    };
+
+    const std::vector<float> logits_bias   = load_and_eval(path_bias);
+    const std::vector<float> logits_legacy = load_and_eval(path_legacy);
+    const std::vector<float> logits_missing = load_and_eval(path_missing);
+
+    if (logits_bias.empty()) {
+        fprintf(stderr, "lfm2moe failed to load GGUF with blk.<n>.exp_probs_b.bias\n");
+        return 1;
+    }
+    if (logits_legacy.empty()) {
+        fprintf(stderr, "lfm2moe failed to load GGUF with legacy blk.<n>.exp_probs_b\n");
+        return 1;
+    }
+    if (!logits_missing.empty()) {
+        fprintf(stderr, "lfm2moe unexpectedly loaded GGUF missing exp_probs_b tensors\n");
+        return 1;
+    }
+    if (logits_bias != logits_legacy) {
+        fprintf(stderr, "lfm2moe logits diverged between .bias and legacy exp_probs_b tensor names\n");
+        return 1;
+    }
+    printf("PASS lfm2moe exp_probs_b (.bias and legacy names both load with identical logits; missing fails)\n");
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -8213,6 +8337,7 @@ int main(int argc, char ** argv) {
     bool kpool_tiled_select = false;
     bool dsa_tiled_select = false;
     bool dsv4_tiled_select = false;
+    bool lfm2moe_exp_probs_b = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
@@ -8289,6 +8414,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--dsv4-tiled-select") == 0) {
             dsv4_tiled_select = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--lfm2moe-exp-probs-b") == 0) {
+            lfm2moe_exp_probs_b = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -8378,6 +8507,9 @@ int main(int argc, char ** argv) {
         }
         if (dsv4_tiled_select) {
             return test_dsv4_tiled_select(seed, log_level);
+        }
+        if (lfm2moe_exp_probs_b) {
+            return test_lfm2moe_exp_probs_b(seed, log_level);
         }
         if (long_context_graph) {
 #if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)

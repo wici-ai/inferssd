@@ -1759,6 +1759,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     inferssd_ci_test(test-llama-archs test-dsa-tiled-select)
     llama_test(test-llama-archs NAME test-dsv4-tiled-select ARGS --dsv4-tiled-select -s 42 LABEL unit)
     inferssd_ci_test(test-llama-archs test-dsv4-tiled-select)
+    llama_test(test-llama-archs NAME test-lfm2moe-exp-probs-b ARGS --lfm2moe-exp-probs-b -s 42 LABEL unit)
+    inferssd_ci_test(test-llama-archs test-lfm2moe-exp-probs-b)
     # Not on Windows: exercises llama internal graph-builder classes not exported by llama.dll.
     if (UNIX)
         target_include_directories(test-llama-archs PRIVATE ../src)
