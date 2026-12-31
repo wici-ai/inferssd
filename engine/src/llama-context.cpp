@@ -7329,11 +7329,11 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         int64_t n_outputs_prev = 0;
         int64_t n_tokens_prev  = 0;
 
-        const size_t n_seq_slots = std::max<size_t>(cparams.n_seq_max, 1);
-        if (cur_decode_seq_done.size() < n_seq_slots) {
-            cur_decode_seq_done.assign(n_seq_slots, 0);
-            cur_decode_seq_active.assign(n_seq_slots, 0);
-            cur_decode_seq_total.assign(n_seq_slots, 0);
+        // Use the same ID range as balloc->init: unified KV allows sparse IDs beyond the slot count.
+        if (cur_decode_seq_done.size() < n_seq_max) {
+            cur_decode_seq_done.assign(n_seq_max, 0);
+            cur_decode_seq_active.assign(n_seq_max, 0);
+            cur_decode_seq_total.assign(n_seq_max, 0);
         }
 
         struct scoped_decode_progress {

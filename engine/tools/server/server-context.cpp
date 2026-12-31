@@ -1406,8 +1406,10 @@ public:
                 if (est >= ps.end_processed) {
                     est = ps.end_processed - 1;
                 }
-                // On single-split graphs (n_splits <= 1), advance by +1 while this slot's own ubatch is active.
+                // Repeated callbacks in a slow split can only advance through this slot's active rows.
+                const int32_t active_end = ps.start_processed + int32_t(dp.tokens_done + dp.ubatch_tokens);
                 if (dp.ubatch_tokens > 0 && est <= ps.last_emitted_processed &&
+                        ps.last_emitted_processed < active_end &&
                         ps.last_emitted_processed + 1 < ps.end_processed) {
                     est = ps.last_emitted_processed + 1;
                 }

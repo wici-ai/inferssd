@@ -1286,6 +1286,33 @@ static void test_intra_batch_prefill_progress(const fs::path & model) {
             require(proc == 0 || ts >= t_b_active,
                     "two-slot prefill test: slot B reported progress before its own rows started running");
         }
+
+        // With the server loop stopped, exercise the same unified context with a sparse sequence ID.
+        // The second ubatch must see the first 16 rows complete and the last row active.
+        struct sparse_probe {
+            llama_context * ctx;
+            llama_seq_id id;
+            bool seen = false;
+        } sparse{probe.lctx, llama_seq_id(llama_n_seq_max(probe.lctx))};
+        llama_set_abort_callback(sparse.ctx, [](void * data) {
+            auto & p = *static_cast<sparse_probe *>(data);
+            const auto dp = llama_ssd_decode_progress_get_seq(p.ctx, p.id);
+            if (dp.tokens_total == 17 && dp.tokens_done == 16 && dp.ubatch_tokens == 1) {
+                p.seen = true;
+            }
+            return false;
+        }, &sparse);
+        llama_batch batch = llama_batch_init(17, 0, 1);
+        for (int i = 0; i < 17; ++i) {
+            common_batch_add(batch, 42, i, {sparse.id}, i == 16);
+        }
+        const int rc = llama_decode(sparse.ctx, batch);
+        llama_batch_free(batch);
+        llama_set_abort_callback(sparse.ctx, nullptr, nullptr);
+        require(rc == 0 && sparse.seen, "unified KV progress missed a sparse sequence ID");
+        const auto idle = llama_ssd_decode_progress_get_seq(sparse.ctx, sparse.id);
+        require(!idle.tokens_total && !idle.tokens_done && !idle.ubatch_tokens,
+                "sparse sequence progress survived decode");
     }
 }
 
