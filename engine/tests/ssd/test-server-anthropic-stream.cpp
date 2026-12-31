@@ -868,11 +868,30 @@ static void test_loop_diag_real_update_slots(const fs::path & model) {
             "real loop_diag test: [srv_stream_stall] did not report live decode phase with n_decoded=0 during prefill");
 }
 
+// Whether prompt progress can be reported right after this node: the CPU backend checks the abort callback
+// after each node it computes. Views compute nothing, and BLAS (Accelerate on macOS) takes matrix products
+// without checking it, so delays after a run of those would add up to one gap with no progress.
+static bool reports_progress(const ggml_tensor * t) {
+    switch (t->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_OUT_PROD:
+            return false;
+        default:
+            return true;
+    }
+}
+
 // Intra-batch prompt progress: a long single-batch llama_decode() with return_progress=true must
 // emit throttled, strictly monotonic prompt_progress events (0 < processed < total) before the
 // batch finishes, refreshing the stream so healthy long prefills do not trigger [srv_stream_stall]
 // or client stream_idle_timeout. Covers both multi-ubatch (real fractional ubatch progress) and
-// single-ubatch single-split prefill.
+// single-ubatch prefill. A gap lasts at most the 500ms interval plus one delay, so the delays stay well
+// under the other 500ms of the 1s stall limit: a sleep can take 100ms longer on a hosted macOS runner.
 static void test_intra_batch_prefill_progress(const fs::path & model) {
     auto run_case = [&](int32_t n_ubatch, bool multi_ubatch_sleep) {
         const auto log_path = fs::temp_directory_path() / ("inferssd-prefill-progress-" +
@@ -915,16 +934,17 @@ static void test_intra_batch_prefill_progress(const fs::path & model) {
                 if (ask) {
                     return hit;
                 }
-                if (hit && d->sleeps < 6) {
+                if (hit && d->sleeps < 8) {
                     ++d->sleeps;
-                    std::this_thread::sleep_for(350ms);
+                    std::this_thread::sleep_for(200ms);
                 }
                 return true;
             }
+            const bool delayed = d->sleeps < 10 && reports_progress(t);
             if (ask) {
-                return d->sleeps < 10;
+                return delayed;
             }
-            if (d->sleeps < 10) {
+            if (delayed) {
                 ++d->sleeps;
                 std::this_thread::sleep_for(150ms);
             }
