@@ -7329,8 +7329,22 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
         int64_t n_outputs_prev = 0;
         int64_t n_tokens_prev  = 0;
 
+        struct scoped_decode_progress {
+            uint32_t & done;
+            uint32_t & total;
+            scoped_decode_progress(uint32_t & d, uint32_t & t, uint32_t n_all) : done(d), total(t) {
+                done  = 0;
+                total = n_all;
+            }
+            ~scoped_decode_progress() {
+                done  = 0;
+                total = 0;
+            }
+        } decode_progress_guard(cur_decode_tokens_done, cur_decode_tokens_total, n_tokens_all);
+
         do {
             const auto & ubatch = mctx->get_ubatch();
+            cur_decode_tokens_done = static_cast<uint32_t>(n_tokens_prev);
 
             // count the outputs in this ubatch
             {
@@ -7833,6 +7847,7 @@ int llama_context::decode_batch(const llama_batch & batch_inp, bool & refit_pass
 
             n_outputs_prev += n_outputs;
             n_tokens_prev  += ubatch.n_tokens;
+            cur_decode_tokens_done = static_cast<uint32_t>(n_tokens_prev);
         } while (mctx->next());
 
         if (!refit) {
@@ -11460,6 +11475,27 @@ uint32_t llama_ssd_prefill_begin_batch(llama_context * ctx, uint32_t prompt_toke
 
 uint32_t llama_ssd_active_ubatch_tokens(const llama_context * ctx) {
     return ctx ? ctx->active_ubatch_tokens() : 0;
+}
+
+void llama_context::decode_progress(llama_ssd_decode_progress & out) const {
+    out.tokens_done   = cur_decode_tokens_done;
+    out.ubatch_tokens = cur_ubatch_tokens;
+    out.tokens_total  = cur_decode_tokens_total;
+    int cur_split = 0;
+    int n_splits  = 0;
+    if (sched) {
+        ggml_backend_sched_get_progress(sched.get(), &cur_split, &n_splits);
+    }
+    out.cur_split = cur_split;
+    out.n_splits  = n_splits;
+}
+
+llama_ssd_decode_progress llama_ssd_decode_progress_get(const llama_context * ctx) {
+    llama_ssd_decode_progress out{};
+    if (ctx) {
+        ctx->decode_progress(out);
+    }
+    return out;
 }
 
 bool llama_ssd_preload(llama_context * ctx) {

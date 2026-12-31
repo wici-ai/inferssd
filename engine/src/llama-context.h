@@ -38,6 +38,7 @@ struct llama_memory_params;
 struct llama_kv_spill_budget;
 struct llama_ssd_kv_page_cache_input;
 struct llama_ssd_kv_page_cache_decision;
+struct llama_ssd_decode_progress;
 
 // The copies of the streamed weights in one phase of a request (the [dense_stream] line): the prefill from
 // the request's start to its end, the decode from there to the request's end.  begin when the phase starts, add the
@@ -341,6 +342,7 @@ struct llama_context {
     uint64_t state_resource_refusals() const { return n_state_resource_refusals; }
     void     set_state_resource_refusals(uint64_t count) { n_state_resource_refusals = count; }
     uint32_t active_ubatch_tokens() const { return cur_ubatch_tokens; }
+    void     decode_progress(llama_ssd_decode_progress & out) const;
     // Active dense prompt pass size: equals cparams.n_ubatch unless a splittable dense prompt
     // shrank dense_text_ubatch under memory pressure (cparams.n_ubatch stays the configured capacity).
     uint32_t dense_active_ubatch() const;
@@ -701,6 +703,8 @@ private:
     bool drop_expert_mmap_pages_pending = false;
     uint64_t n_state_resource_refusals = 0;
     uint32_t cur_ubatch_tokens = 0;
+    uint32_t cur_decode_tokens_done = 0;
+    uint32_t cur_decode_tokens_total = 0;
     bool cpu_sink_cache_batch_decode = false;
     uint32_t cpu_sink_decode_rows = 1; // rows of the largest decode step the decode graph's reserve holds
     uint32_t cpu_sink_warm_reserve_ubatch = 0; // temporary token floor for warm prefill baseline step-down (does not inflate n_outputs)

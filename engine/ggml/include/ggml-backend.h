@@ -543,6 +543,9 @@ extern "C" {
     // Set an abort callback checked between scheduler splits without disabling CPU/GPU split overlap
     GGML_API void                 ggml_backend_sched_set_abort_callback(ggml_backend_sched_t sched, ggml_abort_callback abort_callback, void * user_data);
 
+    // Query the current split index and total split count of an in-flight graph compute
+    GGML_API void                 ggml_backend_sched_get_progress(ggml_backend_sched_t sched, int * cur_split, int * n_splits);
+
     // Control whether an independent GPU compute prefix immediately following a CPU split may execute
     // asynchronously while the CPU split runs. Enabled by default; callers whose CPU ops also dispatch
     // work onto the same GPU (such as a VRAM residency tier) can disable it to avoid queue contention.

@@ -356,6 +356,7 @@ struct server_slot {
 
     int32_t n_prompt_tokens_cache     = 0;
     int32_t n_prompt_tokens_processed = 0;
+    int32_t n_prompt_progress_emitted = 0;
 
     size_t last_nl_pos = 0;
 
@@ -549,6 +550,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         n_prompt_tokens_cache = 0;
+        n_prompt_progress_emitted = 0;
 
         last_nl_pos    = 0;
         generated_text = "";
@@ -1207,23 +1209,59 @@ public:
     server_adaptive_sessions adaptive_sessions;
 
     struct server_decode_cancel {
+        struct progress_slot {
+            server_slot *      slot = nullptr;
+            int                id = -1;
+            size_t             index = 0;
+            int32_t            total = 0;
+            int32_t            cache = 0;
+            int32_t            start_processed = 0;
+            int32_t            end_processed = 0;
+            int32_t            last_emitted_processed = 0;
+            int64_t            t_start_process_prompt = 0;
+            bool               verbose = false;
+            bool               post_sampling_probs = false;
+            task_response_type res_type = TASK_RESPONSE_TYPE_NONE;
+            std::string        oaicompat_model;
+            std::string        oaicompat_cmpl_id;
+        };
+
         server_queue *             queue = nullptr;
+        llama_context *            progress_ctx = nullptr;
+        server_response *          progress_results = nullptr;
+        server_loop_diag *         progress_diag = nullptr;
         std::vector<server_slot *> batch_slots;
         std::vector<int>           batch_task_ids;
+        std::vector<progress_slot> progress_slots;
+        int64_t                    progress_interval_ms = 10000;
+        uint64_t                   last_emitted_ticks = 0;
         std::atomic<uint64_t>      seen_seq  { UINT64_MAX };
         std::atomic<bool>          active    { false };
         std::atomic<bool>          triggered { false };
+        std::atomic<bool>          progress_active { false };
+        std::atomic<int64_t>       last_progress_ms { 0 };
+        std::atomic<uint64_t>      progress_ticks { 0 };
+        std::atomic_flag           emit_lock = ATOMIC_FLAG_INIT;
 
-        void begin(server_queue & q, std::vector<server_slot> & all_slots, const llama_batch & bv) {
-            queue = &q;
+        void begin(server_queue & q, std::vector<server_slot> & all_slots, const llama_batch & full_batch,
+                   int32_t view_offset, int32_t view_tokens,
+                   llama_context * ctx_, server_response * results_, server_loop_diag * diag_,
+                   int32_t sse_ping_interval) {
+            queue            = &q;
+            progress_ctx     = ctx_;
+            progress_results = results_;
+            progress_diag    = diag_;
             batch_slots.clear();
             batch_task_ids.clear();
+            progress_slots.clear();
             triggered.store(false, std::memory_order_relaxed);
             seen_seq.store(UINT64_MAX, std::memory_order_relaxed);
+
+            // Track slots present in the remaining batch for cancellation.
             llama_seq_id last_sid = -1;
-            for (int32_t k = 0; k < bv.n_tokens; ++k) {
-                for (int32_t s = 0; s < bv.n_seq_id[k]; ++s) {
-                    const llama_seq_id sid = bv.seq_id[k][s];
+            for (int32_t k = view_offset; k < full_batch.n_tokens; ++k) {
+                for (int32_t s = 0; s < full_batch.n_seq_id[k]; ++s) {
+                    const llama_seq_id sid = full_batch.seq_id[k][s];
                     if (sid == last_sid) {
                         continue;
                     }
@@ -1239,11 +1277,166 @@ public:
                     }
                 }
             }
+
+            // Snapshot streaming prompt-progress slots participating in the current batch view.
+            if (progress_ctx && progress_results) {
+                const int32_t view_end = std::min(full_batch.n_tokens, view_offset + view_tokens);
+                for (server_slot * slot : batch_slots) {
+                    if (!slot || !slot->task || slot->task->side_job_ready_ms ||
+                            !slot->task->params.stream || !slot->task->params.return_progress) {
+                        continue;
+                    }
+                    if (slot->state != SLOT_STATE_PROCESSING_PROMPT && slot->state != SLOT_STATE_DONE_PROMPT) {
+                        continue;
+                    }
+                    int32_t total_in_full = 0;
+                    int32_t before_view   = 0;
+                    int32_t in_view       = 0;
+                    for (int32_t k = 0; k < full_batch.n_tokens; ++k) {
+                        for (int32_t s = 0; s < full_batch.n_seq_id[k]; ++s) {
+                            if (full_batch.seq_id[k][s] == slot->id) {
+                                ++total_in_full;
+                                if (k < view_offset) {
+                                    ++before_view;
+                                } else if (k < view_end) {
+                                    ++in_view;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (in_view < 2) {
+                        continue;
+                    }
+                    const int32_t start_proc = std::max<int32_t>(
+                        slot->n_prompt_tokens_cache,
+                        slot->prompt.n_tokens() - total_in_full + before_view);
+                    const int32_t end_proc = start_proc + in_view;
+                    const int32_t last_proc = std::max(start_proc, slot->n_prompt_progress_emitted);
+                    if (last_proc + 1 >= end_proc) {
+                        continue;
+                    }
+                    progress_slot ps;
+                    ps.slot                   = slot;
+                    ps.id                     = slot->task->id;
+                    ps.index                  = slot->task->index;
+                    ps.total                  = slot->task->n_tokens();
+                    ps.cache                  = slot->n_prompt_tokens_cache;
+                    ps.start_processed        = start_proc;
+                    ps.end_processed          = end_proc;
+                    ps.last_emitted_processed = last_proc;
+                    ps.t_start_process_prompt = slot->t_start_process_prompt;
+                    ps.verbose                = slot->task->params.verbose;
+                    ps.post_sampling_probs    = slot->task->params.post_sampling_probs;
+                    ps.res_type               = slot->task->params.res_type;
+                    ps.oaicompat_model        = slot->task->params.oaicompat_model;
+                    ps.oaicompat_cmpl_id      = slot->task->params.oaicompat_cmpl_id;
+                    progress_slots.push_back(std::move(ps));
+                }
+            }
+
+            // Emit at most every 10s by default, or half sse_ping_interval when smaller so healthy
+            // long prefills refresh the HTTP stream before the stall ping fires.
+            progress_interval_ms = sse_ping_interval > 0
+                ? std::min<int64_t>(10000, std::max<int64_t>(250, int64_t(sse_ping_interval) * 500))
+                : int64_t(10000);
+            last_emitted_ticks = 0;
+            progress_ticks.store(0, std::memory_order_relaxed);
+            last_progress_ms.store(ggml_time_ms(), std::memory_order_relaxed);
+            progress_active.store(!progress_slots.empty(), std::memory_order_release);
             active.store(!batch_task_ids.empty(), std::memory_order_release);
         }
 
         void end() {
+            progress_active.store(false, std::memory_order_release);
             active.store(false, std::memory_order_release);
+            for (const auto & ps : progress_slots) {
+                if (ps.slot) {
+                    ps.slot->n_prompt_progress_emitted = std::max(
+                        ps.slot->n_prompt_progress_emitted, ps.last_emitted_processed);
+                }
+            }
+            progress_slots.clear();
+        }
+
+        void maybe_emit_progress() {
+            if (!progress_active.load(std::memory_order_acquire) || !progress_ctx || !progress_results) {
+                return;
+            }
+            const uint64_t tick = progress_ticks.fetch_add(1, std::memory_order_relaxed) + 1;
+            const int64_t now_ms = ggml_time_ms();
+            if (now_ms - last_progress_ms.load(std::memory_order_relaxed) < progress_interval_ms) {
+                return;
+            }
+            if (emit_lock.test_and_set(std::memory_order_acquire)) {
+                return;
+            }
+            struct unlock_guard {
+                std::atomic_flag & flag;
+                ~unlock_guard() { flag.clear(std::memory_order_release); }
+            } unlock{ emit_lock };
+
+            if (!progress_active.load(std::memory_order_acquire)) {
+                return;
+            }
+            const int64_t prev_ms = last_progress_ms.load(std::memory_order_relaxed);
+            if (now_ms - prev_ms < progress_interval_ms || tick <= last_emitted_ticks) {
+                return;
+            }
+
+            const llama_ssd_decode_progress dp = llama_ssd_decode_progress_get(progress_ctx);
+            double frac = 0.0;
+            if (dp.tokens_total > 0) {
+                const double ubatch_frac = (dp.n_splits > 1 && dp.cur_split > 0)
+                    ? std::min(1.0, double(dp.cur_split) / double(dp.n_splits))
+                    : 0.0;
+                frac = std::clamp(
+                    (double(dp.tokens_done) + double(dp.ubatch_tokens) * ubatch_frac) / double(dp.tokens_total),
+                    0.0, 1.0);
+            }
+
+            const int64_t now_us = ggml_time_us();
+            bool emitted_any = false;
+            for (auto & ps : progress_slots) {
+                const int32_t span = ps.end_processed - ps.start_processed;
+                if (span <= 1) {
+                    continue;
+                }
+                int32_t est = ps.start_processed + int32_t(frac * double(span));
+                if (est >= ps.end_processed) {
+                    est = ps.end_processed - 1;
+                }
+                if (est <= ps.last_emitted_processed && ps.last_emitted_processed + 1 < ps.end_processed) {
+                    est = ps.last_emitted_processed + 1;
+                }
+                if (est <= ps.last_emitted_processed || est >= ps.end_processed) {
+                    continue;
+                }
+                auto res = std::make_unique<server_task_result_cmpl_partial>();
+                res->id                    = ps.id;
+                res->index                 = ps.index;
+                res->is_progress           = true;
+                res->progress.total        = ps.total;
+                res->progress.cache        = ps.cache;
+                res->progress.processed    = est;
+                res->progress.time_ms      = std::max<int64_t>(0, (now_us - ps.t_start_process_prompt) / 1000);
+                res->n_decoded             = 0;
+                res->n_prompt_tokens       = ps.total;
+                res->n_prompt_tokens_cache = ps.cache;
+                res->post_sampling_probs   = ps.post_sampling_probs;
+                res->verbose               = ps.verbose;
+                res->res_type              = ps.res_type;
+                res->oaicompat_model       = ps.oaicompat_model;
+                res->oaicompat_cmpl_id     = ps.oaicompat_cmpl_id;
+                progress_results->send(std::move(res));
+                ps.last_emitted_processed = est;
+                emitted_any = true;
+            }
+            if (emitted_any && progress_diag) {
+                progress_diag->last_decode_ms.store(now_ms, std::memory_order_relaxed);
+            }
+            last_progress_ms.store(now_ms, std::memory_order_relaxed);
+            last_emitted_ticks = tick;
         }
 
         bool check() {
@@ -1253,18 +1446,17 @@ public:
             if (triggered.load(std::memory_order_acquire)) {
                 return true;
             }
-            if (!queue->has_cancel_or_terminate()) {
-                return false;
+            if (queue->has_cancel_or_terminate()) {
+                const uint64_t cur = queue->cancel_sequence();
+                if (seen_seq.load(std::memory_order_relaxed) != cur) {
+                    if (queue->should_abort_tasks(batch_task_ids)) {
+                        triggered.store(true, std::memory_order_release);
+                        return true;
+                    }
+                    seen_seq.store(cur, std::memory_order_relaxed);
+                }
             }
-            const uint64_t cur = queue->cancel_sequence();
-            if (seen_seq.load(std::memory_order_relaxed) == cur) {
-                return false;
-            }
-            if (queue->should_abort_tasks(batch_task_ids)) {
-                triggered.store(true, std::memory_order_release);
-                return true;
-            }
-            seen_seq.store(cur, std::memory_order_relaxed);
+            maybe_emit_progress();
             return false;
         }
 
@@ -2884,6 +3076,8 @@ private:
             res->progress.cache     = slot.n_prompt_tokens_cache;
             res->progress.processed = slot.prompt.tokens.size();
             res->progress.time_ms   = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
+            slot.n_prompt_progress_emitted = std::max<int32_t>(
+                slot.n_prompt_progress_emitted, int32_t(res->progress.processed));
         } else if (!is_begin) {
             res->content = tkn.text_to_send;
             res->tokens  = { tkn.tok };
@@ -5014,6 +5208,7 @@ private:
 
                         slot.n_prompt_tokens_cache = n_past;
                         slot.n_prompt_tokens_processed = 0;
+                        slot.n_prompt_progress_emitted = n_past;
 
                         slot.prompt.tokens.keep_first(n_past);
                         slot.invalidate_prompt_stage();
@@ -5519,7 +5714,9 @@ private:
             } cancel_guard{ decode_cancel };
             llama_batch remaining_batch = batch_view;
             remaining_batch.n_tokens    = batch.n_tokens - i;
-            decode_cancel.begin(queue_tasks, slots, remaining_batch);
+            decode_cancel.begin(
+                queue_tasks, slots, batch, i, n_tokens,
+                ctx, &queue_results, &loop_diag, params_base.sse_ping_interval);
 
             const bool track_graph_reuse = server_graph_reuse_enabled();
             const int32_t n_reused_before = track_graph_reuse ? llama_perf_context(ctx).n_reused : 0;

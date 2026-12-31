@@ -896,6 +896,7 @@ struct ggml_backend_sched {
     // graph splits
     struct ggml_backend_sched_split * splits;
     int n_splits;
+    int cur_split;
     int splits_capacity;
 
     // pipeline parallelism support
@@ -5759,7 +5760,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    struct split_progress_guard {
+        ggml_backend_sched_t sched;
+        ~split_progress_guard() { sched->cur_split = 0; }
+    } split_guard{ sched };
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        sched->cur_split = split_id;
         if (sched->abort_callback && sched->abort_callback(sched->abort_callback_data)) {
             return GGML_STATUS_ABORTED;
         }
@@ -6349,6 +6356,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     sched->prepared_reserved = false;
     memset(sched->prepared_needs_realloc, 0, sizeof(sched->prepared_needs_realloc));
     sched->is_split = false;
+    sched->cur_split = 0;
     if (sched->ssd_hooks) { sched->ssd_hooks->reset(sched->ssd_userdata); }
 
     // reset state for the next run
@@ -6775,6 +6783,15 @@ void ggml_backend_sched_set_abort_callback(ggml_backend_sched_t sched, ggml_abor
     GGML_ASSERT(sched);
     sched->abort_callback = abort_callback;
     sched->abort_callback_data = user_data;
+}
+
+void ggml_backend_sched_get_progress(ggml_backend_sched_t sched, int * cur_split, int * n_splits) {
+    if (cur_split) {
+        *cur_split = sched ? sched->cur_split : 0;
+    }
+    if (n_splits) {
+        *n_splits = sched ? sched->n_splits : 0;
+    }
 }
 
 void ggml_backend_sched_set_cpu_gpu_overlap(ggml_backend_sched_t sched, bool enable) {

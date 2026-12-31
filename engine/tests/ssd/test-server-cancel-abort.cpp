@@ -204,12 +204,17 @@ static void test_sched_abort_callback() {
     };
 
     struct abort_state {
-        bool should_abort = false;
-        int  calls        = 0;
+        ggml_backend_sched_t sched        = nullptr;
+        bool                 should_abort = false;
+        int                  calls        = 0;
+        int                  seen_cur     = -1;
+        int                  seen_total   = -1;
     } st;
+    st.sched = sched;
     auto cb = [](void * data) -> bool {
         auto * s = static_cast<abort_state *>(data);
         ++s->calls;
+        ggml_backend_sched_get_progress(s->sched, &s->seen_cur, &s->seen_total);
         return s->should_abort;
     };
     ggml_backend_sched_set_abort_callback(sched, cb, &st);
@@ -218,6 +223,8 @@ static void test_sched_abort_callback() {
     {
         st.should_abort = true;
         st.calls        = 0;
+        st.seen_cur     = -1;
+        st.seen_total   = -1;
         std::vector<uint8_t> mem;
         ggml_context *       ctx_g = nullptr;
         ggml_tensor *        out   = nullptr;
@@ -226,6 +233,10 @@ static void test_sched_abort_callback() {
         const ggml_status ec = ggml_backend_sched_graph_compute_async(sched, gf);
         require(ec == GGML_STATUS_ABORTED, "expected GGML_STATUS_ABORTED, got " + std::to_string((int) ec));
         require(st.calls >= 1, "abort callback invoked during split compute");
+        require(st.seen_cur == 0 && st.seen_total >= 1, "sched progress visible in abort callback");
+        int after_cur = -1, after_total = -1;
+        ggml_backend_sched_get_progress(sched, &after_cur, &after_total);
+        require(after_cur == 0, "sched cur_split reset after compute exit");
         ggml_backend_sched_synchronize(sched);
         ggml_backend_sched_reset(sched);
         ggml_free(ctx_g);

@@ -64,6 +64,17 @@ LLAMA_API uint32_t llama_ssd_prefill_begin_batch(struct llama_context * ctx, uin
 // prefill_refit shrinks n_ubatch mid-call), or 0 when no ubatch is executing.
 LLAMA_API uint32_t llama_ssd_active_ubatch_tokens(const struct llama_context * ctx);
 
+// Coarse intra-batch progress snapshot of an in-flight llama_decode() call, intended to be
+// queried from the abort callback without enabling per-node eval callbacks.
+struct llama_ssd_decode_progress {
+    uint32_t tokens_done;    // tokens completed in prior ubatches of the active llama_decode()
+    uint32_t ubatch_tokens;  // tokens in the currently executing ubatch (0 when idle)
+    uint32_t tokens_total;   // total tokens in the active llama_decode() (0 when idle)
+    int32_t  cur_split;      // current scheduler split index within the active ubatch
+    int32_t  n_splits;       // total scheduler splits in the active ubatch
+};
+LLAMA_API struct llama_ssd_decode_progress llama_ssd_decode_progress_get(const struct llama_context * ctx);
+
 // KV storage refused while importing saved states since the context was created. A cache can compare before and
 // after a failed read to distinguish a temporary resource limit from unusable file contents.
 LLAMA_API uint64_t llama_ssd_state_resource_refusals(const struct llama_context * ctx);
