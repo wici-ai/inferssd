@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "norm.cuh"
 #include <cstdint>
 
@@ -425,9 +426,36 @@ static __global__ void l2_norm_f32(
     }
 }
 
+// The blocks CUDA launches in a grid's second and third dimensions at most. A prompt pass has its tokens in the second one
+// where the rows are heads, as for the norms of Q and K.
+static constexpr int NORM_MAX_GRID_YZ = 65535;
+
+static bool norm_exceeds_grid(const int nchannels, const int nsamples) {
+    return nchannels > NORM_MAX_GRID_YZ || nsamples > NORM_MAX_GRID_YZ;
+}
+
+// Calls launch(channel, n, sample) for parts of the channels of each sample that fit a grid. A part starts where the
+// operands broadcast over the channels (period, or the whole of them) start again.
+template <typename F>
+static void norm_in_parts(const int nchannels, const int nsamples, const int period, F && launch) {
+    const int part = period < nchannels && period <= NORM_MAX_GRID_YZ ? NORM_MAX_GRID_YZ / period * period : NORM_MAX_GRID_YZ;
+    for (int sample = 0; sample < nsamples; ++sample) {
+        for (int channel = 0; channel < nchannels; channel += part) {
+            launch(channel, std::min(part, nchannels - channel), sample);
+        }
+    }
+}
+
 static void norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
+    if (norm_exceeds_grid(nchannels, nsamples)) {
+        norm_in_parts(nchannels, nsamples, 1, [&](const int channel, const int n, const int sample) {
+            norm_f32_cuda(x + channel*stride_channel + sample*stride_sample, dst + ((int64_t) sample*nchannels + channel)*nrows*ncols,
+                    ncols, nrows, n, 1, stride_row, stride_channel, stride_sample, eps, stream);
+        });
+        return;
+    }
     const dim3 blocks_num(nrows, nchannels, nsamples);
     if (ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
@@ -452,6 +480,13 @@ static void group_norm_f32_cuda(
 static void rms_norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
+    if (norm_exceeds_grid(nchannels, nsamples)) {
+        norm_in_parts(nchannels, nsamples, 1, [&](const int channel, const int n, const int sample) {
+            rms_norm_f32_cuda(x + channel*stride_channel + sample*stride_sample, dst + ((int64_t) sample*nchannels + channel)*nrows*ncols,
+                    ncols, nrows, n, 1, stride_row, stride_channel, stride_sample, eps, stream);
+        });
+        return;
+    }
     const dim3 blocks_num(nrows, nchannels, nsamples);
     if (rms_norm_vec4_aligned(x, ncols, stride_row, stride_channel, stride_sample) &&
         (((uintptr_t) dst) & 15u) == 0) {
@@ -490,6 +525,13 @@ static void rms_norm_scale_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
         const float eps, const float post_scale, cudaStream_t stream) {
+    if (norm_exceeds_grid(nchannels, nsamples)) {
+        norm_in_parts(nchannels, nsamples, 1, [&](const int channel, const int n, const int sample) {
+            rms_norm_scale_f32_cuda(x + channel*stride_channel + sample*stride_sample, dst + ((int64_t) sample*nchannels + channel)*nrows*ncols,
+                    ncols, nrows, n, 1, stride_row, stride_channel, stride_sample, eps, post_scale, stream);
+        });
+        return;
+    }
     const dim3 blocks_num(nrows, nchannels, nsamples);
     if (rms_norm_vec4_aligned(x, ncols, stride_row, stride_channel, stride_sample) &&
         (((uintptr_t) dst) & 15u) == 0) {
@@ -535,6 +577,31 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                                   const uint32_t add_nsamples,
                                   const float    eps,
                                   cudaStream_t   stream) {
+    if (norm_exceeds_grid(nchannels, nsamples)) {
+        // an operand as long as the channels goes along with them, a shorter one starts again with each part
+        const auto operand = [&](const float * data, const uint32_t op_nchannels, const uint32_t op_nsamples,
+                                 const int64_t op_stride_channel, const int64_t op_stride_sample, const int channel, const int sample) {
+            return data ? data + channel % op_nchannels*op_stride_channel + sample % op_nsamples*op_stride_sample : nullptr;
+        };
+        const auto period = [&](const float * data, const uint32_t op_nchannels) {
+            return data && op_nchannels < (uint32_t) nchannels ? (int) op_nchannels : 1;
+        };
+        const int mul_period = period(mul, mul_nchannels), add_period = period(add, add_nchannels);
+        GGML_ASSERT(mul_period == 1 || add_period == 1 || mul_period == add_period);
+        norm_in_parts(nchannels, nsamples, std::max(mul_period, add_period), [&](const int channel, const int n, const int sample) {
+            rms_norm_mul_f32_cuda(
+                    x + channel*stride_channel + sample*stride_sample,
+                    operand(mul, mul_nchannels, mul_nsamples, mul_stride_channel, mul_stride_sample, channel, sample),
+                    operand(add, add_nchannels, add_nsamples, add_stride_channel, add_stride_sample, channel, sample),
+                    dst + ((int64_t) sample*nchannels + channel)*nrows*ncols, ncols, nrows, n, 1,
+                    stride_row, stride_channel, stride_sample,
+                    mul_stride_row, mul_stride_channel, mul_stride_sample, mul_ncols, mul_nrows,
+                    mul_nchannels == (uint32_t) nchannels ? (uint32_t) n : mul_nchannels, 1,
+                    add_stride_row, add_stride_channel, add_stride_sample, add_ncols, add_nrows,
+                    add_nchannels == (uint32_t) nchannels ? (uint32_t) n : add_nchannels, 1, eps, stream);
+        });
+        return;
+    }
     const dim3 blocks_num(nrows, nchannels, nsamples);
     if (mul == nullptr) {
         rms_norm_f32_cuda(x, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
@@ -632,6 +699,13 @@ static void rms_norm_back_f32_cuda(const float * grad, const float * xf, float *
 static void l2_norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
+    if (norm_exceeds_grid(nchannels, nsamples)) {
+        norm_in_parts(nchannels, nsamples, 1, [&](const int channel, const int n, const int sample) {
+            l2_norm_f32_cuda(x + channel*stride_channel + sample*stride_sample, dst + ((int64_t) sample*nchannels + channel)*nrows*ncols,
+                    ncols, nrows, n, 1, stride_row, stride_channel, stride_sample, eps, stream);
+        });
+        return;
+    }
     const dim3 blocks_num(nrows, nchannels, nsamples);
     if (ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
