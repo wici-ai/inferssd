@@ -1,6 +1,10 @@
 // The native budget sources of ledger-native.h, one implementation per OS.
 #include "ledger-native.h"
 
+#include <cstdio>
+#include <mutex>
+#include <string_view>
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -10,22 +14,16 @@
 #include <winternl.h>
 
 #include <algorithm>
-#include <cstdio>
-#include <mutex>
 #include <string>
 #include <vector>
 #elif defined(__APPLE__)
 #include <cerrno>
-#include <cstdio>
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
-#include <mutex>
 #include <sys/sysctl.h>
 #elif defined(__FreeBSD__)
 #include <cerrno>
-#include <cstdio>
 #include <cstring>
-#include <mutex>
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -38,20 +36,22 @@ namespace ssd { namespace host { namespace native {
 
 namespace {
 
-void log_query_failure(const char * query, unsigned long code, bool hex = false) {
+// Query and field names are string literals. A malformed reply has no OS error code.
+void log_query_failure(const char * query, unsigned long code, const char * field = "error") {
     static std::mutex mu;
-    static const char * last_query = nullptr;
+    static std::string_view last_query, last_field;
     static unsigned long last_code = 0;
     std::lock_guard<std::mutex> lock(mu);
-    if (last_query == query && last_code == code) {
+    if (last_query == query && last_field == field && last_code == code) {
         return;
     }
     last_query = query;
+    last_field = field;
     last_code = code;
-    if (hex) {
+    if (last_field == "status") {
         std::fprintf(stderr, "[ssd_host_ledger] native query %s failed (status=0x%08lx)\n", query, code);
     } else {
-        std::fprintf(stderr, "[ssd_host_ledger] native query %s failed (error=%lu)\n", query, code);
+        std::fprintf(stderr, "[ssd_host_ledger] native query %s failed (%s=%lu)\n", query, field, code);
     }
 }
 
@@ -152,7 +152,7 @@ bool discrete_memory(const gpu_set & gpus, uint64_t & used, uint64_t & claimable
         local.group = kmt_local;
         const LONG st = adapters.query(&local);
         if (st != 0) {
-            log_query_failure("D3DKMTQueryVideoMemoryInfo(local)", static_cast<unsigned long>(st), true);
+            log_query_failure("D3DKMTQueryVideoMemoryInfo(local)", static_cast<unsigned long>(st), "status");
             return false;
         }
         used += local.current_usage;
@@ -244,11 +244,11 @@ bool device_non_local_available(uint64_t & bytes, const gpu_set & gpus) {
         kmt_video_memory_info non_local{};
         non_local.adapter = adapters.handles[i];
         non_local.group = kmt_non_local;
-    const LONG st = adapters.query(&non_local);
-    if (st != 0) {
-        log_query_failure("D3DKMTQueryVideoMemoryInfo(non_local)", static_cast<unsigned long>(st), true);
-        return false;
-    }
+        const LONG st = adapters.query(&non_local);
+        if (st != 0) {
+            log_query_failure("D3DKMTQueryVideoMemoryInfo(non_local)", static_cast<unsigned long>(st), "status");
+            return false;
+        }
         const uint64_t avail = non_local.budget > non_local.current_usage
             ? non_local.budget - non_local.current_usage
             : 0;
@@ -338,8 +338,12 @@ bool process_use(uint64_t & bytes, const gpu_set &) {
     task_vm_info_data_t info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     const kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count);
-    if (kr != KERN_SUCCESS || count < TASK_VM_INFO_REV1_COUNT) {
+    if (kr != KERN_SUCCESS) {
         log_query_failure("task_info(TASK_VM_INFO)", static_cast<unsigned long>(kr));
+        return false;
+    }
+    if (count < TASK_VM_INFO_REV1_COUNT) {
+        log_query_failure("task_info(TASK_VM_INFO)", count, "short count");
         return false;
     }
     bytes = info.phys_footprint;
@@ -353,21 +357,23 @@ struct page_counter {
     const char * label = nullptr;
     int mib[CTL_MAXNAME] = {};
     size_t length = CTL_MAXNAME;
-    bool named = false;
-    explicit page_counter(const char * name) : label(name), named(sysctlnametomib(name, mib, &length) == 0) {}
+    bool named;
+    int name_error;
+    explicit page_counter(const char * name) : label(name), named(sysctlnametomib(name, mib, &length) == 0),
+            name_error(named ? 0 : errno) {}
     bool read(uint64_t & pages) const {
         uint64_t value = 0; // the counters are 32-bit, read into the low half on these little-endian targets
         size_t size = sizeof(value);
         if (!named) {
-            log_query_failure(label, static_cast<unsigned long>(ENOENT));
+            log_query_failure(label, static_cast<unsigned long>(name_error), "sysctlnametomib error");
             return false;
         }
         if (sysctl(const_cast<int *>(mib), u_int(length), &value, &size, nullptr, 0) != 0) {
-            log_query_failure(label, static_cast<unsigned long>(errno));
+            log_query_failure(label, static_cast<unsigned long>(errno), "sysctl error");
             return false;
         }
         if (size != sizeof(uint32_t) && size != sizeof(uint64_t)) {
-            log_query_failure(label, static_cast<unsigned long>(size));
+            log_query_failure(label, size, "sysctl unexpected size");
             return false;
         }
         pages = size == sizeof(uint32_t) ? uint64_t(uint32_t(value)) : value;
@@ -402,8 +408,13 @@ bool available(uint64_t & bytes, const gpu_set &, uint64_t * reclaimable_file) {
 bool physical(uint64_t & bytes) {
     uint64_t value = 0;
     size_t size = sizeof(value);
-    if (sysctlbyname("hw.memsize", &value, &size, nullptr, 0) != 0 || size != sizeof(value) || !value) {
+    if (sysctlbyname("hw.memsize", &value, &size, nullptr, 0) != 0) {
         log_query_failure("sysctlbyname(hw.memsize)", static_cast<unsigned long>(errno));
+        return false;
+    }
+    if (size != sizeof(value) || !value) {
+        log_query_failure("sysctlbyname(hw.memsize)", size,
+                size != sizeof(value) ? "unexpected size" : "zero memory, reply size");
         return false;
     }
     bytes = value;
@@ -420,7 +431,7 @@ bool sysctl_u64(const char * name, uint64_t & value) {
     uint64_t raw = 0;
     size_t size = sizeof(raw);
     if (sysctlbyname(name, &raw, &size, nullptr, 0) != 0) {
-        log_query_failure(name, static_cast<unsigned long>(errno));
+        log_query_failure(name, static_cast<unsigned long>(errno), "sysctlbyname error");
         return false;
     }
     if (size == sizeof(uint32_t)) {
@@ -433,7 +444,7 @@ bool sysctl_u64(const char * name, uint64_t & value) {
         value = raw;
         return true;
     }
-    log_query_failure(name, static_cast<unsigned long>(size));
+    log_query_failure(name, size, "sysctlbyname unexpected size");
     return false;
 }
 
@@ -443,15 +454,23 @@ bool process_use(uint64_t & bytes, const gpu_set &) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
     struct kinfo_proc info {};
     size_t size = sizeof(info);
-    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size < sizeof(info) || info.ki_rssize < 0) {
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0) {
         log_query_failure("sysctl(KERN_PROC_PID)", static_cast<unsigned long>(errno));
         return false;
     }
-    const long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0) {
-        log_query_failure("sysconf(_SC_PAGESIZE)", static_cast<unsigned long>(errno));
+    if (size < sizeof(info) || info.ki_rssize < 0) {
+        log_query_failure("sysctl(KERN_PROC_PID)", size, size < sizeof(info) ? "short size" : "negative RSS, reply size");
         return false;
     }
+    const int saved_errno = errno;
+    errno = 0; // sysconf can return -1 without setting errno.
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) {
+        log_query_failure("sysconf(_SC_PAGESIZE)", static_cast<unsigned long>(errno),
+                errno ? "error" : "invalid page size, errno");
+        return false;
+    }
+    errno = saved_errno;
     bytes = uint64_t(info.ki_rssize) * uint64_t(page);
     return true;
 }
@@ -461,7 +480,11 @@ bool available(uint64_t & bytes, const gpu_set &, uint64_t * reclaimable_file) {
     if (!sysctl_u64("vm.stats.vm.v_free_count", free_pages) ||
             !sysctl_u64("vm.stats.vm.v_free_target", free_target) ||
             !sysctl_u64("vm.stats.vm.v_inactive_count", inactive) ||
-            !sysctl_u64("vm.stats.vm.v_page_size", page_size) || !page_size) {
+            !sysctl_u64("vm.stats.vm.v_page_size", page_size)) {
+        return false;
+    }
+    if (!page_size) {
+        log_query_failure("vm.stats.vm.v_page_size", 0, "sysctlbyname invalid value");
         return false;
     }
     // Keep v_free_target back (below it the pagedaemon scans), and exclude
@@ -473,7 +496,9 @@ bool available(uint64_t & bytes, const gpu_set &, uint64_t * reclaimable_file) {
 }
 
 bool physical(uint64_t & bytes) {
-    return sysctl_u64("hw.physmem", bytes) && bytes != 0;
+    if (!sysctl_u64("hw.physmem", bytes)) { return false; }
+    if (!bytes) { log_query_failure("hw.physmem", 0, "sysctlbyname invalid value"); }
+    return bytes != 0;
 }
 
 bool job_limits(envelopes &, const gpu_set &) { return true; }

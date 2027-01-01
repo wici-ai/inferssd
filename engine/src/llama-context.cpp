@@ -9022,9 +9022,11 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
                     last_reserve_failure.kind                    = reserve_failure_kind::other;
                     last_reserve_failure.kv_compression_feasible = false;
                 }
-                if (room.code == ssd::status::io || observed.limits == ssd::host::room_unreadable) {
-                    LLAMA_LOG_ERROR("%s: host memory limits unreadable while admitting the graph's %.1f MiB on the host and %.1f MiB on devices: %s\n",
-                            caller, host_bytes/1048576.0, device_bytes/1048576.0, room.error.c_str());
+                // A callback or setup failure also returns an empty observation. Let the arbiter name the cause.
+                if (room.code != ssd::status::resource || observed.limits == ssd::host::room_unreadable) {
+                    LLAMA_LOG_ERROR("%s: %s while admitting the graph's %.1f MiB on the host and %.1f MiB on devices\n",
+                            caller, room.error.empty() ? "host admission failed" : room.error.c_str(),
+                            host_bytes/1048576.0, device_bytes/1048576.0);
                 } else {
                     LLAMA_LOG_ERROR("%s: host budget refused the graph's %.1f MiB on the host and %.1f MiB on devices (%.1f MiB short "
                             "of the limits, %.1f MiB left in the envelope): %s\n", caller, host_bytes/1048576.0,
