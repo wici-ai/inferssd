@@ -1449,13 +1449,12 @@ struct tier {
     void reserve_prefill_pass(int ntokens){
         last_pass_fail={};
         if(ntokens<0)throw std::runtime_error("invalid grouped prefill pass reserve");
-        if(ntokens==0){
-            group_wanted_rows=0;
-            if(group && group_rows>0){drain();release_group();}
-            return;
-        }
         const int rows=ungated_prefill || ntokens>vector_tokens?ntokens:0;
-        if(group && group_rows>rows){drain();release_group();}
+        if(group && (group_rows>rows || !rows)){
+            if(group_rows>0)drain();
+            release_group();
+        }
+        if(ntokens==0){group_wanted_rows=0;return;}
         reserve_prefill_engine(ntokens);
     }
     // rows input rows a layer (and up to 16 routes a row); grows only (release frees it). Made room for like the
@@ -1534,6 +1533,8 @@ struct tier {
         try{
             reserve_group(rows);
         }catch(const std::exception & e){
+            // The optional reserve was refused. A failure to release it is a separate error.
+            last_pass_fail={};
             char error[512]={};
             if(group_api->release(group,error,sizeof(error)))throw std::runtime_error(error);
             group_rows=0;group_output=nullptr;publish_engine_held();
@@ -1541,7 +1542,8 @@ struct tier {
         }
     }
     void release_group(){
-        if(!group || !group_rows)return;
+        // Failed growth frees the pass rows but can leave the fixed scratch until rollback.
+        if(!group || (!group_rows && !group_api->device_bytes(group)))return;
         char error[512]={};
         if(group_api->release(group,error,sizeof(error)))throw std::runtime_error(error[0]?error:"grouped prefill engine release failed");
         publish_engine_held();
