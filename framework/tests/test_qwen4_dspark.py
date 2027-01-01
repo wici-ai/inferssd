@@ -1063,6 +1063,8 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
 
     base_inputs, base_spec, base_host, base_adapter, _ = strategic(tmp_path / "uma-env")
 
+    printed: list[str] = []  # what the last launch wrote to the terminal
+
     def _run_unified(
         case_name: str,
         *,
@@ -1135,6 +1137,7 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
             emit=outputs.append,
         )
         line = [json.loads(o.text) for o in outputs if o.channel == "stdout"][-1]
+        printed[:] = [o.text for o in outputs if o.channel == "stderr"]
         return result, line, probed_heads, store
 
     # 1. Constrained unified memory (18 GiB available, 4 GiB headroom -> 14 GiB room):
@@ -1174,6 +1177,8 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
             and "(7.42 GiB)" in n
             for n in line_mid["strategy"]["notes"]
         )
+        # The terminal says once how to use it.
+        assert sum(text.endswith(f"--draft-model {dspark_q8}\n") for text in printed) == 1
 
     # 3. Unified memory for every expert across two consecutive default launches:
     # launch 1 probes and caches Q8_0; launch 2 reuses it with zero probes.
@@ -1188,6 +1193,7 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
     assert res_full1.code == 0
     assert probed_full1 == [dspark_q8]
     assert "--spec-type" in res_full1.argv and dspark_q8 in res_full1.argv
+    assert not any("--draft-model" in text for text in printed)
 
     res_full2, line_full2, probed_full2, _ = _run_unified(
         "uma-full",

@@ -331,6 +331,7 @@ def plan(
         )
     )
     rejections: list[str] = []
+    by_hand: list[str] = []  # companions this launch leaves to --draft-model
     # (cost_ms, label, drafted_strategy, head, expert_source, win_note)
     admitted: list[tuple[float, str, Strategy, str, bool, str]] = []
 
@@ -430,6 +431,12 @@ def plan(
                 f"draft head: {label} left out; the model's experts are read from the drive, and "
                 f"the companion's resident weights ({displaced / (1 << 30):.2f} GiB) would take "
                 "the cache that prompts reuse"
+            )
+            by_hand.append(
+                f"inferssd launch: not drafting with {candidate.head}: the model's experts are "
+                f"read from the drive, and its {displaced / (1 << 30):.2f} GiB would take their "
+                "cache. Long answers can be faster with it, conversations slower. To use it: "
+                f"--draft-model {candidate.head}\n"
             )
             continue
         measured = draft_head.measure(drafted_plan)
@@ -628,4 +635,6 @@ def plan(
             draft_is_expert_source=best_expert_source,
         )
 
+    for line in by_hand:
+        s.emit(line, "stderr")
     return planned(strategy, extra_notes=rejections)
