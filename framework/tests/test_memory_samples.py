@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -147,3 +148,77 @@ def test_worker_keeps_memory_samples_stream_open_across_samples(tmp_path, monkey
     assert json.loads((out / "resources-after.json").read_text(encoding="utf-8")) == {"after": True}
     rows = [json.loads(line) for line in sample_path.read_text(encoding="utf-8").splitlines()]
     assert [row["available_bytes"] for row in rows] == [1000, 2000, 3000]
+
+
+def test_worker_tolerates_transient_resource_sample_timeout(tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    out.mkdir()
+    p = policy(tmp_path)
+    sample_path = out / "memory-samples.jsonl"
+
+    class Lease:
+        fd = 88
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def check(self):
+            pass
+
+        def close(self):
+            pass
+
+    ticks = iter([10.0, 10.5, 20.5, 21.0])
+    calls = 0
+
+    class Resources:
+        scope, baseline = None, None
+
+        def __init__(self, _):
+            pass
+
+        def prepare(self):
+            self.baseline = {}
+            return {}
+
+        def sample(self, pid):
+            nonlocal calls
+            if pid is None:
+                return {"after": True}
+            calls += 1
+            if calls == 2:
+                raise subprocess.TimeoutExpired(["sysctl", "-n", "vm.swapusage"], 10)
+            if calls >= 3:
+                (out / "STOP").touch()
+            return {"available_bytes": 1000 * calls}
+
+    child = SimpleNamespace(pid=123, returncode=None)
+    child.poll = lambda: child.returncode
+
+    def stop(c, _seconds):
+        c.returncode = 0
+        return {"group_gone": True}
+
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "Resources", Resources)
+    monkeypatch.setattr(worker, "spawn_owned", lambda *a, **kw: child)
+    monkeypatch.setattr(worker, "stop_owned", stop)
+    monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(
+        worker, "time", SimpleNamespace(sleep=lambda _s: None, monotonic=ticks.__next__)
+    )
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+
+    args = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
+    result = worker.run_worker(args, {"directory": str(out), "argv": ["/fixture/server"]}, p)
+    receipt = json.loads((out / "ownership.json").read_text(encoding="utf-8"))
+    assert result == 0, receipt
+    assert receipt["status"] == "passed"
+    assert receipt["stop_reason"] == "run_stop"
+    rows = [json.loads(line) for line in sample_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 3
+    assert rows[0]["available_bytes"] == 1000
+    assert rows[1]["sample_timeout"] is True
+    assert rows[1]["timeout_seconds"] == 10
+    assert rows[1]["command"] == ["sysctl", "-n", "vm.swapusage"]
+    assert rows[2]["available_bytes"] == 3000

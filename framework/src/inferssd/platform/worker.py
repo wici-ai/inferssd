@@ -382,7 +382,35 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                     stop_file_mtime = _file_mtime_utc(run_stop_path)
                     break
                 # Every sample checks the host's reserve; only the ones worth keeping are written.
-                sample = dict(runtime.sample(child.pid), monotonic=time.monotonic())
+                try:
+                    sample = dict(runtime.sample(child.pid), monotonic=time.monotonic())
+                except subprocess.TimeoutExpired as timeout_error:
+                    if (
+                        child.poll() is not None
+                        or signals
+                        or runtime_stop_path.exists()
+                        or run_stop_path.exists()
+                    ):
+                        continue
+                    timeout_cmd = (
+                        [str(part) for part in timeout_error.cmd]
+                        if isinstance(timeout_error.cmd, (list, tuple))
+                        else [str(timeout_error.cmd)]
+                    )
+                    timeout_row = {
+                        "monotonic": time.monotonic(),
+                        "sample_timeout": True,
+                        "timeout_seconds": timeout_error.timeout,
+                        "command": timeout_cmd,
+                    }
+                    if samples_stream is None:
+                        samples_stream = (out / "memory-samples.jsonl").open(
+                            "a", encoding="utf-8", newline="\n"
+                        )
+                    samples_stream.write(json.dumps(timeout_row) + "\n")
+                    samples_stream.flush()
+                    time.sleep(0.5)
+                    continue
                 current_owned_pids = owned_job_pids()
                 if current_owned_pids != last_owned_pids:
                     last_owned_pids = current_owned_pids
