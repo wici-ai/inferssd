@@ -102,7 +102,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 
 static void usage(char ** argv) {
     printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--gemma4-shared-kv] [--kv-grow]"
-           " [--kpool-tiled-select] [--dsa-tiled-select] [--dsv4-tiled-select] [--lfm2moe-exp-probs-b] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--ssd-slots] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]"
+           " [--kpool-tiled-select] [--dsa-tiled-select] [--dsv4-tiled-select] [--lfm2moe-exp-probs-b] [--nemotron-h-moe-exp-probs-b] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd] [--ssd-slots] [--keep-at] [--keep-random] [--gpu-splits] [--dump-ops]"
 #if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
            " [--long-context-graph]"
 #endif
@@ -715,6 +715,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_ERGO || arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_FLINT) {
         ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+    }
+    if (arch == LLM_ARCH_NEMOTRON_H_MOE && moe) {
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff / 2);
     }
     if (arch == LLM_ARCH_MAPLE) {
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, 7.0f);
@@ -8185,7 +8188,8 @@ static int test_dsv4_tiled_select(const size_t seed, const ggml_log_level log_le
     return ok ? 0 : 1;
 }
 
-static int test_lfm2moe_exp_probs_b(const size_t seed, const ggml_log_level log_level) {
+static int test_exp_probs_b_aliases(const llm_arch arch, const char * arch_label, const size_t moe_layer,
+        const size_t seed, const ggml_log_level log_level) {
     struct user_data_t {
         ggml_log_callback callback;
         void * user_data;
@@ -8204,18 +8208,19 @@ static int test_lfm2moe_exp_probs_b(const size_t seed, const ggml_log_level log_
     } restore{ud};
 
     const std::vector<llama_token> tokens = get_tokens(8, 128, seed);
-    gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_LFM2MOE, /* moe */ true);
+    gguf_context_ptr kv = get_gguf_ctx(arch, /* moe */ true);
     auto base = get_model_and_ctx(kv.get(), nullptr, seed, {});
     const llama_model * base_model = base.first.get();
-    if (base_model->layers.size() <= 1 || base_model->layers[1].ffn_exp_probs_b == nullptr ||
-            std::string(base_model->layers[1].ffn_exp_probs_b->name) != "blk.1.exp_probs_b") {
-        fprintf(stderr, "lfm2moe virtual init changed callback tensor name: got '%s'\n",
-                (base_model->layers.size() > 1 && base_model->layers[1].ffn_exp_probs_b)
-                    ? base_model->layers[1].ffn_exp_probs_b->name : "<null>");
+    const std::string expected_name = "blk." + std::to_string(moe_layer) + ".exp_probs_b";
+    if (base_model->layers.size() <= moe_layer || base_model->layers[moe_layer].ffn_exp_probs_b == nullptr ||
+            std::string(base_model->layers[moe_layer].ffn_exp_probs_b->name) != expected_name) {
+        fprintf(stderr, "%s virtual init changed callback tensor name: got '%s'\n", arch_label,
+                (base_model->layers.size() > moe_layer && base_model->layers[moe_layer].ffn_exp_probs_b)
+                    ? base_model->layers[moe_layer].ffn_exp_probs_b->name : "<null>");
         return 1;
     }
 
-    const std::string stem         = "test-lfm2moe-exp-probs-b";
+    const std::string stem         = std::string("test-") + arch_label + "-exp-probs-b";
     const std::string path_bias    = stem + "-bias.gguf";
     const std::string path_legacy  = stem + "-legacy.gguf";
     const std::string path_missing = stem + "-missing.gguf";
@@ -8297,23 +8302,31 @@ static int test_lfm2moe_exp_probs_b(const size_t seed, const ggml_log_level log_
     const std::vector<float> logits_missing = load_and_eval(path_missing);
 
     if (logits_bias.empty()) {
-        fprintf(stderr, "lfm2moe failed to load GGUF with blk.<n>.exp_probs_b.bias\n");
+        fprintf(stderr, "%s failed to load GGUF with blk.<n>.exp_probs_b.bias\n", arch_label);
         return 1;
     }
     if (logits_legacy.empty()) {
-        fprintf(stderr, "lfm2moe failed to load GGUF with legacy blk.<n>.exp_probs_b\n");
+        fprintf(stderr, "%s failed to load GGUF with legacy blk.<n>.exp_probs_b\n", arch_label);
         return 1;
     }
     if (!logits_missing.empty()) {
-        fprintf(stderr, "lfm2moe unexpectedly loaded GGUF missing exp_probs_b tensors\n");
+        fprintf(stderr, "%s unexpectedly loaded GGUF missing exp_probs_b tensors\n", arch_label);
         return 1;
     }
     if (logits_bias != logits_legacy) {
-        fprintf(stderr, "lfm2moe logits diverged between .bias and legacy exp_probs_b tensor names\n");
+        fprintf(stderr, "%s logits diverged between .bias and legacy exp_probs_b tensor names\n", arch_label);
         return 1;
     }
-    printf("PASS lfm2moe exp_probs_b (.bias and legacy names both load with identical logits; missing fails)\n");
+    printf("PASS %s exp_probs_b (.bias and legacy names both load with identical logits; missing fails)\n", arch_label);
     return 0;
+}
+
+static int test_lfm2moe_exp_probs_b(const size_t seed, const ggml_log_level log_level) {
+    return test_exp_probs_b_aliases(LLM_ARCH_LFM2MOE, "lfm2moe", 1, seed, log_level);
+}
+
+static int test_nemotron_h_moe_exp_probs_b(const size_t seed, const ggml_log_level log_level) {
+    return test_exp_probs_b_aliases(LLM_ARCH_NEMOTRON_H_MOE, "nemotron-h-moe", 2, seed, log_level);
 }
 
 int main(int argc, char ** argv) {
@@ -8345,6 +8358,7 @@ int main(int argc, char ** argv) {
     bool dsa_tiled_select = false;
     bool dsv4_tiled_select = false;
     bool lfm2moe_exp_probs_b = false;
+    bool nemotron_h_moe_exp_probs_b = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--gemma4-shared-kv") == 0) {
@@ -8425,6 +8439,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--lfm2moe-exp-probs-b") == 0) {
             lfm2moe_exp_probs_b = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--nemotron-h-moe-exp-probs-b") == 0) {
+            nemotron_h_moe_exp_probs_b = true;
             continue;
         }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -8517,6 +8535,9 @@ int main(int argc, char ** argv) {
         }
         if (lfm2moe_exp_probs_b) {
             return test_lfm2moe_exp_probs_b(seed, log_level);
+        }
+        if (nemotron_h_moe_exp_probs_b) {
+            return test_nemotron_h_moe_exp_probs_b(seed, log_level);
         }
         if (long_context_graph) {
 #if defined(INFERSSD_TEST_LONG_CONTEXT_GRAPH)
