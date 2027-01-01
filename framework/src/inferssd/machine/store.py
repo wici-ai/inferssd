@@ -100,6 +100,11 @@ def exclusive(
 ) -> Iterator[None]:
     """Hold the lock file next to PATH; reentrant for its owning thread."""
     lock = path.with_name(path.name + ".lock")
+    # resolve() folds away "missing/..", but open and replace traverse the original path.
+    if ".." in lock.parts:
+        for parent in reversed(lock.parents):
+            if parent.name == "..":
+                parent.parent.resolve().mkdir(parents=True, exist_ok=True)
     lock.parent.resolve().mkdir(parents=True, exist_ok=True)
     key = (os.getpid(), threading.get_ident(), str(lock.resolve()))
     if key in _HELD:

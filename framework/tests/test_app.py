@@ -229,6 +229,18 @@ def fake_hub(monkeypatch):
     return api, snapshot
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory symlink semantics")
+def test_download_creates_target_of_dangling_repository_symlink(tmp_path, fake_hub):
+    directory = tmp_path / "example--model"
+    target = tmp_path / "external" / "model"
+    directory.symlink_to(target)
+
+    model = hub.download("example/model", "main", tmp_path, binary="engine").model
+
+    assert model.parent == directory
+    assert (target / model.name).read_bytes() == b"GGUF"
+
+
 def test_download_pins_revision_and_reuses_local_files(tmp_path, fake_hub, monkeypatch):
     api, snapshot = fake_hub
     repo = next(iter(hub.MODELS))

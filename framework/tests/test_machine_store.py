@@ -78,6 +78,13 @@ def test_save_creates_target_directory_for_dangling_symlink_parent(tmp_path):
     assert (target / "machine.json.lock").is_file()
 
 
+def test_save_creates_missing_directory_before_dotdot(tmp_path):
+    path = tmp_path / "missing" / ".." / "profile" / "machine.json"
+    save(sample(), path)
+    assert load_current(path) == sample()
+    assert (tmp_path / "profile" / "machine.json.lock").is_file()
+
+
 def test_failed_replace_keeps_the_old_file(tmp_path, monkeypatch):
     path = tmp_path / "machine.json"
     save(sample(), path)
