@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from test_engine_runtime import policy
 
 from inferssd.platform import worker
@@ -96,7 +97,7 @@ def test_worker_keeps_memory_samples_stream_open_across_samples(tmp_path, monkey
         def close(self):
             pass
 
-    ticks = iter([10.0, 10.5, 11.0, 11.5])
+    ticks = iter([10.0, 10.0, 10.5, 10.5, 11.0, 11.0, 11.5])
     samples_taken = 0
 
     class Resources:
@@ -168,7 +169,7 @@ def test_worker_tolerates_transient_resource_sample_timeout(tmp_path, monkeypatc
         def close(self):
             pass
 
-    ticks = iter([10.0, 10.5, 20.5, 21.0])
+    ticks = iter([10.0, 10.0, 10.5, 10.5, 20.5, 21.0])
     calls = 0
 
     class Resources:
@@ -225,7 +226,12 @@ def test_worker_tolerates_transient_resource_sample_timeout(tmp_path, monkeypatc
     assert rows[2]["available_bytes"] == 3000
 
 
-def test_worker_fails_on_sustained_resource_sample_timeouts(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("sample_seconds", "expected_counts"), [(10, [1, 2, 3]), (20, [1, 2]), (30, [1])]
+)
+def test_worker_fails_on_sustained_resource_sample_timeouts(
+    tmp_path, monkeypatch, sample_seconds, expected_counts
+):
     out = tmp_path / "run"
     out.mkdir()
     p = policy(tmp_path)
@@ -243,7 +249,7 @@ def test_worker_fails_on_sustained_resource_sample_timeouts(tmp_path, monkeypatc
         def close(self):
             pass
 
-    ticks = iter([10.0, 20.0, 30.5, 41.0, 51.5])
+    now = 0.0
 
     class Resources:
         scope, baseline = None, None
@@ -256,8 +262,13 @@ def test_worker_fails_on_sustained_resource_sample_timeouts(tmp_path, monkeypatc
             return {}
 
         def sample(self, pid):
+            nonlocal now
             if pid is None:
                 return {"after": True}
+            # Darwin can wait on multiple probes before raising the first timeout.
+            now += sample_seconds
+            if now > sample_seconds * len(expected_counts):
+                (out / "STOP").touch()
             raise subprocess.TimeoutExpired(["sysctl", "-n", "vm.swapusage"], 10)
 
     child = SimpleNamespace(pid=123, returncode=None)
@@ -273,7 +284,7 @@ def test_worker_fails_on_sustained_resource_sample_timeouts(tmp_path, monkeypatc
     monkeypatch.setattr(worker, "stop_owned", stop)
     monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
     monkeypatch.setattr(
-        worker, "time", SimpleNamespace(sleep=lambda _s: None, monotonic=ticks.__next__)
+        worker, "time", SimpleNamespace(sleep=lambda _s: None, monotonic=lambda: now)
     )
     monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
 
@@ -284,7 +295,7 @@ def test_worker_fails_on_sustained_resource_sample_timeouts(tmp_path, monkeypatc
     assert receipt["status"] == "failed"
     assert receipt["stop_reason"] == "exception:TimeoutExpired"
     rows = [json.loads(line) for line in sample_path.read_text(encoding="utf-8").splitlines()]
-    assert [row["consecutive_timeouts"] for row in rows] == [1, 2, 3]
+    assert [row["consecutive_timeouts"] for row in rows] == expected_counts
 
 
 def test_worker_preserves_run_stop_when_stop_arrives_during_sample_timeout(tmp_path, monkeypatch):

@@ -387,10 +387,11 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                 # Tolerate transient probe timeouts shorter than one sparse-sample window
                 # (SAMPLES_SPARSE_SECONDS), while failing sustained monitoring loss so a broken
                 # probe cannot leave mandatory checks blind for the rest of the run.
+                # A single Darwin sample can block on several probes before it raises.
+                if timeout_window_started is None:
+                    timeout_window_started = time.monotonic()
                 try:
                     sample = dict(runtime.sample(child.pid), monotonic=time.monotonic())
-                    timeout_window_started = None
-                    consecutive_sample_timeouts = 0
                 except subprocess.TimeoutExpired as timeout_error:
                     if (
                         child.poll() is not None
@@ -400,8 +401,6 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                     ):
                         continue
                     now = time.monotonic()
-                    if timeout_window_started is None:
-                        timeout_window_started = now
                     consecutive_sample_timeouts += 1
                     timeout_cmd = (
                         [str(part) for part in timeout_error.cmd]
@@ -430,6 +429,8 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                         raise
                     time.sleep(0.5)
                     continue
+                timeout_window_started = None
+                consecutive_sample_timeouts = 0
                 current_owned_pids = owned_job_pids()
                 if current_owned_pids != last_owned_pids:
                     last_owned_pids = current_owned_pids
