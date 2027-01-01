@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import socket
 import struct
+import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -243,38 +244,73 @@ class Resources:
         }
 
     def darwin(self, pid: Optional[int]) -> dict[str, Any]:
-        vm, swap = command(["vm_stat"]), command(["sysctl", "-n", "vm.swapusage"])
-        size = re.search(r"page size of (\d+) bytes", vm)
-        used = re.search(r"used\s*=\s*([0-9.]+)([KMG])", swap)
-        if size is None or used is None:
-            raise RuntimeError("Darwin memory counters unavailable")
-        pages = {name.strip(): int(n) for name, n in re.findall(r"^([^:\n]+):\s*(\d+)\.", vm, re.M)}
-        rss = int(command(["ps", "-o", "rss=", "-p", str(pid)]).strip()) * 1024 if pid else 0
+        # Enforce every reading as soon as its probe returns so a timeout in a
+        # later probe cannot mask an observed reserve, RSS, compressor, or swap violation.
+        first_timeout: Optional[subprocess.TimeoutExpired] = None
+        vm: Optional[str] = None
+        swap: Optional[str] = None
+        rss: Optional[int] = 0 if pid is None else None
+
+        try:
+            vm = command(["vm_stat"])
+        except subprocess.TimeoutExpired as error:
+            first_timeout = first_timeout or error
+        else:
+            size = re.search(r"page size of (\d+) bytes", vm)
+            if size is None:
+                raise RuntimeError("Darwin memory counters unavailable")
+            pages = {
+                name.strip(): int(n) for name, n in re.findall(r"^([^:\n]+):\s*(\d+)\.", vm, re.M)
+            }
+            available_bytes = (pages["Pages free"] + pages["Pages inactive"]) * int(size[1])
+            compressor_bytes = pages["Pages occupied by compressor"] * int(size[1])
+            reserve = self.policy.host_reserve_bytes
+            if reserve is not None and available_bytes < reserve:
+                raise RuntimeError("host available-memory estimate is below reserve")
+            if self.baseline is not None:
+                compressor_limit = self.policy.max_compressor_growth_bytes
+                if (
+                    compressor_limit is not None
+                    and compressor_bytes - self.baseline["compressor_bytes"] > compressor_limit
+                ):
+                    raise RuntimeError("sampled compressor growth exceeded policy")
+
+        if pid is not None:
+            try:
+                rss = int(command(["ps", "-o", "rss=", "-p", str(pid)]).strip()) * 1024
+            except subprocess.TimeoutExpired as error:
+                first_timeout = first_timeout or error
+            else:
+                if rss > self.policy.memory_budget_bytes:
+                    raise RuntimeError("sampled server RSS exceeded soft memory budget")
+
+        try:
+            swap = command(["sysctl", "-n", "vm.swapusage"])
+        except subprocess.TimeoutExpired as error:
+            first_timeout = first_timeout or error
+        else:
+            used = re.search(r"used\s*=\s*([0-9.]+)([KMG])", swap)
+            if used is None:
+                raise RuntimeError("Darwin memory counters unavailable")
+            swap_bytes = int(float(used[1]) * {"K": 1024, "M": 1024**2, "G": 1024**3}[used[2]])
+            if self.baseline is not None:
+                swap_limit = self.policy.max_swap_growth_bytes
+                if swap_limit is not None and swap_bytes - self.baseline["swap_bytes"] > swap_limit:
+                    raise RuntimeError("sampled swap growth exceeded policy")
+
+        if first_timeout is not None:
+            raise first_timeout
+
+        assert vm is not None and swap is not None and rss is not None
         row: dict[str, Any] = {
             "enforcement": "sampled soft RSS/system thresholds; no hard memory cap",
-            "available_bytes": (pages["Pages free"] + pages["Pages inactive"]) * int(size[1]),
-            "compressor_bytes": pages["Pages occupied by compressor"] * int(size[1]),
-            "swap_bytes": int(float(used[1]) * {"K": 1024, "M": 1024**2, "G": 1024**3}[used[2]]),
+            "available_bytes": available_bytes,
+            "compressor_bytes": compressor_bytes,
+            "swap_bytes": swap_bytes,
             "rss_bytes": rss,
             "raw_vm_stat": vm,
             "raw_swap": swap,
         }
-        if rss > self.policy.memory_budget_bytes:
-            raise RuntimeError("sampled server RSS exceeded soft memory budget")
-        if self.baseline is not None:
-            compressor_limit = self.policy.max_compressor_growth_bytes
-            swap_limit = self.policy.max_swap_growth_bytes
-            if (
-                compressor_limit is not None
-                and int(row["compressor_bytes"]) - self.baseline["compressor_bytes"]
-                > compressor_limit
-            ):
-                raise RuntimeError("sampled compressor growth exceeded policy")
-            if (
-                swap_limit is not None
-                and int(row["swap_bytes"]) - self.baseline["swap_bytes"] > swap_limit
-            ):
-                raise RuntimeError("sampled swap growth exceeded policy")
         return row
 
     def owned_pids(self) -> Optional[list[int]]:

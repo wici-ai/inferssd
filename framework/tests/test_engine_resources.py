@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import socket
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -179,6 +180,72 @@ def test_darwin_explicit_soft_budget_and_growth(tmp_path, monkeypatch):
     replies["sysctl"] = "used = 0.00M"
     replies["vm_stat"] = replies["vm_stat"].replace("compressor: 2", "compressor: 3")
     with pytest.raises(RuntimeError, match="compressor growth"):
+        runtime.sample(123)
+
+
+@posix
+def test_darwin_enforces_observed_violations_before_later_probe_timeout(tmp_path, monkeypatch):
+    # A later probe timeout (e.g. sysctl) must never mask a reserve, compressor, RSS, or swap
+    # violation already observed by another probe in the same sample.
+    p = replace(
+        policy(tmp_path),
+        memory_budget_bytes=1 << 20,
+        host_reserve_bytes=1024 * 1024,
+        max_compressor_growth_bytes=0,
+        max_swap_growth_bytes=0,
+    )
+    ok_vm = (
+        "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
+        "Pages free: 200.\nPages inactive: 200.\nPages occupied by compressor: 2.\n"
+    )
+    state: dict[str, object] = {
+        "vm_stat": ok_vm,
+        "sysctl": "total = 0.00M used = 0.00M free = 0.00M",
+        "ps": "32\n",
+    }
+
+    def fake_command(argv):
+        reply = state[argv[0]]
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(resources, "command", fake_command)
+    monkeypatch.setattr(resources.sys, "platform", "darwin")
+    monkeypatch.setattr(resources.resource, "getrlimit", lambda _: (0, 0))
+    runtime = resources.Resources(p)
+    runtime.prepare()
+
+    # Reserve violation in vm_stat + sysctl timeout -> must raise reserve RuntimeError.
+    state["vm_stat"] = ok_vm.replace("Pages free: 200", "Pages free: 10").replace(
+        "Pages inactive: 200", "Pages inactive: 10"
+    )
+    state["sysctl"] = subprocess.TimeoutExpired(["sysctl", "-n", "vm.swapusage"], 10)
+    with pytest.raises(RuntimeError, match="below reserve"):
+        runtime.sample(123)
+
+    # Compressor violation in vm_stat + sysctl timeout -> must raise compressor RuntimeError.
+    state["vm_stat"] = ok_vm.replace("compressor: 2", "compressor: 3")
+    with pytest.raises(RuntimeError, match="compressor growth"):
+        runtime.sample(123)
+
+    # RSS violation in ps + sysctl timeout -> must raise RuntimeError (RSS).
+    state["vm_stat"] = ok_vm
+    state["ps"] = "2048\n"
+    with pytest.raises(RuntimeError, match="RSS"):
+        runtime.sample(123)
+
+    # Swap violation in sysctl after vm_stat timeout -> must raise RuntimeError (swap).
+    state["ps"] = "32\n"
+    state["vm_stat"] = subprocess.TimeoutExpired(["vm_stat"], 10)
+    state["sysctl"] = "total = 1.00M used = 1.00M free = 0.00M"
+    with pytest.raises(RuntimeError, match="swap growth"):
+        runtime.sample(123)
+
+    # Clean vm_stat + ps with only sysctl timeout -> raises TimeoutExpired for worker tolerance.
+    state["vm_stat"] = ok_vm
+    state["sysctl"] = subprocess.TimeoutExpired(["sysctl", "-n", "vm.swapusage"], 10)
+    with pytest.raises(subprocess.TimeoutExpired):
         runtime.sample(123)
 
 

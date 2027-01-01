@@ -219,6 +219,129 @@ def test_worker_tolerates_transient_resource_sample_timeout(tmp_path, monkeypatc
     assert len(rows) == 3
     assert rows[0]["available_bytes"] == 1000
     assert rows[1]["sample_timeout"] is True
+    assert rows[1]["consecutive_timeouts"] == 1
     assert rows[1]["timeout_seconds"] == 10
     assert rows[1]["command"] == ["sysctl", "-n", "vm.swapusage"]
     assert rows[2]["available_bytes"] == 3000
+
+
+def test_worker_fails_on_sustained_resource_sample_timeouts(tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    out.mkdir()
+    p = policy(tmp_path)
+    sample_path = out / "memory-samples.jsonl"
+
+    class Lease:
+        fd = 88
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def check(self):
+            pass
+
+        def close(self):
+            pass
+
+    ticks = iter([10.0, 20.0, 30.5, 41.0, 51.5])
+
+    class Resources:
+        scope, baseline = None, None
+
+        def __init__(self, _):
+            pass
+
+        def prepare(self):
+            self.baseline = {}
+            return {}
+
+        def sample(self, pid):
+            if pid is None:
+                return {"after": True}
+            raise subprocess.TimeoutExpired(["sysctl", "-n", "vm.swapusage"], 10)
+
+    child = SimpleNamespace(pid=123, returncode=None)
+    child.poll = lambda: child.returncode
+
+    def stop(c, _seconds):
+        c.returncode = -9
+        return {"group_gone": True}
+
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "Resources", Resources)
+    monkeypatch.setattr(worker, "spawn_owned", lambda *a, **kw: child)
+    monkeypatch.setattr(worker, "stop_owned", stop)
+    monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(
+        worker, "time", SimpleNamespace(sleep=lambda _s: None, monotonic=ticks.__next__)
+    )
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+
+    args = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
+    result = worker.run_worker(args, {"directory": str(out), "argv": ["/fixture/server"]}, p)
+    receipt = json.loads((out / "ownership.json").read_text(encoding="utf-8"))
+    assert result == 1
+    assert receipt["status"] == "failed"
+    assert receipt["stop_reason"] == "exception:TimeoutExpired"
+    rows = [json.loads(line) for line in sample_path.read_text(encoding="utf-8").splitlines()]
+    assert [row["consecutive_timeouts"] for row in rows] == [1, 2, 3]
+
+
+def test_worker_preserves_run_stop_when_stop_arrives_during_sample_timeout(tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    out.mkdir()
+    p = policy(tmp_path)
+
+    class Lease:
+        fd = 88
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def check(self):
+            pass
+
+        def close(self):
+            pass
+
+    ticks = iter([10.0, 20.0, 30.0])
+
+    class Resources:
+        scope, baseline = None, None
+
+        def __init__(self, _):
+            pass
+
+        def prepare(self):
+            self.baseline = {}
+            return {}
+
+        def sample(self, pid):
+            if pid is None:
+                return {"after": True}
+            (out / "STOP").touch()
+            raise subprocess.TimeoutExpired(["sysctl", "-n", "vm.swapusage"], 10)
+
+    child = SimpleNamespace(pid=123, returncode=None)
+    child.poll = lambda: child.returncode
+
+    def stop(c, _seconds):
+        c.returncode = 0
+        return {"group_gone": True}
+
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "Resources", Resources)
+    monkeypatch.setattr(worker, "spawn_owned", lambda *a, **kw: child)
+    monkeypatch.setattr(worker, "stop_owned", stop)
+    monkeypatch.setattr(worker.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(
+        worker, "time", SimpleNamespace(sleep=lambda _s: None, monotonic=ticks.__next__)
+    )
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+
+    args = argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2)
+    result = worker.run_worker(args, {"directory": str(out), "argv": ["/fixture/server"]}, p)
+    receipt = json.loads((out / "ownership.json").read_text(encoding="utf-8"))
+    assert result == 0, receipt
+    assert receipt["status"] == "passed"
+    assert receipt["stop_reason"] == "run_stop"

@@ -364,6 +364,8 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
         started = time.monotonic()
         written: Optional[dict[str, Any]] = None
         samples_stream: Optional[TextIO] = None
+        timeout_window_started: Optional[float] = None
+        consecutive_sample_timeouts = 0
         try:
             while child.poll() is None:
                 lease.check()
@@ -382,8 +384,13 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                     stop_file_mtime = _file_mtime_utc(run_stop_path)
                     break
                 # Every sample checks the host's reserve; only the ones worth keeping are written.
+                # Tolerate transient probe timeouts shorter than one sparse-sample window
+                # (SAMPLES_SPARSE_SECONDS), while failing sustained monitoring loss so a broken
+                # probe cannot leave mandatory checks blind for the rest of the run.
                 try:
                     sample = dict(runtime.sample(child.pid), monotonic=time.monotonic())
+                    timeout_window_started = None
+                    consecutive_sample_timeouts = 0
                 except subprocess.TimeoutExpired as timeout_error:
                     if (
                         child.poll() is not None
@@ -392,14 +399,20 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                         or run_stop_path.exists()
                     ):
                         continue
+                    now = time.monotonic()
+                    if timeout_window_started is None:
+                        timeout_window_started = now
+                    consecutive_sample_timeouts += 1
                     timeout_cmd = (
                         [str(part) for part in timeout_error.cmd]
                         if isinstance(timeout_error.cmd, (list, tuple))
                         else [str(timeout_error.cmd)]
                     )
+                    elapsed_timeout = now - timeout_window_started
                     timeout_row = {
-                        "monotonic": time.monotonic(),
+                        "monotonic": now,
                         "sample_timeout": True,
+                        "consecutive_timeouts": consecutive_sample_timeouts,
                         "timeout_seconds": timeout_error.timeout,
                         "command": timeout_cmd,
                     }
@@ -409,6 +422,12 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                         )
                     samples_stream.write(json.dumps(timeout_row) + "\n")
                     samples_stream.flush()
+                    if (
+                        elapsed_timeout >= SAMPLES_SPARSE_SECONDS
+                        or consecutive_sample_timeouts * float(timeout_error.timeout)
+                        >= SAMPLES_SPARSE_SECONDS
+                    ):
+                        raise
                     time.sleep(0.5)
                     continue
                 current_owned_pids = owned_job_pids()
