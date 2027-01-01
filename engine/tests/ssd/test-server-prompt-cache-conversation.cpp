@@ -176,13 +176,28 @@ static void test_partial_eviction() {
         const auto reused = server_prompt_cache_testing::best_available(cache, server_tokens(ids, false), {}, partial);
         require(reused == (id == 4 ? 128 : 384), "partial removal preserves both conversations and the shared prefix");
     }
+
+    // an ordinary lookup does not take a state five times as long for a prefix, so the prefix is no copy of it
+    server_prompt_cache sized(0, 0, partial);
+    llama_tokens extension = prefix;
+    extension.insert(extension.end(), 512, 2);
+    for (const auto & item : { std::make_pair(llama_tokens(128, 9), "unrelated.prompt"), std::make_pair(prefix, "short.prompt"),
+                               std::make_pair(extension, "extension.prompt") }) {
+        require(server_prompt_cache_testing::add_file_metadata(sized, make_prompt(item.first, 0), dir.file(item.second),
+                                                               8 * item.first.size(), partial) != nullptr, "seed sized cache");
+    }
+    sized.limit_size = 768 * 8;
+    sized.update();
+    auto parted = prefix;
+    parted.push_back(5);
+    require(server_prompt_cache_testing::best_available(sized, server_tokens(parted, false), {}, partial) == 128,
+            "partial removal keeps the prefix an ordinary lookup takes");
 }
 
-// The states one prompt leaves at its shared prefixes are copies once a longer one holds them: under the limit they go
-// before the only state of another conversation, which was used less recently.
+// The states a prompt leaves at its shared prefixes are copies once a longer one holds them: under the limit they go
+// before the only state of another conversation, where less is computed again without them.
 static void test_eviction_takes_copies_first() {
     const temp_dir dir;
-    server_prompt_cache cache(0, 0);
     const auto checkpoint = [](int64_t n_tokens) {
         server_prompt_checkpoint cp = {};
         cp.pos_min  = (llama_pos) n_tokens - 1;
@@ -191,38 +206,57 @@ static void test_eviction_takes_copies_first() {
         cp.data     = { 1, 2, 3, 4 };
         return cp;
     };
-    const auto add = [&](llama_tokens ids, std::initializer_list<int64_t> checkpoints, const char * name) {
+    // a state of 5 bytes, and 4 for each checkpoint
+    const auto add = [&](server_prompt_cache & cache, llama_tokens ids, std::initializer_list<int64_t> checkpoints, const char * name) {
         server_prompt prompt = make_prompt(ids, 0);
         for (const int64_t n : checkpoints) {
             prompt.checkpoints.push_back(checkpoint(n));
         }
-        require(server_prompt_cache_testing::add_file_metadata(cache, prompt, dir.file(name), 5, FULL) != nullptr, "seed a state");
+        server_prompt * added = server_prompt_cache_testing::add_file_metadata(cache, prompt, dir.file(name), 5, FULL);
+        require(added != nullptr, "seed a state");
+        return added;
     };
-    const auto exists = [&](const std::string & name) {
-        return std::any_of(cache.states.begin(), cache.states.end(), [&](const server_prompt & state) {
-            return std::filesystem::path(state.file).filename() == name;
-        });
+    const auto reused = [](server_prompt_cache & cache, llama_tokens ids) {
+        return server_prompt_cache_testing::best_available(cache, server_tokens(ids, false), {}, FULL);
     };
+    const llama_tokens other = { 1, 2, 3, 4, 5, 6, 7, 8 };
 
-    add({ 1, 2, 3, 4, 5, 6, 7 }, {}, "other.prompt");
-    add({ 1, 20, 21 }, {}, "prefix.prompt");
-    add({ 1, 20, 21, 22, 23 }, { 3 }, "context.prompt");
-    cache.limit_size = 18; // the other conversation (5) and the longest state (5, and 4 for each of two checkpoints)
-    cache.update();
-    require(exists("other.prompt") && !exists("prefix.prompt") && exists("context.prompt"),
-            "the prefix the longer state restores goes, not the other conversation");
-
-    add({ 1, 20, 21, 22, 23, 24, 25 }, { 3, 5 }, "turn.prompt");
-    cache.update();
-    require(exists("other.prompt") && !exists("context.prompt") && exists("turn.prompt"),
-            "each conversation keeps the state that holds the most of it");
-
-    // without a checkpoint at its end the prefix is the only state that restores it: the least recently used one goes
-    add({ 1, 30, 31 }, {}, "only.prompt");
-    add({ 1, 30, 31, 32 }, {}, "longer.prompt");
-    cache.update();
-    require(!exists("other.prompt") && !exists("turn.prompt") && exists("only.prompt") && exists("longer.prompt"),
-            "a prefix no other state restores is not a copy");
+    {
+        server_prompt_cache cache(0, 0);
+        add(cache, { 1, 2, 3, 4, 5, 6, 7 }, {}, "other.prompt");
+        add(cache, { 1, 20, 21 }, {}, "prefix.prompt");
+        add(cache, { 1, 20, 21, 22, 23 }, { 3 }, "context.prompt");
+        add(cache, { 1, 20, 21, 22, 23, 24, 25 }, { 3, 5 }, "turn.prompt");
+        cache.limit_size = 18;
+        cache.update();
+        require(cache.states.size() == 2 && reused(cache, other) == 7, "the other conversation keeps its only state");
+        require(reused(cache, { 1, 20, 21, 22, 23, 24, 25, 26 }) == 7 && reused(cache, { 1, 20, 21, 22, 23, 99 }) == 5 &&
+                reused(cache, { 1, 20, 21, 99 }) == 3, "the longest state restores what its copies did");
+    }
+    {
+        // the longer state has no checkpoint at 3: dropping the copy costs a branch there 3 tokens, more than the 2 of
+        // the least recently used state and fewer than the 7 of a longer one
+        for (const bool is_short : { true, false }) {
+            server_prompt_cache cache(0, 0);
+            add(cache, is_short ? llama_tokens{ 8, 9 } : llama_tokens{ 1, 2, 3, 4, 5, 6, 7 }, {}, "other.prompt");
+            add(cache, { 1, 20, 21, 22, 23 }, { 3 }, "context.prompt");
+            add(cache, { 1, 20, 21, 22, 23, 24, 25 }, { 5 }, "turn.prompt");
+            cache.limit_size = 18;
+            cache.update();
+            require(reused(cache, { 1, 20, 21, 99 }) == (is_short ? 3 : 0) &&
+                    (is_short ? reused(cache, { 8, 9, 10 }) <= 0 : reused(cache, other) == 7), "evict what costs less to compute again");
+        }
+    }
+    {
+        // a longer state from another program may not fit this context: the prefix is no copy of it
+        server_prompt_cache cache(0, 0);
+        add(cache, { 1, 2, 3, 4, 5, 6, 7 }, {}, "other.prompt");
+        add(cache, { 1, 20, 21 }, {}, "prefix.prompt");
+        add(cache, { 1, 20, 21, 22 }, { 3 }, "found.prompt")->saved_here = false;
+        cache.limit_size = cache.size() - 1;
+        cache.update();
+        require(cache.states.size() == 2 && cache.states.front().n_tokens() == 3, "the least recently used state goes");
+    }
 }
 
 static void test_disk_cache() {

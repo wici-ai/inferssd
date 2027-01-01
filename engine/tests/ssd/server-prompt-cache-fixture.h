@@ -73,6 +73,7 @@ struct server_prompt_cache_testing {
         entry.file           = file;
         entry.file_data_size = bytes;
         entry.n_conversation = prompt.n_conversation;
+        entry.saved_here     = true;
         for (const auto & cp : prompt.checkpoints) {
             server_prompt_checkpoint meta = {};
             meta.pos_min   = cp.pos_min;

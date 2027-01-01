@@ -281,6 +281,9 @@ struct server_prompt {
     // file and never written, removed or counted against the cache's limits
     bool read_only = false;
 
+    // this server saved the state, so its context restores it; one found on disk may not fit (server_prompt_compatible)
+    bool saved_here = false;
+
     // After a context shift or --cache-reuse moves rows, the number of leading tokens whose rows
     // remain in place (-1 when no rows have moved). Moved rows depend on discarded or earlier
     // tokens, so the state is never saved and later prompts reuse at most n_in_place tokens.
@@ -326,6 +329,7 @@ struct server_prompt {
             0,
             n_conversation,
             read_only,
+            saved_here,
             n_in_place,
             adapter_key,
             prefix_identity,
