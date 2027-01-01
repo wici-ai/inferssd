@@ -1675,6 +1675,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "loongarch64")
         llama_build_and_test(test-json-schema-to-grammar.cpp   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
         target_include_directories(test-json-schema-to-grammar PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+        inferssd_ci_test(test-json-schema-to-grammar test-json-schema-to-grammar)
     endif()
 
     if (NOT GGML_BACKEND_DL)
