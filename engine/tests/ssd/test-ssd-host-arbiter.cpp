@@ -290,7 +290,14 @@ static void result_errors_and_tracked_allocations() {
     require(a->take(1).code == ssd::status::invalid, "unconfigured core admission did not return invalid");
     checked(a->configure(config(true)));
     f.fail_usage = true;
-    require(a->take(1).code == ssd::status::io, "missing bounded cgroup usage fell through to system-only admission");
+    const auto unread_needed = a->take(1);
+    require(!unread_needed && unread_needed.code == ssd::status::io &&
+            unread_needed.error == "host memory limits unreadable",
+            "missing bounded cgroup usage fell through or misreported unreadable limits");
+    const auto unread_cache = a->take(1, 0, requester::ram_cache, true, allocation_class::tracked);
+    require(!unread_cache && unread_cache.code == ssd::status::io &&
+            unread_cache.error == "host budget unreadable",
+            "missing bounded cgroup usage misreported unreadable cache budget");
     f.fail_usage = false;
     checked(a->begin_interval(0));
     auto tracked = a->take(GiB, 0, requester::outside, false, allocation_class::tracked);

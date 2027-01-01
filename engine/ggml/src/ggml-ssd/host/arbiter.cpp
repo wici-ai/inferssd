@@ -590,8 +590,10 @@ result<allocation_ticket> context_client::take_impl(
                     by == admission::envelope ? observed.within_limits(extra) && !observed.cgroup_shortage :
                     readable && observed.fits();
                 if (!fits) {
-                    return {allocation_ticket({}, {}, 0, observed), readable ? status::resource : status::io,
-                            by == admission::limits ? "host memory limit refused" : "host budget refused"};
+                    const char * reason = !readable
+                        ? (by == admission::limits ? "host memory limits unreadable" : "host budget unreadable")
+                        : (by == admission::limits ? "host memory limit refused" : "host budget refused");
+                    return {allocation_ticket({}, {}, 0, observed), readable ? status::resource : status::io, reason};
                 }
             }
             const uint64_t held_pages = owner.pages();

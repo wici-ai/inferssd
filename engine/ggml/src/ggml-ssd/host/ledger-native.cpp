@@ -10,14 +10,22 @@
 #include <winternl.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <mutex>
 #include <string>
 #include <vector>
 #elif defined(__APPLE__)
+#include <cerrno>
+#include <cstdio>
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
+#include <mutex>
 #include <sys/sysctl.h>
 #elif defined(__FreeBSD__)
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -27,6 +35,27 @@
 #endif
 
 namespace ssd { namespace host { namespace native {
+
+namespace {
+
+void log_query_failure(const char * query, unsigned long code, bool hex = false) {
+    static std::mutex mu;
+    static const char * last_query = nullptr;
+    static unsigned long last_code = 0;
+    std::lock_guard<std::mutex> lock(mu);
+    if (last_query == query && last_code == code) {
+        return;
+    }
+    last_query = query;
+    last_code = code;
+    if (hex) {
+        std::fprintf(stderr, "[ssd_host_ledger] native query %s failed (status=0x%08lx)\n", query, code);
+    } else {
+        std::fprintf(stderr, "[ssd_host_ledger] native query %s failed (error=%lu)\n", query, code);
+    }
+}
+
+} // namespace
 
 #if defined(_WIN32)
 
@@ -121,7 +150,11 @@ bool discrete_memory(const gpu_set & gpus, uint64_t & used, uint64_t & claimable
         kmt_video_memory_info local{};
         local.adapter = adapters.handles[i];
         local.group = kmt_local;
-        if (adapters.query(&local) != 0) { return false; }
+        const LONG st = adapters.query(&local);
+        if (st != 0) {
+            log_query_failure("D3DKMTQueryVideoMemoryInfo(local)", static_cast<unsigned long>(st), true);
+            return false;
+        }
         used += local.current_usage;
         if (local.current_usage && local.budget > local.current_usage) { claimable += local.budget - local.current_usage; }
     }
@@ -173,6 +206,7 @@ bool commit_use(uint64_t & bytes) {
     counters.cb = sizeof(counters);
     if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters),
                               sizeof(counters))) {
+        log_query_failure("GetProcessMemoryInfo", static_cast<unsigned long>(GetLastError()));
         return false;
     }
     bytes = uint64_t(counters.PrivateUsage);
@@ -210,7 +244,11 @@ bool device_non_local_available(uint64_t & bytes, const gpu_set & gpus) {
         kmt_video_memory_info non_local{};
         non_local.adapter = adapters.handles[i];
         non_local.group = kmt_non_local;
-        if (adapters.query(&non_local) != 0) { return false; }
+    const LONG st = adapters.query(&non_local);
+    if (st != 0) {
+        log_query_failure("D3DKMTQueryVideoMemoryInfo(non_local)", static_cast<unsigned long>(st), true);
+        return false;
+    }
         const uint64_t avail = non_local.budget > non_local.current_usage
             ? non_local.budget - non_local.current_usage
             : 0;
@@ -229,7 +267,10 @@ bool process_use(uint64_t & bytes, const gpu_set & gpus) {
 bool available(uint64_t & bytes, const gpu_set & gpus, uint64_t * reclaimable_file) {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
-    if (!GlobalMemoryStatusEx(&status)) { return false; }
+    if (!GlobalMemoryStatusEx(&status)) {
+        log_query_failure("GlobalMemoryStatusEx", static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
     uint64_t claimable = 0;
     if (!device_claimable(claimable, gpus)) { return false; }
     // Commit is a hard limit, so room is the smaller of the physical memory available and the commit a new host
@@ -245,18 +286,25 @@ bool available(uint64_t & bytes, const gpu_set & gpus, uint64_t * reclaimable_fi
 bool physical(uint64_t & bytes) {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
-    if (!GlobalMemoryStatusEx(&status)) { return false; }
+    if (!GlobalMemoryStatusEx(&status)) {
+        log_query_failure("GlobalMemoryStatusEx", static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
     bytes = uint64_t(status.ullTotalPhys);
     return true;
 }
 
 bool job_limits(envelopes & out, const gpu_set & gpus) {
     BOOL in_job = FALSE;
-    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) { return false; }
+    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) {
+        log_query_failure("IsProcessInJob", static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
     if (!in_job) { return true; }
     // A null handle names the process's immediate job.
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr)) {
+        log_query_failure("QueryInformationJobObject(ExtendedLimit)", static_cast<unsigned long>(GetLastError()));
         return false;
     }
     const DWORD flags = limits.BasicLimitInformation.LimitFlags;
@@ -276,6 +324,7 @@ bool job_limits(envelopes & out, const gpu_set & gpus) {
         // JobMemory is the commit of every process in the job now; the extended limits carry only its peak.
         JOBOBJECT_LIMIT_VIOLATION_INFORMATION job{};
         if (!QueryInformationJobObject(nullptr, JobObjectLimitViolationInformation, &job, sizeof(job), nullptr)) {
+            log_query_failure("QueryInformationJobObject(LimitViolation)", static_cast<unsigned long>(GetLastError()));
             return false;
         }
         out.push({"job", uint64_t(limits.JobMemoryLimit), add(uint64_t(job.JobMemory), claimable)});
@@ -288,8 +337,9 @@ bool job_limits(envelopes & out, const gpu_set & gpus) {
 bool process_use(uint64_t & bytes, const gpu_set &) {
     task_vm_info_data_t info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS ||
-            count < TASK_VM_INFO_REV1_COUNT) {
+    const kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count);
+    if (kr != KERN_SUCCESS || count < TASK_VM_INFO_REV1_COUNT) {
+        log_query_failure("task_info(TASK_VM_INFO)", static_cast<unsigned long>(kr));
         return false;
     }
     bytes = info.phys_footprint;
@@ -300,15 +350,24 @@ bool process_use(uint64_t & bytes, const gpu_set &) {
 // limits it for unentitled processes: past a few calls a second it repeats its last answer, so room that a
 // give-back has just made would not show.
 struct page_counter {
+    const char * label = nullptr;
     int mib[CTL_MAXNAME] = {};
     size_t length = CTL_MAXNAME;
     bool named = false;
-    explicit page_counter(const char * name) : named(sysctlnametomib(name, mib, &length) == 0) {}
+    explicit page_counter(const char * name) : label(name), named(sysctlnametomib(name, mib, &length) == 0) {}
     bool read(uint64_t & pages) const {
         uint64_t value = 0; // the counters are 32-bit, read into the low half on these little-endian targets
         size_t size = sizeof(value);
-        if (!named || sysctl(const_cast<int *>(mib), u_int(length), &value, &size, nullptr, 0) != 0 ||
-                (size != sizeof(uint32_t) && size != sizeof(uint64_t))) {
+        if (!named) {
+            log_query_failure(label, static_cast<unsigned long>(ENOENT));
+            return false;
+        }
+        if (sysctl(const_cast<int *>(mib), u_int(length), &value, &size, nullptr, 0) != 0) {
+            log_query_failure(label, static_cast<unsigned long>(errno));
+            return false;
+        }
+        if (size != sizeof(uint32_t) && size != sizeof(uint64_t)) {
+            log_query_failure(label, static_cast<unsigned long>(size));
             return false;
         }
         pages = size == sizeof(uint32_t) ? uint64_t(uint32_t(value)) : value;
@@ -343,7 +402,10 @@ bool available(uint64_t & bytes, const gpu_set &, uint64_t * reclaimable_file) {
 bool physical(uint64_t & bytes) {
     uint64_t value = 0;
     size_t size = sizeof(value);
-    if (sysctlbyname("hw.memsize", &value, &size, nullptr, 0) != 0 || size != sizeof(value) || !value) { return false; }
+    if (sysctlbyname("hw.memsize", &value, &size, nullptr, 0) != 0 || size != sizeof(value) || !value) {
+        log_query_failure("sysctlbyname(hw.memsize)", static_cast<unsigned long>(errno));
+        return false;
+    }
     bytes = value;
     return true;
 }
@@ -357,7 +419,10 @@ namespace {
 bool sysctl_u64(const char * name, uint64_t & value) {
     uint64_t raw = 0;
     size_t size = sizeof(raw);
-    if (sysctlbyname(name, &raw, &size, nullptr, 0) != 0) { return false; }
+    if (sysctlbyname(name, &raw, &size, nullptr, 0) != 0) {
+        log_query_failure(name, static_cast<unsigned long>(errno));
+        return false;
+    }
     if (size == sizeof(uint32_t)) {
         uint32_t v32 = 0;
         std::memcpy(&v32, &raw, sizeof(v32));
@@ -368,6 +433,7 @@ bool sysctl_u64(const char * name, uint64_t & value) {
         value = raw;
         return true;
     }
+    log_query_failure(name, static_cast<unsigned long>(size));
     return false;
 }
 
@@ -377,9 +443,15 @@ bool process_use(uint64_t & bytes, const gpu_set &) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
     struct kinfo_proc info {};
     size_t size = sizeof(info);
-    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size < sizeof(info) || info.ki_rssize < 0) { return false; }
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size < sizeof(info) || info.ki_rssize < 0) {
+        log_query_failure("sysctl(KERN_PROC_PID)", static_cast<unsigned long>(errno));
+        return false;
+    }
     const long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0) { return false; }
+    if (page <= 0) {
+        log_query_failure("sysconf(_SC_PAGESIZE)", static_cast<unsigned long>(errno));
+        return false;
+    }
     bytes = uint64_t(info.ki_rssize) * uint64_t(page);
     return true;
 }
