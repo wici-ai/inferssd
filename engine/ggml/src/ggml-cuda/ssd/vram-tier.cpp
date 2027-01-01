@@ -29,7 +29,7 @@
 #include <set>
 
 namespace {
-void cuda_check(cudaError_t rc){if(rc!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(rc));}
+void cuda_check(cudaError_t rc){if(rc!=cudaSuccess){(void)cudaGetLastError();throw std::runtime_error(cudaGetErrorString(rc));}}
 struct host_budget_refused : std::runtime_error {
     bool     has_deficit   = false;
     uint64_t deficit_bytes = 0;
@@ -1514,6 +1514,7 @@ struct tier {
             if(last_pass_fail.cause==SSD_RESERVE_FAIL_NONE){
                 last_pass_fail={SSD_RESERVE_FAIL_OTHER,false,0,false};
             }
+            group_rows=0;group_output=nullptr;publish_engine_held();
             throw std::runtime_error(error[0]?error:"grouped prefill engine reserve failed");
         }
         publish_engine_held();
@@ -3297,6 +3298,10 @@ int elastic_reserve_pass(void * p,int tokens,char * e,size_t n){
     try{t->reserve_prefill_pass(tokens);return 0;}
     catch(const std::exception & x){
         if(t && t->last_pass_fail.cause==SSD_RESERVE_FAIL_NONE){t->last_pass_fail={SSD_RESERVE_FAIL_OTHER,false,0,false};}
+        if(t && t->last_pass_fail.cause==SSD_RESERVE_FAIL_RESOURCE){
+            if(n)std::snprintf(e,n,"%s",x.what());
+            return 1;
+        }
         return fail(t,e,n,x);
     }
 }

@@ -1031,6 +1031,10 @@ void run_reserve_reclaim(size_t & checks) {
     require(ggml_cuda_oom_reclaimer_inject_failures(0, 1), "OOM injection was not armed");
     require(api->reserve(engine.p, 64, 64 * 16, error, sizeof(error)) != 0 && std::strstr(error, "out of memory") &&
         r.calls == 1 && api->device_bytes(engine.p) == 0, "a reserve out of memory with nothing given back did not fail");
+    ssd_reserve_failure fail_info = {};
+    api->last_reserve_failure(engine.p, &fail_info);
+    require(fail_info.cause == SSD_RESERVE_FAIL_RESOURCE && !fail_info.host_pool && cudaGetLastError() == cudaSuccess,
+        "a reserve out of memory did not classify resource failure or left a sticky CUDA error");
     require(ggml_cuda_oom_reclaimer_unregister(0, callback, &r), "the OOM reclaimer did not unregister");
     std::printf("[ssd_vram_group_reclaim] retried=PASS refused=PASS\n");
     checks += 2;

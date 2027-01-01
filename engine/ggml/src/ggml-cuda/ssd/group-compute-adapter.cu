@@ -38,6 +38,7 @@ using mm_device_bytes_fn = size_t (*)(void *);
 
 void cuda_check(cudaError_t rc, const char * operation) {
     if (rc != cudaSuccess) {
+        (void) cudaGetLastError();
         throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(rc));
     }
 }
@@ -313,8 +314,13 @@ struct group_engine {
         up_operand = take(aligned(up_operand_bytes));
         gate_operand = gate_operand_bytes ? take(aligned(gate_operand_bytes)) : nullptr;
         down_operand = take(aligned(down_operand_bytes));
-        cuda_check(cudaMemsetAsync(scratch, 0, scratch_bytes, stream), "grouped scratch prefault");
-        cuda_check(cudaStreamSynchronize(stream), "grouped scratch prefault drain");
+        try {
+            cuda_check_reserve(cudaMemsetAsync(scratch, 0, scratch_bytes, stream), "grouped scratch prefault");
+            cuda_check_reserve(cudaStreamSynchronize(stream), "grouped scratch prefault drain");
+        } catch (...) {
+            free_fixed();
+            throw;
+        }
     }
 
     static bool stage_bias(const float * src, int count_groups, int cols, std::vector<float> & dst) {
@@ -363,6 +369,19 @@ struct group_engine {
     ~group_engine() { close(); }
 
     size_t fixed_bytes() const { return scratch ? scratch_bytes + mm_device_bytes(mm_context) : 0; }
+
+    void cuda_check_reserve(cudaError_t rc, const char * operation) {
+        if (rc != cudaSuccess) {
+            (void) cudaGetLastError();
+            last_reserve_fail = {
+                rc == cudaErrorMemoryAllocation ? SSD_RESERVE_FAIL_RESOURCE : SSD_RESERVE_FAIL_OTHER,
+                false,
+                0,
+                false,
+            };
+            throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(rc));
+        }
+    }
 
     template <typename T>
     void alloc_pass_device(T ** ptr, size_t bytes, size_t remaining_dev_bytes, const char * operation) {
@@ -449,13 +468,13 @@ struct group_engine {
             alloc_pass_host(&host_output, row_bytes, "cudaMallocHost grouped output");
             alloc_pass_host(&host_rows, route_bytes, "cudaMallocHost grouped routes");
             alloc_pass_host(&host_weights, weight_bytes, "cudaMallocHost grouped weights");
-            cuda_check(cudaMemsetAsync(input, 0, row_bytes, stream), "grouped input prefault");
-            cuda_check(cudaMemsetAsync(accumulator, 0, row_bytes, stream), "grouped accumulator prefault");
-            cuda_check(cudaMemsetAsync(route_rows, 0, route_bytes, stream), "grouped routes prefault");
-            cuda_check(cudaMemsetAsync(route_weights, 0, weight_bytes, stream), "grouped weights prefault");
+            cuda_check_reserve(cudaMemsetAsync(input, 0, row_bytes, stream), "grouped input prefault");
+            cuda_check_reserve(cudaMemsetAsync(accumulator, 0, row_bytes, stream), "grouped accumulator prefault");
+            cuda_check_reserve(cudaMemsetAsync(route_rows, 0, route_bytes, stream), "grouped routes prefault");
+            cuda_check_reserve(cudaMemsetAsync(route_weights, 0, weight_bytes, stream), "grouped weights prefault");
             std::memset(host_input, 0, row_bytes); std::memset(host_output, 0, row_bytes);
             std::memset(host_rows, 0, route_bytes); std::memset(host_weights, 0, weight_bytes);
-            cuda_check(cudaStreamSynchronize(stream), "grouped pass prefault drain");
+            cuda_check_reserve(cudaStreamSynchronize(stream), "grouped pass prefault drain");
         } catch (...) {
             if (last_reserve_fail.cause == SSD_RESERVE_FAIL_NONE) {
                 last_reserve_fail = { SSD_RESERVE_FAIL_OTHER, false, 0, false };
