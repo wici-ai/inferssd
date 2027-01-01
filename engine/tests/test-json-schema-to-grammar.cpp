@@ -1587,8 +1587,23 @@ int main() {
                 "pattern": "^[\\da-fA-F]+\\s+\\w+\\/[\\w\\-\\.]+\\D\\W\\S$"
             })""",
             R"""(
-                root ::= "\"" ([0-9a-fA-F]+ [ \t\n\r\x0B\x0C]+ [a-zA-Z0-9_]+ "/" [a-zA-Z0-9_\x2D.]+ [^0-9] [^a-zA-Z0-9_] [^ \t\n\r\x0B\x0C]) "\"" space
+                root ::= "\"" ([0-9a-fA-F]+ string-space{1,20} [a-zA-Z0-9_]+ "/" [a-zA-Z0-9_\x2D.]+ [^0-9] [^a-zA-Z0-9_] [^ \t\n\r\x0B\x0C]) "\"" space
                 space ::= | " " | "\n"{1,2} [ \t]{0,20}
+                string-space ::= [ ] | [\\] ([fnrt] | "u000" [bB])
+            )""",
+        });
+
+        run({
+            SUCCESS,
+            "regexp with white space in a class and optional white space",
+            R"""({
+                "type": "string",
+                "pattern": "^[\\s\\w]+,\\s*\\s$"
+            })""",
+            R"""(
+                root ::= "\"" (([ a-zA-Z0-9_] | [\\] ([fnrt] | "u000" [bB]))+ "," string-space{0,20} string-space) "\"" space
+                space ::= | " " | "\n"{1,2} [ \t]{0,20}
+                string-space ::= [ ] | [\\] ([fnrt] | "u000" [bB])
             )""",
         });
 

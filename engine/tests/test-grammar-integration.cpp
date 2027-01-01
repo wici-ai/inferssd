@@ -1537,13 +1537,38 @@ static void test_json_schema() {
         // Passing strings
         {
             R"""("dead01/foo-bar.txt abc")""",
-            "\"9a/a_1-2.3\txyz\"",
+            R"""("9a/a_1-2.3\txyz")""",
         },
         // Failing strings
         {
+            // a JSON string holds a control character only as an escape
+            "\"9a/a_1-2.3\txyz\"",
             R"""("xyz/foo bar")""",
             R"""("dead01/foo-bar.txt 123")""",
             R"""("dead01\\foo bar")""",
+        }
+    );
+
+    test_schema(
+        "string pattern with a run of white space",
+        R"""({
+            "type": "string",
+            "pattern": "^[a-z]+\\s+[a-z]+$"
+        })""",
+        // Passing strings
+        {
+            R"""("layout ok")""",
+            R"""("layout\n\t ok")""",
+            R"""("layout\u000bok")""",
+            R"""("layout                    ok")""",
+        },
+        // Failing strings
+        {
+            R"""("layoutok")""",
+            "\"layout\nok\"",
+            "\"layout\n  \n  ok\"",
+            // a run that could go on forever
+            R"""("layout                     ok")""",
         }
     );
 

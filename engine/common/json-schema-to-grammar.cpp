@@ -230,6 +230,12 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
 
 const std::string SPACE_RULE = "| \" \" | \"\\n\"{1,2} [ \\t]{0,20}";
 
+// White space inside a JSON string: the text holds a control character only as an escape. A model that is free to repeat
+// it may never stop, so a run of it in a pattern (\s+, \s*) is as long as a run between tokens (SPACE_RULE) at most.
+static const std::string STRING_SPACE_ESCAPES = "[\\\\] ([fnrt] | \"u000\" [bB])";
+static const std::string STRING_SPACE_RULE    = "[ ] | " + STRING_SPACE_ESCAPES;
+static constexpr int     STRING_SPACE_MAX     = 20;
+
 struct BuiltinRule {
     std::string content;
     std::vector<std::string> deps;
@@ -493,11 +499,16 @@ private:
                 } else if (c == '[') {
                     std::string square_brackets = std::string(1, c);
                     i++;
+                    const bool negated_class = i < length && sub_pattern[i] == '^';
+                    bool space_escapes = false;
                     while (i < length && sub_pattern[i] != ']') {
                         if (sub_pattern[i] == '\\' && i + 1 < length) {
                             char next = sub_pattern[i + 1];
                             bool negated = false;
-                            if (const char * shorthand = regex_shorthand_class(next, negated); shorthand != nullptr && !negated) {
+                            if (next == 's' && !negated_class) {
+                                square_brackets += " ";
+                                space_escapes = true;
+                            } else if (const char * shorthand = regex_shorthand_class(next, negated); shorthand != nullptr && !negated) {
                                 square_brackets += shorthand;
                             } else if (next == '-') {
                                 // GBNF parse_char rejects \-; \x2D matches literal '-' without acting as a range operator.
@@ -532,7 +543,17 @@ private:
                     }
                     square_brackets += ']';
                     i++;
+                    if (space_escapes) {
+                        square_brackets = "(" + square_brackets + " | " + STRING_SPACE_ESCAPES + ")";
+                    }
                     seq.emplace_back(square_brackets, false);
+                } else if (c == '\\' && i + 1 < length && sub_pattern[i + 1] == 's') {
+                    seq.emplace_back(_add_rule("string-space", STRING_SPACE_RULE), false);
+                    i += 2;
+                    if (i < length && (sub_pattern[i] == '+' || sub_pattern[i] == '*')) {
+                        seq.back().first = build_repetition(seq.back().first, sub_pattern[i] == '+' ? 1 : 0, STRING_SPACE_MAX, "");
+                        i++;
+                    }
                 } else if (c == '\\' && i + 1 < length && [&]() {
                     bool negated = false;
                     if (const char * shorthand = regex_shorthand_class(sub_pattern[i + 1], negated)) {
@@ -542,7 +563,7 @@ private:
                     }
                     return false;
                 }()) {
-                    // Handled regex shorthand character class (\d, \D, \w, \W, \s, \S).
+                    // Handled regex shorthand character class (\d, \D, \w, \W, \S).
                 } else if (c == '|') {
                     seq.emplace_back("|", false);
                     i++;
