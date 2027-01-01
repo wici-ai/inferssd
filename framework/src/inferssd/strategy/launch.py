@@ -420,6 +420,18 @@ def plan(
                         f"({gpu_room / (1 << 30):.2f} GiB)"
                     )
                     continue
+        # A companion's weights all stay resident. Where the model's experts are read from the drive
+        # they come out of the expert cache, which every prompt reuses: a decode probe sees what
+        # drafting saves, not what the next prompt reads again. Such a launch does not draft by
+        # itself, and nothing is measured for it.
+        if candidate.parallel and plain is not None and plain.components.get("storage_ms", 0.0) > 0:
+            displaced = max(0, _resident_placement_bytes(facts) - _resident_placement_bytes(model))
+            rejections.append(
+                f"draft head: {label} left out; the model's experts are read from the drive, and "
+                f"the companion's resident weights ({displaced / (1 << 30):.2f} GiB) would take "
+                "the cache that prompts reuse"
+            )
+            continue
         measured = draft_head.measure(drafted_plan)
         if isinstance(measured, str):
             rejections.append(f"draft head: {label} left out; its decode probe failed: {measured}")

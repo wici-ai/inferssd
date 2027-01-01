@@ -173,7 +173,7 @@ def test_paired_draft_names_and_kinds():
     assert paired_draft_model("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf") == "muse-glimmer-1.5-30b"
 
 
-def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
+def test_paired_draft_discovery_returns_the_smallest_of_each_kind(tmp_path):
     model = touch(tmp_path / "qwen4" / "UD-Q4_K_M" / QWEN4)
     dflash2 = touch(tmp_path / "qwen4" / "UD-Q4_K_M" / "dflash2-Qwen4-35B-A3B-Q8_0.gguf", 12)
     dflash = touch(tmp_path / "qwen4" / "dflash-Qwen4-35B-A3B-Q4_0.gguf", 4)
@@ -187,8 +187,8 @@ def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
 
     unsloth = touch(tmp_path / "uns-muse" / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
     uns_root = touch(tmp_path / "uns-muse" / "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 8)
-    uns_sub = touch(tmp_path / "uns-muse" / "dflash" / "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", 12)
-    assert paired_drafts(Files(), unsloth, os.path) == sorted([uns_root, uns_sub])
+    touch(tmp_path / "uns-muse" / "dflash" / "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", 12)
+    assert paired_drafts(Files(), unsloth, os.path) == [uns_root]
 
     # DeepSeek-V4.1 Flash 1214: Unsloth publishes Q8_0 at repo root and BF16 in lowercase dspark/.
     dsv41 = touch(
@@ -198,10 +198,8 @@ def test_paired_draft_discovery_returns_all_matching_candidates(tmp_path):
         / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00003.gguf"
     )
     dsv41_q8 = touch(tmp_path / "dsv41" / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 10)
-    dsv41_bf16 = touch(
-        tmp_path / "dsv41" / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 12
-    )
-    assert paired_drafts(Files(), dsv41, os.path) == sorted([dsv41_q8, dsv41_bf16])
+    touch(tmp_path / "dsv41" / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 12)
+    assert paired_drafts(Files(), dsv41, os.path) == [dsv41_q8]
 
     # Drafters belonging to another model are ignored.
     other = touch(tmp_path / "other" / QWEN4)
@@ -247,7 +245,7 @@ def test_paired_draft_discovery_handles_case_insensitive_and_case_sensitive_dirs
     )
     assert len(win_found) == 1
 
-    # On case-sensitive volumes, distinct dspark/ and DSpark/ directories both stay visible.
+    # On case-sensitive volumes, distinct dspark/ and DSpark/ directories are both searched.
     cs_root = tmp_path / "cs_vol"
     cs_a = cs_root / "probe_case"
     cs_b = cs_root / "PROBE_CASE"
@@ -256,9 +254,9 @@ def test_paired_draft_discovery_handles_case_insensitive_and_case_sensitive_dirs
         cs_model = touch(
             cs_root / "UD-Q4_K_XL" / "DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"
         )
-        lower_file = touch(cs_root / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 12)
+        touch(cs_root / "dspark" / "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", 12)
         upper_file = touch(cs_root / "DSpark" / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 10)
-        assert paired_drafts(Files(), cs_model, os.path) == sorted([lower_file, upper_file])
+        assert paired_drafts(Files(), cs_model, os.path) == [upper_file]
 
 
 def test_companion_facts_exclude_lookup_tables_and_count_borrowed_weights_once(tmp_path):
@@ -983,9 +981,11 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
     # ~7.92 GiB in dspark/) on a unified-memory CUDA host (GB10, 4 GiB host.headroom_mib):
     # - Infeasible automatic candidates whose resident GPU weights exceed usable unified room
     #   must be skipped BEFORE launching a target decode probe (zero wasted target loads).
-    # - When memory fits only Q8_0 (not BF16), only Q8_0 is probed and eligible for selection.
-    # - When memory fits both (128 GiB), launch 1 probes and caches both, and launch 2 reuses the
-    #   kept measurements with zero decode_probe calls.
+    # - BF16 is never probed: Q8_0 is the same companion and smaller.
+    # - While the routed experts are read from the drive (up to 128 GiB here) no companion is probed
+    #   or loaded: its weights would take the expert cache that prompts reuse.
+    # - With memory for every expert (600 GiB), launch 1 probes and caches Q8_0, and launch 2 reuses
+    #   the kept measurement with zero decode_probe calls.
     # - Explicit --draft-model remains available without triggering automatic probes.
     # - Constrained discrete VRAM also skips infeasible companions before probing.
     import copy
@@ -1159,52 +1159,40 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
             and "exceed available unified memory" in n
             for n in notes
         )
+
+    # 2. Unified memory that holds Q8_0 but not the experts, barely (19.6 GiB) and as on a
+    # 128 GiB DGX Spark: it is left out without a probe.
+    for name, gib_mid in (("uma-only-q8-fits", 19.6), ("uma-spark", 120.0)):
+        res_mid, line_mid, probed_mid, _ = _run_unified(
+            name, available_gib=gib_mid, memory_gib=gib_mid
+        )
+        assert res_mid.code == 0
+        assert probed_mid == []
+        assert "--spec-type" not in res_mid.argv
         assert any(
-            f"draft head: {dspark_bf16} left out; resident weights" in n
-            and "exceed available unified memory" in n
-            for n in notes
+            f"draft head: {dspark_q8} left out; the model's experts are read from the drive" in n
+            and "(7.42 GiB)" in n
+            for n in line_mid["strategy"]["notes"]
         )
 
-    # 2. Boundary unified memory (19.6 GiB available, 4 GiB headroom -> 15.6 GiB room):
-    # Q8_0 (15.30 GiB) fits while BF16 (15.80 GiB) does not -> only Q8_0 is probed (and rejected
-    # after pricing its unified cache displacement), while BF16 is skipped before probing.
-    res_mid, line_mid, probed_mid, _ = _run_unified(
-        "uma-only-q8-fits",
-        available_gib=19.6,
-        memory_gib=19.6,
-    )
-    assert res_mid.code == 0
-    assert probed_mid == [dspark_q8]
-    assert "--spec-type" not in res_mid.argv
-    assert any(
-        f"draft head: {dspark_q8} left out; no draft length costs less" in n
-        and "routed experts" in n
-        for n in line_mid["strategy"]["notes"]
-    )
-    assert any(
-        f"draft head: {dspark_bf16} left out; resident weights" in n
-        and "exceed available unified memory" in n
-        for n in line_mid["strategy"]["notes"]
-    )
-
-    # 3. Ample unified memory (128 GiB DGX Spark) across two consecutive default launches:
-    # launch 1 probes and caches both Q8_0 and BF16; launch 2 reuses both with zero probes.
+    # 3. Unified memory for every expert across two consecutive default launches:
+    # launch 1 probes and caches Q8_0; launch 2 reuses it with zero probes.
     # Also proves no failure cache was persisted from case 1 when available memory rises.
     res_full1, line_full1, probed_full1, shared_cache = _run_unified(
         "uma-full",
-        available_gib=120.0,
-        memory_gib=120.0,
+        available_gib=600.0,
+        memory_gib=600.0,
         cached_steps=cache_tight,
         run_dir_name="run-1",
     )
     assert res_full1.code == 0
-    assert sorted(probed_full1) == sorted([dspark_q8, dspark_bf16])
+    assert probed_full1 == [dspark_q8]
     assert "--spec-type" in res_full1.argv and dspark_q8 in res_full1.argv
 
     res_full2, line_full2, probed_full2, _ = _run_unified(
         "uma-full",
-        available_gib=120.0,
-        memory_gib=120.0,
+        available_gib=600.0,
+        memory_gib=600.0,
         cached_steps=shared_cache,
         run_dir_name="run-2",
     )
@@ -1393,17 +1381,17 @@ def test_deepseek41_catalog_replay_identical_with_and_without_dense_read_bytes(t
         line = [json.loads(o.text) for o in outputs if o.channel == "stdout"][-1]
         return result, line, probed
 
-    # 120 GiB unified memory (116 GiB usable): both catalog replays probe both companions and
-    # select Q8_0 identically whether dense_read_bytes is omitted or supplied.
+    # Unified memory for every expert: both catalog replays probe and select
+    # Q8_0 identically whether dense_read_bytes is omitted or supplied.
     res_omitted, line_omitted, probed_omitted = _run_catalog(
-        "catalog-120g-omitted", include_read=False, available_gib=120.0
+        "catalog-600g-omitted", include_read=False, available_gib=600.0
     )
     res_supplied, line_supplied, probed_supplied = _run_catalog(
-        "catalog-120g-supplied", include_read=True, available_gib=120.0
+        "catalog-600g-supplied", include_read=True, available_gib=600.0
     )
     assert res_omitted.code == 0 and res_supplied.code == 0
-    assert sorted(probed_omitted) == sorted([dspark_q8, dspark_bf16])
-    assert sorted(probed_supplied) == sorted([dspark_q8, dspark_bf16])
+    assert probed_omitted == [dspark_q8]
+    assert probed_supplied == [dspark_q8]
     assert "--spec-type" in res_omitted.argv and dspark_q8 in res_omitted.argv
     assert "--spec-type" in res_supplied.argv and dspark_q8 in res_supplied.argv
     assert line_omitted["strategy"]["chosen"] == line_supplied["strategy"]["chosen"]

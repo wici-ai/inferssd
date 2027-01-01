@@ -115,8 +115,11 @@ memory, the available memory) to choose:
 - for a model published with an MTP draft head (an embedded NextN block or an `mtp-*.gguf`
   file beside the model's files) or a companion paired drafter (`dflash-*`, `dflash2-*`, or
   `dspark-*` beside the model's files or in a `draft/`, `dflash/`, `dspark/`, `DFlash2/`, or
-  `DSpark/` subdirectory), whether to load it. The server measures the launch's decode steps with each
-  eligible candidate once (`--ssd-decode-probe`, about as long as loading the model): the
+  `DSpark/` subdirectory; the smallest of each kind), whether to load it. A companion is left out
+  unmeasured where the model's routed experts are read from the drive: its resident weights would
+  take the expert cache that prompts reuse (`--draft-model` still loads it). The server measures the
+  launch's decode steps with each other candidate once (`--ssd-decode-probe`, about as long as
+  loading the model): the
   step time of one to `n_max + 1` rows and of a draft. For MoE models, drafts save only the
   dense work the rows of a step share while each accepted token still pays its own routed
   experts (priced by the [speed estimate](#speed-estimates) unless all routed layers are
