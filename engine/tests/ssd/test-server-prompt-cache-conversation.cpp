@@ -294,6 +294,16 @@ static void test_eviction_takes_copies_first() {
                 "a copy stays when what it copies goes");
     }
     {
+        // The prefix was loaded after saving the turn. Only the prefix fits on its own.
+        server_prompt_cache cache(0, 0);
+        add(cache, { 1, 20, 21 }, {}, "prefix.prompt");
+        add(cache, { 1, 20, 21, 22, 23, 24, 25 }, { 3 }, "turn.prompt");
+        cache.states.splice(cache.states.end(), cache.states, cache.states.begin());
+        cache.limit_size = 5;
+        cache.update();
+        require(cache.size() == 5 && reused(cache, { 1, 20, 21, 22 }) == 3, "dropping copies must meet the limit");
+    }
+    {
         // a longer state from another program may not fit this context: the prefix is no copy of it
         server_prompt_cache cache(0, 0);
         add(cache, { 1, 2, 3, 4, 5, 6, 7 }, {}, "other.prompt");

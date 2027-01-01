@@ -2372,7 +2372,7 @@ void server_prompt_cache::update() {
     // the room and the tokens it may cost are fewer. Memories that truncate a state keep the plain order: their lookup does
     // not take a much longer state for a prefix.
     const auto choose = [&](size_t limit, const auto & amount) {
-        const auto until_fits = [&](const auto & candidate) {
+        const auto until_fits = [&](const auto & candidate, bool require_fit) {
             gone_states gone;
             size_t own = 0, used = 0;
             for (const auto & state : states) {
@@ -2388,13 +2388,17 @@ void server_prompt_cache::update() {
                 used -= amount(*it);
                 --own;
             }
+            // Only the ordinary order may leave a single oversized state.
+            if (require_fit && used > limit) {
+                return gone_states();
+            }
             return gone;
         };
-        const gone_states oldest = until_fits(eviction_candidate);
+        const gone_states oldest = until_fits(eviction_candidate, /*require_fit=*/false);
         if (oldest.empty() || cache_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             return oldest;
         }
-        const gone_states copies = until_fits(copy_candidate);
+        const gone_states copies = until_fits(copy_candidate, /*require_fit=*/true);
         return !copies.empty() && tokens_lost(copies) < tokens_lost(oldest) ? copies : oldest;
     };
     const auto entry_of = [this](const server_prompt * state) {
