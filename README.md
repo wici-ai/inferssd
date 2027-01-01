@@ -80,12 +80,18 @@ On macOS 15 or later on Apple silicon and on Windows 10 or 11 x64, the installer
 Then start a model:
 
 ```sh
-# Chat in your terminal
-inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
+# Download a model and chat in your terminal
+inferssd chat -hf unsloth/Qwen4-35B-A3B-GGUF
+
+# On later visits, choose a downloaded model or reuse a running server
+inferssd chat
 
 # Or start the web UI and the APIs at http://127.0.0.1:8080
 inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 ```
+
+Use `inferssd models` to list local models and `inferssd doctor` to check the installation.
+To use a local model with a coding client, see [terminal chat and coding clients](docs/getting-started/quickstart.md#terminal-chat-and-coding-clients).
 
 `-hf` downloads and runs `mrfakename/DeepSeek-V4.1-Flash-1017-GGUF` (Q8_0), `unsloth/Muse-Spark-Open-816B-A42B-GGUF` (UD-Q4_K_XL), `AngelSlim/Hy4.1-flash-GGUF` (Q4_K_M), `unsloth/Qwen3.6-35B-A3B-GGUF` (UD-Q4_K_XL), `bartowski/Qwen3.8-Flash-Next-GGUF` (IQ4_XS), `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_M), `openbmb/MiniCPM-o-5_5-gguf` (Q4_K_M), `meta-models/Muse-Glimmer-1.5-30B-GGUF` (INT4-Q4_K) and `google/gemma-4-E4B-it-qat-q4_0-gguf`.
 

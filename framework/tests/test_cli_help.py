@@ -1,4 +1,4 @@
-"""The inferssd command offers serve, cli, model-options, profile and diffusion, and lists all."""
+"""The public root help lists every supported command once."""
 
 import json
 from importlib import metadata
@@ -9,11 +9,54 @@ from inferssd.cli import main
 from inferssd.launch.typed import PROFILES
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--version", "chat", "-hf", "org/repo", "-p", "hello"],
+        ["--version", "models"],
+        ["--version", "doctor", "--json"],
+        ["--version", "start", "claude", "-m", "demo.gguf"],
+        ["--json", "chat", "--attach", "-p", "hello"],
+        ["--json", "start", "codex", "-hf", "org/repo"],
+    ],
+)
+def test_conflicting_root_flags_never_run_the_command(args, monkeypatch, capsys):
+    from inferssd import cli
+
+    monkeypatch.setattr(cli, "run_app", lambda _: pytest.fail("unexpected command dispatch"))
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    text = capsys.readouterr()
+    assert error.value.code == 2 and not text.out
+    assert args[0] in text.err and args[1] in text.err
+
+
+@pytest.mark.parametrize("command", ["models", "doctor"])
+def test_json_flag_is_preserved_before_or_after_read_only_command(command, monkeypatch):
+    from inferssd import cli
+
+    monkeypatch.setattr(cli, "run_app", lambda args: int(not args.json))
+    assert main(["--json", command]) == main([command, "--json"]) == 0
+    assert main([command]) == 1
+
+
 def test_help_lists_every_command(capsys):
     with pytest.raises(SystemExit) as error:
         main(["--help"])
     text = " ".join(capsys.readouterr().out.split())
-    assert error.value.code == 0 and "{cli,serve,model-options,profile,diffusion}" in text
+    commands = text.split("{", 1)[1].split("}", 1)[0].replace(" ", "").split(",")
+    assert error.value.code == 0
+    assert commands == [
+        "chat",
+        "cli",
+        "serve",
+        "models",
+        "doctor",
+        "start",
+        "model-options",
+        "profile",
+        "diffusion",
+    ]
     for line in (
         "chat in the terminal",
         "start the OpenAI-compatible API",

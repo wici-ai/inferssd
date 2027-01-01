@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import urllib.request
+from collections.abc import Iterable
 from typing import Any, Optional
 
 THINKING_OFF: dict[str, Any] = {"chat_template_kwargs": {"enable_thinking": False}}
@@ -23,9 +24,16 @@ def least_thinking(port: int) -> dict[str, Any]:
             reasoning = json.loads(response.read()).get("reasoning")
     except (OSError, ValueError, AttributeError):
         reasoning = None
+    return thinking_options(reasoning)
+
+
+def thinking_options(reasoning: object) -> dict[str, Any]:
+    """Choose the least thinking supported by this model's template."""
     if isinstance(reasoning, dict) and reasoning.get("can_turn_off") is False:
         efforts = reasoning.get("efforts") or []
-        return {"reasoning_effort": efforts[0]} if efforts else {}
+        if isinstance(efforts, list) and efforts and isinstance(efforts[0], str):
+            return {"reasoning_effort": efforts[0]}
+        return {}
     return THINKING_OFF
 
 
@@ -47,23 +55,43 @@ def completion(
         ).encode(),
         {"Content-Type": "application/json"},
     )
-    result: list[str] = []
     with _opener().open(request, timeout=7200) as response:
-        for line in response:
-            if not line.startswith(b"data: "):
-                continue
-            data = line[6:].strip()
-            if data == b"[DONE]":
-                print(flush=True)
-                return "".join(result)
-            event = json.loads(data)
-            if "error" in event:
-                raise RuntimeError(str(event["error"]))
-            choices = event.get("choices", [])
-            if choices:
-                content = choices[0].get("delta", {}).get("content") or ""
-                result.append(content)
-                print(content, end="", flush=True)
+        return stream_answer(response)
+
+
+def stream_answer(response: Iterable[bytes]) -> str:
+    """Only a complete SSE stream yields an answer that can enter history."""
+    result: list[str] = []
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if not data:
+            continue
+        if data == b"[DONE]":
+            print(flush=True)
+            return "".join(result)
+        event = json.loads(data)
+        if not isinstance(event, dict):
+            raise RuntimeError("invalid completion event")
+        if "error" in event:
+            raise RuntimeError(str(event["error"]))
+        choices = event.get("choices", [])
+        if not isinstance(choices, list):
+            raise RuntimeError("invalid completion choices")
+        if not choices:
+            continue
+        first = choices[0]
+        delta = first.get("delta", {}) if isinstance(first, dict) else None
+        if not isinstance(delta, dict):
+            raise RuntimeError("invalid completion delta")
+        content = delta.get("content")
+        if content is None:
+            continue
+        if not isinstance(content, str):
+            raise RuntimeError("invalid completion content")
+        result.append(content)
+        print(content, end="", flush=True)
     raise RuntimeError("server closed the response before completing the answer")
 
 

@@ -4,7 +4,7 @@ The package supplies the `inferssd` command, typed settings, source metadata and
 an owned runtime that supervises one local server. The runtime uses only the
 Python standard library.
 
-For download-and-run usage, `inferssd cli -hf REPO` opens terminal chat and
+For download-and-run usage, `inferssd chat -hf REPO` opens terminal chat and
 `inferssd serve -hf REPO` starts the API. These commands prepare model files and
 a default resource policy, then use the owned runtime. Install the optional
 Hub client with `python3 -m pip install './framework[hf]'`, or use the
@@ -15,14 +15,18 @@ builds the native engine. `-m FILE` uses local weights without the Hub dependenc
 
 | Command | Input | Output |
 | --- | --- | --- |
-| `inferssd cli` | Tested Hugging Face repository or local GGUF | Streaming terminal chat; owned server stops on exit |
+| `inferssd chat` | Optional local GGUF, Hugging Face repository or `--attach` | [Interactive model selection and streaming chat](../docs/getting-started/quickstart.md#terminal-chat-and-coding-clients) or one answer with `-p` |
+| `inferssd models` | Optional `--model-dir DIR` | Local model sets by first shard, with quantization, weight bytes and optional projector files |
+| `inferssd doctor` | Optional `--agent codex` or `--agent claude` and `--port N` | Read-only checks for the local installation and server |
+| `inferssd start` | `codex` or `claude` and optional model or service | An installed interactive coding client with temporary settings |
+| `inferssd cli` | Explicit Hugging Face repository or local GGUF | Original terminal client, with a server that stops on exit |
 | `inferssd serve` | Tested Hugging Face repository or local GGUF | OpenAI-compatible API with automatic resource policy |
 | `inferssd profile` | This machine, optional model paths and the native probes | Machine characteristics file and a summary per section; see [machine profile](../docs/reference/machine-profile.md) |
 | `inferssd model-options` | The file names of a folder or a Hugging Face repository, as JSON | Each model they hold, with its files, the tag that selects it and its vision projector, and their draft-role files; see [models in a file listing](../docs/reference/model-options.md) |
 
 ## Settings and launch choices
 
-`serve` and `cli` take `--settings FILE` for the versioned registry-defined
+Commands that launch a model take `--settings FILE` for the versioned registry-defined
 configuration and repeated `--set key=literal` for explicit overrides. CLI values take precedence over file
 values, then the launch's own choices for this machine, then registry defaults. Comments following a file value are preserved as
 source receipts. The generated native file contains file/generated values;

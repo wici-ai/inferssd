@@ -67,14 +67,14 @@ by the installer and add it to your shell profile. It does not edit shell profil
 or install system packages.
 
 ```sh
-inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF
+inferssd chat -hf unsloth/Qwen4-35B-A3B-GGUF
 inferssd serve -hf unsloth/Qwen4-35B-A3B-GGUF
 
 # Muse selects UD-Q4_K_XL automatically
-inferssd cli -hf unsloth/Muse-Spark-Open-816B-A42B-GGUF
+inferssd chat -hf unsloth/Muse-Spark-Open-816B-A42B-GGUF
 
 # One response, then stop the owned server
-inferssd cli -hf unsloth/Qwen4-35B-A3B-GGUF -p 'Explain MoE.' -n 256
+inferssd chat -hf unsloth/Qwen4-35B-A3B-GGUF -p 'Explain MoE.' -n 256
 
 # Existing local weights, including fully offline launches after installation
 inferssd serve -m /path/on/ssd/model-00001-of-00010.gguf
@@ -103,9 +103,7 @@ Use `--context`, `--settings`, `--set`, `--machine` and `--reprofile` to overrid
 launch choices. `--resources` selects a manually built engine descriptor. The
 server listens on loopback port 8080 (`--port` changes it). `serve --host 0.0.0.0`
 also accepts other devices on your network, without authentication: anyone who
-can reach the port can use the API. Terminal chat keeps
-conversation history; `/clear` starts a new conversation, `/exit` or EOF stops
-the service. Ctrl+C also stops it, including during startup or generation.
+can reach the port can use the API. A terminal session stops only the server it started.
 Each launch keeps its receipts under `~/.local/share/inferssd/state/runs`.
 
 `inferssd --version` prints the installed version. Rerun the installer to upgrade. Builds and
@@ -122,6 +120,67 @@ bin directory, and remove the installation's `releases`, `current` and `state`
 entries. Keep `models` to preserve downloaded weights. Prompt caches and machine
 measurements use the framework's existing cache locations; see
 [machine profiles](../reference/machine-profile.md) and [configuration](../reference/configuration.md).
+
+## Terminal chat and coding clients
+
+Run `inferssd chat` in a terminal. Press Enter to use the first choice or type
+its number. A verified local server comes first. With no running server, select a
+downloaded model to launch it for this session. Use `q` to leave the menu.
+With an empty library, provide `-m FILE` or `-hf OWNER/REPO` once.
+
+```sh
+inferssd models
+inferssd chat --model-dir /path/to/models
+inferssd chat -m /path/to/model.gguf -p "What is a token?" -n 80
+```
+
+The default model directory is `models` beneath the installation root
+(`INFERSSD_HOME` when set). The picker groups the root files and each top-level
+subdirectory separately. It lists complete GGUF sets by file name, keeps
+projectors and drafts out of the choices and never downloads on selection.
+To load a projector, pass `--mmproj FILE` when starting the model.
+
+Use `/status` for the model, address and context limit per slot. `/retry`
+replaces the last successful answer only after the new response completes.
+`/clear` and `/reset` forget local history. `/help` lists commands. Exit with
+`/quit`, `/exit`, EOF or Ctrl+C. The original `inferssd cli -m FILE` and
+`inferssd cli -hf OWNER/REPO` remain available for existing scripts.
+
+For a persistent session, run `inferssd serve -m /path/to/model.gguf --port 18080`
+in one terminal. In another terminal with the same data directory, try the following
+commands one at a time.
+
+```sh
+inferssd chat --attach --port 18080 -p "Say hello"
+inferssd doctor --port 18080 --agent codex
+inferssd start codex --attach --port 18080
+inferssd start claude --attach --port 18080
+```
+
+`--attach` requires a ready `serve` on 127.0.0.1 (default port 8080). It never
+starts or reconfigures a server. Omit loading options such as `--context`,
+`--set` and `--model-dir`. Restart servers from earlier releases with the new
+`serve` command to enable discovery. LAN listeners and private sessions stay
+out of the menu. To switch models, stop the existing server in its own terminal.
+
+Install Codex CLI or Claude Code separately and put its executable on PATH.
+Use `inferssd start codex` or `inferssd start claude` from your project.
+Each reuses a single verified service automatically, or offers local model
+selection and starts a temporary server. You can also specify `-m` or `-hf`.
+Choose a model with tool support and enough context for the client's instructions.
+The clients run in your working directory. Each gets temporary provider settings
+and a local endpoint. Personal plugins, sign-in and history may be unavailable.
+Managed policies still apply. Review tool permissions and network access in
+the client. Closing the client ends a temporary server and removes its temporary settings.
+
+For scripts use `chat -p` with `-m`, `-hf` or `--attach`. Only the answer
+streams to stdout. Check the exit code before using a partial response.
+`models --json` and `doctor --json` each print one JSON object with
+`schema_version: 1` and a `models` or `checks` array. A missing local server is
+a warning by default. `doctor --agent` checks for both the client and a ready
+server. `doctor --port` requires a server on that port. The new commands return
+0 on success, 1 on runtime failure, 2 on invalid usage and 130 on interrupt.
+`start` forwards the client's exit code.
 
 ## Manual source installation
 

@@ -12,7 +12,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -196,18 +196,22 @@ def prefix_cache_directory() -> Path:
     return cache_directory() / "prefix-cache"
 
 
-def specification(args: argparse.Namespace, *, strategy: bool = False) -> LaunchSpec:
+def setting_overrides(values: list[str]) -> tuple[tuple[str, str], ...]:
     overrides = []
-    for item in args.overrides:
+    for item in values:
         key, equal, value = item.partition("=")
         if not key or not equal:
             raise ValueError("--set requires key=literal")
         overrides.append((key, value))
+    return tuple(overrides)
+
+
+def specification(args: argparse.Namespace, *, strategy: bool = False) -> LaunchSpec:
     return LaunchSpec(
         str(preserve_file_symlink(args.model)),
         args.port,
         str(args.settings.resolve()) if args.settings else None,
-        tuple(overrides),
+        setting_overrides(args.overrides),
         str(args.binary.resolve()) if args.binary else None,
         args.context,
         args.batch,
@@ -248,7 +252,7 @@ def default_output_directory() -> Path:
     return Path("runs") / (stamp + "-" + uuid.uuid4().hex[:6])
 
 
-def run(args: argparse.Namespace) -> int:
+def run(args: argparse.Namespace, *, on_ready: Optional[Callable[[], None]] = None) -> int:
     if args.machine is not None and args.reprofile:
         raise ValueError("--machine is used as it is; --reprofile measures this machine instead")
     if args.dry_run and args.reprofile:
@@ -260,7 +264,9 @@ def run(args: argparse.Namespace) -> int:
     if args.execute:
         from inferssd.engine.command import run_native
 
-        return run_native(args, launch_input)
+        if on_ready is None:
+            return run_native(args, launch_input)
+        return run_native(args, launch_input, on_ready=on_ready)
     if args.host_facts is None:
         raise ValueError(
             "--dry-run requires recorded --host-facts and never observes the live host"
