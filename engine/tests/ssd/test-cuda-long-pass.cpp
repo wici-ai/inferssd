@@ -141,6 +141,29 @@ static void check_wide_norms(ggml_backend_t gpu) {
     }
 }
 
+// One float per sample keeps the allocation below that of check_wide_norms while the last grid stride crosses INT_MAX.
+static void check_sample_stride(ggml_backend_t gpu) {
+    ggml_init_params params = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), nullptr, /* no_alloc */ true };
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, INT32_MAX);
+    ggml_tensor * y = ggml_l2_norm_inplace(ctx, x, 1e-6f);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+    require(buffer != nullptr, "allocate the sample stride test");
+    const float value = -2.0f;
+    const size_t last = ggml_nbytes(x) - sizeof(value);
+    ggml_backend_tensor_memset(x, 0, 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(x, &value, last, sizeof(value));
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, y);
+    require(ggml_backend_graph_compute(gpu, graph) == GGML_STATUS_SUCCESS, "compute l2 norm over INT32_MAX samples");
+    float out;
+    ggml_backend_tensor_get(y, &out, last, sizeof(out));
+    require(same(-1.0f, out), "last sample of l2 norm");
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    std::puts("l2 norm over INT32_MAX samples: ok");
+}
+
 // relu^2 at the first and the last elements of an input that is 0 but for those
 static void check_relu_sqr(ggml_backend_t gpu, bool fused) {
     constexpr int64_t width = 32768, rows = 65537; // 32768 elements over 2^31
@@ -189,6 +212,7 @@ int main() {
     require(gpu && cpu, "open a CUDA device and the CPU");
     check_norms(gpu, cpu);
     check_wide_norms(gpu);
+    check_sample_stride(gpu);
     check_relu_sqr(gpu, false);
     check_relu_sqr(gpu, true);
     ggml_backend_free(gpu);

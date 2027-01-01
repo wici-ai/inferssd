@@ -3,7 +3,8 @@
 #include <cstdint>
 
 // CUDA launches at most 65535 blocks in y and in z. A prompt pass has its tokens in y where the rows are heads, as for the
-// norms of Q and K, and may have more: the kernels iterate over the rest.
+// norms of Q and K, and may have more: the kernels iterate over the rest. The last increment can exceed INT_MAX
+// even when the dimension fits in an int, so keep the loop counters in 64 bits.
 static dim3 norm_grid(const int nrows, const int nchannels, const int nsamples) {
     return dim3(nrows, std::min(nchannels, 65535), std::min(nsamples, 65535));
 }
@@ -17,10 +18,10 @@ static __global__ void norm_f32(
     const int tid   = threadIdx.x;
 
     // the grid is cut to what CUDA launches in y and z (norm_grid): iterate over the channels and samples beyond it
-    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
-        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+    for (int64_t sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int64_t channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
             const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
-            float       * dstc = dst + (((int64_t) sample*nchannels + channel)*nrows + row)*ncols;
+            float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
 
             float2 mean_var = make_float2(0.0f, 0.0f);
 
@@ -118,10 +119,10 @@ static __global__ void rms_norm_f32(const float * x,
     static_assert(!do_scale || (!do_multiply && !do_add), "fusing post_scale is only supported on plain rms_norm");
 
     // the grid is cut to what CUDA launches in y and z (norm_grid): iterate over the channels and samples beyond it
-    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
-        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+    for (int64_t sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int64_t channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
             const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
-            float       * dstc = dst + (((int64_t) sample*nchannels + channel)*nrows + row)*ncols;
+            float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
 
             [[maybe_unused]] const float * mulc = nullptr;
             if constexpr (do_multiply) {
@@ -212,10 +213,10 @@ static __global__ void rms_norm_f32_vec4(
     static_assert(!do_scale || (!do_multiply && !do_add), "fusing post_scale is only supported on plain rms_norm");
 
     // the grid is cut to what CUDA launches in y and z (norm_grid): iterate over the channels and samples beyond it
-    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
-        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
-            const float4 * x4   = reinterpret_cast<const float4 *>(x) + (int64_t) sample * stride_sample4 + (int64_t) channel * stride_channel4 + (int64_t) row * stride_row4;
-            float4 *       dst4 = reinterpret_cast<float4 *>(dst)     + (((int64_t) sample * nchannels + channel) * nrows + row) * ncols4;
+    for (int64_t sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int64_t channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const float4 * x4   = reinterpret_cast<const float4 *>(x) + sample * stride_sample4 + channel * stride_channel4 + (int64_t) row * stride_row4;
+            float4 *       dst4 = reinterpret_cast<float4 *>(dst)     + ((sample * nchannels + channel) * nrows + row) * ncols4;
             const float4 * mul4 = nullptr;
             if constexpr (do_multiply) {
                 const uint32_t mr = fastmodulo(row,     mul_nrows_packed);
@@ -429,10 +430,10 @@ static __global__ void l2_norm_f32(
     const int tid   = threadIdx.x;
 
     // the grid is cut to what CUDA launches in y and z (norm_grid): iterate over the channels and samples beyond it
-    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
-        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+    for (int64_t sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int64_t channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
             const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
-            float       * dstc = dst + (((int64_t) sample*nchannels + channel)*nrows + row)*ncols;
+            float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
 
             float tmp = 0.0f; // partial sum for thread in warp
 
