@@ -15746,6 +15746,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_HY_V4:
+        case LLM_ARCH_ERGO:
             return LLAMA_ROPE_TYPE_NORM;
         // HY_V4_FLASH keeps interleaved rope rows and reorders them in the graph for M-RoPE
         case LLM_ARCH_HY_V4_FLASH:
@@ -15817,7 +15818,6 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:
-        case LLM_ARCH_ERGO:
         case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_HY_V3:
         case LLM_ARCH_FLINT:

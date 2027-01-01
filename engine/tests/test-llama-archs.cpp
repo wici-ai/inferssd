@@ -1177,6 +1177,10 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
                 if (!skip) {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        // Ergo GGUFs hold Q and K for the rotation of neighbouring pairs, as llama.cpp does. Another type
+                        // gives every device the same wrong logits, which the comparison below does not see.
+                        GGML_ASSERT(arch != LLM_ARCH_ERGO ||
+                            llama_model_rope_type(model_and_ctx_cpu.first.get()) == LLAMA_ROPE_TYPE_NORM);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llm_arch_supports_sm_tensor(arch)) {
