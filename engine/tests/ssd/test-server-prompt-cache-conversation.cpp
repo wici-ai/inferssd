@@ -248,6 +248,29 @@ static void test_eviction_takes_copies_first() {
         }
     }
     {
+        // dropping the copy with the checkpoint at 3 would not make the room, so the least recently used state goes, and
+        // the checkpoint stays
+        server_prompt_cache cache(0, 0);
+        add(cache, { 1, 2, 3, 4, 5, 6, 7 }, { 2, 4 }, "other.prompt");
+        add(cache, { 1, 20, 21, 22, 23 }, { 3 }, "context.prompt");
+        add(cache, { 1, 20, 21, 22, 23, 24, 25 }, { 5, 6 }, "turn.prompt");
+        cache.limit_size = 22;
+        cache.update();
+        require(cache.states.size() == 2 && reused(cache, { 1, 20, 21, 99 }) == 3, "no copy goes in vain");
+    }
+    {
+        // the same with a full copy beside it: that one goes in any case
+        server_prompt_cache cache(0, 0);
+        add(cache, { 1, 2, 3, 4, 5, 6, 7 }, { 2, 4 }, "other.prompt");
+        add(cache, { 1, 20, 21 }, {}, "prefix.prompt");
+        add(cache, { 1, 20, 21, 22, 23 }, { 3 }, "context.prompt");
+        add(cache, { 1, 20, 21, 22, 23, 24, 25 }, { 5, 6 }, "turn.prompt");
+        cache.limit_size = 22;
+        cache.update();
+        require(cache.states.size() == 2 && reused(cache, { 1, 20, 21, 99 }) == 3 &&
+                reused(cache, { 1, 20, 21, 22, 23, 24, 25, 26 }) == 7, "full copies go first, then the least recently used state");
+    }
+    {
         // a longer state from another program may not fit this context: the prefix is no copy of it
         server_prompt_cache cache(0, 0);
         add(cache, { 1, 2, 3, 4, 5, 6, 7 }, {}, "other.prompt");

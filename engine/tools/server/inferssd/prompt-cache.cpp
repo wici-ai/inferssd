@@ -2323,12 +2323,16 @@ void server_prompt_cache::update() {
         }
         return children >= 2 ? child : oldest;
     };
-    // How many of the first n tokens of `state` the other states restore. Only what a slot takes at its end or at a
-    // checkpoint counts, from a state this server saved.
-    const auto restored_by_others = [this](const server_prompt & state, int64_t n) {
+    // How many of the first n tokens of `state` the other states restore, without those in `gone`. Only what a slot takes at
+    // its end or at a checkpoint counts, from a state this server saved.
+    using gone_states = std::vector<const server_prompt *>;
+    const auto is_gone = [](const gone_states & gone, const server_prompt & state) {
+        return std::find(gone.begin(), gone.end(), &state) != gone.end();
+    };
+    const auto restored_by_others = [&](const server_prompt & state, int64_t n, const gone_states & gone) {
         int64_t best = 0;
         for (const auto & other : states) {
-            if (&other == &state || !other.saved_here || other.adapter_key != state.adapter_key) {
+            if (&other == &state || !other.saved_here || other.adapter_key != state.adapter_key || is_gone(gone, other)) {
                 continue;
             }
             const int64_t limit = std::min<int64_t>(n, other.tokens.get_common_prefix(state.tokens));
@@ -2344,26 +2348,46 @@ void server_prompt_cache::update() {
         return best;
     };
     // the most tokens a prompt that continues `state`, or parts inside it, computes again without it
-    const auto tokens_lost = [&](const server_prompt & state) {
-        int64_t lost = state.n_tokens() - restored_by_others(state, state.n_tokens());
+    const auto tokens_lost = [&](const server_prompt & state, const gone_states & gone) {
+        int64_t lost = state.n_tokens() - restored_by_others(state, state.n_tokens(), gone);
         for (const auto & checkpoint : state.checkpoints) {
-            lost = std::max(lost, checkpoint.n_tokens - restored_by_others(state, checkpoint.n_tokens));
+            lost = std::max(lost, checkpoint.n_tokens - restored_by_others(state, checkpoint.n_tokens, gone));
         }
         return lost;
     };
     // A conversation leaves states at its shared prefixes that its longer states restore as well. Such a copy goes before
-    // the least recently used state where that costs less, as it does when the latter is all another conversation has.
-    // Memories that truncate a state keep the plain order: their lookup does not take a much longer state for a prefix.
-    const auto evicted = [&]() {
+    // the least recently used state. One with a checkpoint that no other state has (a slot gives up old checkpoints, so a
+    // longer state often lacks one) costs the tokens up to it: it goes first only where the copies alone make the room, so
+    // that the least recently used state, which would cost more, stays. Memories that truncate a state keep the plain
+    // order: their lookup does not take a much longer state for a prefix.
+    const auto evicted = [&](size_t used, size_t limit, const auto & amount) {
         const auto oldest = eviction_candidate();
         if (cache_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             return oldest;
         }
-        const auto copy = std::find_if(states.begin(), states.end(), [&](const server_prompt & state) {
-            return !state.read_only && state.adapter_key && !state.tokens.empty() &&
-                restored_by_others(state, state.n_tokens()) == state.n_tokens();
-        });
-        return copy != states.end() && tokens_lost(*copy) < tokens_lost(*oldest) ? copy : oldest;
+        const auto next_copy = [&](const gone_states & gone, int64_t lost_below) {
+            return std::find_if(states.begin(), states.end(), [&](const server_prompt & state) {
+                return !state.read_only && state.adapter_key && !state.tokens.empty() && !is_gone(gone, state) &&
+                    restored_by_others(state, state.n_tokens(), gone) == state.n_tokens() && tokens_lost(state, gone) < lost_below;
+            });
+        };
+        const auto full_copy = next_copy({}, 1);
+        if (full_copy != states.end()) {
+            return full_copy;
+        }
+        const int64_t lost_oldest = tokens_lost(*oldest, {});
+        gone_states gone;
+        auto first = states.end();
+        while (used > limit) {
+            const auto copy = next_copy(gone, lost_oldest);
+            if (copy == states.end() || copy == oldest) {
+                return oldest;
+            }
+            first = first == states.end() ? copy : first;
+            gone.push_back(&*copy);
+            used -= std::min(used, amount(*copy));
+        }
+        return first == states.end() ? oldest : first;
     };
     const auto n_own = [this]() {
         return (size_t) std::count_if(states.begin(), states.end(), [](const server_prompt & s) { return !s.read_only; });
@@ -2372,7 +2396,7 @@ void server_prompt_cache::update() {
     if (limit_size > 0) {
         // always keep at least one state, regardless of the limits
         while (n_own() > 1 && size() > limit_size) {
-            const auto it = evicted();
+            const auto it = evicted(size(), limit_size, [](const server_prompt & state) { return state.size(); });
             SRV_WRN(" - cache size limit reached, removing entry (size = %.3f MiB)\n", it->size() / (1024.0 * 1024.0));
             remove(it);
         }
@@ -2386,7 +2410,7 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (n_own() > 1 && n_tokens() > limit_tokens_cur) {
-            const auto it = evicted();
+            const auto it = evicted(n_tokens(), limit_tokens_cur, [](const server_prompt & state) { return (size_t) state.n_tokens(); });
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, it->size() / (1024.0 * 1024.0));
             remove(it);
