@@ -271,6 +271,29 @@ static void test_eviction_takes_copies_first() {
                 reused(cache, { 1, 20, 21, 22, 23, 24, 25, 26 }) == 7, "full copies go first, then the least recently used state");
     }
     {
+        // each copy alone would cost less than the least recently used state, but the second restores what the first has
+        server_prompt_cache cache(0, 0);
+        add(cache, { 1, 2, 3, 4 }, { 2, 3 }, "other.prompt");
+        add(cache, { 20, 21, 22, 23, 24, 25, 26 }, { 5 }, "prefix.prompt");
+        add(cache, { 20, 21, 22, 23, 24, 25, 26, 27, 28 }, { 3 }, "context.prompt");
+        add(cache, { 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 }, { 7, 9 }, "turn.prompt");
+        cache.limit_size = 31;
+        cache.update();
+        require(cache.states.size() == 3 && reused(cache, { 20, 21, 22, 23, 24, 99 }) == 5, "the copies count together");
+    }
+    {
+        // the longer state is the least recently used and goes: its copy is all that is left of the conversation
+        server_prompt_cache cache(0, 0);
+        add(cache, { 1, 20, 21 }, {}, "prefix.prompt");
+        add(cache, { 1, 20, 21, 22, 23, 24, 25 }, { 3 }, "turn.prompt");
+        cache.states.splice(cache.states.end(), cache.states, cache.states.begin()); // the prefix was used last
+        add(cache, { 1, 2, 3, 4, 5, 6, 7 }, { 2, 4 }, "other.prompt");
+        cache.limit_size = 18;
+        cache.update();
+        require(cache.states.size() == 2 && reused(cache, { 1, 20, 21, 22 }) == 3 && reused(cache, other) == 7,
+                "a copy stays when what it copies goes");
+    }
+    {
         // a longer state from another program may not fit this context: the prefix is no copy of it
         server_prompt_cache cache(0, 0);
         add(cache, { 1, 2, 3, 4, 5, 6, 7 }, {}, "other.prompt");
