@@ -1365,7 +1365,7 @@ if ((GGML_CUDA OR GGML_HIP) AND TARGET ggml-cpu)
     endif()
 endif()
 
-# Norms and relu^2 in a prompt pass of more than 65535 tokens on the GPU; takes 4.3 GB of device memory.
+# Norms and relu^2 in a prompt pass of more than 65535 tokens on the GPU; takes up to 10.7 GB of device memory.
 # Kept out of CTest so it never acquires a shared GPU on its own; run explicitly on an owned CUDA GPU:
 #   cmake --build <build-dir> --target test-cuda-long-pass && <build-dir>/bin/test-cuda-long-pass
 if (GGML_CUDA)
