@@ -100,7 +100,7 @@ def exclusive(
 ) -> Iterator[None]:
     """Hold the lock file next to PATH; reentrant for its owning thread."""
     lock = path.with_name(path.name + ".lock")
-    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.parent.resolve().mkdir(parents=True, exist_ok=True)
     key = (os.getpid(), threading.get_ident(), str(lock.resolve()))
     if key in _HELD:
         yield

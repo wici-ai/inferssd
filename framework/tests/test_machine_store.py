@@ -64,6 +64,20 @@ def test_save_is_atomic_and_load_current_reads_it(tmp_path):
         assert path.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory symlink semantics")
+def test_save_creates_target_directory_for_dangling_symlink_parent(tmp_path):
+    target = tmp_path / "external" / "inferssd"
+    link = tmp_path / "Library" / "Application Support" / "inferssd"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    path = link / "machine.json"
+    save(sample(), path)
+    assert target.is_dir()
+    assert load_current(path) == sample()
+    assert (target / "machine.json").is_file()
+    assert (target / "machine.json.lock").is_file()
+
+
 def test_failed_replace_keeps_the_old_file(tmp_path, monkeypatch):
     path = tmp_path / "machine.json"
     save(sample(), path)

@@ -220,7 +220,7 @@ def download(
         # One directory per repository: the Hub client compares each file with its
         # metadata, so a commit that leaves a shard unchanged does not fetch it again.
         directory = root / repo.replace("/", "--")
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.resolve().mkdir(parents=True, exist_ok=True)
         missing = sum(
             sizes[name]
             for name in files
