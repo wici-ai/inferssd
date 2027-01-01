@@ -178,6 +178,53 @@ static void test_partial_eviction() {
     }
 }
 
+// The states one prompt leaves at its shared prefixes are copies once a longer one holds them: under the limit they go
+// before the only state of another conversation, which was used less recently.
+static void test_eviction_takes_copies_first() {
+    const temp_dir dir;
+    server_prompt_cache cache(0, 0);
+    const auto checkpoint = [](int64_t n_tokens) {
+        server_prompt_checkpoint cp = {};
+        cp.pos_min  = (llama_pos) n_tokens - 1;
+        cp.pos_max  = (llama_pos) n_tokens - 1;
+        cp.n_tokens = n_tokens;
+        cp.data     = { 1, 2, 3, 4 };
+        return cp;
+    };
+    const auto add = [&](llama_tokens ids, std::initializer_list<int64_t> checkpoints, const char * name) {
+        server_prompt prompt = make_prompt(ids, 0);
+        for (const int64_t n : checkpoints) {
+            prompt.checkpoints.push_back(checkpoint(n));
+        }
+        require(server_prompt_cache_testing::add_file_metadata(cache, prompt, dir.file(name), 5, FULL) != nullptr, "seed a state");
+    };
+    const auto exists = [&](const std::string & name) {
+        return std::any_of(cache.states.begin(), cache.states.end(), [&](const server_prompt & state) {
+            return std::filesystem::path(state.file).filename() == name;
+        });
+    };
+
+    add({ 1, 2, 3, 4, 5, 6, 7 }, {}, "other.prompt");
+    add({ 1, 20, 21 }, {}, "prefix.prompt");
+    add({ 1, 20, 21, 22, 23 }, { 3 }, "context.prompt");
+    cache.limit_size = 18; // the other conversation (5) and the longest state (5, and 4 for each of two checkpoints)
+    cache.update();
+    require(exists("other.prompt") && !exists("prefix.prompt") && exists("context.prompt"),
+            "the prefix the longer state restores goes, not the other conversation");
+
+    add({ 1, 20, 21, 22, 23, 24, 25 }, { 3, 5 }, "turn.prompt");
+    cache.update();
+    require(exists("other.prompt") && !exists("context.prompt") && exists("turn.prompt"),
+            "each conversation keeps the state that holds the most of it");
+
+    // without a checkpoint at its end the prefix is the only state that restores it: the least recently used one goes
+    add({ 1, 30, 31 }, {}, "only.prompt");
+    add({ 1, 30, 31, 32 }, {}, "longer.prompt");
+    cache.update();
+    require(!exists("other.prompt") && !exists("turn.prompt") && exists("only.prompt") && exists("longer.prompt"),
+            "a prefix no other state restores is not a copy");
+}
+
 static void test_disk_cache() {
     const temp_dir dir;
     server_prompt_cache cache(0, 0);
@@ -1724,6 +1771,7 @@ int main() {
         test_memory_cache();
         test_disk_cache();
         test_partial_eviction();
+        test_eviction_takes_copies_first();
         test_chat_request_reports_the_opening();
         test_template_that_needs_a_user_message();
         test_claude_environment_opens_the_conversation();

@@ -2295,6 +2295,19 @@ void server_prompt_cache::update() {
     std::lock_guard<std::recursive_mutex> index(index_mutex);
     // the cache's own states, least recently used first; the prefix caches are not the cache's to drop
     const auto eviction_candidate = [this]() {
+        // A state that a longer one restores in full is a copy: without it no prompt is computed again. It goes before
+        // the only state of another conversation, however recently it was saved.
+        const auto copy = std::find_if(states.begin(), states.end(), [this](const server_prompt & s) {
+            return !s.read_only && s.adapter_key && !s.tokens.empty() &&
+                std::any_of(states.begin(), states.end(), [&](const server_prompt & longer) {
+                    return longer.adapter_key == s.adapter_key && longer.n_tokens() > s.n_tokens() &&
+                        longer.tokens.get_common_prefix(s.tokens) == s.tokens.size() &&
+                        server_prompt_can_restore_prefix(longer, s.n_tokens(), cache_seq_rm_type);
+                });
+        });
+        if (copy != states.end()) {
+            return copy;
+        }
         auto oldest = std::find_if(states.begin(), states.end(), [](const server_prompt & s) { return !s.read_only; });
         if (oldest->file.empty() || oldest->n_conversation || !oldest->adapter_key || oldest->tokens.empty()) {
             return oldest;
