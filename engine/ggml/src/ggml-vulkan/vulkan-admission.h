@@ -10,6 +10,45 @@
 
 namespace ssd { namespace gpu {
 
+struct vk_heap_memory {
+    size_t free_bytes  = 0;
+    size_t total_bytes = 0;
+};
+
+// Computes (free, total) for a single Vulkan memory heap.
+// Per VK_EXT_memory_budget, heapBudget must not exceed heap.size, but some drivers
+// (e.g. Windows WDDM iGPUs with dynamic shared memory) report heapBudget > heap.size.
+// Clamping the effective budget to heap.size guarantees 0 <= free <= total and prevents
+// callers that reject free > total from collapsing available memory to zero.
+[[nodiscard]] inline vk_heap_memory vk_heap_memory_from_budget(
+        uint64_t heap_size,
+        bool     membudget_supported,
+        uint64_t heap_budget,
+        uint64_t heap_usage) noexcept {
+    uint64_t free_u64 = heap_size;
+    if (membudget_supported) {
+        const uint64_t effective_budget = std::min<uint64_t>(heap_size, heap_budget);
+        free_u64 = effective_budget > heap_usage ? effective_budget - heap_usage : 0;
+    }
+    return {
+        static_cast<size_t>(std::min<uint64_t>(free_u64, SIZE_MAX)),
+        static_cast<size_t>(std::min<uint64_t>(heap_size, SIZE_MAX)),
+    };
+}
+
+// Accumulates a single heap's (free, total) into running totals with saturation,
+// preserving 0 <= total_free <= total_bytes across multi-heap sums.
+inline void vk_accumulate_heap_memory(
+        size_t &              total_free,
+        size_t &              total_bytes,
+        const vk_heap_memory & heap) noexcept {
+    total_bytes = heap.total_bytes > SIZE_MAX - total_bytes ? SIZE_MAX : total_bytes + heap.total_bytes;
+    total_free  = heap.free_bytes  > SIZE_MAX - total_free  ? SIZE_MAX : total_free  + heap.free_bytes;
+    if (total_free > total_bytes) {
+        total_free = total_bytes;
+    }
+}
+
 // Full admission deficit on a Vulkan DEVICE_LOCAL heap under VK_EXT_memory_budget.
 // Preserves any existing heap overage (`heap_usage > heap_budget`): releasing only the
 // request size when usage already exceeds budget still leaves the heap over budget.

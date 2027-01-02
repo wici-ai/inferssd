@@ -19382,15 +19382,13 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
         const vk::MemoryHeap & heap = memprops.memoryProperties.memoryHeaps[i];
 
         if (is_integrated_gpu || (heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
-            *total += heap.size;
-
-            if (membudget_supported && i < budgetprops.heapUsage.size()) {
-                if (budgetprops.heapBudget[i] > budgetprops.heapUsage[i]) {
-                    *free += budgetprops.heapBudget[i] - budgetprops.heapUsage[i];
-                }
-            } else {
-                *free += heap.size;
-            }
+            const bool have_budget = membudget_supported && i < budgetprops.heapUsage.size();
+            const ssd::gpu::vk_heap_memory mem = ssd::gpu::vk_heap_memory_from_budget(
+                heap.size,
+                have_budget,
+                have_budget ? budgetprops.heapBudget[i] : 0,
+                have_budget ? budgetprops.heapUsage[i] : 0);
+            ssd::gpu::vk_accumulate_heap_memory(*free, *total, mem);
         }
     }
 }
@@ -20874,7 +20872,8 @@ static bool ggml_vk_query_primary_heap(
     if (!(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) || budget_props.heapBudget[heap_idx] == 0) {
         return false;
     }
-    if (budget_bytes)    { *budget_bytes    = budget_props.heapBudget[heap_idx]; }
+    const uint64_t clamped_budget = std::min<uint64_t>(heap.size, budget_props.heapBudget[heap_idx]);
+    if (budget_bytes)    { *budget_bytes    = clamped_budget; }
     if (usage_bytes)     { *usage_bytes     = budget_props.heapUsage[heap_idx]; }
     if (heap_size_bytes) { *heap_size_bytes = heap.size; }
     return true;
@@ -20899,10 +20898,9 @@ bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * tota
     if (!ggml_vk_query_primary_heap(index, &budget, &usage, &heap_size)) {
         return false;
     }
-    *total_bytes = static_cast<size_t>(std::min<uint64_t>(heap_size, SIZE_MAX));
-    *free_bytes  = budget > usage
-        ? static_cast<size_t>(std::min<uint64_t>(budget - usage, SIZE_MAX))
-        : 0;
+    const vk_heap_memory mem = vk_heap_memory_from_budget(heap_size, /*membudget_supported=*/true, budget, usage);
+    *free_bytes  = mem.free_bytes;
+    *total_bytes = mem.total_bytes;
     return true;
 }
 
