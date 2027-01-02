@@ -575,6 +575,34 @@ def test_launch_strategy_compares_paired_and_mtp_and_passes_block_bound(tmp_path
 
 
 @linux_launch
+@pytest.mark.parametrize("also_mtp", [True, False])
+def test_companions_left_to_the_user_get_one_hint(tmp_path, also_mtp):
+    # 4 MiB for 12 MiB of experts: no companion is measured, MTP is chosen as before, and one line
+    # names the companions and an option that works.
+    names = ["dflash2-Qwen4-35B-A3B-Q8_0.gguf", "dspark-Qwen4-35B-A3B-Q8_0.gguf"]
+    inputs, spec, adapter, out, drafters, mtp_path = qwen4_paired_launch(
+        tmp_path, names, also_mtp=also_mtp
+    )
+    adapter.host["runtime_facts"] = dict(
+        adapter.host["runtime_facts"], available_bytes=1 << 30, gpus=[]
+    )
+    spec = replace(spec, overrides=(("host.headroom_mib", "1020"),))
+    adapter.host["decode_probe"] = {path: "not asked" for path in drafters.values()}
+    if mtp_path:
+        adapter.host["decode_probe"][mtp_path] = PAYS
+    result, line, stderr = resolved(inputs, spec, adapter, out)
+    assert result.code == 0
+    notes = line["strategy"]["notes"]
+    assert sum("left out; memory does not hold all" in note for note in notes) == 2
+    assert not any("not asked" in note for note in notes)
+    hints = [text for text in stderr.splitlines() if "--draft-model" in text]
+    assert len(hints) == 1
+    first, second = (drafters[name] for name in names)
+    assert f"{first} or {second}" in hints[0] and hints[0].endswith(f"--draft-model {first}")
+    assert ("draft-mtp" in result.argv) is also_mtp
+
+
+@linux_launch
 def test_unified_gpu_homing_rejects_spilling_companion_drafter(tmp_path):
     # On a unified GPU (GB10-like) where the plain model fits natively in unified memory
     # (elastic GPU homing), a heavy companion drafter that overflows the unified budget and
@@ -982,8 +1010,9 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
     # - Infeasible automatic candidates whose resident GPU weights exceed usable unified room
     #   must be skipped BEFORE launching a target decode probe (zero wasted target loads).
     # - BF16 is never probed: Q8_0 is the same companion and smaller.
-    # - While the routed experts are read from the drive (up to 128 GiB here) no companion is probed
-    #   or loaded: its weights would take the expert cache that prompts reuse.
+    # - While memory does not hold every routed expert (up to 128 GiB here) no companion is probed
+    #   or loaded: its weights would take the expert cache that prompts reuse. The launch's memory
+    #   limits count, and the drive needs no measurement.
     # - With memory for every expert (600 GiB), launch 1 probes and caches Q8_0, and launch 2 reuses
     #   the kept measurement with zero decode_probe calls.
     # - Explicit --draft-model remains available without triggering automatic probes.
@@ -1073,6 +1102,9 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
         cached_steps: Optional[dict[tuple[object, ...], object]] = None,
         draft_model: Optional[str] = None,
         run_dir_name: str = "run",
+        drive_key: Optional[str] = None,
+        target: Optional[dict[str, object]] = None,
+        overrides: tuple[tuple[str, str], ...] = (),
     ):
         from inferssd.engine import decode_steps
 
@@ -1082,13 +1114,13 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
         machine["memory"]["total_bytes"] = max(int(available_gib * gib), 128 * gib)
         machine["gpus"][0]["vram_total_bytes"] = machine["memory"]["total_bytes"]
 
-        base_host["model_facts"] = copy.deepcopy(t_facts)
+        base_host["model_facts"] = copy.deepcopy(target or t_facts)
         base_host["draft_model_facts"] = {
             dspark_q8: copy.deepcopy(q8_facts),
             dspark_bf16: copy.deepcopy(bf16_facts),
         }
         base_host["machine_characteristics"] = dump_characteristics(machine)
-        base_host["model_drive_key"] = machine["storage"][0]["drive_key"]
+        base_host["model_drive_key"] = drive_key or machine["storage"][0]["drive_key"]
         base_host["runtime_facts"] = {
             "cpus": [row["id"] for row in machine["cpu"]["logical"]],
             "gpus": [{"uuid": machine["gpus"][0]["uuid"], "free_bytes": None, "processes": 0}],
@@ -1121,7 +1153,12 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
             return base_adapter(fact)
 
         spec = replace(
-            base_spec, model=model, settings_file=None, strategy=True, draft_model=draft_model
+            base_spec,
+            model=model,
+            settings_file=None,
+            strategy=True,
+            draft_model=draft_model,
+            overrides=overrides,
         )
         outputs = []
         result = prepare(
@@ -1173,12 +1210,45 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
         assert probed_mid == []
         assert "--spec-type" not in res_mid.argv
         assert any(
-            f"draft head: {dspark_q8} left out; the model's experts are read from the drive" in n
+            f"draft head: {dspark_q8} left out; memory does not hold all of the model's" in n
             and "(7.42 GiB)" in n
             for n in line_mid["strategy"]["notes"]
         )
         # The terminal says once how to use it.
         assert sum(text.endswith(f"--draft-model {dspark_q8}\n") for text in printed) == 1
+
+    # The same without a measurement of the model's drive, which leaves no speed estimate.
+    res_key, line_key, probed_key, _ = _run_unified(
+        "uma-unmeasured-drive", available_gib=120.0, memory_gib=120.0, drive_key="not-profiled"
+    )
+    assert res_key.code == 0
+    assert probed_key == []
+    assert "--spec-type" not in res_key.argv
+    assert any("left out; memory does not hold all" in n for n in line_key["strategy"]["notes"])
+
+    # A smaller model (105 GiB of experts) that fits in 140 GiB, but not beside a larger host
+    # margin: the same launch is measured with the one and left out with the other.
+    small = recorded_facts(
+        *moe_facts("deepseek41", layers=40, **dict(dsv41_shape, hidden=896)), path=model
+    )
+    for name in ("dense_bytes", "dense_read_bytes", "cuda_layer_bytes"):
+        small[name] = t_facts[name]
+    for available, margin, loads in (
+        (140.0, None, True),
+        (140.0, 32768, False),
+        (120.0, 16384, False),
+    ):
+        res_small, _, probed_small, _ = _run_unified(
+            f"uma-small-{int(available)}-{margin}",
+            available_gib=available,
+            memory_gib=available,
+            target=small,
+            overrides=(("host.headroom_mib", str(margin)),) if margin else (),
+        )
+        assert res_small.code == 0
+        assert probed_small == ([dspark_q8] if loads else [])
+        assert ("--spec-type" in res_small.argv) is loads
+        assert sum("--draft-model" in text for text in printed) == (0 if loads else 1)
 
     # 3. Unified memory for every expert across two consecutive default launches:
     # launch 1 probes and caches Q8_0; launch 2 reuses it with zero probes.

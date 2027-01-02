@@ -30,6 +30,7 @@ from inferssd.strategy.estimate import (
     Estimate,
     decode_estimate,
     dense_gpu_residency_room,
+    experts_stay_resident,
     tier_gpu,
 )
 from inferssd.strategy.inputs import ModelFacts, cuda_device_order, runtime_facts_from, visible_gpus
@@ -376,18 +377,15 @@ def plan(
         eff_reserve = drafted_plan.settings.at("vram.reserve_mib")
         eff_headroom = drafted_plan.settings.at("host.headroom_mib")
         eff_budget = drafted_plan.settings.at("host.budget_mib")
-        pool, gpu_room = dense_gpu_residency_room(
-            characteristics,
-            runtime,
-            platform,
-            vram_reserve_mib=cast(int, eff_reserve.value)
-            if eff_reserve.origin != "default"
-            else None,
-            host_headroom_mib=cast(int, eff_headroom.value)
-            if eff_headroom.origin != "default"
-            else None,
-            host_budget_mib=cast(int, eff_budget.value) if eff_budget.origin != "default" else None,
-        )
+        limits = {
+            name: cast(int, choice.value) if choice.origin != "default" else None
+            for name, choice in (
+                ("vram_reserve_mib", eff_reserve),
+                ("host_headroom_mib", eff_headroom),
+                ("host_budget_mib", eff_budget),
+            )
+        }
+        pool, gpu_room = dense_gpu_residency_room(characteristics, runtime, platform, **limits)
         if pool is not None:
             if is_dense:
                 plain_bytes = (
@@ -421,23 +419,30 @@ def plan(
                         f"({gpu_room / (1 << 30):.2f} GiB)"
                     )
                     continue
-        # A companion's weights all stay resident. Where the model's experts are read from the drive
-        # they come out of the expert cache, which every prompt reuses: a decode probe sees what
-        # drafting saves, not what the next prompt reads again. Such a launch does not draft by
-        # itself, and nothing is measured for it.
-        if candidate.parallel and plain is not None and plain.components.get("storage_ms", 0.0) > 0:
+        # A companion's weights all stay resident. Where memory does not hold every routed expert
+        # beside them, they take room from the expert cache, which every prompt reuses: a decode
+        # probe sees what drafting saves, not what the next prompt reads again. Such a launch does
+        # not draft with it by itself, and nothing is measured for it.
+        if (
+            candidate.parallel
+            and model.experts is not None
+            and not experts_stay_resident(
+                characteristics,
+                runtime,
+                platform,
+                model.experts,
+                _resident_placement_bytes(facts),
+                vram_budget_bytes=_vram_budget_bytes(drafted_plan.settings.at("vram.budget").value),
+                **limits,
+            )
+        ):
             displaced = max(0, _resident_placement_bytes(facts) - _resident_placement_bytes(model))
             rejections.append(
-                f"draft head: {label} left out; the model's experts are read from the drive, and "
-                f"the companion's resident weights ({displaced / (1 << 30):.2f} GiB) would take "
-                "the cache that prompts reuse"
+                f"draft head: {label} left out; memory does not hold all of the model's experts "
+                f"beside it, and its resident weights ({displaced / (1 << 30):.2f} GiB) would "
+                "take the cache that prompts reuse"
             )
-            by_hand.append(
-                f"inferssd launch: not drafting with {candidate.head}: the model's experts are "
-                f"read from the drive, and its {displaced / (1 << 30):.2f} GiB would take their "
-                "cache. Long answers can be faster with it, conversations slower. To use it: "
-                f"--draft-model {candidate.head}\n"
-            )
+            by_hand.append(head)
             continue
         measured = draft_head.measure(drafted_plan)
         if isinstance(measured, str):
@@ -615,6 +620,13 @@ def plan(
             )
             admitted.append((cost, label, drafted, head, expert_source, win_note))
 
+    if by_hand:
+        s.emit(
+            f"inferssd launch: not drafting with {' or '.join(by_hand)}: memory does not hold all "
+            "of the model's experts beside it. Long answers can be faster with it, conversations "
+            f"slower. To use it: --draft-model {by_hand[0]}\n",
+            "stderr",
+        )
     if admitted:
         best_index = min(range(len(admitted)), key=lambda i: admitted[i][0])
         best_cost, best_label, best_drafted, best_head, best_expert_source, win_note = admitted[
@@ -635,6 +647,4 @@ def plan(
             draft_is_expert_source=best_expert_source,
         )
 
-    for line in by_hand:
-        s.emit(line, "stderr")
     return planned(strategy, extra_notes=rejections)
