@@ -3248,7 +3248,7 @@ static bool ggml_vk_device_local_heap_budget(
         return false;
     }
 
-    *budget_bytes = budget_props.heapBudget[heap_idx];
+    *budget_bytes = ssd::gpu::vk_clamp_heap_budget(heap.size, budget_props.heapBudget[heap_idx]);
     *usage_bytes  = budget_props.heapUsage[heap_idx];
     if (is_primary_heap) {
         const uint32_t primary_heap = ggml_vk_select_primary_device_local_heap(device, mem_props.memoryProperties);
@@ -20872,7 +20872,7 @@ static bool ggml_vk_query_primary_heap(
     if (!(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) || budget_props.heapBudget[heap_idx] == 0) {
         return false;
     }
-    const uint64_t clamped_budget = std::min<uint64_t>(heap.size, budget_props.heapBudget[heap_idx]);
+    const uint64_t clamped_budget = vk_clamp_heap_budget(heap.size, budget_props.heapBudget[heap_idx]);
     if (budget_bytes)    { *budget_bytes    = clamped_budget; }
     if (usage_bytes)     { *usage_bytes     = budget_props.heapUsage[heap_idx]; }
     if (heap_size_bytes) { *heap_size_bytes = heap.size; }

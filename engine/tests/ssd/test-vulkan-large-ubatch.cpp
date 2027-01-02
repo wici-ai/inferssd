@@ -635,6 +635,13 @@ bool test_vulkan_prealloc_admission_unit() {
             return false;
         }
 
+        // Admission must include the existing overage as well as the new request.
+        const auto budget = ssd::gpu::vk_clamp_heap_budget(8ULL * GiB, 12ULL * GiB);
+        if (ssd::gpu::vk_heap_budget_deficit(budget, 9ULL * GiB, 4 * MiB) != GiB + 4 * MiB) {
+            std::fprintf(stderr, "prealloc_admission_unit: heap budget clamp lost admission overage\n");
+            return false;
+        }
+
         const auto normal = ssd::gpu::vk_heap_memory_from_budget(
             16ULL * GiB, /*membudget_supported=*/true, 14ULL * GiB, 4ULL * GiB);
         if (normal.free_bytes != size_t(10ULL * GiB) || normal.total_bytes != size_t(16ULL * GiB)) {

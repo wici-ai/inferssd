@@ -15,11 +15,15 @@ struct vk_heap_memory {
     size_t total_bytes = 0;
 };
 
-// Computes (free, total) for a single Vulkan memory heap.
 // Per VK_EXT_memory_budget, heapBudget must not exceed heap.size, but some drivers
 // (e.g. Windows WDDM iGPUs with dynamic shared memory) report heapBudget > heap.size.
-// Clamping the effective budget to heap.size guarantees 0 <= free <= total and prevents
-// callers that reject free > total from collapsing available memory to zero.
+// Apply the same bound to device reporting and admission, leaving usage intact so
+// admission can still account for any overage.
+[[nodiscard]] inline uint64_t vk_clamp_heap_budget(uint64_t heap_size, uint64_t heap_budget) noexcept {
+    return std::min(heap_size, heap_budget);
+}
+
+// Keep free <= total so callers that reject impossible readings retain usable memory.
 [[nodiscard]] inline vk_heap_memory vk_heap_memory_from_budget(
         uint64_t heap_size,
         bool     membudget_supported,
@@ -27,7 +31,7 @@ struct vk_heap_memory {
         uint64_t heap_usage) noexcept {
     uint64_t free_u64 = heap_size;
     if (membudget_supported) {
-        const uint64_t effective_budget = std::min<uint64_t>(heap_size, heap_budget);
+        const uint64_t effective_budget = vk_clamp_heap_budget(heap_size, heap_budget);
         free_u64 = effective_budget > heap_usage ? effective_budget - heap_usage : 0;
     }
     return {

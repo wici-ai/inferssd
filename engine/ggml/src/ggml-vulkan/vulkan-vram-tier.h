@@ -38,7 +38,7 @@ bool vk_device_is_rebar(int index);
 // Queries free/total bytes for the primary discrete DEVICE_LOCAL heap used by device buffers
 // (excluding secondary small BAR heaps on non-ReBAR GPUs). Returns false when unavailable or UMA.
 bool vk_device_primary_heap_memory(int index, size_t * free_bytes, size_t * total_bytes);
-// Queries raw VK_EXT_memory_budget (budget, usage) for the primary discrete DEVICE_LOCAL heap.
+// Queries the primary discrete DEVICE_LOCAL heap's size-bounded budget and reported usage.
 bool vk_device_primary_heap_budget(int index, uint64_t * budget_bytes, uint64_t * usage_bytes);
 
 struct vk_buffer_read_region {
