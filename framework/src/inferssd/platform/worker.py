@@ -297,11 +297,13 @@ def run_guardian(args: argparse.Namespace, specification: dict[str, Any], policy
 def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: Policy) -> int:
     out = Path(specification["directory"])
     receipt = out / "ownership.json"
-    lease = Lease(args.socket, expected_identity=(args.lock_dev, args.lock_ino))
-    assert lease.fd is not None
-    runtime = Resources(policy)
+    lease: Optional[Lease] = None
+    runtime: Optional[Resources] = None
     child: Optional[Process] = None
     signals: list[int] = []
+    # Install stop-signal handlers before connecting to the lease socket so any
+    # stop signal delivered after the guardian hands over the lease is caught
+    # inside try/finally and always produces an ownership cleanup receipt.
     handlers = {
         number: signal.signal(number, lambda n, _f: signals.append(n)) for number in STOP_SIGNALS
     }
@@ -311,6 +313,21 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
     stop_file_mtime: Optional[str] = None
     clean = False
     try:
+        if signals:
+            stop_reason = f"signal:{signals[0]}"
+            stop_at = _utc_now()
+            raise InterruptedError(f"worker stopped by signal {signals[0]} before lease")
+        lease = Lease(args.socket, expected_identity=(args.lock_dev, args.lock_ino))
+        assert lease.fd is not None
+        if signals:
+            stop_reason = f"signal:{signals[0]}"
+            stop_at = _utc_now()
+            raise InterruptedError(f"worker stopped by signal {signals[0]} before native launch")
+        runtime = Resources(policy)
+        if signals:
+            stop_reason = f"signal:{signals[0]}"
+            stop_at = _utc_now()
+            raise InterruptedError(f"worker stopped by signal {signals[0]} before native launch")
         server_environment = dict(os.environ)
         overrides = json.loads(server_environment.pop("INFERSSD_INTERNAL_SERVER_ENV"))
         if not isinstance(overrides, dict) or any(
@@ -480,7 +497,11 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                     and (cleanup["forced_kill"] or cleanup["orphaned_descendants"])
                 ):
                     failure = failure or "command left descendants or required forced cleanup"
-                if runtime.scope is not None and specification.get("unit") is not None:
+                if (
+                    runtime is not None
+                    and runtime.scope is not None
+                    and specification.get("unit") is not None
+                ):
                     # A server that escaped its process group remains inside this
                     # scope. Do not release the last lease while it is present.
                     # A container's cgroup also holds the processes that started the
@@ -499,7 +520,7 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                 pass
             time.sleep(1)
         try:
-            if runtime.baseline is not None:
+            if runtime is not None and runtime.baseline is not None:
                 save(out / "resources-after.json", runtime.sample(None))
         except BaseException as error:
             failure = failure or f"final resource sample: {type(error).__name__}: {error}"
@@ -525,7 +546,8 @@ def run_worker(args: argparse.Namespace, specification: dict[str, Any], policy: 
                 "evidence": [],
             },
         )
-        lease.close()
+        if lease is not None:
+            lease.close()
         for number, previous in handlers.items():
             signal.signal(number, previous)
     return 1 if failure else 0

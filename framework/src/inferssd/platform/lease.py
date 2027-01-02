@@ -115,6 +115,7 @@ class LeaseServer:
     def close(self) -> None:
         if self.connection:
             self.connection.close()
+            self.connection = None
         self.listener.close()
         self.directory.cleanup()
 
