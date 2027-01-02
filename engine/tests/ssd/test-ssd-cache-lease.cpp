@@ -992,6 +992,72 @@ int main() {
         c.release();
     }
     {
+        // A CPU decode prefetch that loses its resident slot to reclaim must not turn a later demand hit into a
+        // prefetch hit. Leave the second slot untouched so a guard reclaim selects the only resident slot.
+        controlled_host host;
+        ssd::host::expert_cache_options opt = configuration;
+        opt.cache_policy = "count_decay2";
+        opt.cache_allocation = "uniform";
+        opt.cache_keep = true;
+        opt.cache_partial_reclaim = true;
+        host.attach(opt);
+        sink_cache c(opt);
+        host.track(c);
+        sink_cache::layer l; l.id = 1; l.count = 2;
+        c.layers.push_back(l);
+        c.entries.resize(2);
+        lay_out(c, 3 * c.page_size, c.page_size);
+        c.stats.budget_bytes = 2 * c.stride;
+        c.begin(1, 1, true);
+        require(!c.map_arena());
+        c.enable_to(2);
+        require(c.page_in(0));
+        c.count_resident({ { 0, 1 } });
+        ssd::platform::file_identity file;
+        require(ssd::platform::identity(fd, file));
+        sink_request ahead = {}; ahead.id = 9;
+        for (int role = 0; role < 3; ++role) {
+            ahead.role[role] = { fd, uint64_t(role) * c.page_size, c.page_size, 0, c.page_size, file };
+        }
+        require(c.prefetch_reserve(1, ahead.id, ahead.role) == 0);
+        c.prefetch_done(0, c.generation, true);
+        require(c.entries[0].valid && c.entries[0].prefetched && !c.layers[0].device_slots);
+        require(c.shrink_to(1, true, "test", false) == 1);
+        require(!c.entries[0].enabled && !c.entries[0].resident && !c.entries[0].valid);
+        const bool marked_after_reclaim = c.entries[0].prefetched;
+        const uint64_t unused_after_reclaim = c.prefetch_unused;
+
+        c.regrow("test");
+        sink_request demand = ahead; demand.id = 10;
+        ssd_cpu_sink_stats cur = {};
+        std::vector<sink_request> batch = { demand };
+        c.prepare(batch, 1, cur);
+        require(batch[0].cache_hit == -1 && batch[0].cache_admit == 0);
+        c.admit(batch[0], cur);
+        batch = { demand };
+        c.prepare(batch, 1, cur);
+        require(batch[0].cache_hit == 0 && cur.cache_hits == 1 && c.prefetch_hits == 0);
+        require(!marked_after_reclaim && unused_after_reclaim == 1 && c.prefetch_unused == 1);
+        c.acquire_lease(0, batch[0]);
+        c.release_lease(0);
+
+        // Replacing a prefetched expert's source invalidates it even when the expert ID is unchanged.
+        require(c.prefetch_reserve(1, ahead.id, ahead.role) == 0);
+        c.prefetch_done(0, c.generation, true);
+        require(c.entries[0].valid && c.entries[0].prefetched);
+        ahead.role[0].offset += c.stride;
+        batch = { ahead };
+        c.prepare(batch, 1, cur);
+        require(batch[0].cache_hit == -1 && batch[0].cache_admit == 0);
+        require(!c.entries[0].prefetched && c.prefetch_unused == 2);
+        c.admit(batch[0], cur);
+        batch = { ahead };
+        c.prepare(batch, 1, cur);
+        require(batch[0].cache_hit == 0 && cur.cache_hits == 2 && c.prefetch_hits == 0 && c.prefetch_unused == 2);
+        c.release();
+        host.untrack();
+    }
+    {
         // Slots a device maps for decode (one_range): two layers of six, every slot filled with its expert's number.
         ssd::host::expert_cache_options opt = configuration;
         opt.cache_allocation = "uniform";
@@ -1018,6 +1084,7 @@ int main() {
             x.last_touch = i % 6 == 1 || i % 6 == 3 ? i + 1 : 100 + i; // the coldest lie in the layer's midst
             std::fill_n(reinterpret_cast<int32_t *>(c.arena + c.offsets[i]), c.stride / 4, x.id);
         }
+        c.entries[5].prefetched = true; // one of the hot tail experts that will move into a hole
         c.stats.enabled_bytes = c.stats.committed_bytes = c.stats.valid_bytes = 12 * c.stride;
         int let_go = 0;
         c.one_range = true;
@@ -1057,6 +1124,8 @@ int main() {
             require(!c.entries[layer + 4].enabled && !c.entries[layer + 5].enabled);
         }
         require(c.stats.valid_bytes == 8 * c.stride && c.stats.evictions == 4 && c.stats.enabled_bytes == 8 * c.stride);
+        for (size_t i : { 1, 3 }) { require(c.entries[i].prefetched == (c.entries[i].id == 45)); }
+        require(!c.entries[5].prefetched && c.prefetch_unused == 0);
         // The mapping before this one held the last slots' pages: they go at the token after, the device's to keep no more.
         require(c.entries[4].resident && c.entries[5].resident && c.ledger.state().returning == 4 * c.stride);
         c.begin(1, 3, true);

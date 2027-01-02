@@ -693,7 +693,7 @@ struct expert_cache {
             e.valid = false;
             e.aligned_zero = false;
             stats.valid_bytes -= bytes;
-            ++stats.evictions;
+            evicted(std::exchange(e.prefetched, false));
         }
         e.enabled = false;
         stats.enabled_bytes -= bytes;
@@ -736,7 +736,7 @@ struct expert_cache {
                 std::memcpy(arena + offsets[at], arena + offsets[end], size_t(slot_bytes(end)));
                 std::copy(from.source, from.source + 3, to.source);
                 to.id = from.id; to.layer_index = from.layer_index; to.last_touch = from.last_touch;
-                to.generation = from.generation; to.prefetched = from.prefetched;
+                to.generation = from.generation; to.prefetched = std::exchange(from.prefetched, false);
                 to.aligned_zero = from.aligned_zero;
                 to.valid = true;
                 from.valid = false; // it lives on in `to`: no eviction
@@ -1612,7 +1612,9 @@ struct expert_cache {
             });
             if ((policy == window && !repeat && (!previous || r == known.end())) ||
                     (r != known.end() && !matches(e, *r))) {
-                e.valid = e.reserved = e.aligned_zero = false; ++stats.evictions; stats.valid_bytes -= slot_bytes(i);
+                e.valid = e.reserved = e.aligned_zero = false;
+                stats.valid_bytes -= slot_bytes(i);
+                evicted(std::exchange(e.prefetched, false));
             } else if (batch && r != known.end()) {
                 e.protected_now = true;
             }
