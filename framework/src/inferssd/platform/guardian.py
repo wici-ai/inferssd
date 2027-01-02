@@ -160,20 +160,31 @@ def guard_worker(
         failure = f"{type(error).__name__}: {error}"
     finally:
         # No child was created on a spawn failure; otherwise unknown cleanup
-        # retains the same original flock, including after worker SIGKILL.
+        # retains the same original flock, including after worker SIGKILL once
+        # the worker received the lease. On unscoped POSIX, lock_fd is handed
+        # only over SCM_RIGHTS inside lease.poll(), so if the worker group is
+        # gone while lease.peer is still None it could never have spawned an
+        # owned server.
         while worker is not None and (
-            common.group_exists(worker) or not cleanup_confirmed(receipt_path)
+            common.group_exists(worker)
+            or (
+                not cleanup_confirmed(receipt_path)
+                and not (native is None and lease_unit is None and lease.peer is None)
+            )
         ):
             failure = failure or "worker cleanup uncertain; retaining inherited lock"
-            common.save(
-                out / "guardian-quarantine.json",
-                {
-                    "pid": os.getpid(),
-                    "worker_pid": worker.pid,
-                    "retaining_lock": True,
-                    "reason": failure,
-                },
-            )
+            try:
+                common.save(
+                    out / "guardian-quarantine.json",
+                    {
+                        "pid": os.getpid(),
+                        "worker_pid": worker.pid,
+                        "retaining_lock": True,
+                        "reason": failure,
+                    },
+                )
+            except OSError:
+                pass
             time.sleep(1)
         if receipt_path.exists():
             receipt = json.loads(receipt_path.read_text())

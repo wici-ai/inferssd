@@ -761,3 +761,213 @@ def test_run_native_records_controller_finally_and_stop_done(tmp_path, monkeypat
         ("controller_stop_done", 0),
     ]
     assert events[0]["trigger"] == "alive_ended"
+
+
+def test_unscoped_guardian_releases_lock_when_worker_exits_before_lease(tmp_path, monkeypatch):
+    from inferssd.platform import guardian as guardian_mod
+
+    out = tmp_path / "run"
+    out.mkdir()
+    receipt = out / "ownership.json"
+    lock_file = tmp_path / "runtime.lock"
+    lock_file.write_text("", encoding="utf-8")
+    fd = os.open(lock_file, os.O_RDWR)
+
+    class FakeLeaseServer:
+        def __init__(self, lock_fd, unit=None):
+            self.path = str(tmp_path / "lease.sock")
+            self.peer = None
+            self.expected_pid = None
+            self.closed = 0
+
+        def poll(self):
+            pass
+
+        def close(self):
+            self.closed += 1
+
+    class EarlyDeadWorker:
+        pid = 4321
+        returncode = -15
+
+        def poll(self):
+            return self.returncode
+
+    fake_leases = []
+
+    def make_lease(lock_fd, unit=None):
+        server = FakeLeaseServer(lock_fd, unit)
+        fake_leases.append(server)
+        return server
+
+    monkeypatch.setattr(guardian_mod, "LeaseServer", make_lease)
+    monkeypatch.setattr(guardian_mod.subprocess, "Popen", lambda *a, **kw: EarlyDeadWorker())
+    monkeypatch.setattr(guardian_mod.signal, "signal", lambda *a: None)
+
+    def fail_on_quarantine(seconds: float) -> None:
+        if seconds >= 1:
+            pytest.fail("must not enter quarantine when lease was never handed")
+
+    monkeypatch.setattr(guardian_mod.time, "sleep", fail_on_quarantine)
+
+    class Effects(worker.Effects):
+        @staticmethod
+        def group_exists(_process):
+            return False
+
+    try:
+        rc = guardian_mod.guard_worker(
+            ["python3", "-I", "-m", "inferssd.platform.worker", "--worker"],
+            {"INFERSSD_RUN_DIR": str(out), "INFERSSD_WRAPPER_RECEIPT": str(receipt)},
+            fd,
+            None,
+            effects=Effects(),
+            cleanup_confirmed=worker.cleanup_confirmed,
+            lease_unit=None,
+        )
+    finally:
+        os.close(fd)
+
+    assert rc == 1
+    assert fake_leases[0].closed >= 1
+    assert worker.cleanup_confirmed(receipt)
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    assert data["status"] == "failed"
+    assert "did not receive the inherited lease" in data["guardian_error"]
+    assert not (out / "guardian-quarantine.json").exists()
+
+
+def test_unscoped_guardian_still_quarantines_after_lease_without_receipt(tmp_path, monkeypatch):
+    from inferssd.platform import guardian as guardian_mod
+
+    out = tmp_path / "run"
+    out.mkdir()
+    receipt = out / "ownership.json"
+    lock_file = tmp_path / "runtime.lock"
+    lock_file.write_text("", encoding="utf-8")
+    fd = os.open(lock_file, os.O_RDWR)
+
+    class HandedLeaseServer:
+        def __init__(self, lock_fd, unit=None):
+            self.path = str(tmp_path / "lease.sock")
+            self.peer = None
+            self.expected_pid = None
+            self.closed = 0
+
+        def poll(self):
+            self.peer = {
+                "pid": self.expected_pid,
+                "uid": os.getuid(),
+                "gid": os.getgid(),
+                "cgroup": None,
+            }
+
+        def close(self):
+            self.closed += 1
+
+    class KilledAfterLeaseWorker:
+        pid = 4322
+        returncode = None
+        polls = 0
+
+        def poll(self):
+            self.polls += 1
+            if self.polls >= 2:
+                self.returncode = -9
+            return self.returncode
+
+    class QuarantineObserved(BaseException):
+        pass
+
+    monkeypatch.setattr(guardian_mod, "LeaseServer", HandedLeaseServer)
+    monkeypatch.setattr(guardian_mod.subprocess, "Popen", lambda *a, **kw: KilledAfterLeaseWorker())
+    monkeypatch.setattr(guardian_mod.signal, "signal", lambda *a: None)
+
+    def sleep(seconds):
+        if seconds >= 1:
+            raise QuarantineObserved("retained lock")
+
+    monkeypatch.setattr(guardian_mod.time, "sleep", sleep)
+
+    class Effects(worker.Effects):
+        @staticmethod
+        def group_exists(_process):
+            return False
+
+    try:
+        with pytest.raises(QuarantineObserved):
+            guardian_mod.guard_worker(
+                ["python3", "-I", "-m", "inferssd.platform.worker", "--worker"],
+                {"INFERSSD_RUN_DIR": str(out), "INFERSSD_WRAPPER_RECEIPT": str(receipt)},
+                fd,
+                None,
+                effects=Effects(),
+                cleanup_confirmed=worker.cleanup_confirmed,
+                lease_unit=None,
+            )
+    finally:
+        os.close(fd)
+
+    quarantine = json.loads((out / "guardian-quarantine.json").read_text(encoding="utf-8"))
+    assert quarantine["retaining_lock"] is True
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize("stage", ["signal_during_lease", "resources_init_error"])
+def test_worker_writes_cleanup_receipt_on_early_signal_or_resources_init_error(
+    tmp_path, monkeypatch, stage
+):
+    out = tmp_path / "run"
+    out.mkdir()
+    p = policy(tmp_path)
+    events = []
+    registered = {}
+
+    class Lease:
+        fd = 88
+
+        def __init__(self, *a, **kw):
+            # Stop handlers must already be installed before Lease() runs.
+            assert 15 in registered
+            events.append("lease")
+            if stage == "signal_during_lease":
+                registered[15](15, None)
+
+        def close(self):
+            assert worker.cleanup_confirmed(out / "ownership.json")
+            events.append("release")
+
+    class Resources:
+        scope = None
+        baseline = None
+
+        def __init__(self, _policy):
+            events.append("resources")
+            if stage == "resources_init_error":
+                raise RuntimeError("host probe failed during init")
+
+    monkeypatch.setattr(worker, "Lease", Lease)
+    monkeypatch.setattr(worker, "Resources", Resources)
+    monkeypatch.setattr(
+        worker, "spawn_owned", lambda *a, **kw: pytest.fail("must not spawn server")
+    )
+    monkeypatch.setattr(worker.signal, "signal", lambda num, fn: registered.setdefault(num, fn))
+    monkeypatch.setenv("INFERSSD_INTERNAL_SERVER_ENV", "{}")
+
+    rc = worker.run_worker(
+        argparse.Namespace(socket="unused", lock_dev=1, lock_ino=2),
+        {"directory": str(out), "argv": ["/fixture/server"]},
+        p,
+    )
+    assert rc == 1
+    assert events[-1] == "release"
+    if stage == "signal_during_lease":
+        assert "resources" not in events
+    receipt = json.loads((out / "ownership.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "failed"
+    assert receipt["server"] == {"owned_processes_gone": True, "resource_scope_gone": True}
+    if stage == "signal_during_lease":
+        assert receipt["stop_reason"] == "signal:15"
+        assert receipt["worker_signals"] == [15]
+    else:
+        assert "host probe failed during init" in receipt["error"]
