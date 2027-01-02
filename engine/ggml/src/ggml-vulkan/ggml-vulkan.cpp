@@ -251,6 +251,9 @@ struct vk_command_pool {
     // Using deque so the pointers to command buffers
     // remain valid even if we add more
     std::deque<vk_command_buffer> cmd_buffers;
+    // Token invalidated when the owning pool is destroyed so cross-backend events
+    // never dereference command buffers from a freed backend.
+    std::shared_ptr<bool> lifetime;
 
     vk_queue *q;
 
@@ -1239,9 +1242,11 @@ void vk_command_pool::init(vk_device& device, vk_queue *q_) {
         vk::CommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT),
         q->queue_family_index);
     pool = device->device.createCommandPool(command_pool_create_info);
+    lifetime = std::make_shared<bool>(true);
 }
 
 void vk_command_pool::destroy(vk::Device& device) {
+    lifetime.reset();
     if (pool) {
         device.destroyCommandPool(pool);
         pool = nullptr;
@@ -1313,6 +1318,12 @@ struct vk_semaphore {
     uint64_t value;
 };
 
+struct vk_event_cmd_buffer {
+    std::weak_ptr<bool> pool_lifetime;
+    vk_command_buffer * cmd_buffer = nullptr;
+    uint64_t            use_counter = 0;
+};
+
 // vk_event is used for the event-related backend interfaces. It uses vk::Events for
 // event_wait and a timeline semaphore for event_synchronize. Polling on an event for
 // event_synchronize wouldn't be sufficient to wait for command buffers to complete,
@@ -1324,8 +1335,9 @@ struct vk_event {
     bool has_event;
 
     vk_semaphore tl_semaphore;
-    vk_command_buffer* cmd_buffer = nullptr;
-    uint64_t cmd_buffer_use_counter = 0;
+    // Command buffers (transfer and compute) submitted before tl_semaphore is signaled,
+    // recycled on event_synchronize once the timeline semaphore completes.
+    std::vector<vk_event_cmd_buffer> cmd_buffers;
 };
 
 struct vk_submission {
@@ -3108,6 +3120,19 @@ static vk_context ggml_vk_create_context(ggml_backend_vk_context * ctx, vk_comma
     ctx->gc.contexts.emplace_back(result);
     result->p = &p;
     return result;
+}
+
+static void ggml_vk_release_gc_context(ggml_backend_vk_context * ctx, const vk_context & subctx) {
+    if (!subctx) {
+        return;
+    }
+    auto & contexts = ctx->gc.contexts;
+    for (auto it = contexts.rbegin(); it != contexts.rend(); ++it) {
+        if (*it == subctx) {
+            contexts.erase(std::next(it).base());
+            return;
+        }
+    }
 }
 
 static vk_context ggml_vk_create_temporary_context(vk_command_pool& p) {
@@ -8423,7 +8448,9 @@ static vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
 // Submit any pending transfer queue work and signal the transfer semaphore.
 // The next compute context created via ggml_vk_get_compute_ctx will wait on this semaphore.
 // Returns true if work was submitted.
-static bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
+static bool ggml_vk_submit_transfer_ctx(
+        ggml_backend_vk_context * ctx,
+        std::vector<vk_event_cmd_buffer> * submitted_cmds = nullptr) {
     if (!ctx->device->async_use_transfer_queue || ctx->transfer_ctx.expired()) {
         return false;
     }
@@ -8435,11 +8462,23 @@ static bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
         memcpy(cpy.dst, cpy.src, cpy.n);
     }
 
+    if (submitted_cmds != nullptr) {
+        const std::weak_ptr<bool> pool_life = cpy_ctx->p ? cpy_ctx->p->lifetime : std::weak_ptr<bool>{};
+        for (const auto & sequence : cpy_ctx->seqs) {
+            for (const auto & submission : sequence) {
+                if (submission.buffer) {
+                    submitted_cmds->push_back({ pool_life, submission.buffer, submission.buffer->use_counter });
+                }
+            }
+        }
+    }
+
     ctx->transfer_semaphore.value++;
     cpy_ctx->seqs.back().back().signal_semaphores.push_back(ctx->transfer_semaphore);
 
     ggml_vk_submit(cpy_ctx, {});
     ctx->transfer_ctx.reset();
+    ggml_vk_release_gc_context(ctx, cpy_ctx);
     return true;
 }
 
@@ -18706,10 +18745,13 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     vk_event *vkev = (vk_event *)event->context;
 
-    ggml_vk_submit_transfer_ctx(ctx);
+    // Transfer work submitted here advances ctx->transfer_semaphore; compute_ctx below waits on
+    // it before signaling vkev->tl_semaphore, so event_synchronize can safely recycle these
+    // transfer command buffers alongside the compute command buffer.
+    std::vector<vk_event_cmd_buffer> transfer_cmds;
+    ggml_vk_submit_transfer_ctx(ctx, &transfer_cmds);
 
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
-    auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
 
     if (vkev->has_event) {
         // Move existing event into submitted
@@ -18732,11 +18774,24 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     compute_ctx->s->signal_semaphores.push_back(vkev->tl_semaphore);
     ggml_vk_ctx_end(compute_ctx);
 
+    std::vector<vk_event_cmd_buffer> compute_cmds;
+    const std::weak_ptr<bool> compute_pool_life = compute_ctx->p ? compute_ctx->p->lifetime : std::weak_ptr<bool>{};
+    for (const auto & sequence : compute_ctx->seqs) {
+        for (const auto & submission : sequence) {
+            if (submission.buffer) {
+                compute_cmds.push_back({ compute_pool_life, submission.buffer, submission.buffer->use_counter });
+            }
+        }
+    }
+
     ggml_vk_submit(compute_ctx, {});
     ctx->submit_pending = true;
-    vkev->cmd_buffer = cmd_buf;
-    vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
+    vkev->cmd_buffers.insert(vkev->cmd_buffers.end(), transfer_cmds.begin(), transfer_cmds.end());
+    vkev->cmd_buffers.insert(vkev->cmd_buffers.end(), compute_cmds.begin(), compute_cmds.end());
     ctx->compute_ctx.reset();
+    if (ctx->tensor_ctxs.empty()) {
+        ggml_vk_release_gc_context(ctx, compute_ctx);
+    }
 }
 
 static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -20552,15 +20607,15 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
         vkev->events_submitted.clear();
 
-        // Finished using current command buffer so we flag for reuse
-        if (vkev->cmd_buffer) {
-            // Only flag for reuse if it hasn't been reused already
-            if (vkev->cmd_buffer_use_counter == vkev->cmd_buffer->use_counter) {
-                vkev->cmd_buffer->in_use = false;
-                vkev->cmd_buffer->buf.reset();
+        // Finished using all command buffers submitted for this event; flag live ones for reuse.
+        for (const auto & entry : vkev->cmd_buffers) {
+            if (entry.cmd_buffer && !entry.pool_lifetime.expired() &&
+                entry.use_counter == entry.cmd_buffer->use_counter) {
+                entry.cmd_buffer->in_use = false;
+                entry.cmd_buffer->buf.reset();
             }
-            vkev->cmd_buffer = nullptr;
         }
+        vkev->cmd_buffers.clear();
     }
 }
 
@@ -22911,6 +22966,11 @@ static void ggml_backend_vk_test_get_sync_staging_stats(
     if (transfer_cmds) { *transfer_cmds = ctx->transfer_cmd_pool.cmd_buffers.size(); }
 }
 
+static ggml_backend_buffer_t ggml_backend_vk_test_alloc_concurrent_buffer(ggml_backend_dev_t dev, size_t size) {
+    ggml_backend_buffer_type_t buft = dev ? ggml_backend_vk_device_get_buffer_type(dev) : nullptr;
+    return buft ? ggml_backend_vk_alloc_buffer_impl(buft, size, /*concurrent_transfer=*/true) : nullptr;
+}
+
 static bool ggml_backend_vk_test_destroy_uninitialized_device() {
     vk_device cached = std::make_shared<vk_device_struct>();
     cached->name = "VulkanTestNull";
@@ -23112,6 +23172,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_vk_test_get_sync_staging_stats") == 0) {
         return (void *) ggml_backend_vk_test_get_sync_staging_stats;
+    }
+    if (strcmp(name, "ggml_vk_test_alloc_concurrent_buffer") == 0) {
+        return (void *) ggml_backend_vk_test_alloc_concurrent_buffer;
     }
     if (strcmp(name, "ggml_vk_test_destroy_uninitialized_device") == 0) {
         return (void *) ggml_backend_vk_test_destroy_uninitialized_device;
