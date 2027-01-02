@@ -251,6 +251,9 @@ struct vk_command_pool {
     // Using deque so the pointers to command buffers
     // remain valid even if we add more
     std::deque<vk_command_buffer> cmd_buffers;
+    // Token invalidated when the owning pool is destroyed so cross-backend events
+    // never dereference command buffers from a freed backend.
+    std::shared_ptr<bool> lifetime;
 
     vk_queue *q;
 
@@ -1239,9 +1242,11 @@ void vk_command_pool::init(vk_device& device, vk_queue *q_) {
         vk::CommandPoolCreateFlags(VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT),
         q->queue_family_index);
     pool = device->device.createCommandPool(command_pool_create_info);
+    lifetime = std::make_shared<bool>(true);
 }
 
 void vk_command_pool::destroy(vk::Device& device) {
+    lifetime.reset();
     if (pool) {
         device.destroyCommandPool(pool);
         pool = nullptr;
@@ -1314,6 +1319,7 @@ struct vk_semaphore {
 };
 
 struct vk_event_cmd_buffer {
+    std::weak_ptr<bool> pool_lifetime;
     vk_command_buffer * cmd_buffer = nullptr;
     uint64_t            use_counter = 0;
 };
@@ -8457,10 +8463,11 @@ static bool ggml_vk_submit_transfer_ctx(
     }
 
     if (submitted_cmds != nullptr) {
+        const std::weak_ptr<bool> pool_life = cpy_ctx->p ? cpy_ctx->p->lifetime : std::weak_ptr<bool>{};
         for (const auto & sequence : cpy_ctx->seqs) {
             for (const auto & submission : sequence) {
                 if (submission.buffer) {
-                    submitted_cmds->push_back({ submission.buffer, submission.buffer->use_counter });
+                    submitted_cmds->push_back({ pool_life, submission.buffer, submission.buffer->use_counter });
                 }
             }
         }
@@ -18768,10 +18775,11 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     ggml_vk_ctx_end(compute_ctx);
 
     std::vector<vk_event_cmd_buffer> compute_cmds;
+    const std::weak_ptr<bool> compute_pool_life = compute_ctx->p ? compute_ctx->p->lifetime : std::weak_ptr<bool>{};
     for (const auto & sequence : compute_ctx->seqs) {
         for (const auto & submission : sequence) {
             if (submission.buffer) {
-                compute_cmds.push_back({ submission.buffer, submission.buffer->use_counter });
+                compute_cmds.push_back({ compute_pool_life, submission.buffer, submission.buffer->use_counter });
             }
         }
     }
@@ -20601,9 +20609,10 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
         vkev->events_submitted.clear();
 
-        // Finished using all command buffers submitted for this event; flag them for reuse.
+        // Finished using all command buffers submitted for this event; flag live ones for reuse.
         for (const auto & entry : vkev->cmd_buffers) {
-            if (entry.cmd_buffer && entry.use_counter == entry.cmd_buffer->use_counter) {
+            if (entry.cmd_buffer && !entry.pool_lifetime.expired() &&
+                entry.use_counter == entry.cmd_buffer->use_counter) {
                 entry.cmd_buffer->in_use = false;
                 entry.cmd_buffer->buf.reset();
             }

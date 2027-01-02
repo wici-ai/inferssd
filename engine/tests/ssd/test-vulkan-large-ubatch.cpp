@@ -509,16 +509,21 @@ bool test_vulkan_unpinned_large_transfer(ggml_backend_t vk, ggml_backend_dev_t v
                         ggml_backend_event_record(events[s], vk);
                         recorded[s] = true;
                     }
-                    // Exercise back-to-back event_record on the same event before synchronize.
-                    ggml_backend_event_synchronize(events[0]);
-                    recorded[0] = false;
-                    void * host0 = ggml_backend_buffer_get_base(hbufs[0]);
-                    std::memcpy(host0, expected.data(), slot_bytes);
-                    ggml_backend_tensor_set_async(vk, t, host0, 0, slot_bytes);
-                    ggml_backend_event_record(events[0], vk);
-                    ggml_backend_tensor_set_async(vk, t, host0, 0, slot_bytes);
-                    ggml_backend_event_record(events[0], vk);
-                    recorded[0] = true;
+                    // Repeat back-to-back event_record pairs on the same event with synchronize
+                    // between pairs so leaking the earlier record exceeds the O(slots) bound.
+                    for (size_t p = 0; p < 16; ++p) {
+                        if (recorded[0]) {
+                            ggml_backend_event_synchronize(events[0]);
+                            recorded[0] = false;
+                        }
+                        void * host0 = ggml_backend_buffer_get_base(hbufs[0]);
+                        std::memcpy(host0, expected.data(), slot_bytes);
+                        ggml_backend_tensor_set_async(vk, t, host0, 0, slot_bytes);
+                        ggml_backend_event_record(events[0], vk);
+                        ggml_backend_tensor_set_async(vk, t, host0, 0, slot_bytes);
+                        ggml_backend_event_record(events[0], vk);
+                        recorded[0] = true;
+                    }
 
                     for (size_t s = 0; s < n_slots; ++s) {
                         if (recorded[s]) {
@@ -558,6 +563,66 @@ bool test_vulkan_unpinned_large_transfer(ggml_backend_t vk, ggml_backend_dev_t v
             }
             if (alloc_concurrent && !run_ring("concurrent", true)) {
                 return false;
+            }
+
+            // Cross-backend event lifetime test: record E on backend A, sync A,
+            // record E on backend B, destroy backend A, then synchronize E.
+            // Must not dereference A's freed command pool entries.
+            {
+                ggml_backend_t vk_a = ggml_backend_dev_init(vk_dev, nullptr);
+                ggml_backend_t vk_b = ggml_backend_dev_init(vk_dev, nullptr);
+                ggml_backend_event_t ev = ggml_backend_event_new(vk_dev);
+                ggml_backend_buffer_t hb = ggml_backend_buft_alloc_buffer(host_buft, slot_bytes);
+                ggml_init_params p_a { ggml_tensor_overhead() * 4, nullptr, true };
+                ggml_init_params p_b { ggml_tensor_overhead() * 4, nullptr, true };
+                ggml_context * ctx_a = ggml_init(p_a);
+                ggml_context * ctx_b = ggml_init(p_b);
+                ggml_tensor * ta = ggml_new_tensor_1d(ctx_a, GGML_TYPE_F32, slot_floats);
+                ggml_tensor * tb = ggml_new_tensor_1d(ctx_b, GGML_TYPE_F32, slot_floats);
+                ggml_backend_buffer_t ba = vk_a ? ggml_backend_alloc_ctx_tensors(ctx_a, vk_a) : nullptr;
+                ggml_backend_buffer_t bb = vk_b ? ggml_backend_alloc_ctx_tensors(ctx_b, vk_b) : nullptr;
+                bool ok = vk_a && vk_b && ev && hb && ba && bb;
+                if (ok) {
+                    std::vector<float> src_a(slot_floats), src_b(slot_floats), got_b(slot_floats, 0.0f);
+                    fill_non_repeating(src_a, 13u);
+                    fill_non_repeating(src_b, 17u);
+                    void * hptr = ggml_backend_buffer_get_base(hb);
+                    std::memcpy(hptr, src_a.data(), slot_bytes);
+                    ggml_backend_tensor_set_async(vk_a, ta, hptr, 0, slot_bytes);
+                    ggml_backend_event_record(ev, vk_a);
+                    ggml_backend_synchronize(vk_a);
+
+                    std::memcpy(hptr, src_b.data(), slot_bytes);
+                    ggml_backend_tensor_set_async(vk_b, tb, hptr, 0, slot_bytes);
+                    ggml_backend_event_record(ev, vk_b);
+
+                    ggml_backend_buffer_free(ba);
+                    ba = nullptr;
+                    ggml_free(ctx_a);
+                    ctx_a = nullptr;
+                    ggml_backend_free(vk_a);
+                    vk_a = nullptr;
+
+                    ggml_backend_event_synchronize(ev);
+                    ggml_backend_tensor_get(tb, got_b.data(), 0, slot_bytes);
+                    if (got_b != src_b) {
+                        std::fprintf(stderr, "two_backend_event_lifetime: backend B data mismatch\n");
+                        ok = false;
+                    }
+                    ggml_backend_synchronize(vk_b);
+                }
+                if (ev)    { ggml_backend_event_free(ev); }
+                if (hb)    { ggml_backend_buffer_free(hb); }
+                if (ba)    { ggml_backend_buffer_free(ba); }
+                if (bb)    { ggml_backend_buffer_free(bb); }
+                if (ctx_a) { ggml_free(ctx_a); }
+                if (ctx_b) { ggml_free(ctx_b); }
+                if (vk_a)  { ggml_backend_free(vk_a); }
+                if (vk_b)  { ggml_backend_free(vk_b); }
+                if (!ok) {
+                    return false;
+                }
+                std::printf("  PASS %-32s\n", "two_backend_event_lifetime");
             }
         }
     }
