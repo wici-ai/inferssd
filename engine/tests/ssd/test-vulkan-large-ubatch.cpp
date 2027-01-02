@@ -437,6 +437,131 @@ bool test_vulkan_unpinned_large_transfer(ggml_backend_t vk, ggml_backend_dev_t v
         std::printf("  PASS %-32s (64 KiB cap, 32 chunks, O(1) cmds)\n", "constrained_staging_transfer");
     }
 
+    // 3. Pinned async upload ring (set_tensor_async + event_record + event_synchronize,
+    //    without ggml_backend_synchronize): verifies byte-for-byte integrity and that
+    //    gc.contexts, compute_cmd_pool, and transfer_cmd_pool stay O(1) across 64 batches
+    //    on both exclusive device buffers and concurrent-transfer buffers.
+    if (get_stats) {
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(vk_dev, &props);
+        ggml_backend_buffer_type_t host_buft = props.caps.host_buffer
+            ? ggml_backend_dev_host_buffer_type(vk_dev)
+            : nullptr;
+        using alloc_concurrent_fn = ggml_backend_buffer_t (*)(ggml_backend_dev_t, size_t);
+        auto alloc_concurrent = reinterpret_cast<alloc_concurrent_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_vk_test_alloc_concurrent_buffer"));
+        if (props.caps.async && props.caps.events && host_buft) {
+            constexpr size_t n_slots      = 4;
+            constexpr size_t n_rounds     = 64;
+            constexpr size_t slot_floats  = 4096;
+            constexpr size_t slot_bytes   = slot_floats * sizeof(float);
+            constexpr size_t total_floats = slot_floats * n_rounds;
+            constexpr size_t total_bytes  = total_floats * sizeof(float);
+
+            auto run_ring = [&](const char * label, bool use_concurrent) -> bool {
+                ggml_init_params params { ggml_tensor_overhead() * 4, nullptr, true };
+                ggml_context * ctx = ggml_init(params);
+                ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, total_floats);
+                ggml_backend_buffer_t dev_buf = nullptr;
+                if (use_concurrent) {
+                    dev_buf = alloc_concurrent(vk_dev, total_bytes);
+                    if (dev_buf && ggml_backend_tensor_alloc(dev_buf, t, ggml_backend_buffer_get_base(dev_buf)) != GGML_STATUS_SUCCESS) {
+                        ggml_backend_buffer_free(dev_buf);
+                        dev_buf = nullptr;
+                    }
+                } else {
+                    dev_buf = ggml_backend_alloc_ctx_tensors(ctx, vk);
+                }
+                std::vector<ggml_backend_buffer_t> hbufs;
+                std::vector<ggml_backend_event_t>  events;
+                bool alloc_ok = (dev_buf != nullptr);
+                for (size_t s = 0; alloc_ok && s < n_slots; ++s) {
+                    ggml_backend_buffer_t hb = ggml_backend_buft_alloc_buffer(host_buft, slot_bytes);
+                    ggml_backend_event_t  ev = ggml_backend_event_new(vk_dev);
+                    if (!hb || !ev) {
+                        if (hb) { ggml_backend_buffer_free(hb); }
+                        if (ev) { ggml_backend_event_free(ev); }
+                        alloc_ok = false;
+                        break;
+                    }
+                    hbufs.push_back(hb);
+                    events.push_back(ev);
+                }
+                bool ok = alloc_ok;
+                std::vector<float> expected(total_floats);
+                std::vector<float> actual(total_floats, 0.0f);
+                if (ok) {
+                    fill_non_repeating(expected, use_concurrent ? 11u : 7u);
+                    ggml_backend_synchronize(vk);
+                    size_t gc_0 = 0, comp_0 = 0, xfer_0 = 0;
+                    get_stats(vk, nullptr, nullptr, &gc_0, &comp_0, &xfer_0);
+
+                    std::vector<bool> recorded(n_slots, false);
+                    for (size_t r = 0; r < n_rounds; ++r) {
+                        const size_t s = r % n_slots;
+                        if (recorded[s]) {
+                            ggml_backend_event_synchronize(events[s]);
+                            recorded[s] = false;
+                        }
+                        void * dst_host = ggml_backend_buffer_get_base(hbufs[s]);
+                        std::memcpy(dst_host, expected.data() + r * slot_floats, slot_bytes);
+                        ggml_backend_tensor_set_async(vk, t, dst_host, r * slot_bytes, slot_bytes);
+                        ggml_backend_event_record(events[s], vk);
+                        recorded[s] = true;
+                    }
+                    // Exercise back-to-back event_record on the same event before synchronize.
+                    ggml_backend_event_synchronize(events[0]);
+                    recorded[0] = false;
+                    void * host0 = ggml_backend_buffer_get_base(hbufs[0]);
+                    std::memcpy(host0, expected.data(), slot_bytes);
+                    ggml_backend_tensor_set_async(vk, t, host0, 0, slot_bytes);
+                    ggml_backend_event_record(events[0], vk);
+                    ggml_backend_tensor_set_async(vk, t, host0, 0, slot_bytes);
+                    ggml_backend_event_record(events[0], vk);
+                    recorded[0] = true;
+
+                    for (size_t s = 0; s < n_slots; ++s) {
+                        if (recorded[s]) {
+                            ggml_backend_event_synchronize(events[s]);
+                            recorded[s] = false;
+                        }
+                    }
+
+                    size_t gc_1 = 0, comp_1 = 0, xfer_1 = 0;
+                    get_stats(vk, nullptr, nullptr, &gc_1, &comp_1, &xfer_1);
+
+                    ggml_backend_tensor_get(t, actual.data(), 0, total_bytes);
+                    const bool data_ok = (expected == actual);
+                    const bool bounded = (gc_1 - gc_0) <= 4 &&
+                                         (comp_1 - comp_0) <= n_slots + 2 &&
+                                         (xfer_1 - xfer_0) <= n_slots + 2;
+                    if (!data_ok || !bounded) {
+                        std::fprintf(stderr,
+                            "event_ring_resource_bounds(%s) failed: eq=%d d_gc=%zu d_comp=%zu d_xfer=%zu (slots=%zu rounds=%zu)\n",
+                            label, int(data_ok), gc_1 - gc_0, comp_1 - comp_0, xfer_1 - xfer_0, n_slots, n_rounds);
+                        ok = false;
+                    }
+                    ggml_backend_synchronize(vk);
+                }
+                for (auto * ev : events) { ggml_backend_event_free(ev); }
+                for (auto * hb : hbufs)  { ggml_backend_buffer_free(hb); }
+                if (dev_buf) { ggml_backend_buffer_free(dev_buf); }
+                ggml_free(ctx);
+                if (ok) {
+                    std::printf("  PASS %-32s (%s, %zu rounds, O(1) cmds)\n", "event_ring_resource_bounds", label, n_rounds);
+                }
+                return ok;
+            };
+
+            if (!run_ring("exclusive", false)) {
+                return false;
+            }
+            if (alloc_concurrent && !run_ring("concurrent", true)) {
+                return false;
+            }
+        }
+    }
+
     return true;
 }
 
