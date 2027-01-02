@@ -399,6 +399,16 @@ class ExpertCaches(NamedTuple):
     gpu_slots: int
 
 
+def unified_homes_experts(
+    experts: Experts, placement_bytes: int, room: int, vram_budget_bytes: Optional[int]
+) -> bool:
+    """Whether a unified GPU with ROOM bytes runs every routed layer beside PLACEMENT_BYTES of
+    other weights (llama_expert_homes): an explicit VRAM budget must hold the experts as well."""
+    return room >= placement_bytes + experts.routed_bytes and (
+        vram_budget_bytes is None or experts.routed_bytes <= vram_budget_bytes
+    )
+
+
 def expert_caches(
     experts: Experts,
     placement_bytes: int,
@@ -424,10 +434,8 @@ def expert_caches(
             host_room, gpu, min(total, host_room // host_slot), min(total, gpu // gpu_slot)
         )
     host = max(0, host_room - placement_bytes)
-    homed = (
-        unified_room is not None
-        and vram_budget_bytes != 0
-        and unified_room >= placement_bytes + experts.routed_bytes
+    homed = unified_room is not None and unified_homes_experts(
+        experts, placement_bytes, unified_room, vram_budget_bytes
     )
     return ExpertCaches(host, 0, min(total, host // host_slot), total if homed else 0)
 
@@ -633,10 +641,9 @@ def decode_estimate(
     # Under elastic GPU homing (llama_expert_homes), a unified-memory GPU holds every routed
     # layer natively when the full dense + routed working set fits within unified room.
     unified_homed = bool(
-        vram_budget_bytes != 0
-        and unified_gpu
-        and unified_room >= placement_bytes + routed
+        unified_gpu
         and has_gpu_compute
+        and unified_homes_experts(experts, placement_bytes, unified_room, vram_budget_bytes)
     )
     gpu_compute = use_gpu or unified_homed
     for note in (

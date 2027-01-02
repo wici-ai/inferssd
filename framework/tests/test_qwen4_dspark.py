@@ -1227,23 +1227,27 @@ def test_deepseek41_dspark_constrained_unified_memory_and_probe_reuse(tmp_path):
     assert any("left out; memory does not hold all" in n for n in line_key["strategy"]["notes"])
 
     # A smaller model (105 GiB of experts) that fits in 140 GiB, but not beside a larger host
-    # margin: the same launch is measured with the one and left out with the other.
+    # margin. In 124 GiB it fits on the GPU alone, as the host cache pads its slots, unless the
+    # launch caps the GPU's experts.
     small = recorded_facts(
         *moe_facts("deepseek41", layers=40, **dict(dsv41_shape, hidden=896)), path=model
     )
     for name in ("dense_bytes", "dense_read_bytes", "cuda_layer_bytes"):
         small[name] = t_facts[name]
-    for available, margin, loads in (
+    for available, limit, loads in (
         (140.0, None, True),
-        (140.0, 32768, False),
-        (120.0, 16384, False),
+        (140.0, ("host.headroom_mib", "32768"), False),
+        (120.0, ("host.headroom_mib", "16384"), False),
+        (124.0, None, True),
+        (124.0, ("vram.budget", "0"), False),
+        (124.0, ("vram.budget", "1048576"), False),
     ):
         res_small, _, probed_small, _ = _run_unified(
-            f"uma-small-{int(available)}-{margin}",
+            f"uma-small-{int(available)}-{'-'.join(limit or ())}",
             available_gib=available,
             memory_gib=available,
             target=small,
-            overrides=(("host.headroom_mib", str(margin)),) if margin else (),
+            overrides=(limit,) if limit else (),
         )
         assert res_small.code == 0
         assert probed_small == ([dspark_q8] if loads else [])
