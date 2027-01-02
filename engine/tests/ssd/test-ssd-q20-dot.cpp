@@ -137,8 +137,17 @@ int main() {
 #endif
 
         std::mt19937 rng(20261224u);
-        const int lengths[] = { 0, 64, 128, 192, 256, 640, 2304, 2560, 5120, 8192, 8256, 8320 };
-        const int row_counts[] = { 1, 2, 3, 4, 5, 16, 17 };
+        const int lengths[] = {
+            0, 64, 128, 192, 256, 640,
+            1984, 2048, 2112,       // C=4 K-tile boundary (31, 32, 33 Q2_0 blocks)
+            2304, 2560,
+            2624, 2688, 2752,       // C=3 K-tile boundary (41, 42, 43 Q2_0 blocks)
+            4032, 4096, 4160,       // C=2 K-tile boundary & 2x C=4 tile (63, 64, 65 Q2_0 blocks)
+            6144,
+            8128, 8192, 8256, 8320, // C=1 K-tile boundary (127, 128, 129, 130 Q2_0 blocks)
+            16384                   // multi-tile across all C=1..4
+        };
+        const int row_counts[] = { 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 25, 33 };
         int cases = 0;
         for (int n : lengths) {
             for (int n_rows : row_counts) {

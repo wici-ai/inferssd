@@ -5870,7 +5870,39 @@ void ggml_vec_dot_iq3_s_q8_K_rows(int n, int n_rows, const void * GGML_RESTRICT 
 }
 
 #if defined(__AVX2__)
-#define Q2_0_Y_CACHE_BLOCKS 256 // up to n = 8192 (128 Q2_0 blocks = 256 Q8_0 blocks)
+// L1D-budgeted input reuse for multi-row Q2_0 x Q8_0 dot products:
+// Every x86-64 AVX2 target provides at least a 32 KiB 8-way L1D cache
+// (Intel Haswell-Comet Lake and AMD Zen 1-4: 32 KiB, 64 sets x 8 ways = 4 KiB/way;
+//  Intel Ice Lake-Arrow Lake and AMD Zen 5: 48 KiB, 12 ways).
+//
+// Each cached (Q8_0 block, column) slot holds:
+//   - sy:  32 B (__m256i row-invariant sum(y) term)
+//   - yd:   4 B (float FP16->FP32 input scale)
+//   - y:   34 B (live block_q8_0 input read during each row pass)
+//   Total: 70 B/slot.
+//
+// Q2_0_Y_CACHE_SLOTS = 256 bounds the reused input + cache footprint across all
+// n_cols in [1..4] to 256 * 70 B = 17.5 KiB (sy = 8 KiB = 2 ways, yd = 1 KiB,
+// y = 8.5 KiB), keeping the stack buffer to 9 KiB on the single-tile path.
+// For wider inner dimensions (nb > tile_q2), K is strip-mined in even Q2_0 block
+// tiles (preserving exact acc0/acc1 pairing with 1x ggml_vec_dot_q2_0_q8_0) over
+// Q2_0_ROW_TILE = 16 output rows at a time; the saved __m256 accumulators add
+// at most 16 * 4 * 2 * 32 B = 4 KiB (1 way), for 21.5 KiB total (67% of 32 KiB
+// L1D, leaving 10.5 KiB free for streaming block_q2_0 weight rows and stack).
+//
+// Cache-build amortization floor (measured against uncached multi-column and 1x
+// kernels on both baseline AVX2 and AVX-VNNI using GGML's FP16 lookup table):
+//   - Single-tile (nb <= tile_q2, no accumulator spill): caching beats uncached
+//     starting at 4 rows for C >= 2 (where weight unpack is shared across columns)
+//     and 8 rows for C == 1 (where weight unpack dominates shorter row tiles).
+//   - Multi-tile (nb > tile_q2, saving/reloading acc0/acc1 across K-tiles): needs
+//     2x the row count (8 rows for C >= 2, 16 rows for C == 1) to amortize both
+//     cache builds and tile accumulator traffic; smaller row tiles and trailing
+//     row remainders fall back to the uncached multi-column / 1x kernel.
+#define Q2_0_Y_CACHE_SLOTS         256
+#define Q2_0_ROW_TILE               16
+#define Q2_0_MIN_SINGLE_ROWS_MC      4
+#define Q2_0_MIN_SINGLE_ROWS_1C      8
 
 GGML_ALWAYS_INLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_n(
         int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
@@ -5939,24 +5971,21 @@ GGML_ALWAYS_INLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_n(
     }
 }
 
-GGML_ALWAYS_INLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_n(
-        int n, int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
-        const void * const * vy, float * const * out,
-        __m256i * GGML_RESTRICT sy, float * GGML_RESTRICT yd, const int C) {
-    const int nb = n / QK2_0;
-    const int ny = 2 * nb;
-    const block_q8_0 * y[4];
-    float * o[4];
-    for (int c = 0; c < C; ++c) {
-        y[c] = (const block_q8_0 *)vy[c];
-        o[c] = out[c];
-    }
+GGML_ALWAYS_INLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_tile_n(
+        int kb, int kb_end, int is_first, int is_last,
+        int n_rows, const void * GGML_RESTRICT vx_base, size_t bx,
+        const block_q8_0 * const y[4], float * const o[4], int row_offset,
+        __m256i * GGML_RESTRICT sy, float * GGML_RESTRICT yd,
+        __m256 * GGML_RESTRICT acc0_buf, __m256 * GGML_RESTRICT acc1_buf, const int C) {
+    const int k_base = 2 * kb;
+    const int ny_tile = 2 * (kb_end - kb);
 
-    // Interleave by block index (k * C + c) so columns sit consecutively in L1D without 8 KiB set aliasing.
-    for (int k = 0; k < ny; ++k) {
+    // Interleave by tile block index (kt * C + c) so columns sit consecutively in L1D without 4 KiB way aliasing.
+    for (int kt = 0; kt < ny_tile; ++kt) {
+        const int k = k_base + kt;
         for (int c = 0; c < C; ++c) {
-            sy[k * C + c] = q2_0_sum_y_32_avx2(y[c][k].qs);
-            yd[k * C + c] = GGML_CPU_FP16_TO_FP32(y[c][k].d);
+            sy[kt * C + c] = q2_0_sum_y_32_avx2(y[c][k].qs);
+            yd[kt * C + c] = GGML_CPU_FP16_TO_FP32(y[c][k].d);
         }
     }
 
@@ -5964,74 +5993,168 @@ GGML_ALWAYS_INLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_n(
         const block_q2_0 * GGML_RESTRICT x = (const block_q2_0 *)((const char *)vx_base + (size_t)r * bx);
         __m256 acc0[4];
         __m256 acc1[4];
-        for (int c = 0; c < C; ++c) {
-            acc0[c] = _mm256_setzero_ps();
-            acc1[c] = _mm256_setzero_ps();
+        if (is_first) {
+            for (int c = 0; c < C; ++c) {
+                acc0[c] = _mm256_setzero_ps();
+                acc1[c] = _mm256_setzero_ps();
+            }
+        } else {
+            for (int c = 0; c < C; ++c) {
+                acc0[c] = acc0_buf[r * C + c];
+                acc1[c] = acc1_buf[r * C + c];
+            }
         }
-        int i = 0;
-        for (; i + 1 < nb; i += 2) {
+        int i = kb;
+        int kt = 0;
+        for (; i + 1 < kb_end; i += 2, kt += 4) {
             {
                 const float dx = GGML_CPU_FP16_TO_FP32(x[i + 0].d);
                 const int k0 = 2 * i + 0;
+                const int t0 = kt + 0;
                 const __m256i v0 = q2_0_unpack_32_avx2(x[i + 0].qs + 0);
                 for (int c = 0; c < C; ++c) {
-                    const __m256 d = _mm256_set1_ps(dx * yd[k0 * C + c]);
-                    acc0[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v0, y[c][k0].qs, sy[k0 * C + c]), acc0[c]);
+                    const __m256 d = _mm256_set1_ps(dx * yd[t0 * C + c]);
+                    acc0[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v0, y[c][k0].qs, sy[t0 * C + c]), acc0[c]);
                 }
                 const int k1 = 2 * i + 1;
+                const int t1 = kt + 1;
                 const __m256i v1 = q2_0_unpack_32_avx2(x[i + 0].qs + 8);
                 for (int c = 0; c < C; ++c) {
-                    const __m256 d = _mm256_set1_ps(dx * yd[k1 * C + c]);
-                    acc0[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v1, y[c][k1].qs, sy[k1 * C + c]), acc0[c]);
+                    const __m256 d = _mm256_set1_ps(dx * yd[t1 * C + c]);
+                    acc0[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v1, y[c][k1].qs, sy[t1 * C + c]), acc0[c]);
                 }
             }
             {
                 const float dx = GGML_CPU_FP16_TO_FP32(x[i + 1].d);
                 const int k0 = 2 * i + 2;
+                const int t0 = kt + 2;
                 const __m256i v0 = q2_0_unpack_32_avx2(x[i + 1].qs + 0);
                 for (int c = 0; c < C; ++c) {
-                    const __m256 d = _mm256_set1_ps(dx * yd[k0 * C + c]);
-                    acc1[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v0, y[c][k0].qs, sy[k0 * C + c]), acc1[c]);
+                    const __m256 d = _mm256_set1_ps(dx * yd[t0 * C + c]);
+                    acc1[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v0, y[c][k0].qs, sy[t0 * C + c]), acc1[c]);
                 }
                 const int k1 = 2 * i + 3;
+                const int t1 = kt + 3;
                 const __m256i v1 = q2_0_unpack_32_avx2(x[i + 1].qs + 8);
                 for (int c = 0; c < C; ++c) {
-                    const __m256 d = _mm256_set1_ps(dx * yd[k1 * C + c]);
-                    acc1[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v1, y[c][k1].qs, sy[k1 * C + c]), acc1[c]);
+                    const __m256 d = _mm256_set1_ps(dx * yd[t1 * C + c]);
+                    acc1[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v1, y[c][k1].qs, sy[t1 * C + c]), acc1[c]);
                 }
             }
         }
-        if (i < nb) {
+        if (i < kb_end) {
             const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
             const int k0 = 2 * i + 0;
+            const int t0 = kt + 0;
             const __m256i v0 = q2_0_unpack_32_avx2(x[i].qs + 0);
             for (int c = 0; c < C; ++c) {
-                const __m256 d = _mm256_set1_ps(dx * yd[k0 * C + c]);
-                acc0[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v0, y[c][k0].qs, sy[k0 * C + c]), acc0[c]);
+                const __m256 d = _mm256_set1_ps(dx * yd[t0 * C + c]);
+                acc0[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v0, y[c][k0].qs, sy[t0 * C + c]), acc0[c]);
             }
             const int k1 = 2 * i + 1;
+            const int t1 = kt + 1;
             const __m256i v1 = q2_0_unpack_32_avx2(x[i].qs + 8);
             for (int c = 0; c < C; ++c) {
-                const __m256 d = _mm256_set1_ps(dx * yd[k1 * C + c]);
-                acc0[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v1, y[c][k1].qs, sy[k1 * C + c]), acc0[c]);
+                const __m256 d = _mm256_set1_ps(dx * yd[t1 * C + c]);
+                acc0[c] = q2_0_fmadd_avx2(d, q2_0_dot_32_vs_avx2(v1, y[c][k1].qs, sy[t1 * C + c]), acc0[c]);
             }
         }
-        for (int c = 0; c < C; ++c) {
-            o[c][r] = hsum_float_8(_mm256_add_ps(acc0[c], acc1[c]));
+        if (is_last) {
+            for (int c = 0; c < C; ++c) {
+                o[c][row_offset + r] = hsum_float_8(_mm256_add_ps(acc0[c], acc1[c]));
+            }
+        } else {
+            for (int c = 0; c < C; ++c) {
+                acc0_buf[r * C + c] = acc0[c];
+                acc1_buf[r * C + c] = acc1[c];
+            }
         }
     }
 }
 
-GGML_NOINLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_cached(
+GGML_ALWAYS_INLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_single_n(
+        int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
+        const void * const * vy, float * const * out,
+        __m256i * GGML_RESTRICT sy, float * GGML_RESTRICT yd, const int C) {
+    const int nb = n / QK2_0;
+    const block_q8_0 * y[4];
+    float * o[4];
+    for (int c = 0; c < C; ++c) {
+        y[c] = (const block_q8_0 *)vy[c];
+        o[c] = out[c];
+    }
+    ggml_vec_dot_q2_0_q8_0_rows_avx2_tile_n(0, nb, 1, 1, n_rows, vx, bx, y, o, 0, sy, yd, NULL, NULL, C);
+}
+
+GGML_ALWAYS_INLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_tiled_n(
+        int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
+        const void * const * vy, float * const * out,
+        __m256i * GGML_RESTRICT sy, float * GGML_RESTRICT yd,
+        __m256 * GGML_RESTRICT acc0_buf, __m256 * GGML_RESTRICT acc1_buf, const int C) {
+    const int nb = n / QK2_0;
+    const int tile_q2 = (Q2_0_Y_CACHE_SLOTS / (2 * C)) & ~1;
+    const block_q8_0 * y[4];
+    float * o[4];
+    for (int c = 0; c < C; ++c) {
+        y[c] = (const block_q8_0 *)vy[c];
+        o[c] = out[c];
+    }
+
+    const int min_tiled_rows = 2 * (C == 1 ? Q2_0_MIN_SINGLE_ROWS_1C : Q2_0_MIN_SINGLE_ROWS_MC);
+
+    for (int rb = 0; rb < n_rows; rb += Q2_0_ROW_TILE) {
+        const int rn = (n_rows - rb < Q2_0_ROW_TILE) ? (n_rows - rb) : Q2_0_ROW_TILE;
+        const void * vx_rb = (const char *)vx + (size_t)rb * bx;
+        if (rn < min_tiled_rows) {
+            float * o_tail[4];
+            for (int c = 0; c < C; ++c) {
+                o_tail[c] = o[c] + rb;
+            }
+            if (C == 1) {
+                for (int r = 0; r < rn; ++r) {
+                    ggml_vec_dot_q2_0_q8_0(n, &o_tail[0][r], 0,
+                            (const char *)vx_rb + (size_t)r * bx, 0, vy[0], 0, 1);
+                }
+            } else {
+                ggml_vec_dot_q2_0_q8_0_rows_avx2_n(n, rn, vx_rb, bx, vy, o_tail, C);
+            }
+            continue;
+        }
+        for (int kb = 0; kb < nb; kb += tile_q2) {
+            const int kb_end = (nb - kb < tile_q2) ? nb : (kb + tile_q2);
+            ggml_vec_dot_q2_0_q8_0_rows_avx2_tile_n(
+                    kb, kb_end, kb == 0, kb_end == nb, rn, vx_rb, bx, y, o, rb,
+                    sy, yd, acc0_buf, acc1_buf, C);
+        }
+    }
+}
+
+GGML_NOINLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_single(
         int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
         const void * const * vy, float * const * out, int n_cols) {
-    __m256i sy[Q2_0_Y_CACHE_BLOCKS * 4];
-    float   yd[Q2_0_Y_CACHE_BLOCKS * 4];
+    __m256i sy[Q2_0_Y_CACHE_SLOTS];
+    float   yd[Q2_0_Y_CACHE_SLOTS];
     switch (n_cols) {
-        case 1: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_n(n, n_rows, vx, bx, vy, out, sy, yd, 1); return;
-        case 2: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_n(n, n_rows, vx, bx, vy, out, sy, yd, 2); return;
-        case 3: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_n(n, n_rows, vx, bx, vy, out, sy, yd, 3); return;
-        case 4: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_n(n, n_rows, vx, bx, vy, out, sy, yd, 4); return;
+        case 1: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_single_n(n, n_rows, vx, bx, vy, out, sy, yd, 1); return;
+        case 2: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_single_n(n, n_rows, vx, bx, vy, out, sy, yd, 2); return;
+        case 3: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_single_n(n, n_rows, vx, bx, vy, out, sy, yd, 3); return;
+        case 4: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_single_n(n, n_rows, vx, bx, vy, out, sy, yd, 4); return;
+        default: return;
+    }
+}
+
+GGML_NOINLINE void ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_tiled(
+        int n, int n_rows, const void * GGML_RESTRICT vx, size_t bx,
+        const void * const * vy, float * const * out, int n_cols) {
+    __m256i sy[Q2_0_Y_CACHE_SLOTS];
+    float   yd[Q2_0_Y_CACHE_SLOTS];
+    __m256  acc0_buf[Q2_0_ROW_TILE * 4];
+    __m256  acc1_buf[Q2_0_ROW_TILE * 4];
+    switch (n_cols) {
+        case 1: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_tiled_n(n, n_rows, vx, bx, vy, out, sy, yd, acc0_buf, acc1_buf, 1); return;
+        case 2: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_tiled_n(n, n_rows, vx, bx, vy, out, sy, yd, acc0_buf, acc1_buf, 2); return;
+        case 3: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_tiled_n(n, n_rows, vx, bx, vy, out, sy, yd, acc0_buf, acc1_buf, 3); return;
+        case 4: ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_tiled_n(n, n_rows, vx, bx, vy, out, sy, yd, acc0_buf, acc1_buf, 4); return;
         default: return;
     }
 }
@@ -6044,9 +6167,20 @@ void ggml_vec_dot_q2_0_q8_0_rows(int n, int n_rows, const void * GGML_RESTRICT v
         return;
     }
 #if defined(__AVX2__)
-    if (n_rows >= 2 && 2 * (n / QK2_0) <= Q2_0_Y_CACHE_BLOCKS) {
-        ggml_vec_dot_q2_0_q8_0_rows_avx2_cached(n, n_rows, vx, bx, vy, out, n_cols);
-        return;
+    {
+        const int min_single_rows = (n_cols == 1) ? Q2_0_MIN_SINGLE_ROWS_1C : Q2_0_MIN_SINGLE_ROWS_MC;
+        if (n_rows >= min_single_rows) {
+            const int nb = n / QK2_0;
+            const int tile_q2 = (Q2_0_Y_CACHE_SLOTS / (2 * n_cols)) & ~1;
+            if (nb <= tile_q2) {
+                ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_single(n, n_rows, vx, bx, vy, out, n_cols);
+                return;
+            }
+            if (n_rows >= 2 * min_single_rows) {
+                ggml_vec_dot_q2_0_q8_0_rows_avx2_cached_tiled(n, n_rows, vx, bx, vy, out, n_cols);
+                return;
+            }
+        }
     }
     switch (n_cols) {
         case 2: ggml_vec_dot_q2_0_q8_0_rows_avx2_n(n, n_rows, vx, bx, vy, out, 2); return;
