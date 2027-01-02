@@ -967,6 +967,40 @@ def test_windows_chooses_measured_eligible_pools_and_keeps_their_placement(
     assert s.settings["cpu.io_cpus"].value_text == '"5"'
 
 
+def test_windows_mtp_verification_breaks_one_token_ties_only(models):
+    c = machine(WINDOWS)
+    model = replace(models["muse"], architecture="qwen4exp", draft_layers=1)
+    rows = curve_rows(model.cpu_format, {4: (60, 54, 65), 6: (61, 57, 64), 8: (44, 32, 53)})
+    for row, us in zip(rows, (1700.0, 1100.0, 300.0)):
+        row["points"].append({"tokens": 32, "us": us, "flops": 1e15 / us})
+    c["compute"]["cpu"] = rows
+
+    def choose(facts=model, backends=("Vulkan",)):
+        return derive(
+            c, facts, runtime(range(8), backends=backends), "windows", model_drive_key=drive(c)
+        )
+
+    s = choose()
+    assert s.threads.decode == 6
+    assert any("estimated two-row MTP" in note for note in s.notes)
+    assert apply(s, parse(None, platform="windows"), Threads(3)).threads.decode == 3
+    assert choose(replace(model, draft_layers=0)).threads.decode == 4
+    assert choose(replace(model, architecture="muse")).threads.decode == 6
+    assert choose(backends=()).threads.decode == 4
+    gpu = c["identity"]["hard"]["gpus"][0]
+    gpu["vram_bytes"] = 8 << 30
+    assert choose().threads.decode == 4
+    gpu["vram_bytes"] = 0
+    gpu["uuid"] = "other-integrated-device"
+    assert choose().threads.decode == 6
+    rows[1]["points"].pop()
+    assert choose().threads.decode == 4
+    # Use actual two-token measurements ahead of interpolation when available.
+    for row, us in zip(rows, (145.0, 164.0, 105.0)):
+        row["points"].append({"tokens": 2, "us": us, "flops": 1e14 / us})
+    assert choose().threads.decode == 4
+
+
 def test_windows_selects_decode_and_batch_from_their_own_measurements(models):
     c = machine(WINDOWS)
     name = models["dsv"].cpu_format.upper()
