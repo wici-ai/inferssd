@@ -12,7 +12,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from statistics import median
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from inferssd.machine.characteristics import GPU, Characteristics, ComputeRow
 from inferssd.strategy.derive import (
@@ -239,6 +239,25 @@ def cpu_decode_seconds(
     return total, ""
 
 
+def host_cache_room(
+    c: Characteristics,
+    runtime: RuntimeFacts,
+    platform: str,
+    host_headroom_mib: Optional[int] = None,
+    host_budget_mib: Optional[int] = None,
+) -> int:
+    """Host memory below the launch's margin, within its budget where it sets one."""
+    available = host_memory_bytes(c, runtime)
+    if host_budget_mib is not None and host_budget_mib > 0:
+        available = min(available, host_budget_mib << 20)
+    headroom = (
+        headroom_bytes(c, runtime, platform)
+        if host_headroom_mib is None
+        else host_headroom_mib << 20
+    )
+    return available - headroom
+
+
 def shared_gpu_bytes(c: Characteristics, runtime: RuntimeFacts, gpu_work_bytes: int) -> int:
     """Host memory the GPU takes on a unified machine: its working memory and the launch reserve
     for other compute processes, both of which the native ledger counts against host memory."""
@@ -326,16 +345,9 @@ def dense_gpu_residency_room(
         return None, 0
     if not (c["memory"]["unified"] or (single is not None and single["integrated"])):
         return None, 0
-    available = host_memory_bytes(c, runtime)
-    if host_budget_mib is not None and host_budget_mib > 0:
-        available = min(available, host_budget_mib << 20)
-    headroom = (
-        headroom_bytes(c, runtime, platform)
-        if host_headroom_mib is None
-        else host_headroom_mib << 20
-    )
     shared_reserve = reserve_bytes if c["memory"]["unified"] else 0
-    room = max(0, available - headroom - shared_reserve)
+    host_room = host_cache_room(c, runtime, platform, host_headroom_mib, host_budget_mib)
+    room = max(0, host_room - shared_reserve)
     if single is not None:
         free = usable[0].free_bytes if usable else None
         vram_total = single["vram_total_bytes"]
@@ -376,6 +388,97 @@ def moved_fraction(
     if fraction:
         return (moved + fraction * (best_moves(lower + 1) - moved)) / used
     return moved / used
+
+
+class ExpertCaches(NamedTuple):
+    """The host and the GPU memory left for routed experts, and how many of them each holds."""
+
+    host_bytes: int
+    gpu_bytes: int
+    host_slots: int
+    gpu_slots: int
+
+
+def unified_homes_experts(
+    experts: Experts, placement_bytes: int, room: int, vram_budget_bytes: Optional[int]
+) -> bool:
+    """Whether a unified GPU with ROOM bytes runs every routed layer beside PLACEMENT_BYTES of
+    other weights (llama_expert_homes): an explicit VRAM budget must hold the experts as well."""
+    return room >= placement_bytes + experts.routed_bytes and (
+        vram_budget_bytes is None or experts.routed_bytes <= vram_budget_bytes
+    )
+
+
+def expert_caches(
+    experts: Experts,
+    placement_bytes: int,
+    host_room: int,
+    *,
+    gpu_room: Optional[int] = None,
+    unified_room: Optional[int] = None,
+    vram_budget_bytes: Optional[int] = None,
+) -> ExpertCaches:
+    """What memory holds of the routed experts beside PLACEMENT_BYTES of other weights.
+
+    GPU_ROOM is a discrete GPU's that takes those weights, UNIFIED_ROOM a unified GPU's that runs
+    every routed layer where all fit; None without one. Needs no measured rate.
+    """
+    total = experts.layers * experts.count
+    host_slot, gpu_slot = cache_slot_bytes(experts)
+    if gpu_room is not None:
+        # The other weights are in VRAM, not subtracted again from RAM.
+        gpu = max(0, gpu_room - placement_bytes)
+        if vram_budget_bytes is not None:
+            gpu = min(gpu, vram_budget_bytes)
+        return ExpertCaches(
+            host_room, gpu, min(total, host_room // host_slot), min(total, gpu // gpu_slot)
+        )
+    host = max(0, host_room - placement_bytes)
+    homed = unified_room is not None and unified_homes_experts(
+        experts, placement_bytes, unified_room, vram_budget_bytes
+    )
+    return ExpertCaches(host, 0, min(total, host // host_slot), total if homed else 0)
+
+
+def experts_stay_resident(
+    c: Characteristics,
+    runtime: RuntimeFacts,
+    platform: str,
+    experts: Experts,
+    placement_bytes: int,
+    *,
+    vram_budget_bytes: Optional[int] = None,
+    vram_reserve_mib: Optional[int] = None,
+    host_headroom_mib: Optional[int] = None,
+    host_budget_mib: Optional[int] = None,
+) -> bool:
+    """Whether host or GPU memory holds every routed expert beside PLACEMENT_BYTES of other
+    weights, within the launch's effective limits: otherwise some are read from the drive.
+
+    A question of memory alone: it has an answer where a speed estimate has none for lack of a
+    drive or compute measurement.
+    """
+    pool, gpu_room = dense_gpu_residency_room(
+        c,
+        runtime,
+        platform,
+        vram_reserve_mib=vram_reserve_mib,
+        host_headroom_mib=host_headroom_mib,
+        host_budget_mib=host_budget_mib,
+    )
+    reserve_bytes = (
+        gpu_reserve_mib(tier_gpus(runtime, c)) if vram_reserve_mib is None else vram_reserve_mib
+    ) << 20
+    host_room = host_cache_room(c, runtime, platform, host_headroom_mib, host_budget_mib)
+    caches = expert_caches(
+        experts,
+        placement_bytes,
+        max(0, host_room - (reserve_bytes if c["memory"]["unified"] else 0)),
+        gpu_room=gpu_room if pool == "VRAM" and gpu_room >= placement_bytes else None,
+        unified_room=gpu_room if pool == "unified memory" else None,
+        vram_budget_bytes=vram_budget_bytes,
+    )
+    return max(caches.host_slots, caches.gpu_slots) >= experts.layers * experts.count
 
 
 def decode_estimate(
@@ -451,8 +554,7 @@ def decode_estimate(
     available = host_memory_bytes(characteristics, runtime)
     room = max(
         0,
-        available
-        - headroom_bytes(characteristics, runtime, platform)
+        host_cache_room(characteristics, runtime, platform)
         - host_work_bytes
         - shared_gpu_bytes(characteristics, runtime, gpu_work_bytes),
     )
@@ -522,7 +624,6 @@ def decode_estimate(
         assumptions.extend(graph_weights.graph_assumptions())
     routed = experts.routed_bytes
     total_slots = experts.layers * experts.count
-    host_slot_bytes, gpu_slot_bytes = cache_slot_bytes(experts)
     has_gpu_compute = bool(dense_rate and not missing)
     gpu_bw_fallback = False
     if (
@@ -540,10 +641,9 @@ def decode_estimate(
     # Under elastic GPU homing (llama_expert_homes), a unified-memory GPU holds every routed
     # layer natively when the full dense + routed working set fits within unified room.
     unified_homed = bool(
-        vram_budget_bytes != 0
-        and unified_gpu
-        and unified_room >= placement_bytes + routed
+        unified_gpu
         and has_gpu_compute
+        and unified_homes_experts(experts, placement_bytes, unified_room, vram_budget_bytes)
     )
     gpu_compute = use_gpu or unified_homed
     for note in (
@@ -573,39 +673,33 @@ def decode_estimate(
         if gpu_room < placement_bytes:
             reasons.append("free VRAM is below dense placement capacity")
         assumptions.append("CPU fallback estimate: " + "; ".join(reasons) + ".")
+    cache, gpu_cache, host_slots, gpu_slots = expert_caches(
+        experts,
+        placement_bytes,
+        room,
+        gpu_room=gpu_room if use_gpu else None,
+        unified_room=unified_room if unified_homed else None,
+        vram_budget_bytes=vram_budget_bytes,
+    )
     if use_gpu:
         resident = dense_read_bytes
-        cache = room  # dense weights are in VRAM, not subtracted again from RAM
-        gpu_cache = max(0, gpu_room - placement_bytes)
-        if vram_budget_bytes is not None:
-            gpu_cache = min(gpu_cache, vram_budget_bytes)
         dense_s = dense_read_bytes / (dense_rate or 1)
         if not gpu_bw_fallback:
             assumptions.append(
                 "Dense weights on one GPU; dense Q8_0 matvec proxy (actual types unknown)."
             )
-        host_slots = min(total_slots, cache // host_slot_bytes)
-        gpu_slots = min(total_slots, gpu_cache // gpu_slot_bytes)
     elif unified_homed:
         resident = dense_read_bytes
-        cache = max(0, room - placement_bytes)
-        gpu_cache = 0
         dense_s = dense_read_bytes / (dense_rate or 1)
         assumptions.append(
             "Dense weights and all routed experts fit in unified GPU memory "
             "(elastic GPU homing); dense Q8_0 matvec proxy (actual types unknown)."
         )
-        host_slots = min(total_slots, cache // host_slot_bytes)
-        gpu_slots = total_slots
     else:
         if graph_weights:
             resident = dense_read_bytes - graph_weights.host_spill_bytes(room)
         else:
             resident = min(dense_read_bytes, room)
-        cache = max(0, room - placement_bytes)
-        gpu_cache = 0
-        host_slots = min(total_slots, cache // host_slot_bytes)
-        gpu_slots = 0
     if not gpu_compute and memory_Bps <= 0:
         return Estimate(None, "no memory read rate in the profile")
     cpu_time, cpu_reason = cpu_decode_seconds(

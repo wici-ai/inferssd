@@ -90,13 +90,15 @@ def paired_draft_model(name: str) -> str:
 def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
     """Companion DSpark / DFlash2 / DFlash GGUF paths published beside MODEL.
 
-    Returns every matching companion in deterministic path order so the launch strategy chooses
-    among all eligible candidates (including MTP) by measured cost rather than filename priority.
+    One of each kind, in path order, so the launch strategy chooses among the kinds (and MTP) by
+    measured cost. Of a companion published in several formats it is the smallest, whose draft step
+    reads the least: the model's own steps are the same with each, and measuring one loads the
+    model again.
     """
     here = os_path.dirname(model)
     above = os_path.dirname(here)
     name = os_path.basename(model).lower()
-    found: dict[str, str] = {}
+    found: dict[tuple[str, str], tuple[int, str]] = {}
     search_dirs = dict.fromkeys(
         (
             here,
@@ -114,14 +116,15 @@ def paired_drafts(s: State, model: str, os_path: ModuleType) -> list[str]:
         )
     )
     for directory in search_dirs:
-        for path_obj, _ in cast(list[list[object]], s.value("paired_drafts", directory)):
+        for path_obj, size in cast(list[list[object]], s.value("paired_drafts", directory)):
             path = cast(str, path_obj)
             base = os_path.basename(path)
             kind = paired_draft_kind(base)
             named = paired_draft_model(base)
             if kind and named and name.startswith(named + "-"):
-                found.setdefault(os_path.normcase(path), path)
-    return sorted(found.values())
+                companion = (cast(int, size), path)
+                found[kind, named] = min(found.get((kind, named), companion), companion)
+    return sorted(path for _, path in found.values())
 
 
 def head_model(name: str) -> str:
