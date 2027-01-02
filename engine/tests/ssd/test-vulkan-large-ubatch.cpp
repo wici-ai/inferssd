@@ -608,6 +608,72 @@ bool test_vulkan_prealloc_admission_unit() {
         }
     }
 
+    // 6. Per-heap memory budget clamping (drivers reporting heapBudget > heap.size):
+    //    - WDDM iGPU reporting budget=47817 MiB > heap.size=37032 MiB must clamp effective
+    //      budget to heap.size so 0 <= free <= total always holds.
+    //    - Usage above heap.size (even when below raw budget) clamps free to 0.
+    //    - Spec-compliant budget <= heap.size and no-membudget paths stay exact.
+    //    - Multi-heap accumulation saturates without violating free <= total.
+    {
+        const auto oversub = ssd::gpu::vk_heap_memory_from_budget(
+            37032ULL * MiB, /*membudget_supported=*/true, 47817ULL * MiB, 3638ULL * MiB);
+        if (oversub.total_bytes != size_t(37032ULL * MiB) ||
+            oversub.free_bytes != size_t((37032ULL - 3638ULL) * MiB) ||
+            oversub.free_bytes > oversub.total_bytes) {
+            std::fprintf(stderr,
+                "prealloc_admission_unit: heapBudget > heap.size clamp failed (free=%zu total=%zu)\n",
+                oversub.free_bytes, oversub.total_bytes);
+            return false;
+        }
+
+        const auto over_heap = ssd::gpu::vk_heap_memory_from_budget(
+            37032ULL * MiB, /*membudget_supported=*/true, 47817ULL * MiB, 38000ULL * MiB);
+        if (over_heap.free_bytes != 0 || over_heap.total_bytes != size_t(37032ULL * MiB)) {
+            std::fprintf(stderr,
+                "prealloc_admission_unit: usage >= heap.size must clamp free to 0 (free=%zu)\n",
+                over_heap.free_bytes);
+            return false;
+        }
+
+        // Admission must include the existing overage as well as the new request.
+        const auto budget = ssd::gpu::vk_clamp_heap_budget(8ULL * GiB, 12ULL * GiB);
+        if (ssd::gpu::vk_heap_budget_deficit(budget, 9ULL * GiB, 4 * MiB) != GiB + 4 * MiB) {
+            std::fprintf(stderr, "prealloc_admission_unit: heap budget clamp lost admission overage\n");
+            return false;
+        }
+
+        const auto normal = ssd::gpu::vk_heap_memory_from_budget(
+            16ULL * GiB, /*membudget_supported=*/true, 14ULL * GiB, 4ULL * GiB);
+        if (normal.free_bytes != size_t(10ULL * GiB) || normal.total_bytes != size_t(16ULL * GiB)) {
+            std::fprintf(stderr, "prealloc_admission_unit: normal budget must remain exact\n");
+            return false;
+        }
+
+        const auto no_ext = ssd::gpu::vk_heap_memory_from_budget(
+            8ULL * GiB, /*membudget_supported=*/false, 0, 4ULL * GiB);
+        if (no_ext.free_bytes != size_t(8ULL * GiB) || no_ext.total_bytes != size_t(8ULL * GiB)) {
+            std::fprintf(stderr, "prealloc_admission_unit: unsupported membudget must report full heap.size\n");
+            return false;
+        }
+
+        size_t sum_free = 0, sum_total = 0;
+        ssd::gpu::vk_accumulate_heap_memory(sum_free, sum_total, oversub);
+        ssd::gpu::vk_accumulate_heap_memory(sum_free, sum_total, normal);
+        if (sum_total != oversub.total_bytes + normal.total_bytes ||
+            sum_free != oversub.free_bytes + normal.free_bytes ||
+            sum_free > sum_total) {
+            std::fprintf(stderr, "prealloc_admission_unit: multi-heap accumulation mismatch\n");
+            return false;
+        }
+
+        size_t sat_free = SIZE_MAX - 100, sat_total = SIZE_MAX - 50;
+        ssd::gpu::vk_accumulate_heap_memory(sat_free, sat_total, { 200, 200 });
+        if (sat_total != SIZE_MAX || sat_free != SIZE_MAX) {
+            std::fprintf(stderr, "prealloc_admission_unit: multi-heap saturation failed\n");
+            return false;
+        }
+    }
+
     std::printf("  PASS %-32s\n", "prealloc_admission_unit");
     return true;
 }
