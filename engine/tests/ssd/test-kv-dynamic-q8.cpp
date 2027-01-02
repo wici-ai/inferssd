@@ -5425,6 +5425,63 @@ bool test_vulkan_admission_and_vmm_rounding(
             ok = require(polls == 1 && sleeps == 1 && rem == 0 && (b - u) == 273 * MiB,
                          "10k-reclaim: vk_settle_uncredited_reclaim exits immediately once credit fully reconciles") && ok;
         }
+
+        // 2f. Over-budget Bank-1-then-block transition (F4) and signed headroom catch-up (B4):
+        //     - Case A (2x 408 MiB blocks, 84 MiB Bank 1, 32 MiB overage, 448 MiB request):
+        //       Step 1 passes req1 = 480 MiB; freeing Bank 1 leaves 52 MiB free (both immediate
+        //       and lagged eff_budget = budget + 84 MiB). Refreshing from need = 448 MiB computes
+        //       raw_sf = 396 MiB -> 1 block (not stale 480 - 52 = 428 MiB -> 2 blocks).
+        //     - Case B (1x 408 MiB block, 84 MiB Bank 1, 32 MiB overage, 32 MiB request):
+        //       Freeing Bank 1 leaves 52 MiB free and final-block headroom drops to 0 -> 0 blocks.
+        //     - Signed headroom gain catches up accurately across and within an over-budget heap.
+        {
+            constexpr size_t vk_page_bytes = 2 * MiB;
+            const uint64_t budget = 4096 * MiB;
+            const uint64_t usage_over = budget + 32 * MiB;
+            const size_t bank1 = 84 * MiB;
+            const size_t block = 408 * MiB;
+
+            // Case A: immediate and lagged transitions.
+            const size_t need_a = 448 * MiB;
+            const size_t req1_a = ssd::gpu::vk_reclaim_request_bytes(budget, usage_over, need_a);
+            const size_t stale_sf_a = ssd::gpu::vk_reclaim_shortfall_bytes(req1_a, bank1 - 32 * MiB, 0, vk_page_bytes);
+            const size_t stale_blocks_a = (stale_sf_a + block - 1) / block;
+            const size_t req2_imm_a = ssd::gpu::vk_reclaim_request_bytes(budget, usage_over - bank1, need_a);
+            const size_t fresh_sf_imm_a = ssd::gpu::vk_reclaim_shortfall_bytes(req2_imm_a, bank1 - 32 * MiB, 0, vk_page_bytes);
+            const size_t fresh_blocks_imm_a = (fresh_sf_imm_a + block - 1) / block;
+            const size_t uncred_a = ssd::gpu::vk_heap_uncredited_freed_bytes(budget, usage_over, budget, usage_over, bank1);
+            const uint64_t eff_b_a = ssd::gpu::vk_heap_effective_budget(budget, uncred_a);
+            const size_t req2_lag_a = ssd::gpu::vk_reclaim_request_bytes(eff_b_a, usage_over, need_a);
+            const size_t fresh_sf_lag_a = ssd::gpu::vk_reclaim_shortfall_bytes(req2_lag_a, size_t(eff_b_a - usage_over), 0, vk_page_bytes);
+            const size_t fresh_blocks_lag_a = (fresh_sf_lag_a + block - 1) / block;
+            ok = require(req1_a == 480 * MiB && stale_sf_a == 428 * MiB && stale_blocks_a == 2 &&
+                         req2_imm_a == 448 * MiB && fresh_sf_imm_a == 396 * MiB && fresh_blocks_imm_a == 1 &&
+                         uncred_a == bank1 && req2_lag_a == 448 * MiB && fresh_sf_lag_a == 396 * MiB &&
+                         fresh_blocks_lag_a == 1,
+                         "10k-reclaim: F4 over-budget Bank-1 release refreshes request and keeps 1 block") && ok;
+
+            // Case B: final block untouched after Bank-1 release covers overage + request.
+            const size_t need_b = 32 * MiB;
+            const size_t req1_b = ssd::gpu::vk_reclaim_request_bytes(budget, usage_over, need_b);
+            const size_t stale_sf_b = ssd::gpu::vk_reclaim_shortfall_bytes(req1_b, bank1 - 32 * MiB, 0, vk_page_bytes);
+            const size_t def2_imm_b = ssd::gpu::vk_heap_reclaim_deficit(budget, usage_over - bank1, need_b, 0);
+            const size_t def2_lag_b = ssd::gpu::vk_heap_reclaim_deficit(eff_b_a, usage_over, need_b, 0);
+            ok = require(req1_b == 64 * MiB && stale_sf_b == 12 * MiB &&
+                         def2_imm_b == 0 && def2_lag_b == 0,
+                         "10k-reclaim: F4 over-budget Bank-1 release preserves the final block") && ok;
+
+            // B4: signed headroom catch-up across and within an over-budget heap.
+            const uint64_t gain_cross = ssd::gpu::vk_heap_headroom_gain(1000 * MiB, 1032 * MiB, 1000 * MiB, 948 * MiB);
+            const uint64_t gain_over  = ssd::gpu::vk_heap_headroom_gain(1000 * MiB, 1100 * MiB, 1000 * MiB, 1016 * MiB);
+            const uint64_t gain_both  = ssd::gpu::vk_heap_headroom_gain(1000 * MiB, 1040 * MiB, 1020 * MiB, 990 * MiB);
+            const uint64_t gain_drop  = ssd::gpu::vk_heap_headroom_gain(1000 * MiB, 900 * MiB, 980 * MiB, 920 * MiB);
+            const size_t rec_cross = ssd::gpu::vk_heap_reconcile_uncredited_bytes(1000 * MiB, 1032 * MiB, 1000 * MiB, 948 * MiB, 84 * MiB);
+            const size_t rec_over  = ssd::gpu::vk_heap_reconcile_uncredited_bytes(1000 * MiB, 1100 * MiB, 1000 * MiB, 1016 * MiB, 84 * MiB);
+            ok = require(gain_cross == 84 * MiB && gain_over == 84 * MiB &&
+                         gain_both == 70 * MiB && gain_drop == 0 &&
+                         rec_cross == 0 && rec_over == 0,
+                         "10k-reclaim: B4 vk_heap_headroom_gain retires full uncredited bytes across over-budget boundary") && ok;
+        }
     }
 
     // 3. F8: Exact production allocation sequence boundary (1024 tokens, width 4096, 256-byte alignment):

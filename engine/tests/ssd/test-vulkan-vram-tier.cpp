@@ -21,8 +21,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <random>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -3317,6 +3320,1050 @@ int main() {
             provider->api->destroy(mtier);
         }
         std::printf("  PASS async_prefill_seed_demotion_and_staging_chunks\n");
+    }
+
+    // ---- Test 18: Single-submit coalescing, batch timer contract, dual-bank prefill pipelining,
+    //               untimed async path, mid-layer failure rollback, !gpu_acc_ready 1-bank fallback,
+    //               and lazy workspace growth headroom boundary ----
+    {
+        using test_batch_timer_fn       = bool (*)(ggml_backend_t, uint32_t, double *, bool *);
+        using set_timer_disabled_fn     = bool (*)(bool);
+        using supports_async_fn_t       = bool (*)(ggml_backend_t);
+        using get_tier_prefill_state_fn = bool (*)(void *, int *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, size_t *);
+        using test_primary_budget_cb_t  = bool (*)(void *, int, uint64_t, uint64_t *, uint64_t *, uint64_t *);
+        using set_primary_budget_fn_t   = void (*)(int, test_primary_budget_cb_t, void *);
+        using admit_primary_heap_fn_t   = bool (*)(ggml_backend_dev_t, size_t, bool, size_t *);
+
+        ggml_backend_reg_t vk_reg = ggml_backend_dev_backend_reg(device);
+        auto test_timer = vk_reg
+            ? reinterpret_cast<test_batch_timer_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_batch_timer"))
+            : nullptr;
+        auto set_timer_disabled = vk_reg
+            ? reinterpret_cast<set_timer_disabled_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_set_batch_timer_disabled"))
+            : nullptr;
+        auto supports_async_fn = vk_reg
+            ? reinterpret_cast<supports_async_fn_t>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_supports_async"))
+            : nullptr;
+        auto get_prefill_state = vk_reg
+            ? reinterpret_cast<get_tier_prefill_state_fn>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_get_tier_prefill_state"))
+            : nullptr;
+        auto set_primary_budget = vk_reg
+            ? reinterpret_cast<set_primary_budget_fn_t>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_set_primary_heap_budget"))
+            : nullptr;
+        auto admit_primary_heap = vk_reg
+            ? reinterpret_cast<admit_primary_heap_fn_t>(ggml_backend_reg_get_proc_address(vk_reg, "ggml_vk_test_admit_primary_heap"))
+            : nullptr;
+        auto get_headroom = vk_reg
+            ? reinterpret_cast<ggml_backend_dev_get_admission_headroom_fn>(
+                  ggml_backend_reg_get_proc_address(vk_reg, GGML_BACKEND_DEV_GET_ADMISSION_HEADROOM_PROC_NAME))
+            : nullptr;
+
+        struct timer_disable_guard {
+            set_timer_disabled_fn fn = nullptr;
+            bool prev = false;
+            bool active = false;
+            void engage(set_timer_disabled_fn f) {
+                fn = f;
+                if (fn) {
+                    prev = fn(true);
+                    active = true;
+                }
+            }
+            void release() {
+                if (active && fn) {
+                    (void) fn(prev);
+                    active = false;
+                }
+            }
+            ~timer_disable_guard() { release(); }
+        };
+
+        auto finite_min_rel_l2 = [](const std::vector<float> & got,
+                                    const std::vector<float> & r0,
+                                    const std::vector<float> & r1) -> double {
+            const double e0 = rel_l2(got.data(), r0.data(), got.size());
+            const double e1 = rel_l2(got.data(), r1.data(), got.size());
+            return (std::isfinite(e0) && std::isfinite(e1))
+                ? std::min(e0, e1)
+                : std::numeric_limits<double>::quiet_NaN();
+        };
+
+        // 18a: Batch timer proc-address & capability contract (distinguishes queue capability
+        //      from proc availability; verifies out-of-range rejection on all queues, valid samples
+        //      on capable queues, and clean false/0.0 skip when timestamps are unavailable).
+        bool queue_timer_supported = false;
+        bool queue_supports_async  = false;
+        {
+            ggml_backend_t vk_be = ggml_backend_dev_init(device, nullptr);
+            if (!vk_be) { fail("18a: failed to initialize Vulkan backend"); }
+            struct be_guard { ggml_backend_t b; ~be_guard() { ggml_backend_free(b); } } bguard{ vk_be };
+            queue_supports_async = supports_async_fn ? supports_async_fn(vk_be) : false;
+            if (test_timer) {
+                for (uint32_t slot = 0; slot < 2; ++slot) {
+                    double us = -1.0;
+                    bool slot_supported = false;
+                    if (!test_timer(vk_be, slot, &us, &slot_supported)) {
+                        std::fprintf(stderr, "18a: batch timer slot=%u contract failed (supported=%d us=%g)\n",
+                            slot, int(slot_supported), us);
+                        fail("18a: ggml_vk_test_batch_timer contract check failed");
+                    }
+                    if (slot == 0) {
+                        queue_timer_supported = slot_supported;
+                    } else if (slot_supported != queue_timer_supported) {
+                        fail("18a: inconsistent batch timer capability across slots");
+                    }
+                    if (slot_supported) {
+                        if (!std::isfinite(us) || us < 0.0) {
+                            std::fprintf(stderr, "18a: capable queue slot=%u returned invalid sample (us=%g)\n", slot, us);
+                            fail("18a: capable queue returned invalid batch timer sample");
+                        }
+                    } else if (us != 0.0) {
+                        std::fprintf(stderr, "18a: unsupported queue slot=%u returned non-zero sample (us=%g)\n", slot, us);
+                        fail("18a: unsupported queue returned non-zero batch timer sample");
+                    }
+                }
+                if (queue_timer_supported && set_timer_disabled) {
+                    timer_disable_guard tdg;
+                    tdg.engage(set_timer_disabled);
+                    for (uint32_t slot = 0; slot < 2; ++slot) {
+                        double us = -1.0;
+                        bool sim_supported = true;
+                        if (!test_timer(vk_be, slot, &us, &sim_supported) || sim_supported || us != 0.0) {
+                            std::fprintf(stderr, "18a: disabled timer slot=%u failed (supported=%d us=%g)\n",
+                                slot, int(sim_supported), us);
+                            fail("18a: simulated no-timestamp batch timer contract failed");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 18b-18d: 36 resident experts (3 batches: 16 + 16 + 4) + 16 transient experts (4 bank swaps).
+        double pipe_err = 0.0;
+        ssd_vram_prefill_stats pstats = {};
+        const char * pipe_mode = "unknown";
+        bool untimed_async_verified = false;
+        {
+        constexpr int pipe_experts = 52;
+        constexpr int pipe_res = 36;
+        constexpr int pipe_trans = pipe_experts - pipe_res;
+        constexpr int pipe_tokens = 48;
+        constexpr int pipe_nslots = 4;
+        const declared_layout pipe_layout(latent, hidden, pipe_experts, {
+            { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+        });
+        std::vector<std::vector<float>> pup(pipe_experts), pgate(pipe_experts), pdown(pipe_experts);
+        std::vector<uint8_t> pweights(size_t(pipe_experts) * exp0_bytes, 0);
+        for (int e = 0; e < pipe_experts; ++e) {
+            pup[size_t(e)]   = make_normal(size_t(latent) * hidden, 1000 + e);
+            pgate[size_t(e)] = make_normal(size_t(latent) * hidden, 2000 + e);
+            pdown[size_t(e)] = make_normal(size_t(latent) * hidden, 3000 + e);
+            uint8_t * b = pweights.data() + size_t(e) * exp0_bytes;
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, pup[size_t(e)].data(),   b, 0, hidden, latent, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, pgate[size_t(e)].data(), b + up0_bytes, 0, hidden, latent, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, pdown[size_t(e)].data(), b + up0_bytes + gate0_bytes, 0, latent, hidden, nullptr);
+            decode_q8(b, pup[size_t(e)], hidden, latent);
+            decode_q8(b + up0_bytes, pgate[size_t(e)], hidden, latent);
+            decode_q8(b + up0_bytes + gate0_bytes, pdown[size_t(e)], latent, hidden);
+        }
+        auto prole = [&](int e, int r) -> const void * {
+            const uint8_t * b = pweights.data() + size_t(e) * exp0_bytes;
+            return r == 0 ? b : (r == 1 ? b + up0_bytes : b + up0_bytes + gate0_bytes);
+        };
+
+        ssd::gpu::testing::tier_options pipe_opts = opts;
+        pipe_opts.elastic = true;
+        pipe_opts.demand_reclaim = false;
+        pipe_opts.deferred_upload = false;
+        pipe_opts.async_upload = true;
+        pipe_opts.keep_across_requests = true;
+        pipe_opts.max_slots = pipe_res;
+        void * ptier = provider->testing->create(UINT64_MAX, &pipe_opts, err, sizeof(err));
+        if (!ptier) { fail(err); }
+        struct ptier_guard { const ssd::gpu::provider_v1 * p; void * t; ~ptier_guard() { p->api->destroy(t); } } pguard{ provider, ptier };
+        if (provider->api->declare(ptier, &pipe_layout.c, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve(ptier, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->phase_complete(ptier, 1, err, sizeof(err))) { fail(err); }
+        if (provider->api->begin(ptier, 1, 0, 0, err, sizeof(err))) { fail(err); }
+        int pre_slots = 0;
+        if (provider->elastic->preload_slots(ptier, &pre_slots, err, sizeof(err)) || pre_slots < pipe_res) {
+            std::fprintf(stderr, "18b: preload_slots=%d expected>=%d\n", pre_slots, pipe_res);
+            fail("18b: preload_slots insufficient for 36 resident experts");
+        }
+        for (int e = 0; e < pipe_res; ++e) {
+            ssd_vram_request pr = make_request(0, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+            int copied = 0;
+            if (provider->elastic->preload(ptier, &pr, prole(e, 0), prole(e, 1), prole(e, 2), &copied, err, sizeof(err)) || !copied) {
+                fail("18b: preload failed");
+            }
+        }
+        if (provider->elastic->reserve_pass(ptier, pipe_tokens, err, sizeof(err))) { fail(err); }
+        if (provider->elastic->reserve_accumulate(ptier, pipe_tokens, err, sizeof(err))) { fail(err); }
+        if (!provider->prefill->transient_available(ptier)) { fail("18b: transient scratch unavailable"); }
+
+        std::vector<ssd_vram_request> reqs(pipe_experts);
+        for (int e = 0; e < pipe_experts; ++e) {
+            reqs[size_t(e)] = make_request(0, e, 1.0f, up0_bytes, gate0_bytes, down0_bytes);
+        }
+        const auto px = make_normal(size_t(pipe_tokens) * latent, 4242);
+        std::vector<int32_t> proutes(size_t(pipe_tokens) * pipe_nslots, -1);
+        std::vector<float> pw(size_t(pipe_tokens) * pipe_nslots, 0.0f);
+        for (int t = 0; t < pipe_tokens; ++t) {
+            // Route every resident and every transient expert across multiple tokens.
+            proutes[size_t(t) * pipe_nslots + 0] = t % pipe_res;
+            proutes[size_t(t) * pipe_nslots + 1] = (t + 17) % pipe_res;
+            proutes[size_t(t) * pipe_nslots + 2] = pipe_res + (t % pipe_trans);
+            proutes[size_t(t) * pipe_nslots + 3] = pipe_res + ((t + 7) % pipe_trans);
+            pw[size_t(t) * pipe_nslots + 0] = 0.30f;
+            pw[size_t(t) * pipe_nslots + 1] = 0.25f;
+            pw[size_t(t) * pipe_nslots + 2] = 0.20f;
+            pw[size_t(t) * pipe_nslots + 3] = 0.15f;
+        }
+
+        auto make_pipe_ref = [&](bool quant_x, bool weight_before, const std::vector<int32_t> & routes_in,
+                                 const std::vector<float> & w_in) -> std::vector<float> {
+            std::vector<float> ref(size_t(pipe_tokens) * latent, 0.0f);
+            std::vector<float> d;
+            for (int t = 0; t < pipe_tokens; ++t) {
+                for (int s = 0; s < pipe_nslots; ++s) {
+                    const size_t idx = size_t(t) * pipe_nslots + size_t(s);
+                    const int e = routes_in[idx];
+                    if (e < 0) { continue; }
+                    expert_ref(pup[size_t(e)], pgate[size_t(e)], pdown[size_t(e)],
+                        px.data() + size_t(t) * latent, SSD_VRAM_ACTIVATION_SWIGLU,
+                        0, 0, 0, nullptr, 0, d, quant_x, nullptr, nullptr, nullptr,
+                        weight_before ? w_in[idx] : 1.0f, weight_before);
+                    const float sc = weight_before ? 1.0f : w_in[idx];
+                    for (int c = 0; c < latent; ++c) {
+                        ref[size_t(t) * latent + size_t(c)] += d[size_t(c)] * sc;
+                    }
+                }
+            }
+            return ref;
+        };
+
+        const auto ref_f32 = make_pipe_ref(false, false, proutes, pw);
+        const auto ref_q8  = make_pipe_ref(true, false, proutes, pw);
+        ssd_vram_prefill_launch plaunch = { act_swiglu, nullptr, 0.0f, 1 };
+
+        auto run_pipe_pass = [&](uint64_t epoch_id, ssd_vram_prefill_stats & out_stats) -> double {
+            std::vector<int> pslots(pipe_experts, -1);
+            if (provider->api->begin(ptier, epoch_id, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, reqs.data(), pipe_experts, pslots.data(), err, sizeof(err))) { fail(err); }
+            int hits_seen = 0;
+            stage_tracker tracker;
+            std::vector<ssd_vram_prefill_transient> tr;
+            for (int e = 0; e < pipe_experts; ++e) {
+                if (pslots[size_t(e)] >= 0) { ++hits_seen; continue; }
+                tr.push_back({ e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { prole(e, 0), prole(e, 1), prole(e, 2) }, stage_tracker::call, &tracker });
+            }
+            if (hits_seen != pipe_res || int(tr.size()) != pipe_trans) {
+                std::fprintf(stderr, "18b: epoch=%llu hits=%d transients=%zu\n",
+                    (unsigned long long) epoch_id, hits_seen, tr.size());
+                fail("18b: unexpected resident/transient split");
+            }
+            std::vector<float> pout(size_t(pipe_tokens) * latent, 0.0f);
+            out_stats = {};
+            if (provider->prefill->launch(ptier, px.data(), size_t(latent) * sizeof(float),
+                    proutes.data(), pw.data(), pipe_nslots, pipe_tokens, tr.data(), int(tr.size()),
+                    &plaunch, err, sizeof(err)) ||
+                provider->prefill->finish(ptier, pout.data(), size_t(latent), &out_stats, err, sizeof(err))) {
+                fail(err);
+            }
+            if (tracker.released != pipe_trans) {
+                fail("18b: not all transient stage credits were released");
+            }
+            return finite_min_rel_l2(pout, ref_f32, ref_q8);
+        };
+
+        for (int pass = 0; pass < 2; ++pass) {
+            pipe_err = run_pipe_pass(uint64_t(2 + pass), pstats);
+            if (!std::isfinite(pipe_err) || pipe_err > 5e-3) {
+                std::fprintf(stderr, "18b: pass=%d prefill rel_l2=%g\n", pass, pipe_err);
+                fail("18b: pipelined prefill numerical mismatch");
+            }
+        }
+
+        int ws_banks = 0;
+        uint64_t async_b = 0, sync_b = 0, timed_b = 0, untimed_b = 0;
+        if (!get_prefill_state || !get_prefill_state(ptier, &ws_banks, &async_b, &sync_b, &timed_b, &untimed_b, nullptr)) {
+            fail("18b: failed to inspect Vulkan tier prefill execution state");
+        }
+        if (ws_banks != 1 && ws_banks != 2) {
+            std::fprintf(stderr, "18b: invalid workspace_banks=%d (partial Bank 1 leak)\n", ws_banks);
+            fail("18b: invalid workspace bank state");
+        }
+        if (async_b + sync_b == 0) {
+            fail("18b: no prefill batches were recorded");
+        }
+        if (!std::isfinite(pstats.total_worker_us)) {
+            fail("18b: non-finite total_worker_us");
+        }
+
+        if (async_b > 0 && sync_b == 0) {
+            if (ws_banks != 2) {
+                fail("18b: async pipelined batches ran without workspace_banks == 2");
+            }
+            if (queue_timer_supported) {
+                pipe_mode = "2bank_timed";
+                if (timed_b != async_b || untimed_b != 0 ||
+                        pstats.gpu_fit_experts <= 0.0 || !std::isfinite(pstats.gpu_fit_us) || pstats.gpu_fit_us <= 0.0) {
+                    std::fprintf(stderr, "18b: timed async mismatch async=%llu timed=%llu untimed=%llu fit_experts=%g fit_us=%g\n",
+                        (unsigned long long) async_b, (unsigned long long) timed_b, (unsigned long long) untimed_b,
+                        pstats.gpu_fit_experts, pstats.gpu_fit_us);
+                    fail("18b: capable queue did not report valid GPU timestamp fit samples");
+                }
+                if (set_timer_disabled) {
+                    timer_disable_guard tdg;
+                    tdg.engage(set_timer_disabled);
+                    ssd_vram_prefill_stats ut_stats = {};
+                    const double ut_err = run_pipe_pass(4, ut_stats);
+                    tdg.release();
+                    int ut_banks = 0;
+                    uint64_t ut_async = 0, ut_sync = 0, ut_timed = 0, ut_untimed = 0;
+                    if (!get_prefill_state(ptier, &ut_banks, &ut_async, &ut_sync, &ut_timed, &ut_untimed, nullptr)) {
+                        fail("18b: failed to inspect untimed async prefill state");
+                    }
+                    if (!std::isfinite(ut_err) || ut_err > 5e-3) {
+                        std::fprintf(stderr, "18b: untimed async rel_l2=%g\n", ut_err);
+                        fail("18b: untimed async pipelined prefill numerical mismatch");
+                    }
+                    if (ut_banks != 2 || ut_async == 0 || ut_sync != 0 || ut_timed != 0 || ut_untimed != ut_async) {
+                        std::fprintf(stderr, "18b: untimed async path mismatch banks=%d async=%llu sync=%llu timed=%llu untimed=%llu\n",
+                            ut_banks, (unsigned long long) ut_async, (unsigned long long) ut_sync,
+                            (unsigned long long) ut_timed, (unsigned long long) ut_untimed);
+                        fail("18b: untimed async pass did not execute as untimed 2-bank pipeline");
+                    }
+                    if (ut_stats.gpu_fit_experts != 0.0 || ut_stats.gpu_fit_us != 0.0 || !std::isfinite(ut_stats.total_worker_us)) {
+                        std::fprintf(stderr, "18b: untimed async unexpectedly recorded calibration fit_experts=%g fit_us=%g\n",
+                            ut_stats.gpu_fit_experts, ut_stats.gpu_fit_us);
+                        fail("18b: untimed async pass did not skip batch_fit calibration");
+                    }
+                    untimed_async_verified = true;
+                }
+            } else {
+                pipe_mode = "2bank_untimed";
+                if (timed_b != 0 || untimed_b != async_b ||
+                        pstats.gpu_fit_experts != 0.0 || pstats.gpu_fit_us != 0.0) {
+                    std::fprintf(stderr, "18b: native untimed async mismatch async=%llu timed=%llu untimed=%llu fit_experts=%g fit_us=%g\n",
+                        (unsigned long long) async_b, (unsigned long long) timed_b, (unsigned long long) untimed_b,
+                        pstats.gpu_fit_experts, pstats.gpu_fit_us);
+                    fail("18b: no-timestamp queue did not skip async batch_fit calibration");
+                }
+                untimed_async_verified = true;
+            }
+        } else if (async_b == 0 && sync_b > 0) {
+            pipe_mode = "1bank_fallback";
+            if (pstats.gpu_fit_experts <= 0.0 || !std::isfinite(pstats.gpu_fit_us) || pstats.gpu_fit_us <= 0.0) {
+                std::fprintf(stderr, "18b: 1-bank fallback fit_experts=%g fit_us=%g\n",
+                    pstats.gpu_fit_experts, pstats.gpu_fit_us);
+                fail("18b: 1-bank synchronous fallback did not report finite positive host fit timing");
+            }
+        } else {
+            pipe_mode = "2bank_to_1bank_fallback";
+            if (ws_banks != 1) {
+                fail("18b: mid-pass fallback left Bank 1 allocated");
+            }
+        }
+
+        // 18c: Mid-layer transient failure after resident + early transient batches were submitted async.
+        {
+            std::vector<int> pslots(pipe_experts, -1);
+            if (provider->api->begin(ptier, 10, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, reqs.data(), pipe_experts, pslots.data(), err, sizeof(err))) { fail(err); }
+            stage_tracker fail_tracker;
+            // Fail the head of the 3rd transient batch (bank 0 reuse) after residents and banks 0/1 ran.
+            fail_tracker.failing = pipe_res + 8;
+            std::vector<ssd_vram_prefill_transient> tr;
+            for (int e = 0; e < pipe_experts; ++e) {
+                if (pslots[size_t(e)] >= 0) { continue; }
+                tr.push_back({ e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { prole(e, 0), prole(e, 1), prole(e, 2) }, stage_tracker::call, &fail_tracker });
+            }
+            std::vector<float> pout(size_t(pipe_tokens) * latent, 0.0f);
+            if (provider->prefill->launch(ptier, px.data(), size_t(latent) * sizeof(float),
+                    proutes.data(), pw.data(), pipe_nslots, pipe_tokens, tr.data(), int(tr.size()),
+                    &plaunch, err, sizeof(err))) {
+                fail(err);
+            }
+            const int frc = provider->prefill->finish(ptier, pout.data(), size_t(latent), nullptr, err, sizeof(err));
+            if (frc == 0) {
+                fail("18c: mid-layer transient stage failure unexpectedly succeeded");
+            }
+            if (fail_tracker.released != int(tr.size())) {
+                std::fprintf(stderr, "18c: released=%d expected=%zu\n", fail_tracker.released, tr.size());
+                fail("18c: mid-layer transient failure leaked stage credits");
+            }
+            // Recovery: next valid prefill layer must succeed cleanly with exact output.
+            std::vector<int> rslots(pipe_experts, -1);
+            if (provider->api->begin(ptier, 11, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, reqs.data(), pipe_experts, rslots.data(), err, sizeof(err))) { fail(err); }
+            stage_tracker ok_tracker;
+            std::vector<ssd_vram_prefill_transient> rtr;
+            for (int e = 0; e < pipe_experts; ++e) {
+                if (rslots[size_t(e)] >= 0) { continue; }
+                rtr.push_back({ e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { prole(e, 0), prole(e, 1), prole(e, 2) }, stage_tracker::call, &ok_tracker });
+            }
+            std::fill(pout.begin(), pout.end(), 0.0f);
+            if (provider->prefill->launch(ptier, px.data(), size_t(latent) * sizeof(float),
+                    proutes.data(), pw.data(), pipe_nslots, pipe_tokens, rtr.data(), int(rtr.size()),
+                    &plaunch, err, sizeof(err)) ||
+                provider->prefill->finish(ptier, pout.data(), size_t(latent), nullptr, err, sizeof(err))) {
+                fail(err);
+            }
+            const double rec_err = finite_min_rel_l2(pout, ref_f32, ref_q8);
+            if (!std::isfinite(rec_err) || rec_err > 5e-3 || ok_tracker.released != int(rtr.size())) {
+                std::fprintf(stderr, "18c: recovery rel_l2=%g released=%d/%zu\n", rec_err, ok_tracker.released, rtr.size());
+                fail("18c: recovery prefill after transient failure produced wrong output or leaked credits");
+            }
+        }
+
+        // 18d: Deterministic !gpu_acc_ready 1-bank fallback (weight_before_ffn=1 + duplicate route).
+        {
+            std::vector<int32_t> droutes = proutes;
+            std::vector<float> dw = pw;
+            droutes[0] = 0;
+            droutes[1] = 0;
+            const auto dref_f32 = make_pipe_ref(false, true, droutes, dw);
+            const auto dref_q8  = make_pipe_ref(true, true, droutes, dw);
+            ssd_vram_activation act_wbf = act_swiglu;
+            act_wbf.weight_before_ffn = 1;
+            ssd_vram_prefill_launch wbf_launch = { act_wbf, nullptr, 0.0f, 1 };
+            std::vector<int> dslots(pipe_experts, -1);
+            if (provider->api->begin(ptier, 12, 0, 0, err, sizeof(err))) { fail(err); }
+            if (provider->prefill->prepare(ptier, reqs.data(), pipe_experts, dslots.data(), err, sizeof(err))) { fail(err); }
+            stage_tracker dtracker;
+            std::vector<ssd_vram_prefill_transient> dtr;
+            for (int e = 0; e < pipe_experts; ++e) {
+                if (dslots[size_t(e)] >= 0) { continue; }
+                dtr.push_back({ e, SSD_VRAM_PREFILL_TRANSIENT_SSD, { prole(e, 0), prole(e, 1), prole(e, 2) }, stage_tracker::call, &dtracker });
+            }
+            std::vector<float> dout(size_t(pipe_tokens) * latent, 0.0f);
+            if (provider->prefill->launch(ptier, px.data(), size_t(latent) * sizeof(float),
+                    droutes.data(), dw.data(), pipe_nslots, pipe_tokens, dtr.data(), int(dtr.size()),
+                    &wbf_launch, err, sizeof(err)) ||
+                provider->prefill->finish(ptier, dout.data(), size_t(latent), nullptr, err, sizeof(err))) {
+                fail(err);
+            }
+            uint64_t d_async = 0, d_sync = 0;
+            if (!get_prefill_state(ptier, nullptr, &d_async, &d_sync, nullptr, nullptr, nullptr) ||
+                    d_async != 0 || d_sync == 0) {
+                std::fprintf(stderr, "18d: expected sync fallback, got async=%llu sync=%llu\n",
+                    (unsigned long long) d_async, (unsigned long long) d_sync);
+                fail("18d: !gpu_acc_ready pass did not take 1-bank synchronous path");
+            }
+            const double derr = finite_min_rel_l2(dout, dref_f32, dref_q8);
+            if (!std::isfinite(derr) || derr > 5e-3 || dtracker.released != int(dtr.size())) {
+                std::fprintf(stderr, "18d: !gpu_acc_ready fallback rel_l2=%g released=%d\n", derr, dtracker.released);
+                fail("18d: !gpu_acc_ready 1-bank fallback mismatch");
+            }
+        }
+        }
+        std::printf("  PASS submit_coalescing_and_dual_bank_pipelining (mode=%s untimed_async=%d rel_l2=%.6f fit_us=%.1f)\n",
+            pipe_mode, int(untimed_async_verified), pipe_err, pstats.gpu_fit_us);
+
+        // 18e: Armed graph reservation & lazy workspace growth headroom boundaries (isolated scopes):
+        //      Gate on a working memory-budget query (get_headroom) because without VK_EXT_memory_budget
+        //      ggml_backend_dev_memory reports static heap size and the filler loop cannot converge.
+        //      Each subcase runs in a fresh tier/filler scope with baseline heap recovery + stability
+        //      polling in between so asynchronous kernel VRAM releases (e.g. AMDGPU TTM delayed delete)
+        //      never bleed across boundaries.
+        ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(device);
+        const size_t buft_max = dev_buft ? ggml_backend_buft_get_max_size(dev_buft) : 0;
+        size_t free_18e_init = 0, overage_18e_init = 0;
+        const bool have_budget_query = get_headroom && get_headroom(device, &free_18e_init, &overage_18e_init);
+        auto query_heap_free = [&]() -> size_t {
+            size_t free_b = 0, overage_b = 0;
+            if (get_headroom && get_headroom(device, &free_b, &overage_b)) {
+                return free_b;
+            }
+            return 0;
+        };
+        auto wait_for_heap_recovery = [&](size_t baseline_free) {
+            constexpr size_t tolerance = 16ull << 20;
+            constexpr size_t stable_band = 4ull << 20;
+            const size_t target = baseline_free > tolerance ? baseline_free - tolerance : 0;
+            size_t prev = query_heap_free();
+            int stable_hits = 1;
+            for (int step = 0; step < 150; ++step) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                const size_t cur = query_heap_free();
+                const size_t diff = cur >= prev ? cur - prev : prev - cur;
+                stable_hits = (diff <= stable_band) ? stable_hits + 1 : 1;
+                prev = cur;
+                if (cur >= target && stable_hits >= 3) {
+                    return;
+                }
+                if (step >= 50 && stable_hits >= 5) {
+                    return;
+                }
+            }
+        };
+
+        if (dev_buft && buft_max >= (1024ull << 20) && queue_supports_async && get_prefill_state) {
+            constexpr int gb_latent  = 4096;
+            constexpr int gb_hidden  = 2048;
+            constexpr int gb_experts = 32;
+            constexpr int gb_tokens  = 1536;
+            const declared_layout gb_layout(gb_latent, gb_hidden, gb_experts, {
+                { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+            });
+            const size_t gb_up_bytes   = ggml_row_size(GGML_TYPE_Q8_0, gb_latent) * size_t(gb_hidden);
+            const size_t gb_gate_bytes = gb_up_bytes;
+            const size_t gb_down_bytes = ggml_row_size(GGML_TYPE_Q8_0, gb_hidden) * size_t(gb_latent);
+            const size_t q8_blk_bytes  = ggml_type_size(GGML_TYPE_Q8_0);
+            // Populate only the first Q8_0 block (32 elements) of each row with exact normal power-of-2
+            // scales (w = 127/1024 -> d = 2^-10, x = 127/512 -> d = 2^-9) so dot products sum 32 terms
+            // without FP16 accumulation drift across GPU architectures.
+            const float gb_w_val = 127.0f / 1024.0f;
+            const float gb_x_val = 127.0f / 512.0f;
+            const size_t gb_up_row_bytes   = ggml_row_size(GGML_TYPE_Q8_0, gb_latent);
+            const size_t gb_down_row_bytes = ggml_row_size(GGML_TYPE_Q8_0, gb_hidden);
+            float const_blk_f32[32];
+            for (int j = 0; j < 32; ++j) { const_blk_f32[j] = gb_w_val; }
+            std::vector<uint8_t> q8_blk(q8_blk_bytes, 0);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, const_blk_f32, q8_blk.data(), 0, 1, 32, nullptr);
+            std::vector<uint8_t> gb_up_w(gb_up_bytes, 0);
+            for (int r = 0; r < gb_hidden; ++r) {
+                std::memcpy(gb_up_w.data() + size_t(r) * gb_up_row_bytes, q8_blk.data(), q8_blk_bytes);
+            }
+            std::vector<uint8_t> gb_down_w(gb_down_bytes, 0);
+            for (int r = 0; r < gb_latent; ++r) {
+                std::memcpy(gb_down_w.data() + size_t(r) * gb_down_row_bytes, q8_blk.data(), q8_blk_bytes);
+            }
+
+            auto make_gb_opts = [&](size_t max_slots_val) {
+                ssd::gpu::testing::tier_options gb_opts = opts;
+                gb_opts.elastic = true;
+                gb_opts.demand_reclaim = true;
+                gb_opts.deferred_upload = false;
+                gb_opts.async_upload = true;
+                gb_opts.keep_across_requests = true;
+                gb_opts.global = true;
+                gb_opts.watermark = true;
+                gb_opts.low_mib = 256;
+                gb_opts.safety_mib = 256;
+                gb_opts.margin_mib = 256;
+                gb_opts.high_mib = 512;
+                gb_opts.max_slots = max_slots_val;
+                return gb_opts;
+            };
+
+            struct filler_and_tier_guard {
+                const ssd::gpu::provider_v1 * p;
+                void * t;
+                std::vector<std::pair<ggml_backend_buffer_t, size_t>> fillers;
+                ~filler_and_tier_guard() {
+                    for (const auto & entry : fillers) { ggml_backend_buffer_free(entry.first); }
+                    if (t) { p->api->destroy(t); }
+                }
+            };
+
+            auto setup_gb_tier = [&](filler_and_tier_guard & guard, size_t max_slots_val, bool disarm_phase,
+                                     uint64_t & out_bytes_init, int & out_empty_init, size_t * out_bank1_bytes,
+                                     const char * label) {
+                const ssd::gpu::testing::tier_options gb_opts = make_gb_opts(max_slots_val);
+                guard.t = provider->testing->create(UINT64_MAX, &gb_opts, err, sizeof(err));
+                if (!guard.t) { fail(err); }
+                if (provider->api->declare(guard.t, &gb_layout.c, err, sizeof(err))) { fail(err); }
+                if (provider->elastic->reserve(guard.t, err, sizeof(err))) { fail(err); }
+                if (provider->elastic->phase_complete(guard.t, 1, err, sizeof(err))) { fail(err); }
+                if (provider->api->begin(guard.t, 1, 0, 0, err, sizeof(err))) { fail(err); }
+                int slots_init = 0;
+                if (provider->elastic->preload_slots(guard.t, &slots_init, err, sizeof(err)) ||
+                        size_t(slots_init) != max_slots_val) {
+                    std::fprintf(stderr, "%s: preload_slots=%d expected=%zu\n", label, slots_init, max_slots_val);
+                    fail("18e/18f: unexpected initial elastic slot count");
+                }
+                for (int e = 0; e < 4; ++e) {
+                    ssd_vram_request pr = make_request(0, e, 1.0f, gb_up_bytes, gb_gate_bytes, gb_down_bytes);
+                    int copied = 0;
+                    if (provider->elastic->preload(guard.t, &pr, gb_up_w.data(), gb_up_w.data(), gb_down_w.data(),
+                            &copied, err, sizeof(err)) || !copied) {
+                        fail("18e/18f: preload failed");
+                    }
+                }
+                if (provider->elastic->reserve_pass(guard.t, gb_tokens, err, sizeof(err))) { fail(err); }
+                if (provider->elastic->reserve_accumulate(guard.t, gb_tokens, err, sizeof(err))) { fail(err); }
+                int banks = 0;
+                size_t bank1_b = 0;
+                if (!get_prefill_state(guard.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) ||
+                        banks != 1 || bank1_b != 0) {
+                    std::fprintf(stderr, "%s: expected Bank 1 deferred while armed (banks=%d bank1=%zu)\n",
+                        label, banks, bank1_b);
+                    fail("18e/18f: reserve_pass speculatively allocated Bank 1 before phase_complete(false)");
+                }
+                if (provider->elastic->phase_complete(guard.t, 0, err, sizeof(err))) { fail(err); }
+                if (!get_prefill_state(guard.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) || banks != 2) {
+                    std::fprintf(stderr, "%s: expected workspace_banks=2 after phase_complete(false), got %d\n", label, banks);
+                    fail("18e/18f: post-settlement phase_complete(false) did not engage 2-bank workspace");
+                }
+                if (!disarm_phase) {
+                    // Re-arm for a subsequent prefill phase while Bank 1 from the prior pass is live.
+                    if (provider->api->begin(guard.t, 2, 0, 0, err, sizeof(err))) { fail(err); }
+                    if (!get_prefill_state(guard.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) || banks != 2) {
+                        std::fprintf(stderr, "%s: expected live Bank 1 preserved on re-arm, got banks=%d\n", label, banks);
+                        fail("18e/18f: re-arming prefill phase dropped live Bank 1 unexpectedly");
+                    }
+                }
+                out_bytes_init = provider->policy->device_bytes(guard.t);
+                out_empty_init = 0;
+                if (provider->elastic->preload_slots(guard.t, &out_empty_init, err, sizeof(err)) ||
+                        out_bytes_init == 0 || size_t(out_empty_init) != max_slots_val - 4) {
+                    std::fprintf(stderr, "%s: unexpected state bytes=%llu empty_slots=%d expected=%zu\n",
+                        label, (unsigned long long) out_bytes_init, out_empty_init, max_slots_val - 4);
+                    fail("18e/18f: unexpected initial elastic capacity after preload");
+                }
+                if (out_bank1_bytes) { *out_bank1_bytes = bank1_b; }
+            };
+
+            if (have_budget_query && free_18e_init >= (2048ull << 20)) {
+                constexpr size_t gb_floor = 256ull << 20;
+                auto fill_down_to = [&](filler_and_tier_guard & guard, size_t target_free) -> size_t {
+                    const size_t max_big = std::min(buft_max, size_t(1024ull << 20));
+                    for (int step = 0; step < 512; ++step) {
+                        const size_t cur = query_heap_free();
+                        if (cur + (6ull << 20) < target_free && !guard.fillers.empty()) {
+                            ggml_backend_buffer_free(guard.fillers.back().first);
+                            guard.fillers.pop_back();
+                            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            continue;
+                        }
+                        if (cur <= target_free + (4ull << 20)) { return cur; }
+                        const size_t excess = cur - target_free;
+                        size_t cap = excess > (384ull << 20) ? std::min<size_t>(max_big, excess - size_t(128ull << 20))
+                                   : excess > (128ull << 20) ? (64ull << 20)
+                                   : excess > (48ull << 20)  ? (16ull << 20)
+                                   : excess > (16ull << 20)  ? (4ull << 20)
+                                   : (2ull << 20);
+                        size_t chunk = std::min(excess, cap);
+                        chunk = (chunk / (2ull << 20)) * (2ull << 20);
+                        if (chunk < (2ull << 20)) { return cur; }
+                        ggml_backend_buffer_t f = ggml_backend_buft_alloc_buffer(dev_buft, chunk);
+                        if (!f) { return cur; }
+                        guard.fillers.push_back({ f, chunk });
+                        if (excess <= (128ull << 20)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                    }
+                    return query_heap_free();
+                };
+
+                std::vector<float> gb_x(size_t(gb_tokens) * gb_latent, gb_x_val);
+                std::vector<float> gb_out(size_t(gb_tokens) * gb_latent, 0.0f);
+                const float gb_ug = 32.0f * gb_w_val * gb_x_val;
+                const float gb_act = (gb_ug / (1.0f + std::exp(-gb_ug))) * gb_ug;
+                const float gb_expected = 32.0f * gb_w_val * gb_act;
+                const float gb_tol = 0.02f * gb_expected;
+                ssd_vram_activation act_gb_swiglu = {};
+                act_gb_swiglu.kind = SSD_VRAM_ACTIVATION_SWIGLU;
+                ssd_vram_activation act_post_clamp = {};
+                act_post_clamp.kind = SSD_VRAM_ACTIVATION_SWIGLU_POST_CLAMP;
+                act_post_clamp.swiglu_limit = 7.0f;
+
+                auto run_gb_pass = [&](void * tier_ptr, int num_experts, const ssd_vram_activation & act,
+                                       int & out_banks, uint64_t * out_async, uint64_t * out_sync) {
+                    ssd_vram_prefill_launch gb_launch = { act, nullptr, 0.0f, 1 };
+                    std::vector<ssd_vram_request> greqs(static_cast<size_t>(num_experts));
+                    for (int e = 0; e < num_experts; ++e) {
+                        greqs[size_t(e)] = make_request(0, e, 1.0f, gb_up_bytes, gb_gate_bytes, gb_down_bytes);
+                    }
+                    std::vector<int> gslots(size_t(num_experts), -1);
+                    if (provider->prefill->prepare(tier_ptr, greqs.data(), num_experts, gslots.data(), err, sizeof(err))) {
+                        fail(err);
+                    }
+                    for (int e = 0; e < num_experts; ++e) {
+                        if (gslots[size_t(e)] < 0) { fail("18e: preloaded resident expert missed"); }
+                    }
+                    // Route 2 experts x 768 rows per 1536-row batch with all 1536 tokens active so
+                    // GPU gather (ggml_get_rows) runs for every expert (4 experts -> 2 batches, 2 experts -> 1 batch).
+                    std::vector<int32_t> groutes(size_t(gb_tokens) * 2, -1);
+                    std::vector<float> gw(size_t(gb_tokens) * 2, num_experts >= 4 ? 0.5f : 1.0f);
+                    for (int t = 0; t < gb_tokens; ++t) {
+                        if (num_experts >= 4) {
+                            if (t < 768) {
+                                groutes[size_t(t) * 2 + 0] = 0;
+                                groutes[size_t(t) * 2 + 1] = 1;
+                            } else {
+                                groutes[size_t(t) * 2 + 0] = 2;
+                                groutes[size_t(t) * 2 + 1] = 3;
+                            }
+                        } else {
+                            groutes[size_t(t) * 2 + 0] = (t < 768) ? 0 : 1;
+                        }
+                    }
+                    std::fill(gb_out.begin(), gb_out.end(), 0.0f);
+                    if (provider->prefill->launch(tier_ptr, gb_x.data(), size_t(gb_latent) * sizeof(float),
+                            groutes.data(), gw.data(), 2, gb_tokens, nullptr, 0, &gb_launch, err, sizeof(err)) ||
+                        provider->prefill->finish(tier_ptr, gb_out.data(), size_t(gb_latent), nullptr, err, sizeof(err))) {
+                        fail(err);
+                    }
+                    for (int t = 0; t < gb_tokens; ++t) {
+                        const float * row = gb_out.data() + size_t(t) * gb_latent;
+                        for (int c = 0; c < gb_latent; ++c) {
+                            if (!std::isfinite(row[c]) || std::fabs(row[c] - gb_expected) > gb_tol) {
+                                std::fprintf(stderr, "18e: tok=%d col=%d got=%g expected=%g\n", t, c, row[c], gb_expected);
+                                fail("18e: grouped prefill pass numerical mismatch");
+                            }
+                        }
+                    }
+                    if (!get_prefill_state(tier_ptr, &out_banks, out_async, out_sync, nullptr, nullptr, nullptr)) {
+                        fail("18e: failed to inspect tier prefill state after pass");
+                    }
+                };
+                auto run_growth_pass = [&](void * tier_ptr, int num_experts, int & out_banks,
+                                           uint64_t * out_async, uint64_t * out_sync) {
+                    run_gb_pass(tier_ptr, num_experts, act_post_clamp, out_banks, out_async, out_sync);
+                };
+
+                size_t free_18e_defer = 0, free_18e0 = 0, free_18e1 = 0, free_18e2 = 0;
+                const size_t baseline_defer = query_heap_free();
+
+                // 18e-defer: Armed reserve_pass defers optional Bank 1 until phase_complete(false) so
+                //            graph allocation does not speculatively allocate and reclaim Bank 1.
+                //   Subcase A: Pre-graph headroom (~384 MiB > ~340 MiB) would have allocated Bank 1 eagerly,
+                //              but armed 96 MiB graph alloc leaves ~288 MiB (above 256 MiB floor, below
+                //              ~340 MiB dual-bank threshold): zero block evictions, phase_complete(false)
+                //              cleanly skips Bank 1 (banks=1), and blocking 1-bank SWIGLU pass is exact.
+                {
+                    filler_and_tier_guard g{ provider, nullptr, {} };
+                    const ssd::gpu::testing::tier_options gb_opts = make_gb_opts(gb_experts);
+                    g.t = provider->testing->create(UINT64_MAX, &gb_opts, err, sizeof(err));
+                    if (!g.t) { fail(err); }
+                    if (provider->api->declare(g.t, &gb_layout.c, err, sizeof(err))) { fail(err); }
+                    if (provider->elastic->reserve(g.t, err, sizeof(err))) { fail(err); }
+                    if (provider->elastic->phase_complete(g.t, 1, err, sizeof(err))) { fail(err); }
+                    if (provider->api->begin(g.t, 1, 0, 0, err, sizeof(err))) { fail(err); }
+                    for (int e = 0; e < 4; ++e) {
+                        ssd_vram_request pr = make_request(0, e, 1.0f, gb_up_bytes, gb_gate_bytes, gb_down_bytes);
+                        int copied = 0;
+                        if (provider->elastic->preload(g.t, &pr, gb_up_w.data(), gb_up_w.data(), gb_down_w.data(),
+                                &copied, err, sizeof(err)) || !copied) {
+                            fail("18e-defer-A: preload failed");
+                        }
+                    }
+                    if (provider->elastic->reserve_pass(g.t, gb_tokens, err, sizeof(err))) { fail(err); }
+                    if (provider->elastic->reserve_accumulate(g.t, gb_tokens, err, sizeof(err))) { fail(err); }
+                    int banks = 0;
+                    size_t bank1_b = 0;
+                    if (!get_prefill_state(g.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) ||
+                            banks != 1 || bank1_b != 0) {
+                        std::fprintf(stderr, "18e-defer-A: expected banks=1 bank1=0 while armed, got banks=%d bank1=%zu\n",
+                            banks, bank1_b);
+                        fail("18e-defer-A: armed reserve_pass allocated Bank 1 eagerly");
+                    }
+                    const uint64_t bytes_init = provider->policy->device_bytes(g.t);
+                    int empty_init = 0;
+                    if (provider->elastic->preload_slots(g.t, &empty_init, err, sizeof(err))) { fail(err); }
+                    (void) fill_down_to(g, gb_floor + (128ull << 20));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    free_18e_defer = fill_down_to(g, gb_floor + (128ull << 20));
+                    if (free_18e_defer < gb_floor + (112ull << 20) || free_18e_defer > gb_floor + (144ull << 20)) {
+                        std::fprintf(stderr, "18e-defer-A: filler missed pre-graph window (free=%.0f MiB)\n",
+                            free_18e_defer / 1048576.0);
+                        fail("18e-defer-A: failed to reach deferred Bank 1 headroom window");
+                    }
+                    ggml_backend_buffer_t graph_buf = ggml_backend_buft_alloc_buffer(dev_buft, 96ull << 20);
+                    struct buf_guard { ggml_backend_buffer_t b; ~buf_guard() { if (b) { ggml_backend_buffer_free(b); } } } gbuf{ graph_buf };
+                    if (!graph_buf) { fail("18e-defer-A: armed 96 MiB graph allocation failed"); }
+                    if (provider->elastic->phase_complete(g.t, 0, err, sizeof(err))) { fail(err); }
+                    const uint64_t bytes_after = provider->policy->device_bytes(g.t);
+                    int empty_after = 0;
+                    if (provider->elastic->preload_slots(g.t, &empty_after, err, sizeof(err))) { fail(err); }
+                    if (!get_prefill_state(g.t, &banks, nullptr, nullptr, nullptr, nullptr, &bank1_b) ||
+                            banks != 1 || bank1_b != 0 || bytes_after != bytes_init || empty_after != empty_init) {
+                        std::fprintf(stderr,
+                            "18e-defer-A: post-settlement state mismatch banks=%d bank1=%zu bytes %llu->%llu empty %d->%d (free_before=%.0f MiB)\n",
+                            banks, bank1_b, (unsigned long long) bytes_init, (unsigned long long) bytes_after,
+                            empty_init, empty_after, free_18e_defer / 1048576.0);
+                        fail("18e-defer-A: deferred Bank 1 did not stay skipped cleanly without block eviction");
+                    }
+                    uint64_t a_def = 0, s_def = 0;
+                    run_gb_pass(g.t, 4, act_gb_swiglu, banks, &a_def, &s_def);
+                    if (banks != 1 || a_def != 0 || s_def == 0) {
+                        std::fprintf(stderr, "18e-defer-A: expected 1-bank blocking SWIGLU pass (banks=%d async=%llu sync=%llu)\n",
+                            banks, (unsigned long long) a_def, (unsigned long long) s_def);
+                        fail("18e-defer-A: 1-bank prefill pass did not execute synchronously with exact output");
+                    }
+                }
+                wait_for_heap_recovery(baseline_defer);
+
+                //   Subcase B: Headroom remains ample after phase_complete(false): deferred Bank 1 is
+                //              acquired post-settlement (banks=2) and runs 2-bank async SWIGLU cleanly.
+                const size_t baseline_defer_b = query_heap_free();
+                {
+                    filler_and_tier_guard g{ provider, nullptr, {} };
+                    uint64_t bytes_init = 0;
+                    int empty_init = 0;
+                    size_t bank1_b = 0;
+                    setup_gb_tier(g, gb_experts, /*disarm_phase=*/true, bytes_init, empty_init, &bank1_b, "18e-defer-B");
+                    int banks = 0;
+                    uint64_t a_def = 0, s_def = 0;
+                    run_gb_pass(g.t, 4, act_gb_swiglu, banks, &a_def, &s_def);
+                    if (banks != 2 || bank1_b == 0 || a_def == 0 || s_def != 0) {
+                        std::fprintf(stderr, "18e-defer-B: expected 2-bank async pass (banks=%d bank1=%zu async=%llu sync=%llu)\n",
+                            banks, bank1_b, (unsigned long long) a_def, (unsigned long long) s_def);
+                        fail("18e-defer-B: deferred post-settlement Bank 1 did not execute 2-bank async pass");
+                    }
+                }
+                wait_for_heap_recovery(baseline_defer_b);
+
+                const size_t baseline_0 = query_heap_free();
+
+                // 18e-0: Armed mandatory graph allocation BEFORE phase_complete(false).
+                {
+                    filler_and_tier_guard g{ provider, nullptr, {} };
+                    uint64_t bytes_init = 0;
+                    int empty_init = 0;
+                    setup_gb_tier(g, gb_experts, /*disarm_phase=*/false, bytes_init, empty_init, nullptr, "18e-0");
+                    (void) fill_down_to(g, gb_floor + (48ull << 20));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    free_18e0 = fill_down_to(g, gb_floor + (48ull << 20));
+                    const uint64_t bytes_before = provider->policy->device_bytes(g.t);
+                    int slots_before = 0, banks = 0;
+                    if (provider->elastic->preload_slots(g.t, &slots_before, err, sizeof(err))) { fail(err); }
+                    if (!get_prefill_state(g.t, &banks, nullptr, nullptr, nullptr, nullptr, nullptr) ||
+                            banks != 2 || bytes_before != bytes_init || slots_before != empty_init) {
+                        std::fprintf(stderr, "18e-0: armed fillers changed state banks=%d bytes %llu->%llu empty_slots %d->%d\n",
+                            banks, (unsigned long long) bytes_init, (unsigned long long) bytes_before,
+                            empty_init, slots_before);
+                        fail("18e-0: armed fillers unexpectedly reclaimed Bank 1 or elastic blocks");
+                    }
+                    if (free_18e0 < gb_floor + (38ull << 20) || free_18e0 > gb_floor + (64ull << 20)) {
+                        std::fprintf(stderr, "18e-0: filler missed armed headroom window (free=%.0f MiB)\n",
+                            free_18e0 / 1048576.0);
+                        fail("18e-0: failed to reach armed graph-allocation headroom boundary");
+                    }
+                    ggml_backend_buffer_t graph_buf = ggml_backend_buft_alloc_buffer(dev_buft, 96ull << 20);
+                    struct buf_guard { ggml_backend_buffer_t b; ~buf_guard() { if (b) { ggml_backend_buffer_free(b); } } } gbuf{ graph_buf };
+                    if (!graph_buf) {
+                        fail("18e-0: armed 96 MiB mandatory graph allocation failed");
+                    }
+                    if (!get_prefill_state(g.t, &banks, nullptr, nullptr, nullptr, nullptr, nullptr) || banks != 1) {
+                        std::fprintf(stderr, "18e-0: expected Bank 1 released for armed graph alloc, got banks=%d\n", banks);
+                        fail("18e-0: armed reclaimer did not release optional Bank 1 before block reclaim");
+                    }
+                    const uint64_t bytes_mid = provider->policy->device_bytes(g.t);
+                    int slots_mid = 0;
+                    if (provider->elastic->preload_slots(g.t, &slots_mid, err, sizeof(err))) { fail(err); }
+                    if (bytes_mid != bytes_before || slots_mid != slots_before) {
+                        std::fprintf(stderr, "18e-0: armed 96 MiB alloc evicted slots bytes %llu->%llu empty_slots %d->%d (free_before=%.0f MiB)\n",
+                            (unsigned long long) bytes_before, (unsigned long long) bytes_mid,
+                            slots_before, slots_mid, free_18e0 / 1048576.0);
+                        fail("18e-0: armed mandatory graph allocation evicted resident expert block while Bank 1 was available");
+                    }
+                    if (provider->elastic->phase_complete(g.t, 0, err, sizeof(err))) { fail(err); }
+                    const uint64_t bytes_after = provider->policy->device_bytes(g.t);
+                    int slots_after = 0;
+                    if (provider->elastic->preload_slots(g.t, &slots_after, err, sizeof(err))) { fail(err); }
+                    if (bytes_after != bytes_before || slots_after != slots_before) {
+                        std::fprintf(stderr, "18e-0: phase_complete(false) after armed graph alloc evicted slots bytes %llu->%llu empty_slots %d->%d\n",
+                            (unsigned long long) bytes_before, (unsigned long long) bytes_after,
+                            slots_before, slots_after);
+                        fail("18e-0: phase_complete(false) evicted resident block after armed Bank 1 release");
+                    }
+                }
+                wait_for_heap_recovery(baseline_0);
+
+                // 18e-1: Isolated Bank 1 growth boundary (~304 MiB free: Bank 0 +36 MiB fits, Bank 1 +36 MiB breaches 256 MiB).
+                const size_t baseline_1 = query_heap_free();
+                {
+                    filler_and_tier_guard g{ provider, nullptr, {} };
+                    uint64_t bytes_init = 0;
+                    int empty_init = 0;
+                    setup_gb_tier(g, gb_experts, /*disarm_phase=*/true, bytes_init, empty_init, nullptr, "18e-1");
+                    (void) fill_down_to(g, gb_floor + (48ull << 20));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    free_18e1 = fill_down_to(g, gb_floor + (48ull << 20));
+                    const uint64_t bytes_before = provider->policy->device_bytes(g.t);
+                    int slots_before = 0;
+                    if (provider->elastic->preload_slots(g.t, &slots_before, err, sizeof(err))) { fail(err); }
+                    if (bytes_before != bytes_init || slots_before != empty_init) {
+                        std::fprintf(stderr, "18e-1: filler changed elastic state bytes %llu -> %llu, empty_slots %d -> %d\n",
+                            (unsigned long long) bytes_init, (unsigned long long) bytes_before,
+                            empty_init, slots_before);
+                        fail("18e-1: disarmed filler allocation unexpectedly shrank elastic blocks");
+                    }
+                    if (free_18e1 < gb_floor + (38ull << 20) || free_18e1 > gb_floor + (64ull << 20)) {
+                        std::fprintf(stderr, "18e-1: filler missed target headroom window (free=%.0f MiB)\n",
+                            free_18e1 / 1048576.0);
+                        fail("18e-1: failed to reach Bank 1 growth headroom boundary");
+                    }
+                    int banks = 0;
+                    uint64_t a1 = 0, s1 = 0;
+                    run_growth_pass(g.t, 4, banks, &a1, &s1);
+                    if (banks != 1) {
+                        std::fprintf(stderr, "18e-1: expected Bank 1 released (workspace_banks=1), got %d\n", banks);
+                        fail("18e-1: Bank 1 growth did not drain and release optional workspace");
+                    }
+                    if (provider->elastic->phase_complete(g.t, 0, err, sizeof(err))) { fail(err); }
+                    const uint64_t bytes_after = provider->policy->device_bytes(g.t);
+                    int slots_after = 0;
+                    if (provider->elastic->preload_slots(g.t, &slots_after, err, sizeof(err))) { fail(err); }
+                    if (bytes_after != bytes_before || slots_after != slots_before) {
+                        std::fprintf(stderr, "18e-1: resident capacity shrank bytes %llu -> %llu, empty_slots %d -> %d (free_before=%.0f MiB)\n",
+                            (unsigned long long) bytes_before, (unsigned long long) bytes_after,
+                            slots_before, slots_after, free_18e1 / 1048576.0);
+                        fail("18e-1: optional Bank 1 growth caused resident block eviction at phase_complete(false)");
+                    }
+                }
+                wait_for_heap_recovery(baseline_1);
+
+                // 18e-2: Isolated mandatory Bank 0 growth makes Bank 1 unaffordable (~274 MiB free).
+                const size_t baseline_2 = query_heap_free();
+                {
+                    filler_and_tier_guard g{ provider, nullptr, {} };
+                    uint64_t bytes_init = 0;
+                    int empty_init = 0;
+                    setup_gb_tier(g, gb_experts, /*disarm_phase=*/true, bytes_init, empty_init, nullptr, "18e-2");
+                    (void) fill_down_to(g, gb_floor + (18ull << 20));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    free_18e2 = fill_down_to(g, gb_floor + (18ull << 20));
+                    const uint64_t bytes_before = provider->policy->device_bytes(g.t);
+                    int slots_before = 0;
+                    if (provider->elastic->preload_slots(g.t, &slots_before, err, sizeof(err))) { fail(err); }
+                    if (bytes_before != bytes_init || slots_before != empty_init) {
+                        std::fprintf(stderr, "18e-2: elastic state changed before growth pass bytes %llu -> %llu, empty_slots %d -> %d\n",
+                            (unsigned long long) bytes_init, (unsigned long long) bytes_before,
+                            empty_init, slots_before);
+                        fail("18e-2: elastic blocks unexpectedly shrank before mandatory growth pass");
+                    }
+                    if (free_18e2 < gb_floor + (6ull << 20) || free_18e2 > gb_floor + (30ull << 20)) {
+                        std::fprintf(stderr, "18e-2: filler missed target headroom window (free=%.0f MiB)\n",
+                            free_18e2 / 1048576.0);
+                        fail("18e-2: failed to reach Bank 0 mandatory growth headroom boundary");
+                    }
+                    int banks = 0;
+                    uint64_t a2 = 0, s2 = 0;
+                    run_growth_pass(g.t, 2, banks, &a2, &s2);
+                    if (banks != 1 || a2 != 0 || s2 == 0) {
+                        std::fprintf(stderr, "18e-2: expected Bank 1 released and sync Bank 0 run (banks=%d async=%llu sync=%llu)\n",
+                            banks, (unsigned long long) a2, (unsigned long long) s2);
+                        fail("18e-2: mandatory Bank 0 growth did not release unaffordable Bank 1 workspace");
+                    }
+                    if (provider->elastic->phase_complete(g.t, 0, err, sizeof(err))) { fail(err); }
+                    const uint64_t bytes_after = provider->policy->device_bytes(g.t);
+                    int slots_after = 0;
+                    if (provider->elastic->preload_slots(g.t, &slots_after, err, sizeof(err))) { fail(err); }
+                    if (bytes_after != bytes_before || slots_after != slots_before) {
+                        std::fprintf(stderr, "18e-2: resident capacity shrank bytes %llu -> %llu, empty_slots %d -> %d (free_before=%.0f MiB)\n",
+                            (unsigned long long) bytes_before, (unsigned long long) bytes_after,
+                            slots_before, slots_after, free_18e2 / 1048576.0);
+                        fail("18e-2: mandatory Bank 0 growth with optional Bank 1 caused resident block eviction");
+                    }
+                }
+                wait_for_heap_recovery(baseline_2);
+                std::printf("  PASS dual_bank_growth_preserves_headroom (18e-defer free=%.0f MiB, 18e-0 free=%.0f MiB, 18e-1 free=%.0f MiB, 18e-2 free=%.0f MiB, slots=%d)\n",
+                    free_18e_defer / 1048576.0, free_18e0 / 1048576.0, free_18e1 / 1048576.0, free_18e2 / 1048576.0, gb_experts);
+            }
+
+            // 18f: Deterministic over-budget Bank 1 release through real ggml_vk_admit_device_local_alloc
+            //      + vk_tier::reclaim_one + vk_tier::headroom (F4 regression tests).
+            size_t free_18f_init = free_18e_init, total_18f_init = 0;
+            if (!have_budget_query) {
+                ggml_backend_dev_memory(device, &free_18f_init, &total_18f_init);
+            }
+            if (set_primary_budget && admit_primary_heap && ordinal >= 0 && free_18f_init >= (2048ull << 20)) {
+                struct test_budget_state {
+                    uint64_t budget;
+                    uint64_t init_usage;
+                    uint64_t heap_size;
+                    bool     frozen;
+                };
+                auto budget_cb = [](void * ud, int, uint64_t freed_bytes,
+                                    uint64_t * out_b, uint64_t * out_u, uint64_t * out_sz) -> bool {
+                    const auto * s = static_cast<const test_budget_state *>(ud);
+                    *out_b = s->budget;
+                    *out_u = s->frozen
+                        ? s->init_usage
+                        : (s->init_usage > freed_bytes ? s->init_usage - freed_bytes : 0);
+                    *out_sz = s->heap_size;
+                    return true;
+                };
+                struct test_budget_guard {
+                    set_primary_budget_fn_t fn;
+                    bool active = false;
+                    void arm(int dev_idx, test_primary_budget_cb_t cb, void * ud) {
+                        fn(dev_idx, cb, ud);
+                        active = true;
+                    }
+                    void clear() {
+                        if (active) {
+                            fn(-1, nullptr, nullptr);
+                            active = false;
+                        }
+                    }
+                    ~test_budget_guard() { clear(); }
+                };
+
+                constexpr uint64_t MiB = 1ull << 20;
+                constexpr uint64_t overage = 32 * MiB;
+                constexpr uint64_t det_budget = 4096 * MiB;
+                auto run_18f_case = [&](const char * label, size_t max_slots_val, bool single_block_req,
+                                        bool frozen_budget, int expected_slots_after) {
+                    filler_and_tier_guard g{ provider, nullptr, {} };
+                    uint64_t bytes_init = 0;
+                    int empty_init = 0;
+                    size_t bank1_bytes = 0;
+                    setup_gb_tier(g, max_slots_val, /*disarm_phase=*/false,
+                        bytes_init, empty_init, &bank1_bytes, label);
+                    const size_t n_blocks = max_slots_val / 16;
+                    const uint64_t block_bytes = bytes_init / n_blocks;
+                    if (bank1_bytes <= overage + 24 * MiB) {
+                        std::fprintf(stderr, "%s: bank1_bytes=%.2f MiB too small for 32 MiB overage boundary\n",
+                            label, bank1_bytes / 1048576.0);
+                        fail("18f: bank1_bytes cannot exercise over-budget double-count window");
+                    }
+                    const uint64_t raw_need = single_block_req
+                        ? (bank1_bytes - overage - 16 * MiB)
+                        : (block_bytes + bank1_bytes - overage - 12 * MiB);
+                    const size_t need_bytes = size_t((raw_need / (2 * MiB)) * (2 * MiB));
+                    const uint64_t free_after_bank1 = bank1_bytes - overage;
+                    if (single_block_req) {
+                        if (!(need_bytes + overage > free_after_bank1 && need_bytes <= free_after_bank1)) {
+                            std::fprintf(stderr, "%s: invalid 1-block window need=%.2f bank1=%.2f\n",
+                                label, need_bytes / 1048576.0, bank1_bytes / 1048576.0);
+                            fail("18f: 1-block request misses over-budget double-count window");
+                        }
+                    } else {
+                        if (!(need_bytes + overage - free_after_bank1 > block_bytes &&
+                              need_bytes - free_after_bank1 <= block_bytes)) {
+                            std::fprintf(stderr, "%s: invalid 2-block window need=%.2f bank1=%.2f block=%.2f\n",
+                                label, need_bytes / 1048576.0, bank1_bytes / 1048576.0, block_bytes / 1048576.0);
+                            fail("18f: 2-block request misses over-budget double-count window");
+                        }
+                    }
+
+                    test_budget_state state{ det_budget, det_budget + overage, det_budget, frozen_budget };
+                    test_budget_guard bg{ set_primary_budget, false };
+                    bg.arm(ordinal, budget_cb, &state);
+                    size_t deficit = 0;
+                    const bool admitted = admit_primary_heap(device, need_bytes, /*strict_budget=*/true, &deficit);
+                    bg.clear();
+
+                    int banks_after = 0;
+                    int empty_after = 0;
+                    if (!get_prefill_state(g.t, &banks_after, nullptr, nullptr, nullptr, nullptr, nullptr) ||
+                            provider->elastic->preload_slots(g.t, &empty_after, err, sizeof(err))) {
+                        fail("18f: failed to query post-admission tier state");
+                    }
+                    const int total_slots_after = empty_after + 4;
+                    if (!admitted || deficit != 0 || banks_after != 1 || total_slots_after != expected_slots_after) {
+                        std::fprintf(stderr,
+                            "%s: admitted=%d deficit=%.2f MiB banks=%d slots=%d expected_slots=%d "
+                            "(need=%.2f bank1=%.2f block=%.2f frozen=%d)\n",
+                            label, int(admitted), deficit / 1048576.0, banks_after, total_slots_after,
+                            expected_slots_after, need_bytes / 1048576.0,
+                            bank1_bytes / 1048576.0, block_bytes / 1048576.0, int(frozen_budget));
+                        fail("18f: over-budget Bank 1 release double-counted overage and over-evicted blocks");
+                    }
+                };
+
+                run_18f_case("18f-1", 32, /*single_block_req=*/false, /*frozen_budget=*/false, 16);
+                run_18f_case("18f-2", 16, /*single_block_req=*/true,  /*frozen_budget=*/false, 16);
+                run_18f_case("18f-3", 32, /*single_block_req=*/false, /*frozen_budget=*/true,  16);
+                std::printf("  PASS over_budget_bank1_reclaim_keeps_slots (18f-1=16, 18f-2=16, 18f-3=16)\n");
+            }
+        }
     }
 
     std::printf("VULKAN_VRAM_TIER_PASS prefill_rel_l2=%.6f edge_rel_l2=%.6f copy_gbps=%.2f const8_call_us=%.1f const8_expert_us=%.1f\n",

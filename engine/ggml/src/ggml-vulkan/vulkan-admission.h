@@ -84,10 +84,36 @@ namespace ssd { namespace gpu {
     return heap_budget > UINT64_MAX - add ? UINT64_MAX : heap_budget + add;
 }
 
+// Signed headroom increase max(0, (cur_budget - cur_usage) - (prev_budget - prev_usage))
+// without clamping negative over-budget headroom to zero, so catch-up across or within
+// an over-budget heap retires all newly visible freed bytes accurately.
+[[nodiscard]] inline uint64_t vk_heap_headroom_gain(
+        uint64_t prev_budget,
+        uint64_t prev_usage,
+        uint64_t cur_budget,
+        uint64_t cur_usage) noexcept {
+    if (cur_budget >= prev_budget && prev_usage >= cur_usage) {
+        const uint64_t db = cur_budget - prev_budget;
+        const uint64_t du = prev_usage - cur_usage;
+        return db > UINT64_MAX - du ? UINT64_MAX : db + du;
+    }
+    if (cur_budget <= prev_budget && prev_usage <= cur_usage) {
+        return 0;
+    }
+    if (cur_budget > prev_budget && cur_usage > prev_usage) {
+        const uint64_t db = cur_budget - prev_budget;
+        const uint64_t du = cur_usage - prev_usage;
+        return db > du ? db - du : 0;
+    }
+    const uint64_t db = prev_budget - cur_budget;
+    const uint64_t du = prev_usage - cur_usage;
+    return du > db ? du - db : 0;
+}
+
 // Reconciles previously uncredited freed bytes against fresh primary-heap (budget, usage)
 // telemetry between calls:
-// - Driver catch-up (cur_raw_free > prev_raw_free): retire the newly visible free bytes so
-//   freed space is never double-counted.
+// - Driver catch-up (positive signed headroom delta): retire the newly visible free bytes so
+//   freed space is never double-counted, including across the over-budget boundary.
 // - Budget-coupled allocation consuming cached freed BOs (cur_usage > prev_usage and
 //   cur_budget > prev_budget, e.g. RADV BO cache): retire min(usage_rise, budget_rise) so
 //   genuine new allocations satisfied from cached BOs reduce effective free space accurately.
@@ -100,12 +126,7 @@ namespace ssd { namespace gpu {
     if (uncredited_bytes == 0) {
         return 0;
     }
-    uint64_t retire = 0;
-    const uint64_t prev_raw_free = prev_budget > prev_usage ? prev_budget - prev_usage : 0;
-    const uint64_t cur_raw_free  = cur_budget > cur_usage ? cur_budget - cur_usage : 0;
-    if (cur_raw_free > prev_raw_free) {
-        retire += cur_raw_free - prev_raw_free;
-    }
+    uint64_t retire = vk_heap_headroom_gain(prev_budget, prev_usage, cur_budget, cur_usage);
     if (cur_usage > prev_usage && cur_budget > prev_budget) {
         const uint64_t coupled_alloc = std::min<uint64_t>(
             cur_usage - prev_usage, cur_budget - prev_budget);
